@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Agentic Sandbox — UI design (SPEC-AGSBX-001 §15)</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: Inter, system-ui, sans-serif;
+        color: #111827;
+        background: #f5f6f8;
+        padding: 28px 36px;
+      }
+      h1 {
+        font-size: 22px;
+        margin: 0 0 4px;
+      }
+      h2 {
+        font-size: 16px;
+        margin: 28px 0 12px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, 462px);
+        gap: 20px;
+      }
+      a.card {
+        display: block;
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        overflow: hidden;
+        color: #111827;
+        text-decoration: none;
+      }
+      a.card:hover {
+        border-color: #2563eb;
+      }
+      .frame {
+        width: 100%;
+        height: 288px;
+        overflow: hidden;
+        position: relative;
+        border-bottom: 1px solid #e5e7eb;
+      }
+      .frame iframe {
+        width: 1440px;
+        height: 900px;
+        border: 0;
+        transform: scale(0.32);
+        transform-origin: 0 0;
+        pointer-events: none;
+      }
+      .cap {
+        padding: 10px 14px;
+        font-size: 13px;
+      }
+      .cap b {
+        display: block;
+      }
+      .cap span {
+        color: #4b5563;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Agentic Sandbox — UI design</h1>
+    <div style="font-size: 13px; color: #4b5563">
+      Mockups for SPEC-AGSBX-001 §15 (UI-01..15, UI-20..22). Open a card for the
+      full screen; "interactive" screens respond to clicks.
+    </div>
+
+    <h2>1 · Agent chat</h2>
+    <div class="grid">
+      <a class="card" href="Main.html"
+        ><div class="frame">
+          <iframe src="Main.html" tabindex="-1" title="Main preview"></iframe>
+        </div>
+        <div class="cap">
+          <b
+            >Chat: one-line activity, expandable steps, context drawer
+            (interactive)</b
+          ><span>UI-02..10, UI-14</span>
+        </div></a
+      >
+
+      <a class="card" href="ChatStates.html"
+        ><div class="frame">
+          <iframe
+            src="ChatStates.html"
+            tabindex="-1"
+            title="Chat states preview"
+          ></iframe>
+        </div>
+        <div class="cap">
+          <b>Queue, idle stop, errors, expired</b><span>UI-11..13</span>
+        </div></a
+      >
+    </div>
+
+    <h2>2 · Agent settings</h2>
+    <div class="grid">
+      <a class="card" href="Agents.html"
+        ><div class="frame">
+          <iframe
+            src="Agents.html"
+            tabindex="-1"
+            title="Agents preview"
+          ></iframe>
+        </div>
+        <div class="cap"><b>Agents list</b><span>UI-20</span></div></a
+      >
+      <a class="card" href="AgentSettings.html"
+        ><div class="frame">
+          <iframe
+            src="AgentSettings.html"
+            tabindex="-1"
+            title="Agent settings preview"
+          ></iframe>
+        </div>
+        <div class="cap">
+          <b>Agent settings — one page + dialogs (interactive)</b
+          ><span>UI-21, UI-22, §15.2 fields</span>
+        </div></a
+      >
+    </div>
+  </body>
+</html>

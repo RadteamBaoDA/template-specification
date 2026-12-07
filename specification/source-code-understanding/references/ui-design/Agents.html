@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agents list</title>
+<script src="./dc-lite.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;color:#111827;background:#F5F6F8}
+a{color:#1D4ED8}a:hover{color:#1E3A8A}
+button{font-family:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="min-height:900px;width:100%;box-sizing:border-box;padding:28px 36px;display:flex;flex-direction:column;gap:20px">
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+<div><h1 style="margin:0;font-size:22px">Agents</h1><div style="font-size:13px;color:#4B5563;margin-top:4px">Sandboxed agents with instructions, skills, knowledge and code.</div></div>
+<div style="display:flex;gap:10px"><label for="q" style="position:absolute;left:-9999px">Search agents</label><input id="q" placeholder="Search agents…" style="height:38px;width:240px;border:1px solid #D1D5DB;border-radius:8px;padding:0 12px;font-family:inherit"><a href="AgentSettings.html" style="height:38px;display:inline-flex;align-items:center;background:#2563EB;color:#FFFFFF;border-radius:8px;padding:0 16px;font-weight:600;font-size:14px;text-decoration:none">+ Create agent</a></div>
+</div>
+<div role="tablist" style="display:flex;gap:4px;border-bottom:1px solid #E5E7EB">
+<button role="tab" aria-selected="true" style="border:none;background:none;padding:10px 14px;font-size:14px;font-weight:600;color:#1D4ED8;border-bottom:2px solid #2563EB">My agents 2</button>
+<button role="tab" style="border:none;background:none;padding:10px 14px;font-size:14px;color:#374151;border-bottom:2px solid transparent">Organisation 3</button>
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px">
+<article style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;gap:12px;align-items:center"><div style="width:40px;height:40px;border-radius:10px;background:#DBEAFE;color:#1E40AF;display:flex;align-items:center;justify-content:center;font-weight:700">{ }</div><div><div style="font-weight:600">Code Explainer (copy)</div><div style="font-size:12px;color:#4B5563">5 skills · Private</div></div></div>
+<div style="font-size:13px;color:#374151;line-height:1.5">Explains repos to new engineers and writes Vietnamese onboarding docs.</div>
+<div style="font-size:12px;color:#4B5563">KB: Eng Wiki · Source: api-service · Updated 2 h ago · v4</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px"><button style="border:none;background:#2563EB;color:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600">Start session</button><a href="AgentSettings.html" style="border:1px solid #D1D5DB;border-radius:6px;padding:5px 12px;font-size:12px;text-decoration:none;color:#111827">Edit</a><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px">Duplicate</button><button style="border:1px solid #FCA5A5;background:#FFFFFF;color:#B91C1C;border-radius:6px;padding:6px 12px;font-size:12px">Delete</button></div>
+</article>
+
+<article style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;gap:12px;align-items:center"><div style="width:40px;height:40px;border-radius:10px;background:#FCE7F3;color:#9D174D;display:flex;align-items:center;justify-content:center;font-weight:700">D</div><div><div style="font-weight:600">Doc Writer</div><div style="font-size:12px;color:#4B5563">4 skills · Private</div></div></div>
+<div style="font-size:13px;color:#374151;line-height:1.5">Turns KB content into reports, decks and spreadsheets.</div>
+<div style="font-size:12px;color:#4B5563">KB: Sales, Finance · No source · Updated yesterday · v2</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px"><button style="border:none;background:#2563EB;color:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600">Start session</button><a href="AgentSettings.html" style="border:1px solid #D1D5DB;border-radius:6px;padding:5px 12px;font-size:12px;text-decoration:none;color:#111827">Edit</a><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px">Duplicate</button><button style="border:1px solid #FCA5A5;background:#FFFFFF;color:#B91C1C;border-radius:6px;padding:6px 12px;font-size:12px">Delete</button></div>
+</article>
+
+<article style="background:#FFFFFF;border:1px dashed #F59E0B;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;gap:12px;align-items:center"><div style="width:40px;height:40px;border-radius:10px;background:#FEF3C7;color:#92400E;display:flex;align-items:center;justify-content:center;font-weight:700">R</div><div><div style="font-weight:600">Repo Auditor <span style="font-size:11px;background:#F3F4F6;border-radius:4px;padding:1px 6px;font-weight:600;color:#374151">ORG</span></div><div style="font-size:12px;color:#4B5563">2 skills · Organisation</div></div></div>
+<div role="status" style="font-size:12px;color:#78350F;background:#FFFBEB;border-radius:6px;padding:6px 8px">! Skill <b>webapp-testing</b> was disabled by an admin. New sessions start without it.</div>
+<div style="font-size:12px;color:#4B5563">Read-only for you · Updated 5 d ago · v7</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px"><button style="border:none;background:#2563EB;color:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600">Start session</button><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px">View</button><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px">Duplicate to my agents</button></div>
+</article>
+</div>
+
+<div style="background:#FFFFFF;border:1px dashed #D1D5DB;border-radius:12px;padding:24px;text-align:center;color:#374151;font-size:13px;max-width:520px">
+<div style="font-weight:600;margin-bottom:6px">Empty state (no agents yet)</div>
+<div>You have no agents. Create one, or start from the sample org agent “Code Explainer”.</div>
+<div style="display:flex;gap:8px;justify-content:center;margin-top:12px"><button style="border:none;background:#2563EB;color:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600">Create agent</button><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px">Use sample</button></div>
+</div>
+</div>
+</x-dc>
+</body>
+</html>

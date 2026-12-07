@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-MCPGW-001 |
-| Version | 1.2 (draft) |
+| Version | 1.3 (draft) |
 | Date | 2026-12-03 |
 | Audience | Implementation agents and engineers |
 | Language | English (Vietnamese: `2026-12-03-mcp-gateway-design.vi.md`; this English file is normative on conflict) |
@@ -12,6 +12,8 @@
 **Changes in 1.1:** target MCP revision 2026-07-28 (stateless core); RAG integration through the RAG API with an API key; non-human principals bound to SSO integration accounts (the RAG app has no service accounts); six defects fixed from review (redirect schemes, pending-client spam, account-binding escalation, approval idempotency, deferred call tool, implicit-grant revocation); Entra-backed refresh; tool-definition pinning; scope reduced and split into two delivery plans.
 
 **Changes in 1.2:** the gateway calls the RAG API **as the user with an Entra access token** (on-behalf-of) for human principals; the RAG API key is kept only for system operations and for acting as allowlisted integration accounts (§5.4).
+
+**Changes in 1.3:** the gateway also hosts the **agent sandbox MCP endpoint** `/mcp/agent` (§6.3) used by the coding agents of SPEC-AGSBX-001. The sandbox authenticates with its `SESSION_TOKEN`; the gateway exchanges it at the RAG app for a short-lived, KB-limited RAG API token (§5.4). This replaces the BE-hosted `/agent/mcp` of SPEC-AGSBX-001 D-15 (owner decision D-22). Sandboxes get no external MCP connections in v1 (D-23).
 
 ---
 
@@ -22,6 +24,7 @@
   - `FR-AUTH-nn`: identity and authorization
   - `FR-IN-nn`: Feature 1, the inbound RAG MCP server
   - `FR-OUT-nn`: Feature 2, outbound external MCP connections
+  - `FR-AGT-nn`: Feature 3, the agent sandbox MCP endpoint
   - `FR-MON-nn`: monitoring and audit
   - `UI-nn`: user interface
   - `NFR-nn`: non-functional
@@ -43,6 +46,7 @@
 Provide one new service, the **MCP Gateway**, that:
 1. **(Feature 1, inbound)** exposes the existing RAG application's knowledge bases (KBs) as MCP servers to external AI agents and backend systems. Authentication uses Microsoft Entra ID (SSO). The service enforces permissions and provides connection monitoring and audit.
 2. **(Feature 2, outbound)** manages connections from the RAG application to external MCP servers and lets RAG app agents call their tools under credential, policy, and approval control.
+3. **(Feature 3, agent sandbox)** gives the opencode coding agent that runs in isolated sandboxes (SPEC-AGSBX-001) read-only access to the session user's knowledge bases over MCP, on a private network path, without any Entra token in the sandbox.
 
 ### 1.2 In scope
 - Gateway service (all [GW] items).
@@ -56,6 +60,7 @@ Provide one new service, the **MCP Gateway**, that:
 - `stdio` and legacy HTTP+SSE transports for external servers.
 - Alerts/notifications, LLM-generated usage instructions, hashed audit mode.
 - General-purpose API gateway functions.
+- External MCP connections (Feature 2) for sandbox agents; write tools and `ask` on the agent endpoint (§6.3).
 
 ### 1.4 Anti-requirements (MUST NOT happen)
 - AR-1: A single leaked static secret exposes a whole endpoint as the *primary* access path.
@@ -77,6 +82,9 @@ Provide one new service, the **MCP Gateway**, that:
 | Credential mode | How a connection authenticates: `none`, `shared`, or `per_user`. |
 | Tool policy | Per-tool settings on a connection: enabled flag, risk level, approval rule. |
 | Agent binding | Which connections and tools a RAG app agent may use, and at which access level. |
+| Agent session | One coding-agent conversation in a sandbox (SPEC-AGSBX-001). Owned by one RAG user; carries a fixed list of KB IDs (`kbIds`). |
+| `SESSION_TOKEN` | Opaque 256-bit credential the RAG BE issues to one live sandbox (SPEC-AGSBX-001 FR-LLM-02). The RAG BE stores only its hash and revokes it when the sandbox stops. |
+| Session RAG token | Short-lived RAG API credential the RAG BE issues in exchange for a `SESSION_TOKEN` (§5.4). It acts as the session's user and is limited to the session's KBs. |
 
 ---
 
@@ -95,9 +103,11 @@ MCP clients ─HTTPS─► ┌─────┴──────────�
                      │ Inbound MCP server  /mcp/{id}       │  API key  │  workspaces, KBs, perms,  │
                      │ Outbound connection manager         │ (private) │  retrieval, agents, API   │
 External MCP ◄HTTPS─ │ Admin API /admin/v1 (via RAG BFF)   │           │ [RAG] admin/user pages,   │
-servers              │ Internal API /internal/v1           │           │  BFF proxy, agent-runtime │
-                     │ Rate limiter · Audit · Secret vault │           │  hook, chat cards         │
-                     └───────┬───────────────┬─────────────┘           └──────────────────────────┘
+servers              │ Internal API /internal/v1           │ session   │  BFF proxy, agent-runtime │
+                     │ Rate limiter · Audit · Secret vault │ token     │  hook, chat cards,        │
+Agent sandboxes ─────► Agent MCP /mcp/agent (private port) │ exchange─►│  agent sessions           │
+ (SESSION_TOKEN,     └───────┬───────────────┬─────────────┘           └──────────────────────────┘
+  private network)
                              │               │
                         Gateway DB         Redis (rate limit, OAuth state, revocation
                         (relational)        pub/sub, refresh leases, activity counters)
@@ -117,6 +127,8 @@ servers              │ Internal API /internal/v1           │           │  
 | Admin/user UI pages, chat cards | | ✔ (new pages) | |
 | Agent loop calling external tools | | ✔ (hook) | |
 | Audit store and metrics | ✔ | | |
+| Agent MCP endpoint `/mcp/agent`: protocol, tool dispatch, rate limit, audit | ✔ | | |
+| Agent sessions, `SESSION_TOKEN` issue/revoke, session-token exchange | | ✔ (new, SPEC-AGSBX-001) | |
 
 ---
 
@@ -130,9 +142,10 @@ servers              │ Internal API /internal/v1           │           │  
 | C-4 | Entra does not support CIMD, RFC 7591 DCR, or arbitrary `resource` audiences. Therefore the gateway MUST implement its own authorization server (facade) and use Entra only to authenticate users. |
 | C-5 | The RAG app is the single source of truth for users, workspaces, KBs, and permissions. Its permission model MUST NOT be modified. |
 | C-6 | The RAG app has **only SSO user accounts**; there is no service-account type. Non-human principals (SP, API key) MUST be bound to an SSO **integration account** (glossary). Permissions are whatever the RAG app grants that account. |
-| C-7 | The gateway calls the RAG API **as the end user with an Entra access token** whenever a human user is the principal. API keys are used only for system operations, for acting as integration accounts, and for RAG → gateway calls (§5.4). |
+| C-7 | The gateway calls the RAG API **as the end user with an Entra access token** whenever a human user is the principal. API keys are used only for system operations, for acting as integration accounts, and for RAG → gateway calls (§5.4). For agent sessions, where no Entra token exists, the gateway uses a session RAG token issued by the RAG app (§5.4). |
 | C-8 | Architecture: a separate gateway service (ADR-1). |
 | A-1 | The RAG API offers the operations in §9.4, **accepts Entra Bearer access tokens** (validating signature, issuer, audience, tenant, and scope, and identifying the user by `oid`) *(owner confirmed)*, and lets the gateway API key act as a user **only** for allowlisted integration accounts. Verifying the details is step 0 of delivery (§16). If an operation is missing, the RAG team adds an adapter that MUST NOT change permission semantics. |
+| A-1b | The RAG app (the BE of SPEC-AGSBX-001) implements `ExchangeSessionToken` (§9.4) and accepts the session RAG tokens it issues on the §9.4 read operations, enforcing the session's KB limit and the session's live state on every call. |
 | A-2 | Entra admin consent is available to create the app registrations in §5.1. |
 | A-3 | The RAG app provides deep-link URL templates for KBs, documents, and chunks. |
 | A-4 | The RAG app reflects Entra account disablement no later than the user's next SSO sign-in. The gateway does not rely on this alone (FR-AUTH-09). |
@@ -154,6 +167,7 @@ servers              │ Internal API /internal/v1           │           │  
 | ADR-9 | Inbound server is stateless per MCP 2026-07-28 *(owner decision: latest MCP)* | Redis-backed protocol sessions | The spec removed sessions. "Who is connected" is derived from request activity (FR-MON-01). |
 | ADR-10 | GW → RAG calls for human users carry the user's own Entra access token for the RAG API (on-behalf-of) *(owner decision)* | (a) API key + plain `X-Act-As-User` header for everyone (AnythingLLM style): the key can impersonate any user. (b) API key + gateway-signed user JWT: the RAG app must still trust the gateway. (c) Forwarding the MCP client's token: forbidden by the MCP spec and wrong audience. | The RAG app verifies the user itself from a Microsoft-signed token; no credential exists that can read every user's data; Entra policies apply end to end. |
 | ADR-11 | Non-human principals and system operations use a RAG API key that may act only as allowlisted integration accounts | A sign-in per integration account | No Entra user is present for SPs and inbound API keys. Restricting act-as limits a leaked key to a few integration accounts. |
+| ADR-12 | Agent sandboxes reach the KB through the gateway (`/mcp/agent`); the gateway exchanges the sandbox's `SESSION_TOKEN` at the RAG app for a session RAG token *(owner decision D-22)* | (a) BE-hosted `/agent/mcp` (SPEC-AGSBX-001 D-15 before this revision): a second MCP stack, rate limiter, and audit trail. (b) API key + `X-Act-As-User` = session user: the key could impersonate any user. (c) Forwarding `SESSION_TOKEN` to the RAG API: token passthrough, forbidden by the MCP spec. | One MCP stack and one tool module for all RAG MCP access. The RAG app, which issued the session token, stays the only party that decides who the user is and which KBs are allowed; the gateway holds no credential that can read an arbitrary user's data. |
 
 ---
 
@@ -189,6 +203,8 @@ servers              │ Internal API /internal/v1           │           │  
 
 ### 5.3 Inbound request pipeline (normative order)
 
+This pipeline applies to `/mcp/{endpointId}`. The agent endpoint `/mcp/agent` has its own pipeline (FR-AGT-03).
+
 | Step | Check | Failure response |
 |---|---|---|
 | 1 | Method is POST. `Origin` header: if present, MUST be in `allowed_origins`. `Host` MUST equal `GW_HOST`. | GET/DELETE → 405; 403 `origin_not_allowed` |
@@ -217,11 +233,13 @@ Revocations, blocks, and disables MUST take effect within **5 s** across all ins
 | Human user via the facade | `Authorization: Bearer <Entra access token>` with `aud` = RAG API, `scp` contains `RAG.Access`. The gateway obtains it by redeeming the token family's Entra refresh token (FR-AUTH-09). | From the token: `oid`. The RAG app MUST validate signature (Entra JWKS), `iss`, `aud`, `tid`, `exp`, and `scp`, and SHOULD require `azp` to be one of the two gateway apps. |
 | Human user via a direct Entra token (FR-AUTH-12, delegated) | Same kind of token, obtained with the OAuth 2.0 **on-behalf-of** grant (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `requested_token_use=on_behalf_of`, assertion = the incoming token, scope `api://rag-app/RAG.Access`) using the `mcp-gateway-api` credential. | Same as above. |
 | Service principal or inbound API key | `Authorization: Bearer <RAG_API_KEY>` + `X-Act-As-User: <integration account user ID>` | From the header. The RAG app MUST accept `X-Act-As-User` **only** for user IDs configured on that key as integration accounts, and MUST reject any other user with 403. |
+| Agent session (sandbox, `/mcp/agent`) | `Authorization: Bearer <session RAG token>`, obtained from RAG `ExchangeSessionToken` (§9.4) with the API key and the sandbox's `SESSION_TOKEN` in the body. Opaque to the gateway; lifetime ≤ 5 min and never beyond the session token's expiry. | From the token, which the RAG app issued: the session's user. The RAG app MUST, on every call, reject the token if the session's `SESSION_TOKEN` has been revoked, and MUST limit results to the session's `kbIds`. |
 | System operations (marked *(system)* in §9.4) | `Authorization: Bearer <RAG_API_KEY>`, no user | None. The key MUST be limited to those operations and to the act-as case above. |
 
 Rules:
 - The gateway MUST NOT forward the MCP client's token to the RAG app (MCP spec: servers MUST NOT transit tokens).
-- RAG API access tokens are cached per token family (facade) or per incoming-token hash (direct Entra) until 60 s before `exp`, encrypted in Redis or in instance memory. They MUST NOT be logged or returned to any client.
+- The gateway MUST NOT forward a `SESSION_TOKEN` to any RAG API operation other than `ExchangeSessionToken`.
+- RAG API access tokens are cached per token family (facade), per incoming-token hash (direct Entra), or per `SESSION_TOKEN` hash (agent session) until 60 s before `exp` (30 s for session RAG tokens), encrypted in Redis or in instance memory. They MUST NOT be logged or returned to any client.
 - If Entra refuses to issue the RAG API token (`invalid_grant`, `interaction_required`), the gateway MUST revoke the family (facade) or reject the request (direct), with 401 `invalid_token`, so the client re-authorizes.
 - The RAG app MUST evaluate permissions for the identified user with its existing model. `kb_ids` in the request only narrows the result (§5.6).
 - Every request carries `X-Request-Id`.
@@ -337,6 +355,21 @@ The gateway resolves KB names to IDs through RAG `ListAccessibleKBs`. Unknown KB
 
 Reserved names (MUST NOT be registered in v1): `add_document`, `update_document`, `delete_document`.
 
+### 6.3 Feature 3 — Agent sandbox MCP endpoint
+
+Consumer: the opencode coding agent inside SPEC-AGSBX-001 sandboxes. A sandbox has no internet, no DNS, and no Entra token; its only credential is `SESSION_TOKEN`. The sandbox configures this endpoint as MCP server `rag` with URL `MCP_RAG_URL` (SPEC-AGSBX-001 §8). It is one fixed endpoint per gateway deployment, not an `endpoints` row, and is not managed in the admin UI.
+
+| ID | Requirement |
+|---|---|
+| FR-AGT-01 | [GW] **Listener.** `POST /mcp/agent` is served on a separate private listener (`AGENT_MCP_PORT`, TLS, certificate valid for `AGENT_MCP_HOST`) that is not routed through the public ingress. The public listener MUST return 404 for `/mcp/agent`. The agent listener MUST serve only `/mcp/agent`, `/healthz`, and `/readyz`. Source IP MUST be in the org setting `agent_source_cidrs` (the sandbox networks, e.g. `rag-agent-net` on each on-prem host and the AKS sandbox pod CIDR); otherwise the connection is dropped. `MCP_RAG_URL` = `https://{AGENT_MCP_HOST}:{AGENT_MCP_PORT}/mcp/agent`; the sandbox resolves the name through `/etc/hosts` (SPEC-AGSBX-001 §6.2). |
+| FR-AGT-02 | [GW] **Authentication.** `Authorization: Bearer <SESSION_TOKEN>` only; no OAuth discovery, no API keys, no Entra tokens on this path. The gateway calls RAG `ExchangeSessionToken` (§9.4) and caches the result per sha256(`SESSION_TOKEN`) until 30 s before the returned `expires_at`. Exchange `401` → HTTP 401 `invalid_token` without `WWW-Authenticate resource_metadata`. A RAG read operation that rejects a cached session RAG token with 401 MUST drop the cache entry and retry the exchange once; a second 401 → HTTP 401. The gateway MUST NOT log or audit the `SESSION_TOKEN` or the session RAG token. Exchange calls are rate limited to 30 per minute per `SESSION_TOKEN` hash (fixed). |
+| FR-AGT-03 | [GW] **Pipeline (normative order).** (1) source IP (FR-AGT-01); (2) POST only, `Host` = `AGENT_MCP_HOST`, a request carrying `Origin` → 403; (3) body ≤ 1 MB; (4) bearer present → exchange (FR-AGT-02); (5) protocol validation (FR-AGT-04); (6) rate limit (FR-AGT-06); (7) dispatch; tool name MUST be in the agent catalog (FR-AGT-05) → else tool error `NOT_FOUND`; (8) argument schema validation → `INVALID_ARGUMENT`; (9) call the RAG API with the session RAG token (§5.4); (10) shape the result (FR-IN-09 with `agent_max_result_tokens`), audit (FR-AGT-07), metrics. |
+| FR-AGT-04 | [GW] **Protocol.** Same as FR-IN-04 (stateless Streamable HTTP, `server/discover`, `tools/list`, `tools/call`, no `Mcp-Session-Id`, `application/json` responses only), with two differences: legacy revisions 2025-11-25 and 2025-06-18 are **always** accepted on this path regardless of `legacy_protocol_compat`, because the MCP client revision is fixed by the agent versions pinned in the sandbox image; and the server identity is `{name:"<org>-rag-agent", version}`. The pinned opencode version MUST pass AC-23. Other agent CLIs are not supported on this endpoint in v1 (D-25) before an image upgrade (SPEC-AGSBX-001 AC-21). |
+| FR-AGT-05 | [GW] **Tool catalog (fixed, read-only).** T1 `search`, T2 `list_knowledge_bases`, T3 `list_documents`, T4 `read_document`, with the §6.2 schemas and outputs and with these limits: `top_k` maximum 20; T4 `limit` maximum 50. `ask` (T5) and every write tool MUST NOT be exposed. The implementation MUST be the same tool module as Feature 1, parameterized by caller credential and limits; it MUST NOT be a second copy. `tools/list` descriptions of `search` and `list_documents` append the session's accessible KBs (FR-IN-07 rule, list from `ListAccessibleKBs` with the session RAG token). |
+| FR-AGT-06 | [GW] **KB scope and limits.** KBs follow the RAG system: the session's KB list, the user's access, and the KBs' workspaces are whatever the RAG app returns from the exchange and enforces on each call; the gateway keeps no KB model of its own (AR-2). `kb_ids_requested` = session `kb_ids` (from the exchange) ∩ `tool_args.knowledge_base_ids` (if given) and only narrows. An empty session `kb_ids` → every tool returns an empty result (the sandbox normally does not configure `rag` then). Rate limit per session: `agent_rate_limit_session_pm` `tools/call` per minute (default 60, range 1–600); excess → tool error `RATE_LIMITED`. Result size: `agent_max_result_tokens` (default 8000, range 1000–32000). |
+| FR-AGT-07 | [GW] **Audit and monitoring.** Each `tools/call` emits one `audit_events` row with `direction=agent`, `actor_type=agent_session`, `actor_id` = RAG user ID, `session_id`, `ws` (from the exchange, null if absent), tool, outcome, latency, and arguments per the ws `audit_args_mode`. No `activity` row is kept: the RAG app already tracks sessions. Metrics use `endpoint="agent"`. These events appear in the existing ws audit views (UI-03 Audit, filter `direction=agent`). |
+| FR-AGT-08 | [GW] **Errors.** RAG unreachable or 5xx → tool error `UPSTREAM_ERROR`; RAG timeout (30 s) → `UPSTREAM_TIMEOUT`; RAG 403 on a KB/document → `NOT_FOUND` (no existence leak, §11). Gateway down → the agent's MCP client reports the tool as failed; the sandbox session keeps working without KB tools (SPEC-AGSBX-001 FR-LLM-05). |
+
 ---
 
 ## 7. Feature 2 — External MCP Connections
@@ -421,7 +454,7 @@ Valid combinations: `none`→{none}; `shared`→{api_key, bearer, oauth}; `per_u
 - Every response carries an `X-Request-Id` header.
 
 ### 9.2 Inbound MCP and OAuth
-Per FR-AUTH-01…13 and FR-IN-04. Public paths: `/.well-known/*`, `/oauth/*`, `/mcp/{endpointId}`, `/oauth/external/callback`, `/oauth/client-metadata.json`, `/healthz`, `/readyz`.
+Per FR-AUTH-01…13 and FR-IN-04. Public paths: `/.well-known/*`, `/oauth/*`, `/mcp/{endpointId}`, `/oauth/external/callback`, `/oauth/client-metadata.json`, `/healthz`, `/readyz`. Agent listener only (private, FR-AGT-01): `/mcp/agent`, `/healthz`, `/readyz`.
 
 ### 9.3 Admin API `/admin/v1` [GW], called only by the RAG BFF [RAG]
 
@@ -478,11 +511,11 @@ Auth and actor context per §5.4 (RAG → GW).
 | DELETE | `/me/connections/{id}/credential` | — | 204 | any |
 | GET/PATCH | `/org/settings`, `/ws/{ws}/settings` | settings object | settings | Gateway.Admin / ws admin |
 
-Settings keys: org: `client_preapproval_rules`, `dcr_enabled`, `legacy_protocol_compat`, `integration_accounts`, `ssrf_allowlist`, `allowed_origins`, `direct_tool_threshold`, `audit_retention_days_calls`, `audit_retention_days_admin`. ws: `client_registration_policy`, `api_keys_enabled`, `audit_args_mode`.
+Settings keys: org: `client_preapproval_rules`, `dcr_enabled`, `legacy_protocol_compat`, `integration_accounts`, `ssrf_allowlist`, `allowed_origins`, `direct_tool_threshold`, `audit_retention_days_calls`, `audit_retention_days_admin`, `agent_source_cidrs`, `agent_rate_limit_session_pm`, `agent_max_result_tokens`. ws: `client_registration_policy`, `api_keys_enabled`, `audit_args_mode`.
 
 ### 9.4 Required RAG API operations [RAG-EXISTING or adapter], called by the gateway
 
-Credentials per §5.4 (GW → RAG): a user Entra token for human principals, the API key + `X-Act-As-User` for integration accounts, the API key alone for *(system)* operations. Operation names are logical: map each to the RAG app's actual API route during step 0 (§16). The RAG app MUST enforce its existing permissions for the identified caller.
+Credentials per §5.4 (GW → RAG): a user Entra token for human principals, the API key + `X-Act-As-User` for integration accounts, a session RAG token for agent sessions (`ListAccessibleKBs`, `Search`, `ListDocuments`, `ReadDocument` only), the API key alone for *(system)* operations. Operation names are logical: map each to the RAG app's actual API route during step 0 (§16). The RAG app MUST enforce its existing permissions for the identified caller.
 
 | Operation | Request | Response | Used by |
 |---|---|---|---|
@@ -498,6 +531,7 @@ Credentials per §5.4 (GW → RAG): a user Entra token for human principals, the
 | `RunAgent` | `{agent_id, question, kb_ids?, conversation_id?}` streaming | progress events + final `{answer, citations, conversation_id, run_id}` | T5 |
 | `CancelRun` | `{run_id}` | `{}` | T5 |
 | `GetAgent` | `{ws, agent_id}` | `{id, name, owner_id} \| 404` | FR-IN-02, FR-OUT-12 |
+| `ExchangeSessionToken` *(system)* | `{session_token}` (body only, never a header or URL) | `{rag_token, expires_at, user_id, session_id, ws?, kb_ids[]}` (`ws` as the RAG system assigns it; absent when the RAG app has none for the session) \| 401 (unknown, expired, or revoked) | FR-AGT-02 |
 | Event → GW | RAG calls `POST /internal/v1/events {type: user.deleted\|user.disabled\|workspace.deleted, id}` | 204 | FR-OUT-20 |
 
 ### 9.5 Gateway internal API for the RAG runtime `/internal/v1` [GW]
@@ -546,7 +580,7 @@ Relational DB. Common columns: `id uuid pk`, `created_at timestamptz`, `updated_
 | `approvals` | call_id text, agent_id text, conversation_id text, user_id text, connection_id uuid, tool_name text, arguments jsonb (per audit mode), arguments_hash text, risk text, status text(pending\|approved\|rejected\|timeout\|cancelled), scope text null, decided_by text null, decided_at null, reason text null, expires_at | unique(call_id) |
 | `conversation_grants` | conversation_id text, user_id text, connection_id uuid, tool_name text, granted_at | unique(conversation_id, connection_id, tool_name) |
 | `tool_call_results` | call_id text, status text(ok\|denied), response jsonb, expires_at (24 h) | unique(call_id) |
-| `audit_events` | ts timestamptz, request_id text, direction text(inbound\|outbound\|oauth\|admin), ws text null, actor_type text, actor_id text, entra_oid text null, client_id text null, endpoint_id uuid null, connection_id uuid null, tool text null, action text, outcome text(ok\|error\|denied\|rate_limited), error_code text null, latency_ms int null, args jsonb null, result_meta jsonb null, ip inet null, user_agent text null | partitioned by month on ts; idx(ws, ts), idx(actor_id, ts) |
+| `audit_events` | ts timestamptz, request_id text, direction text(inbound\|outbound\|oauth\|admin\|agent), ws text null, actor_type text, actor_id text, session_id text null, entra_oid text null, client_id text null, endpoint_id uuid null, connection_id uuid null, tool text null, action text, outcome text(ok\|error\|denied\|rate_limited), error_code text null, latency_ms int null, args jsonb null, result_meta jsonb null, ip inet null, user_agent text null | partitioned by month on ts; idx(ws, ts), idx(actor_id, ts) |
 | `settings` | scope text(org\|ws), ws text null, key text, value jsonb, updated_by text | unique(scope, coalesce(ws,''), key) |
 | `exports` | ws text, requested_by text, filters jsonb, format text, status text, file_ref text null, expires_at | — |
 
@@ -746,6 +780,12 @@ In-house agent gets a delegated Entra token for `api://mcp-gateway/MCP.Access` �
 
 **S6 Entra account disabled**: at the next refresh (≤15 min) the Entra refresh token redemption fails → family revoked → client must re-authorize → Entra refuses sign-in.
 
+**S7 Agent sandbox reads the KB**
+1. RAG BE creates the sandbox with `SESSION_TOKEN` and `MCP_RAG_URL` (SPEC-AGSBX-001 FR-SBX-16); the agent config registers MCP server `rag`.
+2. Agent → `POST https://{AGENT_MCP_HOST}:{AGENT_MCP_PORT}/mcp/agent` `tools/list` with `Bearer SESSION_TOKEN` → source-IP check → `ExchangeSessionToken` (API key) → `{rag_token, user_id, kb_ids, ws}` cached.
+3. Agent → `tools/call search` → `kb_ids` narrowed to the session KBs → RAG `Search` with `Bearer rag_token` → RAG checks the session is live and applies the user's permissions → result shaped and truncated → audit `direction=agent`.
+4. User stops the sandbox → RAG BE revokes `SESSION_TOKEN` → the next RAG call with the cached `rag_token` gets 401 → the gateway re-exchanges → 401 → the agent gets HTTP 401.
+
 ---
 
 ## 14. Non-functional requirements
@@ -755,7 +795,7 @@ In-house agent gets a delegated Entra token for `api://mcp-gateway/MCP.Access` �
 | NFR-01 | Latency | Gateway-added latency p95 ≤ 50 ms (excludes RAG/external time). `tools/list` p95 ≤ 300 ms. `search` end-to-end p95 ≤ 2 s with 10 KBs (depends on RAG). Admin API p95 ≤ 300 ms. |
 | NFR-02 | Capacity | 2,000 users; 500 concurrently active connections; 50 req/s sustained, 200 req/s burst inbound; 100 external connections; 500 concurrent outbound calls. Validated by load test. |
 | NFR-03 | Scalability | Stateless instances; all durable state in DB/Redis; any instance can serve any request; horizontal scale-out without config change. |
-| NFR-04 | Availability | 99.9 % monthly for `/mcp/*` and `/oauth/*`; ≥ 2 instances across zones; zero-downtime rolling deploy; graceful shutdown drains in-flight requests ≤ 30 s (open `ask` streams are closed; clients re-issue). |
+| NFR-04 | Availability | 99.9 % monthly for `/mcp/*` (including `/mcp/agent`) and `/oauth/*`; ≥ 2 instances across zones; zero-downtime rolling deploy; graceful shutdown drains in-flight requests ≤ 30 s (open `ask` streams are closed; clients re-issue). |
 | NFR-05 | Degradation | Redis down → rate-limit fallback (§5.5), activity counters buffered in memory, OAuth attempts fail with a clear error, revocation checks fall back to the DB. RAG down → inbound tools return `UPSTREAM_ERROR`. Gateway down → RAG app keeps working without external tools (FR-OUT-23). |
 | NFR-06 | Security | TLS 1.2+ with HSTS; GW ↔ RAG credentials and controls per §5.4 (user Entra tokens; no credential able to act as an arbitrary user); signing keys and API keys in KMS/Key Vault with rotation; PKCE everywhere; tokens bound to audience; no credentials in URLs; secrets envelope-encrypted (AR-3); SSRF guard (FR-OUT-16); Origin validation (§5.3); CSRF on consent; redirect-URI scheme denylist (FR-AUTH-04); OWASP ASVS L2 for the admin API and OAuth endpoints; dependency vulnerability scanning in CI. |
 | NFR-07 | Privacy | Data minimization per FR-MON-05; user purge per FR-OUT-20; audit export access audited. |
@@ -795,6 +835,9 @@ In-house agent gets a delegated Entra token for `api://mcp-gateway/MCP.Access` �
 | AC-20 | **Given** an MCP 2026-07-28 client, **when** it sends `tools/call` with an `Mcp-Name` header that differs from `params.name`, **then** HTTP 400 with `-32020`; a GET to `/mcp/E` returns 405; no response ever carries `Mcp-Session-Id`. |
 | AC-21 | **Given** an external server changes the description of a reviewed write tool, **when** the catalog refreshes, **then** the tool is flagged changed, calls are denied `FORBIDDEN`, and it works again after an admin re-reviews it. |
 | AC-22 | **Given** a facade user U, **when** U calls `search`, **then** the RAG API receives a Bearer token whose `oid` is U and whose `aud` is the RAG API, and no `X-Act-As-User` header. **Given** the RAG API key is used with `X-Act-As-User` naming a user that is not an integration account, **then** the RAG app answers 403. |
+| AC-23 | **Given** a sandbox running the pinned opencode with a session whose `kbIds` = [KB1] and whose user can read KB1 and KB2, **when** the agent calls `tools/list` and `search` (with and without `knowledge_base_ids:[KB2]`) through `/mcp/agent`, **then** the tool list is exactly `search`, `list_knowledge_bases`, `list_documents`, `read_document`; results contain only KB1 chunks; `top_k: 50` is rejected `INVALID_ARGUMENT`; one audit event `direction=agent` per call contains no token. |
+| AC-24 | **Given** a live session, **when** the RAG BE revokes its `SESSION_TOKEN`, **then** the next `/mcp/agent` call fails with HTTP 401 within 5 s even if the gateway still caches the session RAG token. **Given** an unknown token, **then** 401 and no RAG read operation is called. |
+| AC-25 | **Given** a request to `/mcp/agent` on the public listener, **then** 404; **given** a request on the agent listener from an IP outside `agent_source_cidrs`, **then** the connection is dropped; **given** an Entra token or `mcpk_` key on `/mcp/agent`, **then** 401. |
 
 ---
 
@@ -804,8 +847,8 @@ The work is split into **step 0 plus two independent plans**. Plan B depends onl
 
 | Stage | Content |
 |---|---|
-| **Step 0 — RAG API gap analysis** (before any plan) | Map every §9.4 operation to a real RAG API route. Confirm: (a) the RAG API accepts Entra Bearer tokens and identifies the user by `oid`; fix the App ID URI and scope name of `rag-app-api`; confirm the gateway apps can be pre-authorized and admin-consented; confirm the RAG API key can be restricted to system operations and to act-as for listed integration accounts (A-1); (b) lookup of a user by Entra `oid` and JIT provisioning; (c) which `search` parameters the RAG API honors (`mode`, `rerank`, `filters`, `min_score`, `document_ids`) and remove the rest from T1; (d) deep links to document/chunk (A-3); (e) an agent-run API with streaming and cancel (needed only for `ask`); (f) user/workspace lifecycle events; (g) how Copilot Studio authenticates to MCP servers (NFR-11). Output: a short gap list and the adapters the RAG team must add. **If (a) is not possible, stop and revisit §5.4 with the owner** (fallback: API key + a short-lived user assertion signed by the gateway). |
-| **Plan A — Foundation + Feature 1** | *Foundation:* service skeleton, DB + migrations, secret vault, GW ↔ RAG credentials (§5.4: Entra user tokens, on-behalf-of, API keys), audit pipeline, settings, BFF proxy [RAG]. *A1:* facade (FR-AUTH-01…11), stateless MCP endpoint (FR-IN-01…04, 07…10), tools T1–T4, rate limits, activity + audit + monitor (FR-MON-01…06, 08), UI-01…03, UI-07, gateway pages. *A2:* direct Entra tokens (FR-AUTH-12), integration accounts + service principals (FR-AUTH-14, FR-IN-05), audit export (FR-MON-07), UI-10. *A3:* API keys (FR-AUTH-13, FR-IN-06), `ask` (T5, FR-IN-11). |
+| **Step 0 — RAG API gap analysis** (before any plan) | Map every §9.4 operation to a real RAG API route. Confirm: (a) the RAG API accepts Entra Bearer tokens and identifies the user by `oid`; fix the App ID URI and scope name of `rag-app-api`; confirm the gateway apps can be pre-authorized and admin-consented; confirm the RAG API key can be restricted to system operations and to act-as for listed integration accounts (A-1); (b) lookup of a user by Entra `oid` and JIT provisioning; (c) which `search` parameters the RAG API honors (`mode`, `rerank`, `filters`, `min_score`, `document_ids`) and remove the rest from T1; (d) deep links to document/chunk (A-3); (e) an agent-run API with streaming and cancel (needed only for `ask`); (f) user/workspace lifecycle events; (g) how Copilot Studio authenticates to MCP servers (NFR-11); (h) `ExchangeSessionToken` and acceptance of session RAG tokens on the four read operations (A-1b), owned by the SPEC-AGSBX-001 BE work; (i) the MCP revision spoken by the pinned opencode client (FR-AGT-04). Output: a short gap list and the adapters the RAG team must add. **If (a) is not possible, stop and revisit §5.4 with the owner** (fallback: API key + a short-lived user assertion signed by the gateway). |
+| **Plan A — Foundation + Feature 1** | *Foundation:* service skeleton, DB + migrations, secret vault, GW ↔ RAG credentials (§5.4: Entra user tokens, on-behalf-of, API keys), audit pipeline, settings, BFF proxy [RAG]. *A1:* facade (FR-AUTH-01…11), stateless MCP endpoint (FR-IN-01…04, 07…10), tools T1–T4, rate limits, activity + audit + monitor (FR-MON-01…06, 08), UI-01…03, UI-07, gateway pages. *A2:* direct Entra tokens (FR-AUTH-12), integration accounts + service principals (FR-AUTH-14, FR-IN-05), audit export (FR-MON-07), UI-10. *A3:* API keys (FR-AUTH-13, FR-IN-06), `ask` (T5, FR-IN-11). *A4 (needed by SPEC-AGSBX-001):* agent listener and `/mcp/agent` (FR-AGT-01…08), session-token exchange client, AC-23…25. A4 depends only on Foundation and the T1–T4 tool module of A1, so it MAY ship before the rest of A1. |
 | **Plan B — Feature 2** | *B1:* connections with `none`/`shared` API-key and bearer credentials (FR-OUT-01…05, 10…16, 18, 19), agent binding, policy + approval, runtime hook (FR-OUT-21…23), UI-04…06, UI-09, UI-11 approval card and trace. *B2:* OAuth to external servers, shared and per-user (FR-OUT-06…09), UI-08, UI-11 connect card, lifecycle purge (FR-OUT-20). *B3:* import/export (FR-OUT-17), org-wide connections. |
 
 ---
@@ -835,6 +878,10 @@ The work is split into **step 0 plus two independent plans**. Plan B depends onl
 | D-19 | `X-Act-As-User` limited to allowlisted integration accounts (enforced by the RAG app); plain `X-Gateway-Actor` header trusted on RAG → GW calls, with the §5.4 controls | Designer — review |
 | D-20 | Audit stores query arguments by default (configurable), never result content | Designer — review |
 | D-21 | Inbound tools read-only in v1 | Designer — review |
+| D-22 | Agent sandboxes read the KB through the gateway (`/mcp/agent`, ADR-12), replacing the BE-hosted `/agent/mcp` of SPEC-AGSBX-001 D-15 | Owner |
+| D-23 | Sandbox agents get KB tools only; no external MCP connections in v1 | Owner |
+| D-24 | Agent endpoint: private listener + source CIDR allowlist; session RAG token ≤ 5 min; RAG checks session liveness per call; limits top_k 20, read limit 50, 60 calls/min per session | Designer — review |
+| D-25 | Agent endpoint verified and supported for opencode only; pi removed from scope; KB scope, access and workspace follow the RAG system | Owner |
 
 ## 18. Left to the implementer
 
@@ -850,4 +897,5 @@ Programming language and framework; MCP SDK (must satisfy NFR-14); DB engine (re
 | OIDC login (state HMAC, nonce, PKCE) | WeKnora `internal/handler/auth.go`, `internal/utils/oidc_state.go` |
 | Retrieval tool schema, per-caller tools/list enrichment, import/export, secret masking, SSRF | RAGFlow `internal/mcp/tools.json`, `internal/mcp/server.go`, `internal/service/mcp_export.go`, `internal/mcp/client/mcp_ssrf.go` |
 | Server lifecycle UX, per-tool toggle, >N tools warning | AnythingLLM `server/utils/MCP/`, `frontend/src/pages/Admin/Agents/MCPServers/` |
+| Agent sandbox (consumer of `/mcp/agent`): `SESSION_TOKEN`, egress allowlist, agent MCP config | `specification/source-code-understanding/2026-12-07-agentic-sandbox-design.en.md` FR-LLM-02, FR-LLM-05, FR-SBX-16, FR-SBX-20, §8 |
 | Status states, OAuth account phases, form validation codes, tool naming, on-demand tool loading | deepseek-harness `packages/mcp/mcp-client/`, `packages/mcp/mcp-account/`, `packages/experimental/client-ui-connectors/src/server-form.ts`, `.agents/notes/implemented/feature/2026-10-08-mcp-on-demand-tool-loading.md` |

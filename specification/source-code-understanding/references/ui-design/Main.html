@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent chat with context drawer</title>
+<script src="./dc-lite.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;color:#111827;background:#F5F6F8}
+a{color:#1D4ED8}a:hover{color:#1E3A8A}
+button{font-family:inherit;cursor:pointer}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.dots span{display:inline-block;width:5px;height:5px;border-radius:50%;background:#2563EB;margin-right:3px;animation:blink 1.2s infinite}
+.dots span:nth-child(2){animation-delay:.2s}.dots span:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.dots span{animation:none;opacity:.7}}
+.step{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:none;border-top:1px solid #EEF0F3;background:#FFFFFF;padding:10px 14px;font-size:13px}
+.step:first-child{border-top:none}.step:hover{background:#F9FAFB}
+.grp{display:flex;align-items:center;gap:8px;border:none;background:none;padding:4px 0;font-size:14px;color:#4B5563}
+.grp:hover{color:#111827}
+</style>
+</helmet>
+<div style="display:flex;height:100vh;min-height:900px;width:100%;box-sizing:border-box;overflow:hidden">
+
+<nav aria-label="Conversations" style="width:248px;flex:none;background:#FFFFFF;border-right:1px solid #E5E7EB;padding:16px 12px;box-sizing:border-box;display:flex;flex-direction:column;gap:6px">
+<div style="font-weight:700;font-size:15px;padding:4px 8px 10px">Chats</div>
+<button style="height:40px;border:1px solid #D1D5DB;background:#FFFFFF;border-radius:8px;font-size:13px;font-weight:600;text-align:left;padding:0 12px">+ New agent session</button>
+<div style="font-size:11px;color:#4B5563;font-weight:600;letter-spacing:.04em;padding:14px 8px 4px">TODAY</div>
+<div style="background:#EFF4FF;border-radius:8px;padding:9px 10px;font-size:13px;display:flex;justify-content:space-between;align-items:center"><span>Explain auth flow</span><span style="font-size:10px;font-weight:600;background:#DBEAFE;color:#1E40AF;border-radius:4px;padding:1px 6px">AGENT</span></div>
+<div style="padding:9px 10px;font-size:13px;display:flex;justify-content:space-between"><span>Q3 sales deck</span><span style="font-size:10px;font-weight:600;background:#F3F4F6;color:#374151;border-radius:4px;padding:1px 6px">AGENT</span></div>
+<div style="padding:9px 10px;font-size:13px">HR policy question</div>
+<div style="font-size:11px;color:#4B5563;font-weight:600;letter-spacing:.04em;padding:14px 8px 4px">AGENTS</div>
+<div style="padding:9px 10px;font-size:13px">Code Explainer</div>
+<div style="padding:9px 10px;font-size:13px">Doc Writer</div>
+<a href="Agents.html" style="padding:9px 10px;font-size:13px;text-decoration:none">Manage agents →</a>
+</nav>
+
+<main style="flex:1 1 520px;min-width:0;display:flex;flex-direction:column;background:#FFFFFF">
+<header style="border-bottom:1px solid #E5E7EB;padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+<div style="display:flex;flex-direction:column;gap:2px;margin-right:auto">
+<div style="font-weight:600;font-size:15px">Code Explainer</div>
+<div style="font-size:12px;color:#4B5563">api-service <span class="mono">@a1b2c3d</span> · KB: Eng Wiki · model: gpt-x</div>
+</div>
+<span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;background:#ECFDF5;color:#065F46;border-radius:999px;padding:5px 10px"><span style="width:8px;height:8px;border-radius:50%;background:#059669"></span>Running · 4m12s</span>
+<span style="font-size:12px;color:#374151">182k tokens</span>
+<button style="height:34px;border:1px solid #D1D5DB;background:#FFFFFF;border-radius:8px;font-size:12px;padding:0 12px">Stop run</button>
+<button style="height:34px;border:1px solid #FCA5A5;background:#FFFFFF;color:#B91C1C;border-radius:8px;font-size:12px;padding:0 12px">Stop sandbox</button>
+<button onClick="{{ toggleDrawer }}" aria-label="Toggle context drawer" style="height:34px;border:1px solid #2563EB;background:{{ toggleBg }};color:{{ toggleFg }};border-radius:8px;font-size:12px;font-weight:600;padding:0 12px">Context · 6</button>
+</header>
+
+<section style="flex:1;overflow:auto;padding:24px 28px;display:flex;flex-direction:column;gap:14px;max-width:820px;width:100%;box-sizing:border-box;margin:0 auto">
+<div style="align-self:flex-end;background:#F3F4F6;border-radius:14px;padding:12px 16px;font-size:14px;max-width:80%;line-height:1.5">Explain the login and token refresh flow, then write it up as a docx for new engineers.</div>
+
+<button class="grp" onClick="{{ toggleSteps }}" aria-expanded="{{ stepsExpanded }}">
+<span style="color:#2563EB">✦</span><span>Traced the auth flow and wrote the document</span><span style="color:#6B7280">2m 14s</span><span aria-hidden="true">{{ stepsChevron }}</span>
+</button>
+<sc-if value="{{ stepsOpen }}" hint-placeholder-val="{{ true }}">
+<div style="border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;margin-left:22px">
+<sc-for list="{{ steps }}" as="s" hint-placeholder-count="7">
+<button class="step" onClick="{{ s.open }}" aria-label="{{ s.aria }}"><span style="color:#6B7280;white-space:nowrap">{{ s.label }}</span><span style="color:#111827;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ s.detail }}</span><span style="color:#6B7280" aria-hidden="true">›</span></button>
+</sc-for>
+<div style="padding:10px 14px;font-size:13px;color:#4B5563;border-top:1px solid #EEF0F3">Wrote auth-flow.docx and checked 4 citations.</div>
+</div>
+</sc-if>
+
+<div style="font-size:15px;line-height:1.7">
+<p style="margin:0 0 8px;font-weight:600">How login and token refresh work</p>
+<p style="margin:0 0 10px">Login starts in <button onClick="{{ openLogin }}" style="border:1px solid #BFDBFE;background:#EFF6FF;color:#1E40AF;border-radius:6px;padding:1px 7px;font-size:12px" class="mono" aria-label="Open login.ts lines 42 to 58">login.ts:42-58</button>, which validates credentials and calls <span class="mono">issueTokens()</span> in <button onClick="{{ openJwt }}" style="border:1px solid #BFDBFE;background:#EFF6FF;color:#1E40AF;border-radius:6px;padding:1px 7px;font-size:12px" class="mono" aria-label="Open jwt.ts line 17">jwt.ts:17</button>.</p>
+<ul style="margin:0 0 10px;padding-left:20px">
+<li><b>Access token</b> — 15-minute lifetime, per the security policy <button onClick="{{ openKb }}" style="border:none;background:#E0E7FF;color:#3730A3;border-radius:999px;width:20px;height:20px;font-size:11px;font-weight:700" aria-label="Open knowledge reference 1">1</button>.</li>
+<li><b>Refresh token</b> — rotates on every use and is stored hashed <button onClick="{{ openSession }}" style="border:1px solid #BFDBFE;background:#EFF6FF;color:#1E40AF;border-radius:6px;padding:1px 7px;font-size:12px" class="mono" aria-label="Open session.ts line 88">session.ts:88</button>.</li>
+</ul>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+<button onClick="{{ openCitations }}" style="border:1px solid #E5E7EB;background:#FFFFFF;border-radius:8px;font-size:12px;padding:6px 10px">Sources: 3 code · 1 KB — View all</button>
+<div style="display:flex;align-items:center;gap:8px;border:1px solid #E5E7EB;border-radius:8px;padding:6px 10px;font-size:12px"><b>auth-flow.docx</b><span style="background:#ECFDF5;color:#065F46;border-radius:4px;padding:1px 6px;font-weight:600">Clean</span><button onClick="{{ openArtifacts }}" style="border:none;background:none;color:#1D4ED8;font-size:12px">Preview</button><button style="border:none;background:none;color:#1D4ED8;font-size:12px">Download</button></div>
+</div>
+
+<div style="align-self:flex-end;background:#F3F4F6;border-radius:14px;padding:12px 16px;font-size:14px;max-width:80%;margin-top:10px">Where are refresh tokens revoked?</div>
+<span role="status" style="position:absolute;left:-9999px">Agent is searching code for revoke(</span>
+<button class="grp" onClick="{{ toggleLive }}" aria-expanded="{{ liveExpanded }}">
+<span class="dots" aria-hidden="true"><span></span><span></span><span></span></span><span>Searching code for <span class="mono">revoke(</span></span><span style="color:#6B7280">9s</span><span aria-hidden="true">{{ liveChevron }}</span>
+</button>
+<sc-if value="{{ liveOpen }}" hint-placeholder-val="{{ false }}">
+<div style="border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;margin-left:22px">
+<button class="step" onClick="{{ openContext }}"><span style="color:#6B7280">Explored graph</span><span>callers of revoke</span><span style="color:#6B7280" aria-hidden="true">›</span></button>
+<button class="step" onClick="{{ openContext }}"><span style="color:#6B7280">Read file</span><span class="mono" style="font-size:12px">src/auth/logout.ts</span><span style="color:#6B7280" aria-hidden="true">›</span></button>
+<div style="padding:10px 14px;font-size:13px;color:#4B5563;border-top:1px solid #EEF0F3;display:flex;gap:8px;align-items:center"><span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>Searching code for <span class="mono">revoke(</span></div>
+</div>
+</sc-if>
+</section>
+
+<footer style="border-top:1px solid #E5E7EB;padding:14px 20px">
+<div style="max-width:820px;margin:0 auto;display:flex;gap:10px">
+<label for="ask" style="position:absolute;left:-9999px">Message</label>
+<input id="ask" placeholder="Reply…" style="flex:1;height:46px;border:1px solid #D1D5DB;border-radius:12px;padding:0 14px;font-size:14px;font-family:inherit">
+<button aria-label="Stop run" style="width:46px;height:46px;border:none;background:#111827;color:#FFFFFF;border-radius:50%;font-size:14px">■</button>
+</div>
+</footer>
+</main>
+
+<sc-if value="{{ drawerOpen }}" hint-placeholder-val="{{ true }}">
+<aside aria-label="Context drawer" style="width:520px;flex:none;border-left:1px solid #E5E7EB;background:#FFFFFF;display:flex;flex-direction:column">
+<div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #E5E7EB">
+<div style="font-weight:600;font-size:14px">Context</div>
+<div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;color:#4B5563">drag edge to resize</span><button onClick="{{ toggleDrawer }}" aria-label="Close drawer" style="width:32px;height:32px;border:1px solid #E5E7EB;background:#FFFFFF;border-radius:6px">✕</button></div>
+</div>
+<div role="tablist" style="display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid #E5E7EB;flex-wrap:wrap">
+<sc-for list="{{ tabs }}" as="t" hint-placeholder-count="5">
+<button role="tab" onClick="{{ t.pick }}" style="{{ t.style }}">{{ t.label }}</button>
+</sc-for>
+</div>
+
+<div style="flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px">
+<sc-if value="{{ showCiteList }}" hint-placeholder-val="{{ false }}">
+<div style="font-size:12px;color:#4B5563">Answer: <b style="color:#111827">latest</b> ▾</div>
+<div style="font-size:11px;font-weight:700;color:#374151;letter-spacing:.04em">CODE</div>
+<sc-for list="{{ codeCites }}" as="c" hint-placeholder-count="3">
+<button onClick="{{ c.open }}" style="text-align:left;border:1px solid #E5E7EB;background:#FFFFFF;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px">
+<span style="font-size:13px;font-weight:600" class="mono">{{ c.path }} <span style="color:#4B5563;font-weight:400">L{{ c.lines }}</span></span>
+<span class="mono" style="font-size:12px;color:#374151;background:#F9FAFB;border-radius:6px;padding:6px 8px;white-space:pre">{{ c.snippet }}</span>
+</button>
+</sc-for>
+<div style="font-size:11px;font-weight:700;color:#374151;letter-spacing:.04em;padding-top:6px">KNOWLEDGE</div>
+<button onClick="{{ openKb }}" style="text-align:left;border:1px solid #E5E7EB;background:#FFFFFF;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:4px">
+<span style="font-size:13px;font-weight:600"><span style="background:#E0E7FF;color:#3730A3;border-radius:999px;padding:0 6px;font-size:11px">1</span> Security Policy v4.pdf · Eng Wiki</span>
+<span style="font-size:12px;color:#374151">“Access tokens MUST expire within 15 minutes; refresh tokens rotate on use…”</span>
+</button>
+</sc-if>
+
+<sc-if value="{{ showFile }}" hint-placeholder-val="{{ true }}">
+<div style="display:flex;align-items:center;gap:8px">
+<button onClick="{{ backToList }}" style="border:1px solid #E5E7EB;background:#FFFFFF;border-radius:6px;padding:4px 10px;font-size:12px">‹ Citations</button>
+<span class="mono" style="font-size:13px;font-weight:600">{{ fileName }}</span><span style="font-size:12px;color:#4B5563">lines {{ fileLines }}</span>
+</div>
+<div class="mono" style="border:1px solid #E5E7EB;border-radius:8px;overflow:hidden;font-size:12px;line-height:20px">
+<sc-for list="{{ codeLines }}" as="l" hint-placeholder-count="12">
+<div style="display:flex;background:{{ l.bg }}"><span style="width:44px;flex:none;text-align:right;padding-right:10px;color:#6B7280;border-right:1px solid #E5E7EB">{{ l.n }}</span><span style="padding-left:10px;white-space:pre">{{ l.t }}</span></div>
+</sc-for>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button onClick="{{ openFiles }}" style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 10px;font-size:12px">Open in Files</button>
+<button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 10px;font-size:12px">Copy path</button>
+<button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 10px;font-size:12px">Copy permalink</button>
+</div>
+</sc-if>
+
+<sc-if value="{{ showKbDoc }}" hint-placeholder-val="{{ false }}">
+<button onClick="{{ backToList }}" style="align-self:flex-start;border:1px solid #E5E7EB;background:#FFFFFF;border-radius:6px;padding:4px 10px;font-size:12px">‹ Citations</button>
+<div style="font-size:13px;font-weight:600">Security Policy v4.pdf — page 7</div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:16px;font-size:13px;line-height:1.7;color:#374151">§4.2 Session tokens. <mark style="background:#FEF3C7;color:#111827">Access tokens MUST expire within 15 minutes; refresh tokens rotate on every use and are revoked on logout.</mark> Long-lived tokens require approval by the security team…</div>
+</sc-if>
+
+<sc-if value="{{ showPlan }}" hint-placeholder-val="{{ false }}">
+<div style="font-size:12px;color:#4B5563">3 / 5 done</div>
+<div style="font-size:13px;display:flex;flex-direction:column;gap:8px">
+<div style="color:#4B5563;text-decoration:line-through">✓ Map repository structure</div>
+<div style="color:#4B5563;text-decoration:line-through">✓ Trace login → token issue</div>
+<div style="color:#4B5563;text-decoration:line-through">✓ Trace refresh rotation</div>
+<div style="background:#EFF6FF;border-radius:6px;padding:6px 8px;font-weight:600">◐ Draft auth-flow.docx</div>
+<div>○ Review citations</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ showContext }}" hint-placeholder-val="{{ false }}">
+<label for="ctxq" style="font-size:12px;color:#374151">Filter run log</label>
+<input id="ctxq" placeholder="Search tool calls, outputs…" style="height:36px;border:1px solid #D1D5DB;border-radius:8px;padding:0 10px;font-family:inherit">
+<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11px"><span style="border:1px solid #D1D5DB;border-radius:999px;padding:2px 8px">All 9</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:2px 8px">codegraph 2</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:2px 8px">search 3</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:2px 8px">KB 1</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:2px 8px">sub-agent 1</span></div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;font-size:12px;display:flex;flex-direction:column;gap:6px"><b>rg "refreshToken" · 0.4s</b><span class="mono" style="white-space:pre;color:#374151">src/auth/session.ts:88:  rotate(refreshToken)
+src/auth/jwt.ts:31:    verify(refreshToken)</span></div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;font-size:12px;display:flex;flex-direction:column;gap:6px"><b>rag_search "token lifetime policy" · 3 chunks</b><span style="color:#374151">Security Policy v4.pdf p.7 · score 0.82</span></div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;font-size:12px"><b>Sub-agent result</b> · token storage uses SHA-256 hash in table <span class="mono">refresh_tokens</span></div>
+<button style="align-self:flex-start;border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 10px;font-size:12px">Download run log (.md)</button>
+</sc-if>
+
+<sc-if value="{{ showFiles }}" hint-placeholder-val="{{ false }}">
+<label for="ff" style="font-size:12px;color:#374151">Filter files</label>
+<input id="ff" placeholder="filename…" style="height:36px;border:1px solid #D1D5DB;border-radius:8px;padding:0 10px;font-family:inherit">
+<div class="mono" style="font-size:12px;line-height:26px">▾ src/<br>&nbsp;&nbsp;▾ auth/<br>&nbsp;&nbsp;&nbsp;&nbsp;<button onClick="{{ openLogin }}" style="border:none;background:#EFF6FF;color:#1E40AF;border-radius:4px;font-size:12px" class="mono">login.ts</button><br>&nbsp;&nbsp;&nbsp;&nbsp;jwt.ts<br>&nbsp;&nbsp;&nbsp;&nbsp;session.ts<br>&nbsp;&nbsp;▸ routes/<br>&nbsp;&nbsp;▸ db/<br>▸ test/<br>package.json</div>
+</sc-if>
+
+<sc-if value="{{ showArtifacts }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;justify-content:space-between;align-items:center"><span style="font-size:12px;color:#4B5563">2 files · kept 7 days</span><button style="border:1px solid #D1D5DB;background:#FFFFFF;border-radius:6px;padding:6px 10px;font-size:12px">Download all (.zip)</button></div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;font-size:13px"><div style="display:flex;justify-content:space-between"><b>auth-flow.docx</b><span style="background:#ECFDF5;color:#065F46;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600">Clean</span></div><span style="font-size:12px;color:#4B5563">48 KB · v2 · 2 min ago</span><div style="display:flex;gap:12px;font-size:12px"><a href="#">Preview</a><a href="#">Download</a><a href="#">Delete</a></div></div>
+<div style="border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;font-size:13px"><div style="display:flex;justify-content:space-between"><b>users-export.csv</b><span style="background:#FFF7ED;color:#9A3412;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:600">PII warning</span></div><span style="font-size:12px;color:#4B5563">12 KB · emails 41 · phone numbers 12</span><div style="display:flex;gap:12px;font-size:12px"><a href="#">Preview</a><a href="#">Download…</a></div></div>
+</sc-if>
+</div>
+</aside>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(p){ super(p); this.state = { drawer: true, tab: 'citations', view: 'file', file: 'login', stepsOpen: true, liveOpen: false }; }
+  renderVals() {
+    const st = this.state;
+    const files = {
+      login: { name: 'src/auth/login.ts', lines: '42–58', from: 36, hl: [42, 58], code: [
+        "import { issueTokens } from './jwt';","import { findUser } from '../db/users';","","/** POST /auth/login */",
+        "export const router = Router();","","export async function login(req, res) {","  const { email, password } = req.body;",
+        "  const user = await findUser(email);","  if (!user || !(await verify(password, user.hash))) {","    return res.status(401).end();","  }",
+        "  const tokens = await issueTokens(user.id);","  setRefreshCookie(res, tokens.refresh);","  return res.json({ access: tokens.access });","}" ] },
+      jwt: { name: 'src/auth/jwt.ts', lines: '17', from: 12, hl: [17, 17], code: [
+        "import { sign } from 'jsonwebtoken';","","const ACCESS_TTL = '15m';","","",
+        "export async function issueTokens(userId) {","  const access = sign({ sub: userId }, KEY, { expiresIn: ACCESS_TTL });","  const refresh = await createRefresh(userId);","  return { access, refresh };","}" ] },
+      session: { name: 'src/auth/session.ts', lines: '88', from: 84, hl: [88, 88], code: [
+        "export async function rotate(token) {","  const row = await findByHash(sha256(token));","  if (!row || row.revoked) throw new Unauthorized();","  await revoke(row.id);","  return createRefresh(row.userId);","}" ] }
+    };
+    const f = files[st.file];
+    const codeLines = f.code.map((t, i) => { const n = f.from + i; return { n, t, bg: (n >= f.hl[0] && n <= f.hl[1]) ? '#FEF9C3' : '#FFFFFF' }; });
+    const open = (k) => () => this.setState({ drawer: true, tab: 'citations', view: 'file', file: k });
+    const openContext = () => this.setState({ drawer: true, tab: 'context' });
+    const tabDefs = [['citations','Citations 4'],['plan','Plan'],['context','Context'],['files','Files'],['artifacts','Artifacts 2']];
+    const tabs = tabDefs.map(([id, label]) => ({ label,
+      pick: () => this.setState({ tab: id, view: id === 'citations' ? 'list' : st.view }),
+      style: 'border:none;background:none;padding:8px 10px;font-size:13px;font-family:inherit;' + (st.tab === id ? 'font-weight:600;color:#1D4ED8;border-bottom:2px solid #2563EB' : 'color:#374151;border-bottom:2px solid transparent') }));
+    const steps = [
+      ['Made a plan', '5 tasks'],
+      ['Explored graph', 'codegraph · login'],
+      ['Searched code', 'rg "refreshToken" · 14 hits'],
+      ['Ran sub-agent', 'explore token storage · 2 files read'],
+      ['Searched knowledge', 'Eng Wiki · "token lifetime policy"'],
+      ['Used skill', 'docx · build document'],
+      ['Wrote file', 'out/auth-flow.docx']
+    ].map(([label, detail]) => ({ label, detail, aria: label + ': ' + detail + ', show in context', open: openContext }));
+    const cit = st.tab === 'citations';
+    return {
+      drawerOpen: st.drawer,
+      toggleBg: st.drawer ? '#2563EB' : '#FFFFFF', toggleFg: st.drawer ? '#FFFFFF' : '#1D4ED8',
+      toggleDrawer: () => this.setState({ drawer: !st.drawer }),
+      stepsOpen: st.stepsOpen, stepsExpanded: String(st.stepsOpen), stepsChevron: st.stepsOpen ? '⌄' : '›',
+      toggleSteps: () => this.setState({ stepsOpen: !st.stepsOpen }),
+      liveOpen: st.liveOpen, liveExpanded: String(st.liveOpen), liveChevron: st.liveOpen ? '⌄' : '›',
+      toggleLive: () => this.setState({ liveOpen: !st.liveOpen }),
+      steps, openContext,
+      tabs,
+      showCiteList: cit && st.view === 'list', showFile: cit && st.view === 'file', showKbDoc: cit && st.view === 'kb',
+      showPlan: st.tab === 'plan', showContext: st.tab === 'context', showFiles: st.tab === 'files', showArtifacts: st.tab === 'artifacts',
+      openLogin: open('login'), openJwt: open('jwt'), openSession: open('session'),
+      openKb: () => this.setState({ drawer: true, tab: 'citations', view: 'kb' }),
+      openCitations: () => this.setState({ drawer: true, tab: 'citations', view: 'list' }),
+      openArtifacts: () => this.setState({ drawer: true, tab: 'artifacts' }),
+      openFiles: () => this.setState({ tab: 'files' }),
+      backToList: () => this.setState({ view: 'list' }),
+      fileName: f.name, fileLines: f.lines, codeLines,
+      codeCites: [
+        { path: 'src/auth/login.ts', lines: '42–58', snippet: 'export async function login(req, res) {\n  const user = await findUser(email);', open: open('login') },
+        { path: 'src/auth/jwt.ts', lines: '17', snippet: 'const access = sign({ sub: userId }, KEY, …', open: open('jwt') },
+        { path: 'src/auth/session.ts', lines: '88', snippet: 'await revoke(row.id);', open: open('session') }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

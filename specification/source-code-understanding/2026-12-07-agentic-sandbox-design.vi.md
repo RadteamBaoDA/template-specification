@@ -16,11 +16,11 @@
 - Các từ khóa **MUST**, **MUST NOT**, **SHOULD**, **MAY** tuân theo RFC 2119.
 - Mã yêu cầu: `FR-SRC` nguồn mã, `FR-SBX` vòng đời sandbox, `FR-IMG` image sandbox, `FR-LLM` truy cập LLM, `FR-BRG` bridge trong sandbox, `FR-EVT` luồng sự kiện, `FR-ART` artifact, `FR-SCAN` quét PII/secret, `FR-RET` lưu giữ, `FR-AUD` kiểm toán và sử dụng, `FR-API` API backend, `UI` giao diện người dùng, `NFR` phi chức năng, `AC` kiểm thử chấp nhận.
 - "Ứng dụng RAG" = ứng dụng hiện có (backend Node.js "BE", frontend React "FE" mô phỏng theo RAGFlow, PostgreSQL, Redis, object store tương thích S3, SSO Entra ID).
-- "Agent" = một CLI coding agent chạy trong sandbox: **opencode** hoặc **pi**.
+- "Agent" = một CLI coding agent chạy trong sandbox: **opencode** (agent duy nhất được hỗ trợ, D-20).
 - "Session" = một cuộc hội thoại với Agent trong giao diện chat (nhiều lượt). "Run" = một lượt của người dùng: từ prompt của người dùng cho đến khi agent trở lại trạng thái idle.
 - "Sandbox" = một container cô lập, phục vụ một session tại một thời điểm: một container gVisor trên máy chủ Docker on-prem, hoặc một pod micro-VM Kata trên AKS.
 - "Sandbox host" = một endpoint OpenSandbox mà BE có thể đặt sandbox lên: một endpoint cho mỗi máy chủ Docker on-prem, và một endpoint cho cụm AKS.
-- "Agent profile" = một cấu hình agent đã lưu (loại agent, model, instructions, skills, KB, source mặc định) mà các session được khởi tạo từ đó (§15.2).
+- "Agent profile" = một cấu hình agent đã lưu (model, instructions, skills, KB, source mặc định) mà các session được khởi tạo từ đó (§15.2).
 - Mọi giá trị mặc định đều là một setting có thể cấu hình, trừ khi được đánh dấu *(cố định)*.
 - `[ref: X]` trỏ tới một bản triển khai tham chiếu trong repo này hoặc upstream. Dùng để hiểu hành vi; không sao chép mã.
 - Các mục được đánh dấu **(quyết định của tác giả)** do tác giả spec quyết định, không phải chủ dự án. Chủ dự án có thể bác bỏ.
@@ -34,7 +34,7 @@
 Ứng dụng RAG trả lời câu hỏi dựa trên tài liệu. Người dùng còn cần một agent có thể **làm việc**: đọc và giải thích một code base của công ty, và tạo ra tài liệu thật (docx, pptx, xlsx, pdf) bằng cách chạy script và template. Các tác vụ này cần shell, tệp, suy luận nhiều bước kéo dài, sub-agent và các công cụ như code graph và grep. Chạy chúng trên BE là không an toàn. Chúng cần một máy cô lập, dùng một lần cho mỗi người dùng, do nền tảng tạo ra, giới hạn tài nguyên và tự dọn dẹp.
 
 ### 1.2 Mục tiêu
-- G1. Một agent đa dụng (opencode hoặc pi) chạy trong một sandbox cô lập với toàn quyền **bên trong** sandbox và không có internet.
+- G1. Một agent đa dụng (opencode) chạy trong một sandbox cô lập với toàn quyền **bên trong** sandbox và không có internet.
 - G2. Mã từ một git repository đã kết nối hoặc một zip tải lên có sẵn trong sandbox, đã được codegraph lập chỉ mục trước, cùng với grep/ripgrep và cơ sở tri thức RAG (qua MCP).
 - G3. Các skill tài liệu mã nguồn mở của Anthropic (docx, pdf, pptx, xlsx, …) hoạt động ngay không cần cấu hình thêm.
 - G4. Sandbox sử dụng các nhà cung cấp LLM đã được cấu hình trong ứng dụng RAG mà không bao giờ thấy credential thật của nhà cung cấp.
@@ -109,7 +109,7 @@ Trong phương án A, có hai lựa chọn nhỏ hơn **(quyết định của t
    │     ├──► OpenSandbox @ on-prem server N ──► Docker + gVisor  (host fw)    │
    │     └──► OpenSandbox @ AKS ──► Kata pods (NetworkPolicy)                  │
    ├─ Bridge Hub  (WSS /agent/bridge) ◄──────── bridge (in sandbox) ───────────┤
-   ├─ LLM Proxy   (/agent/llm/v1, OpenAI-compatible) ◄── opencode / pi ────────┤
+   ├─ LLM Proxy   (/agent/llm/v1, OpenAI-compatible) ◄── opencode ─────────────┤
    ├─ Source Service  git pull / zip upload → S3 snapshot → index job          │
    ├─ Artifact Service  S3, scan queue, preview, download                      │
    └─ Scanner client ──► scanner service (Presidio analyzer + gitleaks)        │
@@ -121,7 +121,7 @@ Trong phương án A, có hai lựa chọn nhỏ hơn **(quyết định của t
 Bên trong một sandbox:
 
 ```
- /opt/bridge      bridge (Node)  ── supervises ──► opencode serve (127.0.0.1)  or  pi --mode rpc (stdio)
+ /opt/bridge      bridge (Node)  ── supervises ──► opencode serve (127.0.0.1)
  /workspace/src   source snapshot (read-only by convention), contains .codegraph/
  /workspace/out   artifacts the agent writes (watched by the bridge)
  /workspace/tmp   scratch
@@ -138,7 +138,6 @@ Bên trong một sandbox:
 | kubernetes-sigs/agent-sandbox (chỉ AKS) | Apache-2.0 | controller ≥ v0.5.0 | OpenSandbox `workload_provider = "agent-sandbox"` |
 | Kata Containers (chỉ AKS) | Apache-2.0 | do AKS quản lý | AKS Pod Sandboxing `kata-vm-isolation` |
 | opencode | MIT | **v2.4.5** *(quyết định của chủ dự án D-16)* | HttpApi v2 (`/api/session`, `/api/session/{id}/prompt`, `/interrupt`, `GET /api/event`), config native v2, tool `subagent`, tool `todowrite` nằm sau `experimental.todo` |
-| pi coding agent (`@earendil-works/pi-coding-agent`) | MIT | 1.8.0 | `--mode rpc` JSONL, `models.json`, MCP gốc (`mcp.json`), các extension ví dụ `todo`, `plan-mode`, `subagent` |
 | codegraph (`@colbymchenry/codegraph`) | MIT | 1.6.7 | `codegraph init`, `.codegraph/codegraph.db`, `codegraph serve --mcp` |
 | anthropics/skills | Apache-2.0 theo từng skill được bật (§7.2) | commit SHA đã ghim | định dạng `SKILL.md` |
 | Microsoft Presidio | MIT | 2.2.x | analyzer chạy offline với model NER đã được đóng gói sẵn |
@@ -185,7 +184,7 @@ Bên trong một sandbox:
 
 | ID | Yêu cầu |
 |---|---|
-| FR-SBX-01 | Các trường của session: chủ sở hữu `userId`, `profileId` + `profileSnapshot` (cấu hình của agent profile được sao chép khi tạo; các chỉnh sửa profile về sau không thay đổi session đã có), `agentKind ∈ {opencode, pi}` (lấy từ profile, không thay đổi được), `sourceId` + `snapshotKey` tùy chọn (cố định trong suốt vòng đời session), `kbIds[]` tùy chọn cho RAG MCP, `modelId` (từ danh sách model của LLM proxy), tiêu đề, trạng thái. |
+| FR-SBX-01 | Các trường của session: chủ sở hữu `userId`, `profileId` + `profileSnapshot` (cấu hình của agent profile được sao chép khi tạo; các chỉnh sửa profile về sau không thay đổi session đã có), `sourceId` + `snapshotKey` tùy chọn (cố định trong suốt vòng đời session), `kbIds[]` tùy chọn cho RAG MCP, `modelId` (từ danh sách model của LLM proxy), tiêu đề, trạng thái. |
 | FR-SBX-02 | Trạng thái session: `preparing → queued → starting → running ⇄ idle → stopped → expired`, cộng thêm `failed`. `running` = một run đang diễn ra; `idle` = sandbox đang chạy, không có run. Không có trạng thái paused **(quyết định của tác giả)**: một VM Kata đang pause vẫn giữ bộ nhớ của nó, và hỗ trợ pause trên runtime Kubernetes chưa được xác nhận; stop + restore (FR-SBX-12/13) cho trải nghiệm người dùng tương đương với mô hình chi phí cố định. |
 | FR-SBX-03 | **Một sandbox cho mỗi người dùng** *(cố định)*. Khi bắt đầu hoặc tiếp tục một session trong lúc người dùng có session khác đang có sandbox sống (`starting`, `running`, `idle`), BE MUST trước tiên dừng sandbox đó (lưu trạng thái, FR-SBX-12) sau khi người dùng xác nhận trên UI. Người dùng MAY có nhiều session đã dừng. |
 | FR-SBX-04 | **Giới hạn.** Các sandbox sống được đếm là `starting + running + idle`, cộng với các sandbox trong warm pool (§6.3) và các sandbox vẫn đang lưu trạng thái, MUST NOT vượt quá `max_slots` của bất kỳ host nào cũng như giới hạn toàn cục `min(agent.maxRunningSandboxes, Σ max_slots của các host khỏe mạnh, không bị draining)`. Bộ đếm và khóa theo người dùng MUST là atomic giữa các pod BE (Redis Lua script hoặc PostgreSQL advisory lock + đếm số dòng; tùy builder lựa chọn). |
@@ -194,10 +193,10 @@ Bên trong một sandbox:
 | FR-SBX-07 | *(đã bỏ — gộp vào FR-SBX-06)* |
 | FR-SBX-08 | **Giới hạn** *(quyết định của chủ dự án D-10)*: không có giới hạn token hay ngân sách hằng ngày. Một giới hạn an toàn cho mỗi run: thời gian chạy tối đa 4 giờ (setting `agent.maxRunHours`); khi vi phạm, BE hủy run (FR-SBX-10) và run kết thúc với `limit_exceeded` kèm thông báo rõ ràng, để một agent bị treo không thể giữ sandbox mãi mãi. Các giới hạn tài nguyên khác là dừng khi nhàn rỗi (FR-SBX-06) và trần CPU/RAM/disk cho mỗi sandbox (§1.5). Việc sử dụng token vẫn được ghi nhận và hiển thị (FR-LLM-07, UI-02). |
 | FR-SBX-09 | **Expiry dự phòng:** mỗi sandbox được tạo với `timeout` của OpenSandbox = thời gian dừng khi nhàn rỗi + 10 phút, và BE gia hạn nó (`renew-expiration`) ở mỗi heartbeat của bridge khi session ở trạng thái `starting`, `running` hoặc `idle`. Nếu BE chết hoặc mất session, OpenSandbox tự xóa sandbox. Một run bị treo sẽ được FR-SBX-08 kết thúc; người dùng cũng có thể dừng run (FR-SBX-10) hoặc dừng sandbox (FR-API-05) từ UI, và admin có thể kill (UI-A2). |
-| FR-SBX-10 | **Hủy.** Khi người dùng bấm "Stop" trong lúc run, MUST hủy run của agent trong vòng 5 giây (opencode `POST /api/session/{id}/interrupt?resume=false`; pi `abort`) và giữ nguyên sandbox. |
+| FR-SBX-10 | **Hủy.** Khi người dùng bấm "Stop" trong lúc run, MUST hủy run của agent trong vòng 5 giây (opencode `POST /api/session/{id}/interrupt?resume=false`) và giữ nguyên sandbox. |
 | FR-SBX-11 | **Kill.** Admin bấm "Kill" sẽ xóa sandbox ngay lập tức mà không lưu trạng thái; session chuyển sang `stopped` với lý do `killed_by_admin`. |
-| FR-SBX-12 | **Lưu khi kết thúc run và khi dừng.** Sau mỗi run kết thúc, và trước khi xóa sandbox, bridge (1) chạy lần quét artifact cuối cùng (FR-ART-02), sau đó (2) upload `state.tar.zst` = **chỉ** kho session của agent (opencode: `$XDG_DATA_HOME/opencode/` kèm `opencode.db`, với `XDG_DATA_HOME=/workspace/.agent-data`; pi: `~/.pi/agent/sessions`), tối đa 200 MiB (setting), lên `agent-state/{sessionId}/{stopSeq}.tar.zst`. `/workspace/out` không nằm trong state (artifact đã có trên S3) và `/workspace/tmp` bị bỏ. Timeout 2 phút; upload thất bại khi kết thúc run sẽ được thử lại ở lần kết thúc run hoặc dừng tiếp theo; nếu thất bại khi dừng thì session vẫn được dừng, giữ archive thành công gần nhất, và chỉ bị đánh dấu `state_lost` khi chưa có archive nào (tiếp tục sẽ bắt đầu một cuộc hội thoại agent mới; lịch sử chat trong DB RAG vẫn còn). |
-| FR-SBX-13 | **Tiếp tục.** Tiếp tục một session `stopped` sẽ tạo một sandbox mới, khôi phục snapshot mã nguồn, archive state mới nhất, và phiên bản mới nhất của mọi artifact **chưa hết hạn** vào `/workspace/out`, sau đó mở lại đúng cuộc hội thoại agent đó (opencode: cùng session id; pi: `switch_session`). Các tệp artifact được khôi phục sẽ được bridge ghi nhận với sha256 của chúng và **không** được upload lại trừ khi nội dung thay đổi (FR-RET-01). Một session có archive state mới nhất đã bị purge (§12) sẽ là `expired`: UI giữ lịch sử chat ở chế độ chỉ đọc và đưa ra nút "Start new session with same settings". |
+| FR-SBX-12 | **Lưu khi kết thúc run và khi dừng.** Sau mỗi run kết thúc, và trước khi xóa sandbox, bridge (1) chạy lần quét artifact cuối cùng (FR-ART-02), sau đó (2) upload `state.tar.zst` = **chỉ** kho session của agent (opencode: `$XDG_DATA_HOME/opencode/` kèm `opencode.db`, với `XDG_DATA_HOME=/workspace/.agent-data`), tối đa 200 MiB (setting), lên `agent-state/{sessionId}/{stopSeq}.tar.zst`. `/workspace/out` không nằm trong state (artifact đã có trên S3) và `/workspace/tmp` bị bỏ. Timeout 2 phút; upload thất bại khi kết thúc run sẽ được thử lại ở lần kết thúc run hoặc dừng tiếp theo; nếu thất bại khi dừng thì session vẫn được dừng, giữ archive thành công gần nhất, và chỉ bị đánh dấu `state_lost` khi chưa có archive nào (tiếp tục sẽ bắt đầu một cuộc hội thoại agent mới; lịch sử chat trong DB RAG vẫn còn). |
+| FR-SBX-13 | **Tiếp tục.** Tiếp tục một session `stopped` sẽ tạo một sandbox mới, khôi phục snapshot mã nguồn, archive state mới nhất, và phiên bản mới nhất của mọi artifact **chưa hết hạn** vào `/workspace/out`, sau đó mở lại đúng cuộc hội thoại agent đó (opencode: cùng session id). Các tệp artifact được khôi phục sẽ được bridge ghi nhận với sha256 của chúng và **không** được upload lại trừ khi nội dung thay đổi (FR-RET-01). Một session có archive state mới nhất đã bị purge (§12) sẽ là `expired`: UI giữ lịch sử chat ở chế độ chỉ đọc và đưa ra nút "Start new session with same settings". |
 | FR-SBX-14 | Metadata sandbox trong OpenSandbox (`metadata`): `app=rag-agent`, `sessionId`, `userId`, `env`. Một reconciler trong BE (mỗi 60 giây, chỉ một pod nhờ khóa Redis) MUST so sánh danh sách của OpenSandbox với DB và xóa các sandbox mồ côi (sandbox không có session sống), đồng thời đánh dấu các session có sandbox đã biến mất là `stopped` (`state_lost`). |
 
 ### 5.1 Tóm tắt vòng đời
@@ -232,7 +231,7 @@ Mọi lệnh gọi đi tới endpoint OpenSandbox của host của sandbox (`age
 | ID | Yêu cầu |
 |---|---|
 | FR-SBX-15 | Runtime cô lập: on-prem **gVisor** — OpenSandbox `[secure_runtime] type="gvisor"`, `docker_runtime="runsc"`, runsc được cài trên mọi server với platform systrap; AKS **Kata** — `[secure_runtime] type="kata"`, `k8s_runtime_class="kata-vm-isolation"` (node pool AKS Pod Sandboxing). Plain runc MUST NOT được dùng cho sandbox của agent hay index job. |
-| FR-SBX-16 | Môi trường của sandbox chỉ chứa: `BRIDGE_URL`, `SESSION_TOKEN`, `SESSION_ID`, `AGENT_KIND`, `BRIDGE_TLS_NAME`, `LLM_BASE_URL`, `MCP_RAG_URL` (`BRIDGE_URL` dựa trên IP nên hoạt động trước mọi phân giải tên; URL LLM và MCP dùng các tên nằm trong allowlist mà bridge ánh xạ trong `/etc/hosts` từ `init`, §6.2), và các cờ không bí mật. `SESSION_TOKEN` là credential duy nhất (FR-LLM-02). |
+| FR-SBX-16 | Môi trường của sandbox chỉ chứa: `BRIDGE_URL`, `SESSION_TOKEN`, `SESSION_ID`, `BRIDGE_TLS_NAME`, `LLM_BASE_URL`, `MCP_RAG_URL` (`BRIDGE_URL` dựa trên IP nên hoạt động trước mọi phân giải tên; URL LLM và MCP dùng các tên nằm trong allowlist mà bridge ánh xạ trong `/etc/hosts` từ `init`, §6.2), và các cờ không bí mật. `SESSION_TOKEN` là credential duy nhất (FR-LLM-02). |
 | FR-SBX-17 | Container chạy với quyền root bên trong sandbox (gVisor sentry hoặc Kata VM) *(quyết định của chủ dự án: toàn quyền bên trong sandbox)*. AR-3 vẫn được áp dụng: không `--privileged`, không namespace của host, không mount đường dẫn host, không socket runtime. Root filesystem ghi được; `/workspace` nằm trên đĩa riêng của sandbox (`resourceLimits.disk`). |
 | FR-SBX-18 | On-prem: mỗi máy chủ Docker chạy OpenSandbox server riêng (`[runtime] type="docker"`, lưu trữ SQLite cục bộ) chỉ truy cập được từ mạng BE. Sandbox gắn vào một Docker bridge network chuyên dụng `rag-agent-net` với subnet IPv4 cố định (mặc định `172.30.0.0/16`, setting theo từng host) và tắt IPv6; nếu OpenSandbox 1.3 không chọn được network, spike (NFR-08) sẽ quyết định giữa việc cấu hình nó làm mặc định của daemon và một bản vá nhỏ cho OpenSandbox được đưa upstream. Image MUST được pre-pull trên mọi server. |
 | FR-SBX-19 | AKS: một OpenSandbox server (`[runtime] type="kubernetes"`, `workload_provider="agent-sandbox"`), node pool Kata chuyên dụng (Azure Linux, VM size Gen2 với nested virtualisation) có cluster autoscaler, namespace riêng `rag-agent`, CNI có enforce NetworkPolicy (khuyến nghị Cilium). Pod sandbox MUST NOT được lên lịch trên node pool hệ thống hoặc node pool của BE. |
@@ -251,7 +250,6 @@ Mọi lệnh gọi đi tới endpoint OpenSandbox của host của sandbox (`age
 - **Chỉ AKS.** CRD Pool của OpenSandbox (hoặc `SandboxWarmPool` của agent-sandbox) giữ `agent.warmPoolSize` (mặc định 2) sandbox đã khởi động với bridge đang chờ `init`. Pod trong pool mang nhãn `app=rag-agent-sandbox`, nên NetworkPolicy của namespace (§6.5) áp dụng cho chúng như bất kỳ sandbox nào khác.
 - Vì sandbox trong pool khởi động trước khi có session và template pool không thể mang env riêng cho từng sandbox, bridge trong sandbox pool kết nối bằng một **shared pool secret** (lấy từ env của template pool) cộng với sandbox id của nó (hostname) **(quyết định của tác giả)**. BE chỉ chấp nhận kết nối như vậy nếu OpenSandbox báo rằng sandbox id đó là thành viên tồn tại, chưa được claim của pool đã cấu hình; kết nối đó không làm được gì ngoài việc chờ `init`, và mỗi sandbox id chỉ được chấp nhận một lần. Sau đó `init` mang `SESSION_TOKEN` của session. Pool secret không cấp quyền truy cập LLM, MCP hay upload, nên nếu bị lộ thì chỉ cho phép một bridge giả nằm chờ trên hub. Các lệnh gọi LLM và MCP là không thể trước `init`.
 - On-prem không có warm pool (pool của OpenSandbox chỉ dành cho Kubernetes); image đã pre-pull và thời gian khởi động nhanh của gVisor giúp cold start vẫn chấp nhận được. Sandbox warm trên AKS được tính vào slot của host AKS **(quyết định của tác giả)**.
-
 
 ### 6.4 Sandbox host và scheduler (BE)
 | ID | Yêu cầu |
@@ -290,11 +288,11 @@ Mọi lệnh gọi đi tới endpoint OpenSandbox của host của sandbox (`age
 | ID | Yêu cầu |
 |---|---|
 | FR-IMG-01 | Một image `rag-agent-sandbox:{version}`, nền Debian/Ubuntu LTS, được build trong CI, gắn tag và được tham chiếu theo digest trong setting `agent.image` của BE. |
-| FR-IMG-02 | Agent: opencode v2.4.5 (đúng phiên bản này), pi 1.8.0 (+ các extension ví dụ `todo`, `plan-mode`, `subagent` sao chép từ cùng bản phát hành pi vào thư mục extension của pi). Tự động cập nhật MUST được tắt (`"update": "disable"` cho opencode; không kiểm tra cập nhật với pi). |
+| FR-IMG-02 | Agent: opencode v2.4.5 (đúng phiên bản này), agent duy nhất trong image (D-20). Tự động cập nhật MUST được tắt (`"update": "disable"`). |
 | FR-IMG-03 | Công cụ: codegraph 1.6.7, ripgrep, git (chỉ để kiểm tra cục bộ không dùng lịch sử), jq, curl, zstd, unzip, Node LTS, Python 3.12. |
 | FR-IMG-04 | Runtime cho skill tài liệu (từ `SKILL.md` của các skill): Python `pypdf pdfplumber reportlab pandas openpyxl markitdown python-pptx Pillow lxml defusedxml pytesseract pdf2image`; Node `docx pptxgenjs react react-dom react-icons sharp` (global); CLI `libreoffice pandoc poppler-utils qpdf tesseract-ocr` (+ language pack `eng`, `vie`); font bao gồm các font hỗ trợ tiếng Việt (Noto). |
 | FR-IMG-05 | Bridge (`/opt/bridge`). |
-| FR-IMG-06 | Skill từ `anthropics/skills` ở một commit đã ghim, được sao chép vào `~/.agents/skills/<name>/` (thư mục mà cả opencode và pi đều nạp). Khi bắt đầu session, bridge xóa các skill không nằm trong `skillsEnabled[]` = các skill được admin bật (UI-A3) ∩ các skill được chọn trong agent profile của session (§15.2). |
+| FR-IMG-06 | Skill từ `anthropics/skills` ở một commit đã ghim, được sao chép vào `~/.agents/skills/<name>/` (thư mục mà opencode nạp). Khi bắt đầu session, bridge xóa các skill không nằm trong `skillsEnabled[]` = các skill được admin bật (UI-A3) ∩ các skill được chọn trong agent profile của session (§15.2). |
 | FR-IMG-07 | CI MUST: kiểm tra `LICENSE.txt` của mỗi skill đi kèm là Apache-2.0 hoặc MIT (nếu không thì thất bại); tạo SBOM; quét CVE (thất bại nếu có mức critical đã có bản vá); ghi tệp thông báo bên thứ ba vào trong image. |
 | FR-IMG-08 | Kích thước dự kiến 2–3 GiB. Chấp nhận được; giảm thiểu bằng pre-pull (on-prem) và cache/streaming image trên các node AKS. |
 
@@ -335,17 +333,7 @@ Mọi lệnh gọi đi tới endpoint OpenSandbox của host của sandbox (`age
 - `codegraph` chỉ được thêm khi session có snapshot đã có index; `rag` chỉ khi `kbIds[]` không rỗng.
 - Package provider MUST có sẵn offline trong image. Builder MUST xác minh với v2.4.5: các key `model`/`small_model`, dạng giá trị `package`, và `settings.apiKey` với `{env:…}` (chưa được xác minh end to end vào 2026-12-07); config MUST nạp được mà không có diagnostics.
 
-**pi** (`~/.pi/agent/models.json` và `~/.pi/agent/mcp.json`):
-```json
-{ "providers": { "rag": { "baseUrl": "${LLM_BASE_URL}", "api": "openai-completions", "apiKey": "${SESSION_TOKEN}", "models": [ { "id": "<modelId>" } ] } } }
-```
-```json
-{ "mcpServers": {
-  "codegraph": { "command": "codegraph", "args": ["serve", "--mcp"] },
-  "rag": { "url": "${MCP_RAG_URL}", "headers": { "Authorization": "Bearer ${SESSION_TOKEN}" } } } }
-```
-
-**Tệp hướng dẫn** (cả hai agent đều đọc `AGENTS.md`; bridge ghi nó vào vị trí global của agent — opencode `~/.config/opencode/AGENTS.md`, pi `~/.pi/agent/AGENTS.md`; builder xác minh cả hai đường dẫn cho các phiên bản đã ghim). Nội dung, theo thứ tự này:
+**Tệp hướng dẫn** (opencode đọc `AGENTS.md`; bridge ghi nó vào vị trí global của opencode — `~/.config/opencode/AGENTS.md`; builder xác minh đường dẫn cho phiên bản đã ghim). Nội dung, theo thứ tự này:
 1. `instructions` của agent profile (§15.2), nguyên văn.
 2. Các **quy tắc nền tảng** (platform rules), có hiệu lực ưu tiên khi xung đột và được nêu rõ như vậy: bố cục workspace (§3.1); `/workspace/src` là tài liệu tham khảo chỉ đọc và không được sửa; sản phẩm đầu ra đi vào `/workspace/out`; trích dẫn mã theo `path:line` hoặc `path:start-end` tương đối với `/workspace/src`; trích dẫn nội dung knowledge base theo `[kb:<documentId>#<chunkId>]` đúng như `rag_search` trả về; ưu tiên công cụ `codegraph` cho các câu hỏi về cấu trúc và `rg` để tìm kiếm văn bản; không có internet; không bao giờ yêu cầu người dùng phê duyệt hành động, hãy tự quyết định và tiếp tục.
 
@@ -371,20 +359,18 @@ Một process Node, là process con của PID 1 (entrypoint qua một init nhỏ
 | FR-BRG-06 | Bridge MUST NOT ghi log `SESSION_TOKEN` hoặc các URL đã ký trước. |
 
 ### 8.3 Adapter
-| | opencode (v2.4.5) | pi (1.8.0) |
-|---|---|---|
-| Khởi động | `opencode serve --hostname 127.0.0.1 --port 4096`, env `OPENCODE_PASSWORD` (ngẫu nhiên cho mỗi sandbox), `XDG_DATA_HOME=/workspace/.agent-data`; Basic auth `opencode:<pw>` ở mọi lệnh gọi; sẵn sàng khi `GET /api/info` trả về 200 (503 = đang khởi động) | `pi --mode rpc` (stdio) với `PI_CODING_AGENT_DIR` |
-| Session | `POST /api/session` với `id` = session id của chúng ta (idempotent) | `new_session` / `switch_session` |
-| Prompt | `POST /api/session/{id}/prompt` với `id` = runId (được khử trùng lặp) | `{"type":"prompt","message":…}` |
-| Hủy | `POST /api/session/{id}/interrupt?resume=false` | `{"type":"abort"}` |
-| Sự kiện | `GET /api/event` (SSE). Văn bản/reasoning: `session.text.*`, `session.reasoning.*`. Tool: tên lấy từ `session.tool.input.started`, rồi `session.tool.called` / `.progress` / `.success` / `.failed`, được liên kết theo `id` | JSONL trên stdout (`message_update`, `tool_execution_*`) |
-| Kết thúc run | `session.execution.succeeded` / `.failed` / `.interrupted` của root session **và** không còn child session nào đang hoạt động (`GET /api/session/active`) | `agent_settled` |
-| Todo / plan | `experimental.todo: true`; khi `session.tool.success` của tool tên `todowrite`, đọc `metadata.todos` (`[{content, status}]`) → `todo.updated` | các entry của extension `todo` (builder xác minh sự kiện nó phát ra; nếu không quan sát được sự kiện nào, panel plan hiển thị "not available for pi") |
-| Sub-agent | tool `subagent` (async, input `{agent, description, prompt}`); child session xuất hiện dưới dạng `session.created` với `parentID`; sự kiện của child mang `sessionID` của child → `subagent.started/finished` (kết thúc khi `session.execution.*` của child) và các sự kiện tool lồng nhau | extension `subagent` (best effort, cùng quy tắc với todo) |
-| Permission / forms | tự động trả lời `permission.asked` (`POST /api/session/{id}/permission/{requestID}/reply`) và cancel `form.created` (§7.3) | n/a |
-| Tiếp tục | `opencode.db` đã khôi phục; cùng session id | `switch_session` tới file session đã khôi phục |
-
-pi là agent **phụ**: văn bản, reasoning, tool call và artifact MUST hoạt động; hiển thị plan và sub-agent ở mức best effort **(quyết định của tác giả)**.
+| | opencode (v2.4.5) |
+|---|---|
+| Khởi động | `opencode serve --hostname 127.0.0.1 --port 4096`, env `OPENCODE_PASSWORD` (ngẫu nhiên cho mỗi sandbox), `XDG_DATA_HOME=/workspace/.agent-data`; Basic auth `opencode:<pw>` ở mọi lệnh gọi; sẵn sàng khi `GET /api/info` trả về 200 (503 = đang khởi động) |
+| Session | `POST /api/session` với `id` = session id của chúng ta (idempotent) |
+| Prompt | `POST /api/session/{id}/prompt` với `id` = runId (được khử trùng lặp) |
+| Hủy | `POST /api/session/{id}/interrupt?resume=false` |
+| Sự kiện | `GET /api/event` (SSE). Văn bản/reasoning: `session.text.*`, `session.reasoning.*`. Tool: tên lấy từ `session.tool.input.started`, rồi `session.tool.called` / `.progress` / `.success` / `.failed`, được liên kết theo `id` |
+| Kết thúc run | `session.execution.succeeded` / `.failed` / `.interrupted` của root session **và** không còn child session nào đang hoạt động (`GET /api/session/active`) |
+| Todo / plan | `experimental.todo: true`; khi `session.tool.success` của tool tên `todowrite`, đọc `metadata.todos` (`[{content, status}]`) → `todo.updated` |
+| Sub-agent | tool `subagent` (async, input `{agent, description, prompt}`); child session xuất hiện dưới dạng `session.created` với `parentID`; sự kiện của child mang `sessionID` của child → `subagent.started/finished` (kết thúc khi `session.execution.*` của child) và các sự kiện tool lồng nhau |
+| Permission / forms | tự động trả lời `permission.asked` (`POST /api/session/{id}/permission/{requestID}/reply`) và cancel `form.created` (§7.3) |
+| Tiếp tục | `opencode.db` đã khôi phục; cùng session id |
 
 ---
 
@@ -429,7 +415,7 @@ Envelope: `{ seq, sessionId, runId, ts, type, data }`.
 | FR-LLM-02 | `SESSION_TOKEN`: chuỗi ngẫu nhiên 256-bit không có cấu trúc; BE chỉ lưu hash của nó cùng với `{sessionId, userId, sandboxId, expiresAt}`. Chỉ hợp lệ khi sandbox của session còn sống; bị thu hồi khi stop/kill; được xoay vòng khi tạo sandbox mới cho session. Dùng cho LLM proxy, bridge hub và endpoint agent RAG MCP (FR-LLM-05). |
 | FR-LLM-03 | Danh sách model: các model khả dụng cho người dùng của session trong cấu hình provider của ứng dụng RAG, được lọc thành các model chat hỗ trợ tool calling (cờ admin `agentEnabled` trên model, **quyết định của tác giả**). Các model id được lộ cho sandbox là model id nội bộ của ứng dụng RAG, không bao giờ là tên tài khoản của nhà cung cấp. |
 | FR-LLM-04 | Định tuyến: proxy phân giải model id → cấu hình provider (base URL, credential, header riêng của provider), chuyển tiếp request, và stream phản hồi trở lại không thay đổi ngoại trừ việc loại bỏ các header nhận diện nhà cung cấp. Nếu một provider không tương thích OpenAI, proxy dùng adapter mà ứng dụng RAG đang dùng cho provider đó; builder MUST liệt kê các loại provider trong ứng dụng RAG và xác nhận từng loại đều được hỗ trợ (§20). |
-| FR-LLM-05 | Truy cập KB RAG *(quyết định của chủ dự án D-15)*: BE host một MCP server tại `MCP_RAG_URL` = `{BE}/agent/mcp` (transport Streamable HTTP, stateless; pi từ chối SSE kiểu cũ), được xác thực bằng `SESSION_TOKEN`. Endpoint này **không** đi qua MCP Gateway, vì gateway chỉ đọc dữ liệu RAG với tư cách người dùng khi có Entra token của người dùng đó (SPEC MCP gateway §5.4, ADR-10), còn sandbox không có token nào như vậy. Các tool, tất cả đều chỉ đọc: `rag_search{query, kbIds?, topK≤20}` (chức năng truy hồi hiện có của ứng dụng, kể cả rerank; trả về các chunk với `documentId`, `documentName`, `kbId`, `score`, nội dung), `rag_list_documents{kbId, cursor?}`, `rag_get_document{documentId, chunkRange?}` (nội dung các chunk, tối đa 50 mỗi lần gọi). Mọi lần gọi chạy với tư cách người dùng của session qua cùng các kiểm tra quyền như truy hồi chat thông thường **và** bị giới hạn trong `kbIds[]` của session (AR-7). Các triển khai tool MUST gọi các service truy hồi/tài liệu hiện có của ứng dụng RAG, không được viết lại; nếu RAG MCP server của MCP Gateway và endpoint này có thể dùng chung một module tool, thì NÊN dùng chung. Giới hạn tần suất 60 lần gọi/phút mỗi session (setting). |
+| FR-LLM-05 | Truy cập KB RAG *(quyết định của chủ dự án D-15)*: BE host một MCP server tại `MCP_RAG_URL` = `{BE}/agent/mcp` (transport Streamable HTTP, stateless), được xác thực bằng `SESSION_TOKEN`. Endpoint này **không** đi qua MCP Gateway, vì gateway chỉ đọc dữ liệu RAG với tư cách người dùng khi có Entra token của người dùng đó (SPEC MCP gateway §5.4, ADR-10), còn sandbox không có token nào như vậy. Các tool, tất cả đều chỉ đọc: `rag_search{query, kbIds?, topK≤20}` (chức năng truy hồi hiện có của ứng dụng, kể cả rerank; trả về các chunk với `documentId`, `documentName`, `kbId`, `score`, nội dung), `rag_list_documents{kbId, cursor?}`, `rag_get_document{documentId, chunkRange?}` (nội dung các chunk, tối đa 50 mỗi lần gọi). Mọi lần gọi chạy với tư cách người dùng của session qua cùng các kiểm tra quyền như truy hồi chat thông thường **và** bị giới hạn trong `kbIds[]` của session (AR-7). Các triển khai tool MUST gọi các service truy hồi/tài liệu hiện có của ứng dụng RAG, không được viết lại; nếu RAG MCP server của MCP Gateway và endpoint này có thể dùng chung một module tool, thì NÊN dùng chung. Giới hạn tần suất 60 lần gọi/phút mỗi session (setting). |
 | FR-LLM-06 | Giới hạn tần suất: mỗi session tối đa 4 request LLM đồng thời và 60 request/phút (settings); vượt quá sẽ trả về 429 kèm `Retry-After`. |
 | FR-LLM-07 | Sử dụng: mọi lệnh gọi qua proxy được ghi nhận qua bộ ghi nhận token-usage hiện có (SPEC-TOKDASH-001) với `userId` và `ragRequestId = runId`. Một run được tính là **một** RAG request: proxy đặt `requestCounted` cho một lệnh gọi chỉ khi nó thắng `SET agent:run:{runId}:counted NX` trong Redis, nên chỉ lệnh gọi đầu tiên của một run là `firstInRequest`; proxy cũng giữ tổng cộng dồn theo run trong Redis cho `usage.updated`. |
 | FR-LLM-08 | Proxy MUST NOT ghi log nội dung prompt hoặc completion (AR-3 của SPEC-TOKDASH-001 được áp dụng). |
@@ -476,11 +462,11 @@ Envelope: `{ seq, sessionId, runId, ts, type, data }`.
 
 | Bảng | Cột khóa |
 |---|---|
-| `agent_profile` | id, owner_user_id, visibility (private/org), name, description, icon, agent_kind, model_id, small_model_id, instructions (text ≤ 20,000 ký tự), skill_mode (selected/all), skills[], kb_ids[], default_source_id, pull_latest_default, opening_message, suggested_prompts[] (≤ 6), version, created_at, updated_at, deleted_at |
+| `agent_profile` | id, owner_user_id, visibility (private/org), name, description, icon, model_id, small_model_id, instructions (text ≤ 20,000 ký tự), skill_mode (selected/all), skills[], kb_ids[], default_source_id, pull_latest_default, opening_message, suggested_prompts[] (≤ 6), version, created_at, updated_at, deleted_at |
 | `sandbox_host` | id, name, kind (docker_gvisor/k8s_kata), endpoint, api_key_ref (đã mã hóa), max_slots, enabled, draining, health (healthy/unhealthy), last_health_at, last_canary_at, last_canary_ok |
 | `code_source` | id, kb_id, kind (git/zip), name, git_url, git_branch, credential_ref (đã mã hóa), schedule, created_by, created_at, deleted_at |
 | `code_snapshot` | id, source_id, snapshot_key, status, error, size_bytes, file_count, indexed (bool), s3_key, created_at |
-| `agent_session` | id, user_id, profile_id, profile_snapshot (jsonb), host_id, title, agent_kind, source_id, snapshot_id, kb_ids[], model_id, status, status_reason, sandbox_id, state_s3_key, state_expires_at, last_active_at, created_at |
+| `agent_session` | id, user_id, profile_id, profile_snapshot (jsonb), host_id, title, source_id, snapshot_id, kb_ids[], model_id, status, status_reason, sandbox_id, state_s3_key, state_expires_at, last_active_at, created_at |
 | `agent_run` | id, session_id, prompt_message_id, status, started_at, ended_at, tokens_in, tokens_out, error |
 | `agent_event` | session_id, seq, run_id, type, data (jsonb), ts — PK (session_id, seq) |
 | `agent_artifact` | id, session_id, run_id, path, latest_version |
@@ -528,7 +514,7 @@ Mọi endpoint đều kiểm tra: chủ session == người gọi (hoặc admin 
 
 ## 15. Giao diện người dùng
 
-Khu vực chat theo layout next-chats của RAGFlow cho ~80% trải nghiệm *(quyết định của chủ dự án)*: danh sách hội thoại bên trái, hộp chat ở giữa, cùng cách hiển thị tin nhắn, markdown và ô nhập liệu. Các phần mới nằm bên dưới **(thiết kế của tác giả)**. Tái sử dụng: `components/next-message-item`, `components/document-preview`, `@monaco-editor/react`, `react-resizable-panels`, các pattern form cài đặt chat của RAGFlow [ref: ragflow/web `pages/next-chats/chat/app-settings`].
+Khu vực chat theo layout next-chats của RAGFlow cho ~80% trải nghiệm *(quyết định của chủ dự án)*: danh sách hội thoại bên trái, hộp chat ở giữa, cùng cách hiển thị tin nhắn, markdown và ô nhập liệu. Các phần mới nằm bên dưới **(thiết kế của tác giả)**. Tái sử dụng: `components/next-message-item`, `components/document-preview`, `@monaco-editor/react`, `react-resizable-panels`, các pattern form cài đặt chat của RAGFlow [ref: ragflow/web `pages/next-chats/chat/app-settings`]. Mockup bấm được của mọi màn hình: `references/ui-design/index.html` (khi phác thảo ASCII bên dưới khác với mockup, mockup được ưu tiên).
 
 ### 15.1 Màn hình chat Agent và drawer ngữ cảnh
 
@@ -558,13 +544,13 @@ Drawer closed                                         Drawer open (after clickin
 
 | ID | Yêu cầu |
 |---|---|
-| UI-01 | **Hộp thoại tạo session Agent mới:** chọn agent profile (thẻ: icon, tên, mô tả, loại agent, số lượng skill; liên kết "Manage agents"). Sau đó là các trường người dùng có thể thay đổi của profile: source (danh sách có tìm kiếm các source người dùng đọc được, thời điểm snapshot mới nhất và trạng thái index; cho phép "none"), checkbox "Pull latest", KB (tập con các KB của profile), model. Hiển thị tin nhắn mở đầu và các gợi ý prompt của profile dưới dạng chip có thể bấm. Nếu người dùng đang có sandbox sống, hiển thị "Your other session X will be saved and stopped" và yêu cầu xác nhận (FR-SBX-03). |
-| UI-02 | **Thanh tiêu đề:** tên profile (menu: "View agent settings", "Start new session with this agent"), icon loại agent, tên source + snapshot key rút gọn (tooltip: key đầy đủ, thời điểm pull), các chip KB, bộ chọn model (vô hiệu hóa khi đang có run), pill trạng thái (`Preparing code…`, `Queued #3`, `Starting…`, `Running`, `Idle`, `Stopped`, `Expired`, `Failed` kèm lý do), bộ đếm thời gian run, số token của run, **Stop run** khi đang có run (FR-SBX-10), **Stop sandbox** bất cứ khi nào có sandbox sống (FR-API-05; xác nhận "Save and shut down this sandbox?"), và nút bật/tắt **drawer** với badge = số trích dẫn + artifact mới kể từ lần mở cuối. |
-| UI-03 | **Hiển thị tin nhắn:** một lượt trả lời của assistant là danh sách dọc các khối theo thứ tự sự kiện: reasoning (mặc định thu gọn, hiển thị thời lượng), thẻ tool (icon theo loại tool: codegraph, grep/search, đọc tệp, bash, MCP rag, skill; tiêu đề một dòng; spinner/✔/✖ theo trạng thái; mở rộng để xem input và output, monospace, cắt bớt kèm "show more"), nhóm sub-agent (thu gọn được, thẻ tool lồng nhau, thụt lề tối đa 2 cấp rồi làm phẳng), và văn bản (markdown, renderer hiện có). Văn bản đang stream được nối thêm tại chỗ. |
+| UI-01 | **Hộp thoại tạo session Agent mới:** chọn agent profile (thẻ: icon, tên, mô tả, số lượng skill; liên kết "Manage agents"). Sau đó là các trường người dùng có thể thay đổi của profile: source (danh sách có tìm kiếm các source người dùng đọc được, thời điểm snapshot mới nhất và trạng thái index; cho phép "none"), checkbox "Pull latest", KB (tập con các KB của profile), model. Hiển thị tin nhắn mở đầu và các gợi ý prompt của profile dưới dạng chip có thể bấm. Nếu người dùng đang có sandbox sống, hiển thị "Your other session X will be saved and stopped" và yêu cầu xác nhận (FR-SBX-03). |
+| UI-02 | **Thanh tiêu đề:** tên profile (menu: "View agent settings", "Start new session with this agent"), tên source + snapshot key rút gọn (tooltip: key đầy đủ, thời điểm pull), các chip KB, bộ chọn model (vô hiệu hóa khi đang có run), pill trạng thái (`Preparing code…`, `Queued #3`, `Starting…`, `Running`, `Idle`, `Stopped`, `Expired`, `Failed` kèm lý do), bộ đếm thời gian run, số token của run, **Stop run** khi đang có run (FR-SBX-10), **Stop sandbox** bất cứ khi nào có sandbox sống (FR-API-05; xác nhận "Save and shut down this sandbox?"), và nút bật/tắt **drawer** với badge = số trích dẫn + artifact mới kể từ lần mở cuối. |
+| UI-03 | **Hiển thị tin nhắn:** một lượt trả lời của assistant gồm một **dòng hoạt động** rồi đến văn bản trả lời (markdown, renderer hiện có; văn bản đang stream được nối thêm tại chỗ). Khi run đang chạy, dòng hoạt động chỉ là **một dòng**: dấu chấm động + bước hiện tại bằng lời dễ hiểu ("Searching code for `revoke(`", "Reading src/auth/logout.ts", "Running sub-agent: explore token storage") + thời gian đã chạy + mũi tên; cập nhật tại chỗ và được thông báo qua live region polite. Khi run kết thúc, nó thành dòng tóm tắt ("Traced the auth flow and wrote the document · 2m 14s"). Bấm vào dòng sẽ mở **danh sách bước** có viền: mỗi bước một hàng, `<nhãn động từ (màu nhạt)> <chi tiết> ›` (ví dụ "Searched code · rg \"refreshToken\" · 14 hits", "Ran sub-agent · explore token storage", "Used skill · docx"), reasoning và sub-agent cũng là các hàng (chi tiết bên trong sub-agent nằm ở tab Context), hàng cuối là một câu kết quả; bước lỗi hiện ✖ và lỗi trong phần chi tiết. Bấm một hàng sẽ mở tab **Context** của drawer tại lời gọi tool đó. Mặc định: khi đang chạy chỉ hiện một dòng, trạng thái mở rộng được nhớ theo từng lượt. |
 | UI-04 | **Trích dẫn nội tuyến trong câu trả lời cuối:** sau `citations.updated`, các token mã `path:line[-line]` hiển thị thành chip liên kết (icon tệp + `login.ts:42`, tooltip đường dẫn đầy đủ + snippet 3 dòng); các token KB `[kb:…#…]` hiển thị thành marker tham chiếu đánh số kiểu RAGFlow (tooltip: tên tài liệu + snippet). Click vào chip mã sẽ mở drawer ở **Citations → file view** tại tệp đó, cuộn tới và tô sáng các dòng được trích dẫn; click vào marker KB sẽ mở drawer ở **Citations → document view** (`document-preview` của RAGFlow, chunk được tô sáng). Một dòng **"Sources: N code · M KB [View all]"** dưới câu trả lời mở danh sách Citations. Token không qua kiểm tra hợp lệ vẫn là văn bản thường. Khi đang stream (trước khi kiểm tra), các token hiển thị như văn bản thường. |
 | UI-05 | **Context drawer:** drawer bên phải, mặc định đóng; mở từ nút toggle trên header, từ bất kỳ trích dẫn nào, từ "Show in context" của một thẻ tool, hoặc từ chip artifact. Độ rộng kéo đổi được 360–960 px (nhớ theo người dùng); ở ≥ 1280 px nó đẩy nội dung chat, dưới mức đó nó đè lên; `Esc` đóng drawer; drawer giữ tab và trạng thái cuộn khi đóng. Các tab: **Citations**, **Plan**, **Context**, **Files**, **Artifacts**; tab hiển thị badge khi nội dung của nó thay đổi trong lúc không nhìn thấy. |
 | UI-06 | **Tab Citations:** hai nhóm cho câu trả lời được chọn (mặc định: câu trả lời mới nhất; bộ chọn liệt kê các câu trả lời trước): **Code** — các dòng `path L42–58`, snippet (tô sáng cú pháp, ≤ 5 dòng), click → trình xem Monaco trong drawer tại các dòng với mũi tên quay lại danh sách, các hành động "Open in Files", "Copy path", "Copy permalink"; **Knowledge** — các dòng tên tài liệu + KB + snippet, click → xem trước tài liệu trong drawer tại chunk. Trạng thái rỗng: "This answer has no citations." |
-| UI-07 | **Tab Plan:** danh sách `todo.updated` mới nhất: icon theo trạng thái, mục in_progress được tô sáng, mục completed bị gạch ngang, bộ đếm "3/7". Trạng thái rỗng: "The agent has not made a plan for this run." Với pi khi không có tín hiệu từ extension todo: "Plan not available for pi." |
+| UI-07 | **Tab Plan:** danh sách `todo.updated` mới nhất: icon theo trạng thái, mục in_progress được tô sáng, mục completed bị gạch ngang, bộ đếm "3/7". Trạng thái rỗng: "The agent has not made a plan for this run." |
 | UI-08 | **Tab Context** (đầu ra ngữ cảnh): danh sách theo thời gian, có thể tìm kiếm và lọc (theo loại tool, trạng thái, sub-agent) của mọi lần gọi tool trong run được chọn với input/output đầy đủ (như đã lưu), kết quả cuối của mỗi sub-agent, các skill được kích hoạt, và các chunk KB do `rag_search` trả về. Click vào đường dẫn tệp trong bất kỳ output nào sẽ mở file view tại dòng đó. "Copy" và "Download as .md" cho toàn bộ log của run. |
 | UI-09 | **Tab Files:** cây snapshot tải lười (FR-API-07), ô lọc (chuỗi con của tên tệp), trình xem Monaco **chỉ đọc** với ngôn ngữ theo phần mở rộng, số dòng, tô sáng dòng, "Copy path", "Copy permalink" (`…?file=path#L42`, mở session với drawer ở tệp đó). Tệp > 2 MiB hoặc nhị phân hiển thị "Not previewable". Tối đa 5 tab tệp mở. |
 | UI-10 | **Tab Artifacts:** danh sách với tên, kích thước, thời gian, phiên bản, badge quét (`Scanning…`, `Clean`, `PII warning`, `Blocked – secret`, `Scan failed`), các hành động Preview / Download / Delete; "Download all (zip)". Preview mở bên trong drawer bằng `document-preview`; text/code mở trong Monaco. Tải xuống với `PII warning` hiển thị hộp thoại xác nhận kèm loại thực thể và số lượng. `Blocked` hiển thị các phát hiện đã che và "Ask an admin to release". Các chip artifact bên dưới tin nhắn của assistant (tên, badge quét, preview, download) mở tab này. |
@@ -579,34 +565,33 @@ Drawer closed                                         Drawer open (after clickin
 Người dùng quản lý agent giống cách người dùng RAGFlow quản lý trợ lý chat: một danh sách **Agents** (thẻ) và một form **cài đặt agent**. Agent của tổ chức do admin tạo và mọi người đều thấy; người dùng có thể nhân bản một agent của tổ chức thành một agent riêng.
 
 ```
-┌ Agent settings — Code Explainer ─────────────────────────────────────────────┐
-│ [General] [Instructions] [Skills] [Knowledge & code] [Model]   [Save] [Cancel]│
-│──────────────────────────────────────────────────────────────────────────────│
-│ Instructions                                         Platform rules (read-only)│
-│ ┌──────────────────────────────────────────────┐   ┌─────────────────────────┐│
-│ │ You explain code to new engineers. Always … │   │ • /workspace/src is     ││
-│ │ Write docs in Vietnamese unless asked …     │   │   read-only             ││
-│ │                                    4,210/20k │   │ • Deliverables go to    ││
-│ └──────────────────────────────────────────────┘   │   /workspace/out …      ││
-│ Opening message  [Hi! Pick a repo and ask …   ]    └─────────────────────────┘│
-│ Suggested prompts [Explain the auth flow ✕] [+]                               │
-│──────────────────────────────────────────────────────────────────────────────│
-│ Skills   (search…)                          Mode: (•) Selected only ( ) All   │
-│ ☑ docx   Create and edit Word documents …   Apache-2.0  [View SKILL.md]       │
-│ ☑ pptx   Build slide decks …                Apache-2.0  [View SKILL.md]       │
-│ ☐ canvas-design  …                                                            │
-└──────────────────────────────────────────────────────────────────────────────┘
+┌ ‹ Agents   Code Explainer   v4                 ● Unsaved   [Cancel] [Save]   ┐
+├──────────────┬───────────────────────────────────────────────────────────────┤
+│ General      │ General      Name [Code Explainer ]  Icon  Visibility  Agent  │
+│ Instructions │───────────────────────────────────────────────────────────────│
+│ Skills       │ Instructions                 [Preview effective instructions] │
+│ Knowledge &  │ ┌───────────────────────────────────────────────────────────┐ │
+│  code        │ │ # Role  You explain code to new engineers. …    4,210/20k │ │
+│ Model        │ └───────────────────────────────────────────────────────────┘ │
+│ (sticky      │ Opening message […]   Suggested prompts [Explain auth ✕] [+]  │
+│  section nav)│───────────────────────────────────────────────────────────────│
+│              │ Skills · 5 selected                           [Manage skills] │
+│              │ docx   Create and edit Word documents …  [View SKILL.md]  ✕   │
+│              │ pptx   Build slide decks …                [View SKILL.md]  ✕   │
+│              │───────────────────────────────────────────────────────────────│
+│              │ Knowledge & code   [Eng Wiki ✕] [+ Add]   Source [api-service▾]│
+│              │ Model   [gpt-x ▾]   Small model [Same as model ▾]             │
+└──────────────┴───────────────────────────────────────────────────────────────┘
 ```
 
 **Các trường (mang tính chuẩn):**
 
-| Tab | Field | Kiểu / kiểm tra | Mặc định | Người dùng thay đổi được theo session |
+| Mục | Field | Kiểu / kiểm tra | Mặc định | Người dùng thay đổi được theo session |
 |---|---|---|---|---|
 | General | Name | 1–80 ký tự, duy nhất theo chủ sở hữu | — | không |
 | General | Description | ≤ 500 ký tự | trống | không |
 | General | Icon | một trong bộ icon có sẵn | robot | không |
 | General | Visibility | private / org (org: chỉ admin) | private | không |
-| General | Agent | opencode / pi (chỉ liệt kê các agent đã được admin bật) | opencode | không |
 | Instructions | Instructions | văn bản markdown, ≤ 20,000 ký tự; bộ đếm trực tiếp; lưu nguyên văn; MUST NOT chứa secret (khi lưu, chạy kiểm tra gitleaks của FR-SCAN-03 và từ chối nếu có phát hiện) | trống | không |
 | Instructions | Opening message | ≤ 1,000 ký tự | trống | không |
 | Instructions | Suggested prompts | ≤ 6 mục, mỗi mục ≤ 200 ký tự | không có | không |
@@ -618,23 +603,23 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 | Model | Model | từ các model đã bật cho agent (FR-LLM-03) | mặc định của admin | có |
 | Model | Small model | từ cùng danh sách; dùng cho tiêu đề/tóm tắt | giống model | không |
 
-- Một **panel xem trước** ở tab Instructions hiển thị các quy tắc nền tảng được nối sau instructions của người dùng và có hiệu lực ưu tiên khi xung đột (§7.3), để người dùng thấy đầy đủ instructions có hiệu lực.
+- Nút **Preview effective instructions** (trong mục Instructions) mở một dialog hiển thị instructions của người dùng theo sau là các quy tắc nền tảng có hiệu lực ưu tiên khi xung đột (§7.3), đúng như nội dung ghi vào `AGENTS.md`.
 - Lưu sẽ tăng `version`; session giữ snapshot mà nó đã bắt đầu với (FR-SBX-01). Một banner trên session đang mở ghi "This agent was updated after your session started. Start a new session to use the new settings."
 - Xóa một profile không ảnh hưởng đến các session đã có (chúng giữ snapshot của mình).
-- Nếu admin tắt một skill hoặc loại agent đang được một profile dùng, profile sẽ hiển thị cảnh báo và các session mới sẽ khởi động mà không có skill đó (hoặc không thể khởi động, với loại agent) cho đến khi được chỉnh sửa.
+- Nếu admin tắt một skill đang được một profile dùng, profile sẽ hiển thị cảnh báo và các session mới sẽ khởi động mà không có skill đó cho đến khi được chỉnh sửa.
 
 | ID | Yêu cầu |
 |---|---|
-| UI-20 | **Danh sách agent:** tab "My agents" / "Organisation"; thẻ với icon, tên, mô tả, loại agent, số lượng skill, thời gian cập nhật gần nhất; hành động: Start session, Edit (nếu được phép), Duplicate, Delete (có xác nhận). Trạng thái rỗng đưa ra "Create agent" và một agent mẫu của tổ chức. |
-| UI-21 | **Form cài đặt agent:** các tab và trường như trên; cơ chế cảnh báo khi có thay đổi chưa lưu; thông báo lỗi kiểm tra theo từng trường; nút Save bị vô hiệu hóa khi dữ liệu không hợp lệ. |
-| UI-22 | **Trình xem skill:** modal chỉ đọc hiển thị `SKILL.md` đã render thành markdown, cùng cây tệp của skill (scripts, templates) với Monaco chỉ đọc; hiển thị giấy phép và commit nguồn. |
+| UI-20 | **Danh sách agent:** tab "My agents" / "Organisation"; thẻ với icon, tên, mô tả, số lượng skill, thời gian cập nhật gần nhất; hành động: Start session, Edit (nếu được phép), Duplicate, Delete (có xác nhận). Trạng thái rỗng đưa ra "Create agent" và một agent mẫu của tổ chức. |
+| UI-21 | **Trang cài đặt agent:** một trang cuộn duy nhất gồm các mục General, Instructions, Skills, Knowledge & code, Model (trường như trên), thanh điều hướng mục cố định bên trái và header cố định có Cancel/Save; các tác vụ phụ mở trong **dialog**: *Manage skills* (tìm kiếm, chế độ skill, danh sách checkbox kèm giấy phép và View), *trình xem SKILL.md* (UI-22), *Preview effective instructions*, *Add knowledge bases* (chỉ KB đọc được, KB không có quyền bị vô hiệu hóa). Mục Skills liệt kê các skill đã chọn kèm View và nút xóa. Cảnh báo khi có thay đổi chưa lưu; thông báo lỗi kiểm tra theo từng trường; nút Save bị vô hiệu hóa khi dữ liệu không hợp lệ. |
+| UI-22 | **Trình xem skill:** dialog chỉ đọc (mở từ mục Skills hoặc từ dialog Manage skills, khi đó có nút "Back to skills") hiển thị `SKILL.md` đã render thành markdown, cùng cây tệp của skill (scripts, templates) với Monaco chỉ đọc; hiển thị giấy phép và commit nguồn. |
 
 ### 15.3 Màn hình admin
 | ID | Màn hình |
 |---|---|
 | UI-A1 | **Code sources** (tab "Code sources" trong cài đặt KB dành cho người sửa KB; một trang admin liệt kê source của mọi KB với các hành động tương tự): danh sách (tên, loại, branch, schedule, snapshot mới nhất, trạng thái, trạng thái index, kích thước), tạo/sửa kết nối git (kèm "Test connection"), upload zip (có tiến trình), Pull now, lịch sử snapshot với trạng thái/lỗi, xóa. |
 | UI-A2 | **Sandbox đang chạy:** bảng (người dùng, session, agent profile, host, trạng thái, thời điểm bắt đầu, thời gian nhàn rỗi, số token của run này), lọc theo host và trạng thái, Stop / Kill (có xác nhận). Đầu trang: số lượng đang sống / giới hạn toàn cục, độ dài hàng đợi. |
-| UI-A3 | **Cài đặt nền tảng agent:** số sandbox đang chạy tối đa (toàn cục), tài nguyên (trần CPU/RAM/disk cho mỗi sandbox), bộ hẹn dừng khi nhàn rỗi (mặc định 30 phút), thời gian chạy tối đa của run (mặc định 4 giờ), kích thước warm pool (AKS), phiên bản image, allowlist egress (các hàng `IP:port`, kèm nhắc nhở chỉ đọc rằng tường lửa của host phải khớp), các agent được bật (opencode/pi), các model được bật cho agent và model mặc định, hành động PII (warn/block), lưu giữ (hiển thị: 7 ngày, cố định). |
+| UI-A3 | **Cài đặt nền tảng agent:** số sandbox đang chạy tối đa (toàn cục), tài nguyên (trần CPU/RAM/disk cho mỗi sandbox), bộ hẹn dừng khi nhàn rỗi (mặc định 30 phút), thời gian chạy tối đa của run (mặc định 4 giờ), kích thước warm pool (AKS), phiên bản image, allowlist egress (các hàng `IP:port`, kèm nhắc nhở chỉ đọc rằng tường lửa của host phải khớp), các model được bật cho agent và model mặc định, hành động PII (warn/block), lưu giữ (hiển thị: 7 ngày, cố định). |
 | UI-A4 | **Artifact bị chặn:** danh sách `secret_blocked`/`scan_failed`, các phát hiện đã che, Release (kèm lý do) / Delete. |
 | UI-A5 | **Nhật ký kiểm toán:** tìm kiếm theo người dùng, session, hành động, ngày; xuất CSV. |
 | UI-A6 | **Sandbox hosts:** bảng (tên, loại, endpoint, slot đã dùng/tối đa, health, kết quả và thời điểm canary gần nhất, enabled, draining); thêm/sửa host (endpoint, API key, max slot, loại) kèm "Test" (health + canary); Drain / Undrain; Disable; chỉ xóa được khi không còn sandbox sống. |
@@ -663,7 +648,7 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 | NFR-04 | Cô lập lỗi: một host bị sập → chỉ các session của host đó bị ảnh hưởng (FR-SBX-25), session mới được chuyển sang các host khác; tất cả host đều sập → session mới chuyển thành `failed: sandbox_unavailable`, các chat hiện có vẫn đọc được; chat RAG thông thường không bị ảnh hưởng. |
 | NFR-05 | Rà soát bảo mật trước khi đưa lên production, bao gồm: kiểm thử thực thi egress (AC-05), xử lý token, giải nén zip, kiểm tra truy cập đa người thuê, cấu hình gVisor và Kata, quy tắc tường lửa của host và NetworkPolicy trên AKS. |
 | NFR-06 | Cùng một build BE cho on-prem và AKS; chỉ khác nhau ở cấu hình OpenSandbox và settings. |
-| NFR-08 | **Cổng spike trước khi build:** trên một máy chủ on-prem, chứng minh (1) gVisor systrap chạy được image: opencode, pi, lập chỉ mục codegraph, chuyển đổi LibreOffice headless, pandoc, script skill Python và Node; (2) lưu lượng từ sandbox gVisor trên `rag-agent-net` chịu sự chi phối của các rule DOCKER-USER (AC-05 đạt); (3) OpenSandbox 1.3 có thể đặt sandbox lên `rag-agent-net` (FR-SBX-18); (4) cold start đạt §6.2. Nếu (1) thất bại với một tool bắt buộc, chuyển sang Sysbox cho on-prem và chạy lại (2). |
+| NFR-08 | **Cổng spike trước khi build:** trên một máy chủ on-prem, chứng minh (1) gVisor systrap chạy được image: opencode, lập chỉ mục codegraph, chuyển đổi LibreOffice headless, pandoc, script skill Python và Node; (2) lưu lượng từ sandbox gVisor trên `rag-agent-net` chịu sự chi phối của các rule DOCKER-USER (AC-05 đạt); (3) OpenSandbox 1.3 có thể đặt sandbox lên `rag-agent-net` (FR-SBX-18); (4) cold start đạt §6.2. Nếu (1) thất bại với một tool bắt buộc, chuyển sang Sysbox cho on-prem và chạy lại (2). |
 | NFR-07 | Mọi thành phần mã nguồn mở đều là MIT hoặc Apache-2.0 (FR-IMG-07 kiểm soát cho image; builder kiểm tra các dependency BE/FE được thêm bởi tính năng này). |
 
 ---
@@ -690,14 +675,14 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 | AC-16 | Given pod BE đang giữ kết nối bridge bị kill, then bridge kết nối lại tới một pod khác và run tiếp tục mà không mất sự kiện. |
 | AC-17 | Given người dùng B, when B yêu cầu session, sự kiện, tệp hoặc artifact của người dùng A theo id, then mọi endpoint đều trả về 404. |
 | AC-18 | Given cùng cấu hình ngoại trừ phần runtime của OpenSandbox, then AC-01..AC-17 đều pass trên cả on-prem Docker+gVisor và AKS+Kata. |
-| AC-19 | Given một session pi, then văn bản, reasoning, tool call và artifact được stream và hoạt động; tab Plan hoặc hiển thị danh sách của extension todo, hoặc "Plan not available for pi". |
+| AC-19 | *(đã xóa: bỏ hỗ trợ pi, D-20)* |
 | AC-20 | Given một sandbox mồ côi (dòng session đã bị xóa), then reconciler xóa nó trong vòng 2 phút. |
 | AC-22 | Given hai host on-prem có 2 và 4 slot trống, when một session bắt đầu, then nó được đặt lên host 4 slot; given một host bị dừng, then trong vòng 2 phút các session của nó chuyển thành `stopped (host_lost)`, session mới đi tới host còn lại, và một session được tiếp tục sẽ chạy tiếp từ cuối run đã hoàn thành gần nhất; given chỉ tiến trình OpenSandbox trên một host bị dừng trong khi các sandbox của nó vẫn chạy, then các session đó tiếp tục hoạt động và chỉ các lần đặt mới tránh host này. |
 | AC-23 | Given một host bị draining, then nó không nhận sandbox mới và các session đang chạy trên đó tiếp tục cho đến khi dừng. |
 | AC-24 | Given một agent profile với instructions "Answer in Vietnamese" và chỉ skill `docx`, when một session bắt đầu, then `AGENTS.md` của agent chứa instructions theo sau là các quy tắc nền tảng, chỉ có `docx` trong thư mục skills, và các chỉnh sửa sau đó của profile không thay đổi session này. |
 | AC-25 | Given một câu trả lời cuối trích dẫn `src/auth/login.ts:42-58` và một chunk KB, then câu trả lời hiển thị một chip mã và một marker tham chiếu; click chip sẽ mở drawer tại tệp với các dòng 42–58 được tô sáng; click marker sẽ mở xem trước tài liệu tại chunk; trích dẫn tới một đường dẫn không tồn tại được hiển thị như văn bản thường. |
 | AC-26 | Given một rule egress bị gỡ khỏi tường lửa của một host, then sau hai lần canary thất bại liên tiếp, host on-prem chuyển sang `draining` và admin nhận cảnh báo. |
-| AC-21 | Given phiên bản opencode và pi đã ghim, một CI contract test khởi động từng agent trong image với một LLM giả và kiểm tra: config nạp không có diagnostics, một prompt stream được văn bản và sự kiện tool, `todowrite` tạo ra `todo.updated`, một lệnh gọi `subagent` tạo ra `subagent.started/finished`, interrupt hoạt động, không có `permission.asked`/`form.created` nào chặn run, và một session được tiếp tục sẽ chạy tiếp. Nâng cấp bất kỳ agent nào đều yêu cầu test này pass. |
+| AC-21 | Given phiên bản opencode đã ghim, một CI contract test khởi động opencode trong image với một LLM giả và kiểm tra: config nạp không có diagnostics, một prompt stream được văn bản và sự kiện tool, `todowrite` tạo ra `todo.updated`, một lệnh gọi `subagent` tạo ra `subagent.started/finished`, interrupt hoạt động, không có `permission.asked`/`form.created` nào chặn run, và một session được tiếp tục sẽ chạy tiếp. Nâng cấp opencode đều yêu cầu test này pass. |
 
 ---
 
@@ -725,6 +710,7 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 | D-17 | Máy chủ on-prem chỉ chạy Docker (không KVM, không Kubernetes): OpenSandbox mỗi server + BE scheduler, cô lập gVisor, egress được thực thi bằng tường lửa host chỉ cho phép các endpoint nội bộ; AKS giữ Kata + NetworkPolicy. |
 | D-18 | Giao diện thiết lập agent với instructions và skills (agent profile, §15.2). |
 | D-19 | Chat có một drawer cho đầu ra ngữ cảnh và trích dẫn mã; click sẽ mở file tại các dòng được tham chiếu trong câu trả lời cuối cùng. |
+| D-20 | opencode là agent duy nhất được hỗ trợ; đã bỏ hỗ trợ pi (2026-12-07). Profile, session và giao diện admin không có lựa chọn loại agent. |
 
 ### 19.2 Điểm còn mở (của chủ dự án)
 | ID | Câu hỏi | Mặc định nếu chưa có trả lời |
@@ -738,12 +724,12 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 
 - Redis hay PostgreSQL cho khóa quota (FR-SBX-04); presigned redirect hay streaming cho tải xuống (FR-ART-04); chiến lược phục vụ nội dung tệp snapshot (§14).
 - Thư viện trích xuất văn bản trong scanner; các custom recognizer của Presidio ngoài các thực thể đã liệt kê.
-- Hình dạng chính xác của sự kiện và payload của opencode v2.4.5 (xác minh với `packages/protocol/openapi.json` ở tag đó), đặc biệt là chỗ `sessionID` của child xuất hiện trong kết quả tool `subagent`; hình dạng chính xác của sự kiện extension `todo`/`subagent` của pi.
+- Hình dạng chính xác của sự kiện và payload của opencode v2.4.5 (xác minh với `packages/protocol/openapi.json` ở tag đó), đặc biệt là chỗ `sessionID` của child xuất hiện trong kết quả tool `subagent`.
 - Việc index codegraph có thể di dời được hay không (FR-SRC-09).
 - Các tool RAG MCP của agent có thể dùng chung một module với RAG MCP server của MCP Gateway hay không (FR-LLM-05), và schema output chính xác của tool.
 - Danh sách các loại provider trong ứng dụng RAG và adapter của proxy cho từng loại (FR-LLM-04).
 - Manifest NetworkPolicy và Helm values của AKS; TOML của OpenSandbox cho từng loại host; script cấu hình máy chủ on-prem (cài runsc, `rag-agent-net`, service tường lửa, pre-pull image); pipeline CI cho image.
-- Đường dẫn `AGENTS.md` toàn cục chính xác cho các phiên bản opencode và pi đã ghim (§7.3).
+- Đường dẫn `AGENTS.md` toàn cục chính xác cho phiên bản opencode đã ghim (§7.3).
 - Cấu trúc component UI và quản lý state trong FE kiểu RAGFlow.
 
 ---
@@ -762,7 +748,6 @@ Người dùng quản lý agent giống cách người dùng RAGFlow quản lý 
 | AKS pod sandboxing, network policies | learn.microsoft.com/azure/aks/use-pod-sandboxing, learn.microsoft.com/azure/aks/use-network-policies |
 | Form cài đặt chat của RAGFlow | `ragflow/web/src/pages/next-chats/chat/app-settings/` |
 | opencode v2 HttpApi, sự kiện, config, permissions, skills, sub-agent | github.com/anomalyco/opencode tại tag `v2.4.5`: `packages/protocol/openapi.json`, `packages/core/src/config/`, `packages/core/src/tool/plugin/{subagent,todo}.ts`, `packages/core/src/permission.ts`, `packages/server/src/` |
-| pi RPC, sự kiện, models, MCP, skills, extensions | github.com/earendil-works/pi `packages/coding-agent/docs/{rpc,json,models,mcp,skills}.md`, `examples/extensions/` |
 | codegraph | github.com/colbymchenry/codegraph |
 | Bộ ghi nhận token usage | `specification/token-dashboard/2026-12-03-token-dashboard-design.en.md` |
 | MCP Gateway (vì sao agent không dùng nó: §5.4, ADR-10; danh mục tool RAG để đối chiếu: §6.2) | `specification/mcp/2026-12-03-mcp-gateway-design.en.md` |

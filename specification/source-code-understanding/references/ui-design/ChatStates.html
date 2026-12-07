@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chat states</title>
+<script src="./dc-lite.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;color:#111827;background:#F5F6F8}
+button{font-family:inherit;cursor:pointer}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+</style>
+</helmet>
+<div style="min-height:900px;width:100%;box-sizing:border-box;padding:28px;display:grid;grid-template-columns:1fr 1fr;gap:24px">
+
+<section style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+<div style="font-size:11px;font-weight:700;color:#4B5563;letter-spacing:.05em;padding:10px 16px;background:#F9FAFB;border-bottom:1px solid #E5E7EB">A · PREPARING CODE → QUEUED</div>
+<header style="padding:12px 16px;border-bottom:1px solid #E5E7EB;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<b style="margin-right:auto;font-size:14px">Code Explainer · api-service</b>
+<span style="font-size:12px;font-weight:600;background:#F3F4F6;color:#374151;border-radius:999px;padding:5px 10px">◌ Preparing code… pulling + indexing</span>
+</header>
+<div style="padding:16px;display:flex;flex-direction:column;gap:12px;flex:1">
+<div role="status" style="border:1px solid #BFDBFE;background:#EFF6FF;border-radius:10px;padding:12px 14px;font-size:13px;color:#1E3A8A;display:flex;justify-content:space-between;align-items:center;gap:10px">
+<span>All agent sandboxes are busy. You are <b>#3</b> in the queue. Your code is ready.</span>
+<button style="border:1px solid #93C5FD;background:#FFFFFF;border-radius:6px;padding:5px 12px;font-size:12px">Cancel</button>
+</div>
+<div style="align-self:flex-end;background:#F3F4F6;border-radius:12px;padding:10px 14px;font-size:14px">Map the service architecture</div>
+</div>
+<div style="padding:12px 16px;border-top:1px solid #E5E7EB"><input disabled aria-label="Message (disabled while queued)" placeholder="Waiting for a sandbox…" style="width:100%;box-sizing:border-box;height:42px;border:1px solid #E5E7EB;background:#F9FAFB;border-radius:10px;padding:0 14px;font-family:inherit"></div>
+</section>
+
+<section style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+<div style="font-size:11px;font-weight:700;color:#4B5563;letter-spacing:.05em;padding:10px 16px;background:#F9FAFB;border-bottom:1px solid #E5E7EB">B · IDLE → STOPPED (30 MIN IDLE) · RESUME</div>
+<header style="padding:12px 16px;border-bottom:1px solid #E5E7EB;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<b style="margin-right:auto;font-size:14px">Doc Writer · no source</b>
+<span style="font-size:12px;font-weight:600;background:#F3F4F6;color:#374151;border-radius:999px;padding:5px 10px">■ Stopped</span>
+</header>
+<div style="padding:16px;display:flex;flex-direction:column;gap:12px;flex:1">
+<div style="font-size:14px;line-height:1.6">Deck finished — 12 slides, saved as <b>q3-sales.pptx</b>.</div>
+<div style="font-size:13px;color:#374151;border-left:3px solid #9CA3AF;padding:6px 12px;background:#F9FAFB">Sandbox stopped after 30 min without activity. Your work was saved — send a message to resume.</div>
+</div>
+<div style="padding:12px 16px;border-top:1px solid #E5E7EB"><input aria-label="Message" placeholder="Send a message to resume…" style="width:100%;box-sizing:border-box;height:42px;border:1px solid #D1D5DB;border-radius:10px;padding:0 14px;font-family:inherit"></div>
+</section>
+
+<section style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+<div style="font-size:11px;font-weight:700;color:#4B5563;letter-spacing:.05em;padding:10px 16px;background:#F9FAFB;border-bottom:1px solid #E5E7EB">C · ERRORS (INLINE SYSTEM MESSAGES)</div>
+<div style="padding:16px;display:flex;flex-direction:column;gap:12px;flex:1">
+<div role="alert" style="border:1px solid #FCA5A5;background:#FEF2F2;border-radius:10px;padding:12px 14px;font-size:13px;color:#7F1D1D;display:flex;flex-direction:column;gap:8px">
+<b>✖ Sandbox host lost</b><span>The machine running your sandbox stopped responding. Work up to the last finished run was saved.</span>
+<button style="align-self:flex-start;border:1px solid #FCA5A5;background:#FFFFFF;border-radius:6px;padding:5px 12px;font-size:12px">Retry last message</button>
+</div>
+<div role="alert" style="border:1px solid #FCD34D;background:#FFFBEB;border-radius:10px;padding:12px 14px;font-size:13px;color:#78350F;display:flex;flex-direction:column;gap:8px">
+<b>⏱ Run limit reached (4 h)</b><span>The run was stopped. Partial output and artifacts are kept.</span>
+<button style="align-self:flex-start;border:1px solid #FCD34D;background:#FFFFFF;border-radius:6px;padding:5px 12px;font-size:12px">Continue in a new run</button>
+</div>
+<div role="alert" style="border:1px solid #FCA5A5;background:#FEF2F2;border-radius:10px;padding:12px 14px;font-size:13px;color:#7F1D1D;display:flex;flex-direction:column;gap:8px">
+<b>✖ Agent crashed</b><span>The agent exited unexpectedly (code 137 · out of memory).</span>
+<button style="align-self:flex-start;border:1px solid #FCA5A5;background:#FFFFFF;border-radius:6px;padding:5px 12px;font-size:12px">Restart sandbox</button>
+</div>
+</div>
+</section>
+
+<section style="background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+<div style="font-size:11px;font-weight:700;color:#4B5563;letter-spacing:.05em;padding:10px 16px;background:#F9FAFB;border-bottom:1px solid #E5E7EB">D · EXPIRED (7 DAYS) · READ-ONLY</div>
+<header style="padding:12px 16px;border-bottom:1px solid #E5E7EB;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<b style="margin-right:auto;font-size:14px">Code Explainer · api-service <span class="mono" style="font-weight:400;color:#4B5563">@9f8e7d6</span></b>
+<span style="font-size:12px;font-weight:600;background:#F3F4F6;color:#374151;border-radius:999px;padding:5px 10px">⌛ Expired</span>
+</header>
+<div style="padding:16px;display:flex;flex-direction:column;gap:12px;flex:1">
+<div style="border:1px solid #E5E7EB;background:#F9FAFB;border-radius:10px;padding:12px 14px;font-size:13px;color:#374151;display:flex;justify-content:space-between;align-items:center;gap:10px">
+<span>This session's workspace was deleted after 7 days. History is read-only.</span>
+<button style="border:none;background:#2563EB;color:#FFFFFF;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;white-space:nowrap">Start new session with same agent</button>
+</div>
+<div style="font-size:14px;line-height:1.6;color:#374151">Billing retries live in <span class="mono" style="border:1px solid #E5E7EB;border-radius:6px;padding:1px 7px;font-size:12px">billing/retry.go:55</span> <span style="font-size:12px;color:#4B5563">(snapshot deleted — file view unavailable)</span></div>
+<div style="font-size:12px;color:#4B5563">Artifact <b>billing-notes.md</b> — expired</div>
+</div>
+</section>
+
+</div>
+</x-dc>
+</body>
+</html>

@@ -16,11 +16,11 @@
 - Keywords **MUST**, **MUST NOT**, **SHOULD**, **MAY** follow RFC 2119.
 - Requirement IDs: `FR-SRC` code sources, `FR-SBX` sandbox lifecycle, `FR-IMG` sandbox image, `FR-LLM` LLM access, `FR-BRG` in-sandbox bridge, `FR-EVT` event stream, `FR-ART` artifacts, `FR-SCAN` PII/secret scan, `FR-RET` retention, `FR-AUD` audit and usage, `FR-API` backend API, `UI` user interface, `NFR` non-functional, `AC` acceptance test.
 - "RAG app" = the existing application (Node.js backend "BE", React frontend "FE" modelled on RAGFlow, PostgreSQL, Redis, S3-compatible object store, Entra ID SSO).
-- "Agent" = a coding-agent CLI running inside a sandbox: **opencode** or **pi**.
+- "Agent" = the coding-agent CLI running inside a sandbox: **opencode** (the only supported agent, D-20).
 - "Session" = one Agent conversation in the chat UI (many turns). "Run" = one user turn: from the user's prompt until the agent is idle again.
 - "Sandbox" = one isolated container that serves one session at a time: a gVisor container on an on-prem Docker host, or a Kata micro-VM pod on AKS.
 - "Sandbox host" = one OpenSandbox endpoint the BE can place sandboxes on: one per on-prem Docker server, one for the AKS cluster.
-- "Agent profile" = a saved agent configuration (agent kind, model, instructions, skills, KBs, default source) that sessions are started from (§15.2).
+- "Agent profile" = a saved agent configuration (model, instructions, skills, KBs, default source) that sessions are started from (§15.2).
 - Every default value is a configurable setting unless marked *(fixed)*.
 - `[ref: X]` points to a reference implementation in this repo or upstream. Use it to understand behavior; do not copy code.
 - Items marked **(author's call)** were decided by the spec author, not the owner. The owner may overrule them.
@@ -34,7 +34,7 @@
 The RAG app answers questions from documents. Users also need an agent that can **work**: read and explain a company code base, and produce real documents (docx, pptx, xlsx, pdf) by running scripts and templates. These tasks need a shell, files, long multi-step reasoning, sub-agents and tools such as a code graph and grep. Running them on the BE is unsafe. They need a disposable, isolated machine per user that the platform creates, limits, and cleans up by itself.
 
 ### 1.2 Goals
-- G1. A general-purpose agent (opencode or pi) runs inside an isolated sandbox with full rights **inside** the sandbox and no internet.
+- G1. A general-purpose agent (opencode) runs inside an isolated sandbox with full rights **inside** the sandbox and no internet.
 - G2. Code from a connected git repository or an uploaded zip is available in the sandbox, pre-indexed by codegraph, together with grep/ripgrep and the RAG knowledge base (via MCP).
 - G3. Anthropic's open-source document skills (docx, pdf, pptx, xlsx, …) work out of the box.
 - G4. The sandbox uses the LLM providers configured in the RAG app without ever seeing a real provider credential.
@@ -109,7 +109,7 @@ Within A, two smaller choices **(author's call)**:
    │     ├──► OpenSandbox @ on-prem server N ──► Docker + gVisor  (host fw)    │
    │     └──► OpenSandbox @ AKS ──► Kata pods (NetworkPolicy)                  │
    ├─ Bridge Hub  (WSS /agent/bridge) ◄──────── bridge (in sandbox) ───────────┤
-   ├─ LLM Proxy   (/agent/llm/v1, OpenAI-compatible) ◄── opencode / pi ────────┤
+   ├─ LLM Proxy   (/agent/llm/v1, OpenAI-compatible) ◄── opencode ─────────────┤
    ├─ Source Service  git pull / zip upload → S3 snapshot → index job          │
    ├─ Artifact Service  S3, scan queue, preview, download                      │
    └─ Scanner client ──► scanner service (Presidio analyzer + gitleaks)        │
@@ -122,7 +122,7 @@ Within A, two smaller choices **(author's call)**:
 Inside one sandbox:
 
 ```
- /opt/bridge      bridge (Node)  ── supervises ──► opencode serve (127.0.0.1)  or  pi --mode rpc (stdio)
+ /opt/bridge      bridge (Node)  ── supervises ──► opencode serve (127.0.0.1)
  /workspace/src   source snapshot (read-only by convention), contains .codegraph/
  /workspace/out   artifacts the agent writes (watched by the bridge)
  /workspace/tmp   scratch
@@ -139,7 +139,6 @@ Inside one sandbox:
 | kubernetes-sigs/agent-sandbox (AKS only) | Apache-2.0 | controller ≥ v0.5.0 | OpenSandbox `workload_provider = "agent-sandbox"` |
 | Kata Containers (AKS only) | Apache-2.0 | managed by AKS | AKS Pod Sandboxing `kata-vm-isolation` |
 | opencode | MIT | **v2.4.5** *(owner decision D-16)* | v2 HttpApi (`/api/session`, `/api/session/{id}/prompt`, `/interrupt`, `GET /api/event`), v2 native config, `subagent` tool, `todowrite` tool behind `experimental.todo` |
-| pi coding agent (`@earendil-works/pi-coding-agent`) | MIT | 1.8.0 | `--mode rpc` JSONL, `models.json`, native MCP (`mcp.json`), example extensions `todo`, `plan-mode`, `subagent` |
 | codegraph (`@colbymchenry/codegraph`) | MIT | 1.6.7 | `codegraph init`, `.codegraph/codegraph.db`, `codegraph serve --mcp` |
 | anthropics/skills | Apache-2.0 per enabled skill (§7.2) | pinned commit SHA | `SKILL.md` format |
 | Microsoft Presidio | MIT | 2.2.x | analyzer runs offline with baked NER model |
@@ -186,7 +185,7 @@ Inside one sandbox:
 
 | ID | Requirement |
 |---|---|
-| FR-SBX-01 | Session fields: owner `userId`, `profileId` + `profileSnapshot` (the agent profile's settings copied at creation; later profile edits do not change existing sessions), `agentKind ∈ {opencode, pi}` (from the profile, immutable), optional `sourceId` + `snapshotKey` (fixed for the session's life), optional `kbIds[]` for RAG MCP, `modelId` (from the LLM proxy model list), title, status. |
+| FR-SBX-01 | Session fields: owner `userId`, `profileId` + `profileSnapshot` (the agent profile's settings copied at creation; later profile edits do not change existing sessions), optional `sourceId` + `snapshotKey` (fixed for the session's life), optional `kbIds[]` for RAG MCP, `modelId` (from the LLM proxy model list), title, status. |
 | FR-SBX-02 | Session status: `preparing → queued → starting → running ⇄ idle → stopped → expired`, plus `failed`. `running` = a run is in progress; `idle` = sandbox up, no run. There is no paused state **(author's call)**: a paused Kata VM still holds its memory, and pause support on the Kubernetes runtime is unconfirmed; stop + restore (FR-SBX-12/13) gives the same user experience with a fixed cost model. |
 | FR-SBX-03 | **One sandbox per user** *(fixed)*. Starting or resuming a session while the user has another session with a live sandbox (`starting`, `running`, `idle`) MUST first stop that sandbox (persisting its state, FR-SBX-12) after the user confirms in the UI. A user MAY have many stopped sessions. |
 | FR-SBX-04 | **Caps.** Live sandboxes counted as `starting + running + idle`, plus warm-pool sandboxes (§6.3) and sandboxes still persisting state, MUST NOT exceed `max_slots` on any host nor the global cap `min(agent.maxRunningSandboxes, Σ max_slots of healthy, non-draining hosts)`. The counter and the per-user lock MUST be atomic across BE pods (Redis Lua script or PostgreSQL advisory lock + row count; builder's choice). |
@@ -195,10 +194,10 @@ Inside one sandbox:
 | FR-SBX-07 | *(removed — merged into FR-SBX-06)* |
 | FR-SBX-08 | **Limits** *(owner decision D-10)*: no token or daily budget limits. One safety ceiling per run: wall time 4 h (setting `agent.maxRunHours`); on breach the BE aborts the run (FR-SBX-10) and it ends `limit_exceeded` with a clear message, so a stuck agent cannot hold a sandbox forever. Other resource limits are the idle stop (FR-SBX-06) and the per-sandbox CPU/RAM/disk ceiling (§1.5). Token usage is still recorded and shown (FR-LLM-07, UI-02). |
 | FR-SBX-09 | **Backstop expiry:** each sandbox is created with OpenSandbox `timeout` = idle stop + 10 min, and the BE renews it (`renew-expiration`) on every bridge heartbeat while the session is `starting`, `running` or `idle`. If the BE dies or loses the session, OpenSandbox deletes the sandbox on its own. A stuck run is ended by FR-SBX-08; the user can also stop it (FR-SBX-10) or stop the sandbox (FR-API-05) from the UI, and admins can kill it (UI-A2). |
-| FR-SBX-10 | **Abort.** User "Stop" during a run MUST abort the agent run within 5 s (opencode `POST /api/session/{id}/interrupt?resume=false`; pi `abort`) and keep the sandbox. |
+| FR-SBX-10 | **Abort.** User "Stop" during a run MUST abort the agent run within 5 s (opencode `POST /api/session/{id}/interrupt?resume=false`) and keep the sandbox. |
 | FR-SBX-11 | **Kill.** Admin "Kill" deletes the sandbox immediately without persisting state; the session becomes `stopped` with reason `killed_by_admin`. |
-| FR-SBX-12 | **Persist at run end and on stop.** After every run ends, and before a sandbox is deleted, the bridge (1) runs the final artifact sweep (FR-ART-02), then (2) uploads `state.tar.zst` = **only** the agent session store (opencode: `$XDG_DATA_HOME/opencode/` incl. `opencode.db`, with `XDG_DATA_HOME=/workspace/.agent-data`; pi: `~/.pi/agent/sessions`), max 200 MiB (setting), to `agent-state/{sessionId}/{stopSeq}.tar.zst`. `/workspace/out` is not in the state (artifacts are already in S3) and `/workspace/tmp` is discarded. Timeout 2 min; a failed upload at run end is retried at the next run end or stop; on failure at stop the session is still stopped, keeps the last successful archive, and is marked `state_lost` only if none exists (resume starts a fresh agent conversation; chat history in the RAG DB remains). |
-| FR-SBX-13 | **Resume.** Resuming a `stopped` session creates a new sandbox, restores the source snapshot, the latest state archive, and every **unexpired** artifact's latest version into `/workspace/out`, then re-opens the same agent conversation (opencode: same session id; pi: `switch_session`). Restored artifact files are recorded by the bridge with their sha256 and are **not** re-uploaded unless their content changes (FR-RET-01). A session whose latest state archive was purged (§12) is `expired`: the UI keeps the chat history read-only and offers "Start new session with same settings". |
+| FR-SBX-12 | **Persist at run end and on stop.** After every run ends, and before a sandbox is deleted, the bridge (1) runs the final artifact sweep (FR-ART-02), then (2) uploads `state.tar.zst` = **only** the agent session store (opencode: `$XDG_DATA_HOME/opencode/` incl. `opencode.db`, with `XDG_DATA_HOME=/workspace/.agent-data`), max 200 MiB (setting), to `agent-state/{sessionId}/{stopSeq}.tar.zst`. `/workspace/out` is not in the state (artifacts are already in S3) and `/workspace/tmp` is discarded. Timeout 2 min; a failed upload at run end is retried at the next run end or stop; on failure at stop the session is still stopped, keeps the last successful archive, and is marked `state_lost` only if none exists (resume starts a fresh agent conversation; chat history in the RAG DB remains). |
+| FR-SBX-13 | **Resume.** Resuming a `stopped` session creates a new sandbox, restores the source snapshot, the latest state archive, and every **unexpired** artifact's latest version into `/workspace/out`, then re-opens the same agent conversation (opencode: same session id). Restored artifact files are recorded by the bridge with their sha256 and are **not** re-uploaded unless their content changes (FR-RET-01). A session whose latest state archive was purged (§12) is `expired`: the UI keeps the chat history read-only and offers "Start new session with same settings". |
 | FR-SBX-14 | Sandbox metadata in OpenSandbox (`metadata`): `app=rag-agent`, `sessionId`, `userId`, `env`. A reconciler in the BE (every 60 s, one pod via Redis lock) MUST compare each host's OpenSandbox list with the DB and delete orphans (sandbox with no live session) and mark sessions whose sandbox vanished as `stopped` (`state_lost`). |
 
 ### 5.1 Lifecycle summary
@@ -233,7 +232,7 @@ Every call goes to the OpenSandbox endpoint of the sandbox's host (`agent_sessio
 | ID | Requirement |
 |---|---|
 | FR-SBX-15 | Isolation runtime: on-prem **gVisor** — OpenSandbox `[secure_runtime] type="gvisor"`, `docker_runtime="runsc"`, runsc installed on every server with the systrap platform; AKS **Kata** — `[secure_runtime] type="kata"`, `k8s_runtime_class="kata-vm-isolation"` (AKS Pod Sandboxing node pool). Plain runc MUST NOT be used for agent sandboxes or index jobs. |
-| FR-SBX-16 | Sandbox env contains only: `BRIDGE_URL`, `SESSION_TOKEN`, `SESSION_ID`, `AGENT_KIND`, `BRIDGE_TLS_NAME`, `LLM_BASE_URL`, `MCP_RAG_URL` (`BRIDGE_URL` is IP-based so it works before any name resolution; the LLM and MCP URLs use allowlisted names that the bridge maps in `/etc/hosts` from `init`, §6.2), and non-secret flags. `SESSION_TOKEN` is the sole credential (FR-LLM-02). |
+| FR-SBX-16 | Sandbox env contains only: `BRIDGE_URL`, `SESSION_TOKEN`, `SESSION_ID`, `BRIDGE_TLS_NAME`, `LLM_BASE_URL`, `MCP_RAG_URL` (`BRIDGE_URL` is IP-based so it works before any name resolution; the LLM and MCP URLs use allowlisted names that the bridge maps in `/etc/hosts` from `init`, §6.2), and non-secret flags. `SESSION_TOKEN` is the sole credential (FR-LLM-02). |
 | FR-SBX-17 | Container runs as root inside the sandbox (gVisor sentry or Kata VM) *(owner decision: full rights inside the sandbox)*. AR-3 still applies: no `--privileged`, no host namespaces, no host-path mounts, no runtime socket. Root filesystem writable; `/workspace` on the sandbox's own disk (`resourceLimits.disk`). |
 | FR-SBX-18 | On-prem: every Docker server runs its own OpenSandbox server (`[runtime] type="docker"`, local SQLite store) reachable only from the BE network. Sandboxes attach to a dedicated Docker bridge network `rag-agent-net` with a fixed IPv4 subnet (default `172.30.0.0/16`, setting per host) and IPv6 disabled; if OpenSandbox 1.3 cannot select the network, the spike (NFR-08) decides between configuring it as the daemon default and a small OpenSandbox patch upstreamed. The image MUST be pre-pulled on every server. |
 | FR-SBX-19 | AKS: one OpenSandbox server (`[runtime] type="kubernetes"`, `workload_provider="agent-sandbox"`), dedicated Kata node pool (Azure Linux, Gen2 VM size with nested virtualisation) with cluster autoscaler, a dedicated namespace `rag-agent`, CNI with NetworkPolicy enforcement (Cilium recommended). Sandbox pods MUST NOT be scheduled on system or BE node pools. |
@@ -252,7 +251,6 @@ Every call goes to the OpenSandbox endpoint of the sandbox's host (`agent_sessio
 - **AKS only.** The OpenSandbox Pool CRD (or agent-sandbox `SandboxWarmPool`) keeps `agent.warmPoolSize` (default 2) sandboxes started with the bridge waiting for `init`. Pool pods carry the `app=rag-agent-sandbox` label, so the namespace NetworkPolicy (§6.5) applies to them like any other sandbox.
 - Because pooled sandboxes start before a session exists and a pool template cannot carry per-sandbox env, the bridge in a pooled sandbox connects with a **shared pool secret** (from the pool template env) plus its sandbox id (hostname) **(author's call)**. The BE accepts such a connection only if OpenSandbox reports that sandbox id as an existing, unclaimed member of the configured pool; the connection can do nothing but wait for `init`, and each sandbox id is accepted once. `init` then carries the session's `SESSION_TOKEN`. The pool secret grants no LLM, MCP or upload access, so leaking it only allows a fake bridge to idle on the hub. LLM and MCP calls are impossible until `init`.
 - On-prem there is no warm pool (OpenSandbox pools are Kubernetes-only); the pre-pulled image and gVisor's fast start keep cold start acceptable. AKS warm sandboxes count toward the AKS host's slots **(author's call)**.
-
 
 ### 6.4 Sandbox hosts and scheduler (BE)
 | ID | Requirement |
@@ -291,11 +289,11 @@ Every call goes to the OpenSandbox endpoint of the sandbox's host (`agent_sessio
 | ID | Requirement |
 |---|---|
 | FR-IMG-01 | One image `rag-agent-sandbox:{version}`, Debian/Ubuntu LTS base, built in CI, tagged and referenced by digest in the BE setting `agent.image`. |
-| FR-IMG-02 | Agents: opencode v2.4.5 (exact version), pi 1.8.0 (+ its example extensions `todo`, `plan-mode`, `subagent` copied from the same pi release into the pi extensions directory). Auto-update MUST be disabled (`"update": "disable"` for opencode; no update checks for pi). |
+| FR-IMG-02 | Agent: opencode v2.4.5 (exact version), the only agent in the image (D-20). Auto-update MUST be disabled (`"update": "disable"`). |
 | FR-IMG-03 | Tools: codegraph 1.6.7, ripgrep, git (for local history-free inspection only), jq, curl, zstd, unzip, Node LTS, Python 3.12. |
 | FR-IMG-04 | Document-skill runtime (from the skills' `SKILL.md`): Python `pypdf pdfplumber reportlab pandas openpyxl markitdown python-pptx Pillow lxml defusedxml pytesseract pdf2image`; Node `docx pptxgenjs react react-dom react-icons sharp` (global); CLI `libreoffice pandoc poppler-utils qpdf tesseract-ocr` (+ language packs `eng`, `vie`); fonts incl. Vietnamese-capable fonts (Noto). |
 | FR-IMG-05 | The bridge (`/opt/bridge`). |
-| FR-IMG-06 | Skills from `anthropics/skills` at a pinned commit, copied into `~/.agents/skills/<name>/` (the directory both opencode and pi load). At session start the bridge removes skills not in `skillsEnabled[]` = skills enabled by the admin (UI-A3) ∩ skills selected in the session's agent profile (§15.2). |
+| FR-IMG-06 | Skills from `anthropics/skills` at a pinned commit, copied into `~/.agents/skills/<name>/` (the directory opencode loads). At session start the bridge removes skills not in `skillsEnabled[]` = skills enabled by the admin (UI-A3) ∩ skills selected in the session's agent profile (§15.2). |
 | FR-IMG-07 | CI MUST: verify each included skill's `LICENSE.txt` is Apache-2.0 or MIT (fail otherwise); produce an SBOM; scan for CVEs (fail on critical with a fix available); write the third-party notices file into the image. |
 | FR-IMG-08 | Expected size 2–3 GiB. Acceptable; mitigated by pre-pull (on-prem) and image streaming/caching on AKS nodes. |
 
@@ -336,17 +334,7 @@ Every call goes to the OpenSandbox endpoint of the sandbox's host (`agent_sessio
 - `codegraph` is added only when the session has a snapshot with an index; `rag` only when `kbIds[]` is non-empty.
 - The provider package MUST be available offline in the image. The builder MUST verify against v2.4.5: the `model`/`small_model` keys, the `package` value form, and `settings.apiKey` with `{env:…}` (not verified end to end on 2026-12-07); the config MUST load with no diagnostics.
 
-**pi** (`~/.pi/agent/models.json` and `~/.pi/agent/mcp.json`):
-```json
-{ "providers": { "rag": { "baseUrl": "${LLM_BASE_URL}", "api": "openai-completions", "apiKey": "${SESSION_TOKEN}", "models": [ { "id": "<modelId>" } ] } } }
-```
-```json
-{ "mcpServers": {
-  "codegraph": { "command": "codegraph", "args": ["serve", "--mcp"] },
-  "rag": { "url": "${MCP_RAG_URL}", "headers": { "Authorization": "Bearer ${SESSION_TOKEN}" } } } }
-```
-
-**Instructions file** (both agents read `AGENTS.md`; the bridge writes it to the agent's global location — opencode `~/.config/opencode/AGENTS.md`, pi `~/.pi/agent/AGENTS.md`; the builder verifies both paths for the pinned versions). Content, in this order:
+**Instructions file** (opencode reads `AGENTS.md`; the bridge writes it to opencode's global location `~/.config/opencode/AGENTS.md`; the builder verifies the path for the pinned version). Content, in this order:
 1. The agent profile's `instructions` (§15.2), verbatim.
 2. The **platform rules**, which win on conflict and are stated as such: workspace layout (§3.1); `/workspace/src` is read-only reference material and must not be modified; deliverables go to `/workspace/out`; cite code as `path:line` or `path:start-end` relative to `/workspace/src`; cite knowledge-base content as `[kb:<documentId>#<chunkId>]` exactly as returned by `rag_search`; prefer the `codegraph` tools for structure questions and `rg` for text search; no internet; never ask the user to approve actions, decide and continue.
 
@@ -372,20 +360,18 @@ A Node process, PID 1's child (entrypoint via a tiny init such as `tini`), that:
 | FR-BRG-06 | The bridge MUST NOT log `SESSION_TOKEN` or presigned URLs. |
 
 ### 8.3 Adapters
-| | opencode (v2.4.5) | pi (1.8.0) |
-|---|---|---|
-| Start | `opencode serve --hostname 127.0.0.1 --port 4096`, env `OPENCODE_PASSWORD` (random per sandbox), `XDG_DATA_HOME=/workspace/.agent-data`; Basic auth `opencode:<pw>` on every call; ready when `GET /api/info` returns 200 (503 = starting) | `pi --mode rpc` (stdio) with `PI_CODING_AGENT_DIR` |
-| Session | `POST /api/session` with `id` = our session id (idempotent) | `new_session` / `switch_session` |
-| Prompt | `POST /api/session/{id}/prompt` with `id` = runId (deduplicated) | `{"type":"prompt","message":…}` |
-| Abort | `POST /api/session/{id}/interrupt?resume=false` | `{"type":"abort"}` |
-| Events | `GET /api/event` (SSE). Text/reasoning: `session.text.*`, `session.reasoning.*`. Tools: name from `session.tool.input.started`, then `session.tool.called` / `.progress` / `.success` / `.failed`, correlated by `id` | JSONL on stdout (`message_update`, `tool_execution_*`) |
-| Run end | `session.execution.succeeded` / `.failed` / `.interrupted` for the root session **and** no child session still active (`GET /api/session/active`) | `agent_settled` |
-| Todo / plan | `experimental.todo: true`; on `session.tool.success` of a tool named `todowrite`, read `metadata.todos` (`[{content, status}]`) → `todo.updated` | `todo` extension's entries (builder verifies the event it emits; if none is observable, the plan panel shows "not available for pi") |
-| Sub-agents | tool `subagent` (async, input `{agent, description, prompt}`); child sessions appear as `session.created` with `parentID`; child events carry the child `sessionID` → `subagent.started/finished` (finished on the child's `session.execution.*`) and nested tool events | `subagent` extension (best effort, same rule as todo) |
-| Permission / forms | auto-answer `permission.asked` (`POST /api/session/{id}/permission/{requestID}/reply`) and cancel `form.created` (§7.3) | n/a |
-| Resume | restored `opencode.db`; same session id | `switch_session` to the restored session file |
-
-pi is a **secondary** agent: text, reasoning, tool calls and artifacts MUST work; plan and sub-agent display are best effort **(author's call)**.
+| | opencode (v2.4.5) |
+|---|---|
+| Start | `opencode serve --hostname 127.0.0.1 --port 4096`, env `OPENCODE_PASSWORD` (random per sandbox), `XDG_DATA_HOME=/workspace/.agent-data`; Basic auth `opencode:<pw>` on every call; ready when `GET /api/info` returns 200 (503 = starting) |
+| Session | `POST /api/session` with `id` = our session id (idempotent) |
+| Prompt | `POST /api/session/{id}/prompt` with `id` = runId (deduplicated) |
+| Abort | `POST /api/session/{id}/interrupt?resume=false` |
+| Events | `GET /api/event` (SSE). Text/reasoning: `session.text.*`, `session.reasoning.*`. Tools: name from `session.tool.input.started`, then `session.tool.called` / `.progress` / `.success` / `.failed`, correlated by `id` |
+| Run end | `session.execution.succeeded` / `.failed` / `.interrupted` for the root session **and** no child session still active (`GET /api/session/active`) |
+| Todo / plan | `experimental.todo: true`; on `session.tool.success` of a tool named `todowrite`, read `metadata.todos` (`[{content, status}]`) → `todo.updated` |
+| Sub-agents | tool `subagent` (async, input `{agent, description, prompt}`); child sessions appear as `session.created` with `parentID`; child events carry the child `sessionID` → `subagent.started/finished` (finished on the child's `session.execution.*`) and nested tool events |
+| Permission / forms | auto-answer `permission.asked` (`POST /api/session/{id}/permission/{requestID}/reply`) and cancel `form.created` (§7.3) |
+| Resume | restored `opencode.db`; same session id |
 
 ---
 
@@ -430,7 +416,7 @@ Envelope: `{ seq, sessionId, runId, ts, type, data }`.
 | FR-LLM-02 | `SESSION_TOKEN`: opaque random 256-bit value; the BE stores only its hash with `{sessionId, userId, sandboxId, expiresAt}`. Valid only while the session's sandbox is live; revoked on stop/kill; rotated when a new sandbox is created for the session. Used for the LLM proxy, the bridge hub and the MCP Gateway agent endpoint (FR-LLM-05); the gateway never uses it against the RAG app except to exchange it. |
 | FR-LLM-03 | Model list: the models available to the session's user in the RAG app's provider configuration, filtered to chat models that support tool calling (admin flag `agentEnabled` on the model, **author's call**). Model ids exposed to the sandbox are the RAG app's internal model ids, never provider account names. |
 | FR-LLM-04 | Routing: the proxy resolves model id → provider config (base URL, credential, provider-specific headers), forwards the request, and streams the response back unchanged except for removing provider-identifying headers. If a provider is not OpenAI-compatible, the proxy uses whatever adapter the RAG app already uses for that provider; the builder MUST list the provider types in the RAG app and confirm each is covered (§20). |
-| FR-LLM-05 | RAG KB access *(owner decision D-15)*: the BE hosts an MCP server at `MCP_RAG_URL` = `{BE}/agent/mcp` (Streamable HTTP transport, stateless; pi rejects legacy SSE), authenticated by `SESSION_TOKEN`. It does **not** go through the MCP Gateway, because the gateway reads RAG data as a user only with that user's Entra token (SPEC MCP gateway §5.4, ADR-10) and a sandbox has none. Tools, all read-only: `rag_search{query, kbIds?, topK≤20}` (the app's existing retrieval incl. rerank; returns chunks with `documentId`, `documentName`, `kbId`, `score`, text), `rag_list_documents{kbId, cursor?}`, `rag_get_document{documentId, chunkRange?}` (text of chunks, max 50 per call). Every call runs as the session's user through the same permission checks as normal chat retrieval **and** is limited to the session's `kbIds[]` (AR-7). The tool implementations MUST call the RAG app's existing retrieval/document services, not re-implement them; if the MCP Gateway's RAG MCP server and this endpoint can share one tool module, they SHOULD. Rate limit 60 calls/min per session (setting). |
+| FR-LLM-05 | RAG KB access *(owner decision D-15, revised)*: the MCP server is the **MCP Gateway agent endpoint** (SPEC-MCPGW-001 §6.3): `MCP_RAG_URL` = `https://{AGENT_MCP_HOST}:{AGENT_MCP_PORT}/mcp/agent` (Streamable HTTP, stateless), authenticated by `SESSION_TOKEN`. The gateway exchanges the token at the BE (`ExchangeSessionToken`, FR-API-20) for a session RAG token (≤ 5 min) that acts as the session's user and is limited to the session's `kbIds[]` (AR-7); the BE MUST check on every RAG read that the session's `SESSION_TOKEN` is not revoked. The BE MUST accept this token on its existing retrieval, KB-list and document-read APIs, applying the same permission checks as normal chat retrieval. Tools (read-only, gateway catalog T1–T4, shown to the agent with the `rag` server prefix): `search` (`top_k` ≤ 20), `list_knowledge_bases`, `list_documents`, `read_document` (≤ 50 chunks per call); schemas in SPEC-MCPGW-001 §6.2. Rate limit 60 calls/min per session (gateway setting). If the gateway is unreachable, the run continues without KB tools. |
 | FR-LLM-06 | Rate limits: per session max 4 concurrent LLM requests and 60 requests/min (settings); 429 with `Retry-After` beyond that. |
 | FR-LLM-07 | Usage: every proxied call is recorded through the existing token-usage recorder (SPEC-TOKDASH-001) with `userId` and `ragRequestId = runId`. One run counts as **one** RAG request: the proxy sets `requestCounted` for a call only if it wins `SET agent:run:{runId}:counted NX` in Redis, so only the first call of a run is `firstInRequest`; the proxy also keeps a per-run running total in Redis for `usage.updated`. |
 | FR-LLM-08 | The proxy MUST NOT log prompt or completion bodies (AR-3 of SPEC-TOKDASH-001 applies). |
@@ -477,11 +463,11 @@ Envelope: `{ seq, sessionId, runId, ts, type, data }`.
 
 | Table | Key columns |
 |---|---|
-| `agent_profile` | id, owner_user_id, visibility (private/org), name, description, icon, agent_kind, model_id, small_model_id, instructions (text ≤ 20,000 chars), skill_mode (selected/all), skills[], kb_ids[], default_source_id, pull_latest_default, opening_message, suggested_prompts[] (≤ 6), version, created_at, updated_at, deleted_at |
+| `agent_profile` | id, owner_user_id, visibility (private/org), name, description, icon, model_id, small_model_id, instructions (text ≤ 20,000 chars), skill_mode (selected/all), skills[], kb_ids[], default_source_id, pull_latest_default, opening_message, suggested_prompts[] (≤ 6), version, created_at, updated_at, deleted_at |
 | `sandbox_host` | id, name, kind (docker_gvisor/k8s_kata), endpoint, api_key_ref (encrypted), max_slots, enabled, draining, health (healthy/unhealthy), last_health_at, last_canary_at, last_canary_ok |
 | `code_source` | id, kb_id, kind (git/zip), name, git_url, git_branch, credential_ref (encrypted), schedule, created_by, created_at, deleted_at |
 | `code_snapshot` | id, source_id, snapshot_key, status, error, size_bytes, file_count, indexed (bool), s3_key, created_at |
-| `agent_session` | id, user_id, profile_id, profile_snapshot (jsonb), host_id, title, agent_kind, source_id, snapshot_id, kb_ids[], model_id, status, status_reason, sandbox_id, state_s3_key, state_expires_at, last_active_at, created_at |
+| `agent_session` | id, user_id, profile_id, profile_snapshot (jsonb), host_id, title, source_id, snapshot_id, kb_ids[], model_id, status, status_reason, sandbox_id, state_s3_key, state_expires_at, last_active_at, created_at |
 | `agent_run` | id, session_id, prompt_message_id, status, started_at, ended_at, tokens_in, tokens_out, error |
 | `agent_event` | session_id, seq, run_id, type, data (jsonb), ts — PK (session_id, seq) |
 | `agent_artifact` | id, session_id, run_id, path, latest_version |
@@ -529,7 +515,7 @@ All endpoints enforce: session owner == caller (or admin for admin routes); sour
 
 ## 15. User interface
 
-The chat area follows RAGFlow's next-chats layout for ~80% of the experience *(owner decision)*: conversation list on the left, chat box in the centre, the same message rendering, markdown, and input box. New parts are below **(author's design)**. Reuse: `components/next-message-item`, `components/document-preview`, `@monaco-editor/react`, `react-resizable-panels`, RAGFlow's chat-settings form patterns [ref: ragflow/web `pages/next-chats/chat/app-settings`].
+The chat area follows RAGFlow's next-chats layout for ~80% of the experience *(owner decision)*: conversation list on the left, chat box in the centre, the same message rendering, markdown, and input box. New parts are below **(author's design)**. Reuse: `components/next-message-item`, `components/document-preview`, `@monaco-editor/react`, `react-resizable-panels`, RAGFlow's chat-settings form patterns [ref: ragflow/web `pages/next-chats/chat/app-settings`]. Clickable mockups of every screen: `references/ui-design/index.html` (where the ASCII sketches below and the mockups differ, the mockups win).
 
 ### 15.1 Agent chat screen and context drawer
 
@@ -559,13 +545,13 @@ Drawer closed                                         Drawer open (after clickin
 
 | ID | Requirement |
 |---|---|
-| UI-01 | **New agent session dialog:** choose an agent profile (cards: icon, name, description, agent kind, skill count; "Manage agents" link). Then the profile's user-changeable fields: source (searchable list of sources the user can read, latest snapshot time and index status; "none" allowed), "Pull latest" checkbox, KBs (subset of the profile's KBs), model. Shows the profile's opening message and suggested prompts as clickable chips. If the user has a live sandbox, show "Your other session X will be saved and stopped" and require confirm (FR-SBX-03). |
-| UI-02 | **Header bar:** profile name (menu: "View agent settings", "Start new session with this agent"), agent kind icon, source name + short snapshot key (tooltip: full key, pulled at), KB chips, model selector (disabled during a run), status pill (`Preparing code…`, `Queued #3`, `Starting…`, `Running`, `Idle`, `Stopped`, `Expired`, `Failed` with reason), run timer, run token count, **Stop run** during a run (FR-SBX-10), **Stop sandbox** whenever a sandbox is live (FR-API-05; confirm "Save and shut down this sandbox?"), and a **drawer toggle** with a badge = number of citations + new artifacts since last opened. |
-| UI-03 | **Message rendering:** an assistant turn is a vertical list of blocks in event order: reasoning (collapsed by default, shows duration), tool cards (icon by tool kind: codegraph, grep/search, read file, bash, MCP rag, skill; one-line title; status spinner/✔/✖; expand to show input and output, monospace, truncated with "show more"), sub-agent groups (collapsible, nested tool cards, indent ≤ 2 levels then flatten), and text (markdown, existing renderer). Streaming text appends in place. |
+| UI-01 | **New agent session dialog:** choose an agent profile (cards: icon, name, description, skill count; "Manage agents" link). Then the profile's user-changeable fields: source (searchable list of sources the user can read, latest snapshot time and index status; "none" allowed), "Pull latest" checkbox, KBs (subset of the profile's KBs), model. Shows the profile's opening message and suggested prompts as clickable chips. If the user has a live sandbox, show "Your other session X will be saved and stopped" and require confirm (FR-SBX-03). |
+| UI-02 | **Header bar:** profile name (menu: "View agent settings", "Start new session with this agent"), source name + short snapshot key (tooltip: full key, pulled at), KB chips, model selector (disabled during a run), status pill (`Preparing code…`, `Queued #3`, `Starting…`, `Running`, `Idle`, `Stopped`, `Expired`, `Failed` with reason), run timer, run token count, **Stop run** during a run (FR-SBX-10), **Stop sandbox** whenever a sandbox is live (FR-API-05; confirm "Save and shut down this sandbox?"), and a **drawer toggle** with a badge = number of citations + new artifacts since last opened. |
+| UI-03 | **Message rendering:** an assistant turn is an **activity line** followed by the answer text (markdown, existing renderer; streaming text appends in place). While the run works, the activity line is **one line**: animated dots + the current step in plain words ("Searching code for `revoke(`", "Reading src/auth/logout.ts", "Running sub-agent: explore token storage") + elapsed time + chevron; it updates in place and is announced via a polite live region. When the run ends it becomes a summary line ("Traced the auth flow and wrote the document · 2m 14s"). Clicking the line expands a bordered **step list**: one row per step, `<verb label (muted)> <detail> ›` (e.g. "Searched code · rg \"refreshToken\" · 14 hits", "Ran sub-agent · explore token storage", "Used skill · docx"), reasoning and sub-agent steps included as rows (sub-agent internals stay in the Context tab), last row a one-sentence outcome; failed steps show ✖ and the error in the detail. Clicking a row opens the drawer **Context** tab at that tool call. Default: collapsed to one line while running; the expanded/collapsed state is remembered per turn. |
 | UI-04 | **Inline citations in the final answer:** after `citations.updated`, code tokens `path:line[-line]` render as link chips (file icon + `login.ts:42`, tooltip full path + 3-line snippet); KB tokens `[kb:…#…]` render as RAGFlow-style numbered reference markers (tooltip: document name + snippet). Clicking a code chip opens the drawer on **Citations → file view** at that file, scrolls to and highlights the cited lines; clicking a KB marker opens the drawer on **Citations → document view** (RAGFlow `document-preview`, chunk highlighted). A **"Sources: N code · M KB [View all]"** row under the answer opens the Citations list. Tokens that failed validation stay plain text. While streaming (before validation), tokens render as plain text. |
 | UI-05 | **Context drawer:** right-side drawer, closed by default; opens from the header toggle, any citation, a tool card's "Show in context", or an artifact chip. Width resizable 360–960 px (remembered per user); at ≥ 1280 px it pushes the chat, below that it overlays; `Esc` closes it; it keeps its tab and scroll state while closed. Tabs: **Citations**, **Plan**, **Context**, **Files**, **Artifacts**; a tab shows a badge when its content changes while not visible. |
 | UI-06 | **Citations tab:** two groups for the selected answer (default: the latest answer; a selector lists earlier answers): **Code** — rows `path L42–58`, snippet (syntax-highlighted, ≤ 5 lines), click → in-drawer Monaco viewer at the lines with a back arrow to the list, actions "Open in Files", "Copy path", "Copy permalink"; **Knowledge** — rows document name + KB + snippet, click → in-drawer document preview at the chunk. Empty state: "This answer has no citations." |
-| UI-07 | **Plan tab:** the latest `todo.updated` list: icon per status, in-progress item highlighted, completed struck through, counter "3/7". Empty state: "The agent has not made a plan for this run." For pi without the todo extension signal: "Plan not available for pi." |
+| UI-07 | **Plan tab:** the latest `todo.updated` list: icon per status, in-progress item highlighted, completed struck through, counter "3/7". Empty state: "The agent has not made a plan for this run." |
 | UI-08 | **Context tab** (context output): a searchable, filterable (by tool kind, status, sub-agent) chronological list of every tool call of the selected run with full input/output (as stored), each sub-agent's final result, skills activated, and KB chunks returned by `rag_search`. Clicking a file path inside any output opens the file view at that line. "Copy" and "Download as .md" for the whole run log. |
 | UI-09 | **Files tab:** lazy tree of the snapshot (FR-API-07), filter box (filename substring), Monaco **read-only** viewer with language by extension, line numbers, line highlight, "Copy path", "Copy permalink" (`…?file=path#L42`, opening the session with the drawer on that file). Files > 2 MiB or binary show "Not previewable". Up to 5 open file tabs. |
 | UI-10 | **Artifacts tab:** list with name, size, time, version, scan badge (`Scanning…`, `Clean`, `PII warning`, `Blocked – secret`, `Scan failed`), actions Preview / Download / Delete; "Download all (zip)". Preview opens inside the drawer using `document-preview`; text/code open in Monaco. `PII warning` download shows a confirm dialog with entity types and counts. `Blocked` shows masked findings and "Ask an admin to release". Artifact chips under the assistant message (name, scan badge, preview, download) open this tab. |
@@ -580,34 +566,33 @@ Drawer closed                                         Drawer open (after clickin
 Users manage agents the way RAGFlow users manage chat assistants: an **Agents** list (cards) and an **agent settings** form. Org agents are created by admins and visible to everyone; users may duplicate an org agent into a private one.
 
 ```
-┌ Agent settings — Code Explainer ─────────────────────────────────────────────┐
-│ [General] [Instructions] [Skills] [Knowledge & code] [Model]   [Save] [Cancel]│
-│──────────────────────────────────────────────────────────────────────────────│
-│ Instructions                                         Platform rules (read-only)│
-│ ┌──────────────────────────────────────────────┐   ┌─────────────────────────┐│
-│ │ You explain code to new engineers. Always … │   │ • /workspace/src is     ││
-│ │ Write docs in Vietnamese unless asked …     │   │   read-only             ││
-│ │                                    4,210/20k │   │ • Deliverables go to    ││
-│ └──────────────────────────────────────────────┘   │   /workspace/out …      ││
-│ Opening message  [Hi! Pick a repo and ask …   ]    └─────────────────────────┘│
-│ Suggested prompts [Explain the auth flow ✕] [+]                               │
-│──────────────────────────────────────────────────────────────────────────────│
-│ Skills   (search…)                          Mode: (•) Selected only ( ) All   │
-│ ☑ docx   Create and edit Word documents …   Apache-2.0  [View SKILL.md]       │
-│ ☑ pptx   Build slide decks …                Apache-2.0  [View SKILL.md]       │
-│ ☐ canvas-design  …                                                            │
-└──────────────────────────────────────────────────────────────────────────────┘
+┌ ‹ Agents   Code Explainer   v4                 ● Unsaved   [Cancel] [Save]   ┐
+├──────────────┬───────────────────────────────────────────────────────────────┤
+│ General      │ General      Name [Code Explainer ]  Icon  Visibility  Agent  │
+│ Instructions │───────────────────────────────────────────────────────────────│
+│ Skills       │ Instructions                 [Preview effective instructions] │
+│ Knowledge &  │ ┌───────────────────────────────────────────────────────────┐ │
+│  code        │ │ # Role  You explain code to new engineers. …    4,210/20k │ │
+│ Model        │ └───────────────────────────────────────────────────────────┘ │
+│ (sticky      │ Opening message […]   Suggested prompts [Explain auth ✕] [+]  │
+│  section nav)│───────────────────────────────────────────────────────────────│
+│              │ Skills · 5 selected                           [Manage skills] │
+│              │ docx   Create and edit Word documents …  [View SKILL.md]  ✕   │
+│              │ pptx   Build slide decks …                [View SKILL.md]  ✕   │
+│              │───────────────────────────────────────────────────────────────│
+│              │ Knowledge & code   [Eng Wiki ✕] [+ Add]   Source [api-service▾]│
+│              │ Model   [gpt-x ▾]   Small model [Same as model ▾]             │
+└──────────────┴───────────────────────────────────────────────────────────────┘
 ```
 
 **Fields (normative):**
 
-| Tab | Field | Type / validation | Default | User-changeable per session |
+| Section | Field | Type / validation | Default | User-changeable per session |
 |---|---|---|---|---|
 | General | Name | 1–80 chars, unique per owner | — | no |
 | General | Description | ≤ 500 chars | empty | no |
 | General | Icon | one of a built-in icon set | robot | no |
 | General | Visibility | private / org (org: admin only) | private | no |
-| General | Agent | opencode / pi (only admin-enabled agents listed) | opencode | no |
 | Instructions | Instructions | markdown text, ≤ 20,000 chars; live counter; stored verbatim; MUST NOT contain secrets (the save runs the gitleaks check of FR-SCAN-03 and rejects on findings) | empty | no |
 | Instructions | Opening message | ≤ 1,000 chars | empty | no |
 | Instructions | Suggested prompts | ≤ 6 items, each ≤ 200 chars | none | no |
@@ -619,23 +604,23 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 | Model | Model | from agent-enabled models (FR-LLM-03) | admin default | yes |
 | Model | Small model | from the same list; used for titles/summaries | same as model | no |
 
-- A **preview panel** on the Instructions tab shows the platform rules that are appended after the user's instructions and win on conflict (§7.3), so users see the full effective instructions.
+- **Preview effective instructions** (button in the Instructions section) opens a dialog with the user's instructions followed by the platform rules that win on conflict (§7.3), exactly as written to `AGENTS.md`.
 - Saving increments `version`; sessions keep the snapshot they started with (FR-SBX-01). A banner on an open session says "This agent was updated after your session started. Start a new session to use the new settings."
 - Deleting a profile does not affect existing sessions (they keep their snapshot).
-- If an admin disables a skill or agent kind used by a profile, the profile shows a warning and new sessions start without that skill (or cannot start, for the agent kind) until edited.
+- If an admin disables a skill used by a profile, the profile shows a warning and new sessions start without that skill until edited.
 
 | ID | Requirement |
 |---|---|
-| UI-20 | **Agents list:** tabs "My agents" / "Organisation"; cards with icon, name, description, agent kind, skills count, last updated; actions: Start session, Edit (if allowed), Duplicate, Delete (confirm). Empty state offers "Create agent" and a sample org agent. |
-| UI-21 | **Agent settings form:** tabs and fields as above; unsaved-changes guard; field-level validation messages; Save disabled while invalid. |
-| UI-22 | **Skill viewer:** read-only modal showing `SKILL.md` rendered as markdown, plus the skill's file tree (scripts, templates) with Monaco read-only viewing; shows licence and source commit. |
+| UI-20 | **Agents list:** tabs "My agents" / "Organisation"; cards with icon, name, description, skills count, last updated; actions: Start session, Edit (if allowed), Duplicate, Delete (confirm). Empty state offers "Create agent" and a sample org agent. |
+| UI-21 | **Agent settings page:** one scrolling page with sections General, Instructions, Skills, Knowledge & code, Model (fields as above), a sticky section nav on the left and a sticky header with Cancel/Save; secondary tasks open in **dialogs**: *Manage skills* (search, skill mode, checkbox list with licence and View), *SKILL.md viewer* (UI-22), *Preview effective instructions*, *Add knowledge bases* (only readable KBs, no-access ones disabled). The Skills section lists selected skills with View and remove. Unsaved-changes guard; field-level validation messages; Save disabled while invalid. |
+| UI-22 | **Skill viewer:** read-only dialog (opened from the Skills section or the Manage skills dialog, with "Back to skills" in the latter case) showing `SKILL.md` rendered as markdown, plus the skill's file tree (scripts, templates) with Monaco read-only viewing; shows licence and source commit. |
 
 ### 15.3 Admin screens
 | ID | Screen |
 |---|---|
 | UI-A1 | **Code sources** (a "Code sources" tab in KB settings for KB editors; an admin page lists all KBs' sources with the same actions): list (name, kind, branch, schedule, latest snapshot, status, index status, size), create/edit git connection (with "Test connection"), upload zip (progress), Pull now, snapshot history with status/errors, delete. |
 | UI-A2 | **Running sandboxes:** table (user, session, agent profile, host, status, started, idle for, tokens this run), filter by host and status, Stop / Kill (confirm). Header: live count / global cap, queue length. |
-| UI-A3 | **Agent platform settings:** max running sandboxes (global), resources (per-sandbox CPU/RAM/disk ceiling), idle-stop timer (default 30 min), max run time (default 4 h), warm pool size (AKS), image version, egress allowlist (`IP:port` rows, read-only reminder that host firewalls must match), enabled agents (opencode/pi), models enabled for agents + default model, PII action (warn/block), retention (display: 7 days, fixed). |
+| UI-A3 | **Agent platform settings:** max running sandboxes (global), resources (per-sandbox CPU/RAM/disk ceiling), idle-stop timer (default 30 min), max run time (default 4 h), warm pool size (AKS), image version, egress allowlist (`IP:port` rows, read-only reminder that host firewalls must match), models enabled for agents + default model, PII action (warn/block), retention (display: 7 days, fixed). |
 | UI-A4 | **Blocked artifacts:** list of `secret_blocked`/`scan_failed`, masked findings, Release (with reason) / Delete. |
 | UI-A5 | **Audit log:** search by user, session, action, date; export CSV. |
 | UI-A6 | **Sandbox hosts:** table (name, kind, endpoint, slots used/max, health, last canary result and time, enabled, draining); add/edit host (endpoint, API key, max slots, kind) with "Test" (health + canary); Drain / Undrain; Disable; delete only when no live sandboxes. |
@@ -664,7 +649,7 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 | NFR-04 | Failure isolation: one host down → only its sessions are affected (FR-SBX-25), new sessions go to other hosts; all hosts down → new sessions `failed: sandbox_unavailable`, existing chats readable; normal RAG chat unaffected. |
 | NFR-05 | Security review before production covering: egress enforcement test (AC-05), token handling, zip extraction, multi-tenant access checks, gVisor and Kata configuration, host firewall rules and AKS NetworkPolicy. |
 | NFR-06 | Same BE build for on-prem and AKS; differences only in OpenSandbox config and settings. |
-| NFR-08 | **Spike gate before build:** on one on-prem server, prove (1) gVisor systrap runs the image: opencode, pi, codegraph indexing, LibreOffice headless conversion, pandoc, Python and Node skill scripts; (2) traffic from a gVisor sandbox on `rag-agent-net` is subject to the DOCKER-USER rules (AC-05 passes); (3) OpenSandbox 1.3 can place sandboxes on `rag-agent-net` (FR-SBX-18); (4) cold start meets §6.2. If (1) fails for a required tool, fall back to Sysbox for on-prem and re-run (2). |
+| NFR-08 | **Spike gate before build:** on one on-prem server, prove (1) gVisor systrap runs the image: opencode, codegraph indexing, LibreOffice headless conversion, pandoc, Python and Node skill scripts; (2) traffic from a gVisor sandbox on `rag-agent-net` is subject to the DOCKER-USER rules (AC-05 passes); (3) OpenSandbox 1.3 can place sandboxes on `rag-agent-net` (FR-SBX-18); (4) cold start meets §6.2. If (1) fails for a required tool, fall back to Sysbox for on-prem and re-run (2). |
 | NFR-07 | All open-source components MIT or Apache-2.0 (FR-IMG-07 enforces for the image; the builder checks BE/FE dependencies added by this feature). |
 
 ---
@@ -691,14 +676,14 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 | AC-16 | Given the BE pod holding a bridge connection is killed, then the bridge reconnects to another pod and the run continues without lost events. |
 | AC-17 | Given user B, when B requests user A's session, events, files or artifacts by id, then every endpoint returns 404. |
 | AC-18 | Given the same configuration except the OpenSandbox runtime section, then AC-01..AC-17 pass on both on-prem Docker+gVisor and AKS+Kata. |
-| AC-19 | Given a pi session, then text, reasoning, tool calls and artifacts stream and work; the Plan tab either shows the todo extension's list or "Plan not available for pi". |
+| AC-19 | *(removed: pi support dropped, D-20)* |
 | AC-20 | Given an orphan sandbox (session row deleted), then the reconciler deletes it within 2 minutes. |
 | AC-22 | Given two on-prem hosts with 2 and 4 free slots, when a session starts, then it is placed on the 4-slot host; given one host is stopped, then within 2 min its sessions are `stopped (host_lost)`, new sessions go to the other host, and a resumed session continues from the end of its last completed run; given only the OpenSandbox process on a host is stopped while its sandboxes keep running, then those sessions keep working and only new placements avoid the host. |
 | AC-23 | Given a host is drained, then it receives no new sandboxes and its running sessions continue until they stop. |
 | AC-24 | Given an agent profile with instructions "Answer in Vietnamese" and skills `docx` only, when a session starts, then the agent's `AGENTS.md` contains the instructions followed by the platform rules, only `docx` is present in the skills directory, and later edits to the profile do not change this session. |
 | AC-25 | Given a final answer citing `src/auth/login.ts:42-58` and a KB chunk, then the answer shows a code chip and a reference marker; clicking the chip opens the drawer at the file with lines 42–58 highlighted; clicking the marker opens the document preview at the chunk; a citation to a non-existent path renders as plain text. |
 | AC-26 | Given an egress rule is removed from one host's firewall, then after two consecutive canary failures the on-prem host is `draining` and admins are alerted. |
-| AC-21 | Given the pinned opencode and pi versions, a CI contract test starts each agent in the image with a stub LLM and checks: config loads without diagnostics, a prompt streams text and tool events, `todowrite` produces `todo.updated`, a `subagent` call produces `subagent.started/finished`, interrupt works, no `permission.asked`/`form.created` blocks the run, and a resumed session continues. Upgrading either agent requires this test to pass. |
+| AC-21 | Given the pinned opencode version, a CI contract test starts opencode in the image with a stub LLM and checks: config loads without diagnostics, a prompt streams text and tool events, `todowrite` produces `todo.updated`, a `subagent` call produces `subagent.started/finished`, interrupt works, no `permission.asked`/`form.created` blocks the run, and a resumed session continues. Upgrading opencode requires this test to pass. |
 
 ---
 
@@ -726,6 +711,7 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 | D-17 | On-prem servers run Docker only (no KVM, no Kubernetes): OpenSandbox per server + BE scheduler, gVisor isolation, egress enforced by host firewall allowing only local endpoints; AKS keeps Kata + NetworkPolicy. |
 | D-18 | Agent settings UI with instructions and skills (agent profiles, §15.2). |
 | D-19 | Chat has a drawer for context output and code citations; clicking opens the file at the referenced lines of the final answer. |
+| D-20 | opencode is the only supported agent; pi support removed (2026-12-07). Profiles, sessions and the admin UI have no agent-kind choice. |
 
 ### 19.2 Open points (owner)
 | ID | Question | Default if unanswered |
@@ -739,11 +725,11 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 
 - Redis vs PostgreSQL for the quota lock (FR-SBX-04); presigned redirect vs streaming for downloads (FR-ART-04); snapshot file-content serving strategy (§14).
 - Text extraction library in the scanner; Presidio custom recognizers beyond the listed entities.
-- Exact opencode v2.4.5 event payloads (verify against `packages/protocol/openapi.json` at that tag), especially where the child `sessionID` appears in the `subagent` tool result; exact pi `todo`/`subagent` extension event shapes.
+- Exact opencode v2.4.5 event payloads (verify against `packages/protocol/openapi.json` at that tag), especially where the child `sessionID` appears in the `subagent` tool result.
 - Whether the codegraph index is relocatable (FR-SRC-09).
 - List of provider types in the RAG app and the proxy adapter for each (FR-LLM-04).
 - AKS Helm values and NetworkPolicy manifest; OpenSandbox TOML for each host kind; the on-prem host provisioning script (runsc install, `rag-agent-net`, firewall service, image pre-pull); CI pipeline for the image.
-- Exact global `AGENTS.md` paths for the pinned opencode and pi versions (§7.3).
+- Exact global `AGENTS.md` path for the pinned opencode version (§7.3).
 - UI component structure and state management within the RAGFlow-style FE.
 
 ---
@@ -762,7 +748,6 @@ Users manage agents the way RAGFlow users manage chat assistants: an **Agents** 
 | AKS pod sandboxing, network policies | learn.microsoft.com/azure/aks/use-pod-sandboxing, learn.microsoft.com/azure/aks/use-network-policies |
 | RAGFlow chat settings form | `ragflow/web/src/pages/next-chats/chat/app-settings/` |
 | opencode v2 HttpApi, events, config, permissions, skills, sub-agents | github.com/anomalyco/opencode at tag `v2.4.5`: `packages/protocol/openapi.json`, `packages/core/src/config/`, `packages/core/src/tool/plugin/{subagent,todo}.ts`, `packages/core/src/permission.ts`, `packages/server/src/` |
-| pi RPC, events, models, MCP, skills, extensions | github.com/earendil-works/pi `packages/coding-agent/docs/{rpc,json,models,mcp,skills}.md`, `examples/extensions/` |
 | codegraph | github.com/colbymchenry/codegraph |
 | Token usage recorder | `specification/token-dashboard/2026-12-03-token-dashboard-design.en.md` |
 | MCP Gateway agent endpoint, session-token exchange, tool catalog |  `specification/mcp/2026-12-03-mcp-gateway-design.en.md` |

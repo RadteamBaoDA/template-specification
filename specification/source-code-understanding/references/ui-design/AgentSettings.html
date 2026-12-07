@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent settings</title>
+<script src="./dc-lite.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;color:#111827;background:#F5F6F8}
+a{color:#1D4ED8}a:hover{color:#1E3A8A}
+button{font-family:inherit;cursor:pointer}
+input,select,textarea{font-family:inherit;font-size:14px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.card{background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;padding:20px 22px;display:flex;flex-direction:column;gap:14px;scroll-margin-top:90px}
+.card h2{margin:0;font-size:16px}
+.lbl{font-size:13px;font-weight:500}
+.hint{font-size:12px;color:#4B5563}
+.field{display:flex;flex-direction:column;gap:6px}
+.inp{height:38px;border:1px solid #D1D5DB;border-radius:8px;padding:0 10px;background:#FFFFFF}
+.btn{height:34px;border:1px solid #D1D5DB;background:#FFFFFF;border-radius:8px;padding:0 12px;font-size:13px}
+.chip{border:1px solid #BFDBFE;background:#EFF6FF;color:#1E40AF;border-radius:999px;padding:3px 10px;font-size:12px}
+.nav a{display:block;padding:7px 12px;border-radius:6px;font-size:14px;color:#374151;text-decoration:none}
+.nav a:hover{background:#EEF2F7;color:#111827}
+</style>
+</helmet>
+<div style="position:relative;min-height:1500px;width:100%">
+<div style="position:sticky;top:0;z-index:2;background:#F5F6F8;border-bottom:1px solid #E5E7EB;padding:16px 36px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+<div><a href="Agents.html" style="font-size:13px;text-decoration:none">‹ Agents</a><h1 style="margin:2px 0 0;font-size:20px">Code Explainer</h1><div class="hint">v4 · saving creates v5 · running sessions keep their copy</div></div>
+<div style="display:flex;gap:10px;align-items:center"><span style="font-size:12px;color:#92400E">● Unsaved changes</span><button class="btn" style="height:38px;padding:0 16px">Cancel</button><button style="height:38px;border:none;background:#2563EB;color:#FFFFFF;border-radius:8px;padding:0 18px;font-weight:600">Save</button></div>
+</div>
+
+<div style="display:flex;gap:28px;padding:24px 36px;align-items:flex-start">
+<nav class="nav" aria-label="Settings sections" style="width:190px;flex:none;position:sticky;top:110px">
+<a href="#general">General</a><a href="#instructions">Instructions</a><a href="#skills">Skills</a><a href="#knowledge">Knowledge &amp; code</a><a href="#model">Model</a>
+</nav>
+
+<div style="flex:1;min-width:0;max-width:960px;display:flex;flex-direction:column;gap:18px">
+
+<section id="general" class="card" aria-labelledby="h-gen">
+<h2 id="h-gen">General</h2>
+<div style="display:grid;grid-template-columns:1fr auto;gap:16px;align-items:end">
+<div class="field"><label for="nm" class="lbl">Name *</label><input id="nm" class="inp" value="Code Explainer"></div>
+<div class="field"><span class="lbl">Icon</span><div style="display:flex;gap:6px"><span style="width:38px;height:38px;border-radius:8px;border:2px solid #2563EB;background:#DBEAFE;display:flex;align-items:center;justify-content:center;font-weight:700;color:#1E40AF">{ }</span><span style="width:38px;height:38px;border-radius:8px;border:1px solid #E5E7EB;display:flex;align-items:center;justify-content:center">D</span><span style="width:38px;height:38px;border-radius:8px;border:1px solid #E5E7EB;display:flex;align-items:center;justify-content:center">★</span></div></div>
+</div>
+<div class="field"><label for="ds" class="lbl">Description</label><textarea id="ds" rows="2" style="border:1px solid #D1D5DB;border-radius:8px;padding:8px 10px">Explains repos to new engineers and writes Vietnamese onboarding docs.</textarea><span class="hint">71 / 500</span></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+<div class="field"><span class="lbl">Visibility</span><label style="display:flex;gap:8px"><input type="radio" name="vis" checked> Private</label><label style="display:flex;gap:8px;color:#6B7280"><input type="radio" name="vis" disabled> Organisation (admins only)</label></div>
+</div>
+</section>
+
+<section id="instructions" class="card" aria-labelledby="h-ins">
+<div style="display:flex;justify-content:space-between;align-items:center"><h2 id="h-ins">Instructions</h2><button class="btn" onClick="{{ openPreview }}">Preview effective instructions</button></div>
+<div class="field"><label for="ins" class="lbl">Instructions (markdown)</label>
+<textarea id="ins" rows="9" class="mono" style="border:1px solid #D1D5DB;border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.6;font-family:'JetBrains Mono',monospace"># Role
+You explain code to new engineers.
+
+## Rules
+- Always cite files as path:line.
+- Write documents in Vietnamese unless asked otherwise.
+- Use the docx skill for written deliverables.</textarea>
+<div style="display:flex;justify-content:space-between" class="hint"><span>Platform rules are appended after yours and win on conflict · checked for secrets on save</span><span>4,210 / 20,000</span></div></div>
+<div class="field"><label for="om" class="lbl">Opening message</label><input id="om" class="inp" value="Hi! Pick a repo and ask me how anything works."></div>
+<div class="field"><span class="lbl">Suggested prompts <span class="hint">(3 / 6)</span></span><div style="display:flex;gap:6px;flex-wrap:wrap"><span style="border:1px solid #D1D5DB;border-radius:999px;padding:4px 10px;font-size:12px">Explain the auth flow ✕</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:4px 10px;font-size:12px">Map the service architecture ✕</span><span style="border:1px solid #D1D5DB;border-radius:999px;padding:4px 10px;font-size:12px">Write an onboarding doc ✕</span><button style="border:1px dashed #9CA3AF;background:#FFFFFF;border-radius:999px;padding:4px 10px;font-size:12px">+ Add</button></div></div>
+</section>
+
+<section id="skills" class="card" aria-labelledby="h-sk">
+<div style="display:flex;justify-content:space-between;align-items:center"><h2 id="h-sk">Skills <span class="hint" style="font-weight:400">· {{ skillSummary }}</span></h2><button class="btn" onClick="{{ openSkills }}">Manage skills</button></div>
+<div style="border:1px solid #E5E7EB;border-radius:10px;overflow:hidden">
+<sc-for list="{{ chosen }}" as="s" hint-placeholder-count="5">
+<div style="display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid #F3F4F6">
+<span class="mono" style="width:150px;font-size:13px;font-weight:600">{{ s.name }}</span>
+<span style="flex:1;font-size:13px;color:#374151">{{ s.desc }}</span>
+<button onClick="{{ s.view }}" style="border:none;background:none;color:#1D4ED8;font-size:12px">View SKILL.md</button>
+<button onClick="{{ s.toggle }}" aria-label="{{ s.removeLabel }}" style="border:none;background:none;color:#6B7280;font-size:14px">✕</button>
+</div>
+</sc-for>
+</div>
+</section>
+
+<section id="knowledge" class="card" aria-labelledby="h-kb">
+<h2 id="h-kb">Knowledge &amp; code</h2>
+<div class="field"><span class="lbl">Knowledge bases</span><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><span class="chip">Eng Wiki ✕</span><span class="chip">Security Policies ✕</span><button class="btn" onClick="{{ openKbPick }}" style="height:28px;font-size:12px">+ Add</button></div><span class="hint">Read through rag_search (read-only). Users only get KBs they can read.</span></div>
+<div class="field"><label for="dsrc" class="lbl">Default code source</label><select id="dsrc" class="inp"><option>api-service (Eng Wiki) — git · main</option><option>web-app (Eng Wiki) — zip</option><option>None</option></select><span class="hint">Latest snapshot <span class="mono">a1b2c3d</span> · 2 h ago · indexed · users can change per session</span></div>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox"> Pull latest by default <span class="hint">— adds prepare time to session start</span></label>
+</section>
+
+<section id="model" class="card" aria-labelledby="h-md">
+<h2 id="h-md">Model</h2>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+<div class="field"><label for="m1" class="lbl">Model</label><select id="m1" class="inp"><option>gpt-x (admin default)</option><option>qwen-coder-32b</option></select><span class="hint">Users can change per session</span></div>
+<div class="field"><label for="m2" class="lbl">Small model</label><select id="m2" class="inp"><option>Same as model</option><option>gpt-x-mini</option></select><span class="hint">Titles and summaries</span></div>
+</div>
+<div class="hint" style="background:#F9FAFB;border-radius:8px;padding:10px 12px;color:#374151">Credentials never enter the sandbox — calls go through the platform LLM proxy and count toward your token usage.</div>
+</section>
+</div>
+</div>
+
+<sc-if value="{{ dlgOpen }}" hint-placeholder-val="{{ false }}">
+<div style="position:absolute;inset:0;z-index:5;background:rgba(17,24,39,.45)">
+<div role="dialog" aria-modal="true" aria-labelledby="dlg-title" style="position:sticky;top:60px;margin:60px auto 0;width:{{ dlgWidth }};max-width:calc(100% - 48px);max-height:780px;background:#FFFFFF;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.25);display:flex;flex-direction:column;overflow:hidden">
+<div style="padding:16px 22px;border-bottom:1px solid #E5E7EB;display:flex;justify-content:space-between;align-items:center;gap:12px">
+<div><h2 id="dlg-title" style="margin:0;font-size:17px">{{ dlgTitle }}</h2><div class="hint" style="margin-top:3px">{{ dlgSub }}</div></div>
+<button onClick="{{ closeDlg }}" aria-label="Close dialog" style="width:32px;height:32px;border:1px solid #E5E7EB;background:#FFFFFF;border-radius:6px">✕</button>
+</div>
+
+<sc-if value="{{ isSkillsDlg }}" hint-placeholder-val="{{ false }}">
+<div style="padding:16px 22px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid #F3F4F6">
+<label for="sq" style="position:absolute;left:-9999px">Search skills</label><input id="sq" class="inp" placeholder="Search skills…" style="width:260px">
+<div style="display:flex;gap:14px;font-size:14px"><label style="display:flex;gap:6px"><input type="radio" name="sm" checked> Selected only</label><label style="display:flex;gap:6px"><input type="radio" name="sm"> All enabled skills</label></div>
+</div>
+<div style="overflow:auto">
+<sc-for list="{{ allSkills }}" as="s" hint-placeholder-count="8">
+<div style="display:flex;align-items:center;gap:12px;padding:10px 22px;border-bottom:1px solid #F3F4F6">
+<input type="checkbox" checked="{{ s.on }}" onChange="{{ s.toggle }}" aria-label="{{ s.name }}">
+<span class="mono" style="width:150px;font-size:13px;font-weight:600">{{ s.name }}</span>
+<span style="flex:1;font-size:13px;color:#374151">{{ s.desc }}</span>
+<span class="hint">Apache-2.0</span>
+<button onClick="{{ s.view }}" style="border:none;background:none;color:#1D4ED8;font-size:12px">View</button>
+</div>
+</sc-for>
+</div>
+<div style="padding:14px 22px;border-top:1px solid #E5E7EB;display:flex;justify-content:space-between;align-items:center"><span class="hint">Only selected skills are copied into the sandbox</span><button onClick="{{ closeDlg }}" style="height:36px;border:none;background:#2563EB;color:#FFFFFF;border-radius:8px;padding:0 16px;font-weight:600">Done</button></div>
+</sc-if>
+
+<sc-if value="{{ isViewerDlg }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;min-height:520px">
+<nav aria-label="Skill files" class="mono" style="width:220px;flex:none;border-right:1px solid #E5E7EB;padding:14px 12px;font-size:12px;line-height:28px;background:#F9FAFB">
+<div style="background:#DBEAFE;color:#1E3A8A;border-radius:4px;padding:0 8px;font-weight:600">SKILL.md</div>
+<div style="padding:0 8px">LICENSE.txt</div><div style="padding:0 8px">▾ scripts/</div><div style="padding:0 8px 0 24px">document.py</div><div style="padding:0 8px 0 24px">utilities.py</div><div style="padding:0 8px">▸ ooxml/</div><div style="padding:0 8px">docx-js.md</div>
+</nav>
+<article style="flex:1;overflow:auto;padding:20px 26px;font-size:14px;line-height:1.7;color:#1F2937">
+<div class="mono" style="font-size:12px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;white-space:pre;margin-bottom:14px">---
+name: {{ viewName }}
+description: {{ viewDesc }}
+---</div>
+<h3 style="font-size:18px;margin:0 0 8px">Overview</h3>
+<p style="margin:0 0 10px">Instructions, scripts and templates the agent loads when this skill matches the task. Click a file on the left to open it read-only.</p>
+<h3 style="font-size:15px;margin:14px 0 6px">Workflow</h3>
+<ul style="margin:0;padding-left:20px"><li>Read existing content</li><li>Create a new file from template</li><li>Edit an existing file with the bundled scripts</li></ul>
+</article>
+</div>
+<div style="padding:12px 22px;border-top:1px solid #E5E7EB;display:flex;justify-content:flex-end"><button class="btn" onClick="{{ backFromViewer }}">{{ viewerBack }}</button></div>
+</sc-if>
+
+<sc-if value="{{ isPreviewDlg }}" hint-placeholder-val="{{ false }}">
+<div style="padding:18px 22px;overflow:auto">
+<div class="mono" style="font-size:12px;line-height:1.7;white-space:pre;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;padding:14px 16px"># Role
+You explain code to new engineers.
+
+## Rules
+- Always cite files as path:line.
+- Write documents in Vietnamese unless asked otherwise.
+- Use the docx skill for written deliverables.
+<span style="display:block;margin-top:10px;background:#FEF3C7;border-radius:4px;padding:6px 8px;white-space:pre"># Platform rules (cannot be edited, win on conflict)
+- /workspace/src is read-only — never modify user code.
+- Deliverables go to /workspace/out.
+- Cite code as path:line, knowledge as [kb:doc#chunk].
+- No internet; use codegraph, search and rag tools.</span></div>
+<div class="hint" style="margin-top:10px">Written to AGENTS.md in the sandbox at session start.</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isKbDlg }}" hint-placeholder-val="{{ false }}">
+<div style="padding:16px 22px;display:flex;flex-direction:column;gap:4px">
+<label for="kq" style="position:absolute;left:-9999px">Search knowledge bases</label><input id="kq" class="inp" placeholder="Search knowledge bases…" style="margin-bottom:8px">
+<label style="display:flex;gap:10px;padding:8px 0;font-size:14px"><input type="checkbox" checked> Eng Wiki <span class="hint">· 1,240 docs · 2 code sources</span></label>
+<label style="display:flex;gap:10px;padding:8px 0;font-size:14px"><input type="checkbox" checked> Security Policies <span class="hint">· 38 docs</span></label>
+<label style="display:flex;gap:10px;padding:8px 0;font-size:14px"><input type="checkbox"> Sales Playbook <span class="hint">· 210 docs</span></label>
+<label style="display:flex;gap:10px;padding:8px 0;font-size:14px;color:#6B7280"><input type="checkbox" disabled> Finance (no access)</label>
+</div>
+<div style="padding:12px 22px;border-top:1px solid #E5E7EB;display:flex;justify-content:flex-end"><button onClick="{{ closeDlg }}" style="height:36px;border:none;background:#2563EB;color:#FFFFFF;border-radius:8px;padding:0 16px;font-weight:600">Done</button></div>
+</sc-if>
+</div>
+</div>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1500}}'>
+class Component extends DCLogic {
+  constructor(p){ super(p); this.state = { dlg: null, from: null, view: 'docx', on: { docx: true, pdf: true, pptx: true, xlsx: true, 'doc-coauthoring': true } }; }
+  renderVals() {
+    const st = this.state;
+    const all = [
+      ['docx','Create and edit Word documents with tracked changes'],
+      ['pdf','Read, fill and generate PDF files'],
+      ['pptx','Build and edit slide decks'],
+      ['xlsx','Spreadsheets with formulas and charts'],
+      ['doc-coauthoring','Structured workflow for writing docs together'],
+      ['canvas-design','Posters and visual art as PNG/PDF'],
+      ['mcp-builder','Guide for building MCP servers'],
+      ['webapp-testing','Test local web apps with Playwright']
+    ];
+    const desc = Object.fromEntries(all);
+    const toggle = (n) => () => this.setState({ on: Object.assign({}, st.on, { [n]: !st.on[n] }) });
+    const view = (n, from) => () => this.setState({ dlg: 'viewer', view: n, from });
+    const rows = all.map(([name, d]) => ({ name, desc: d, on: !!st.on[name], toggle: toggle(name), view: view(name, 'skills'), removeLabel: 'Remove ' + name }));
+    const chosen = rows.filter((r) => r.on).map((r) => Object.assign({}, r, { view: view(r.name, null) }));
+    const titles = { skills: ['Manage skills', 'Admin-enabled skills from anthropics/skills', '880px'],
+      viewer: [st.view, 'Apache-2.0 · anthropics/skills @4f2a9c1 · read-only', '1000px'],
+      preview: ['Effective instructions', 'Your instructions followed by the platform rules', '760px'],
+      kb: ['Add knowledge bases', 'Only knowledge bases you can read are listed', '560px'] };
+    const t = titles[st.dlg] || ['', '', '600px'];
+    return {
+      chosen, allSkills: rows, skillSummary: chosen.length + ' selected',
+      openSkills: () => this.setState({ dlg: 'skills' }),
+      openPreview: () => this.setState({ dlg: 'preview' }),
+      openKbPick: () => this.setState({ dlg: 'kb' }),
+      closeDlg: () => this.setState({ dlg: null }),
+      dlgOpen: !!st.dlg, dlgTitle: t[0], dlgSub: t[1], dlgWidth: t[2],
+      isSkillsDlg: st.dlg === 'skills', isViewerDlg: st.dlg === 'viewer', isPreviewDlg: st.dlg === 'preview', isKbDlg: st.dlg === 'kb',
+      viewName: st.view, viewDesc: desc[st.view],
+      viewerBack: st.from === 'skills' ? '‹ Back to skills' : 'Close',
+      backFromViewer: () => this.setState({ dlg: st.from === 'skills' ? 'skills' : null })
+    };
+  }
+}
+</script>
+</body>
+</html>
