@@ -3,13 +3,13 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-DWIKI-001 |
-| Version | 1.1 (draft) |
+| Version | 1.2 (draft) |
 | Date | 2026-12-08 |
 | Audience | Implementation agents and engineers |
 | Language | English (Vietnamese: `2026-12-08-docs-wiki-design.vi.md`; this English file is normative on conflict) |
 | Base | Fork of Tencent WeKnora tag v0.9.1 (2026-11-24), commit `3e7749a` |
 | Status | Author decisions recorded (§20.1); open points in §20.2 |
-| Change note | 1.1: aligned with upstream code at `3e7749a` (id types, citation handles, approval/SSE contract, routes, tools, pipeline reuse, derived wiki status); added §0.1, §19.3, D-14, D-15; closed Q1, Q2, Q11 |
+| Change note | 1.2: added §10.7 evidence sufficiency check (FR-AGT-70..76, D-16, AC-45..AC-48). 1.1: aligned with upstream code at `3e7749a` (id types, citation handles, approval/SSE contract, routes, tools, pipeline reuse, derived wiki status); added §0.1, §19.3, D-14, D-15; closed Q1, Q2, Q11 |
 
 ---
 
@@ -756,7 +756,7 @@ Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-
 | `response_type` | When | `data` payload | FE behaviour |
 |---|---|---|---|
 | `session_title` | First turn | `{title}` | Update sidebar |
-| `progress` | Stage change (retrieval, compaction) | `{stage, detail}` | Status line |
+| `progress` | Stage change (retrieval, compaction, `evidence_check` §10.7) | `{stage, detail}` | Status line; `evidence_check` as a timeline row |
 | `thinking` | Reasoning deltas (if enabled) | none | Collapsible block |
 | `tool_call` | Before a tool runs | `{tool_name, arguments, tool_call_id}` | Timeline row, spinner |
 | `tool_result` | After a tool runs | `{tool_name, success, error, duration_ms, tool_call_id, kind?}`; `kind="wiki_edit_proposal"` -> `{proposal_id, slug, base_version, diff}` | Card renderer |
@@ -774,6 +774,19 @@ Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-
 | FR-AGT-60 | Text streamed before a tool call is preamble and MUST NOT be persisted as the final answer (`supersedeAnswerSegments`). [ref: internal/handler/session/agent_stream_handler.go] |
 | FR-AGT-61 | Streams are resumable: `GET /sessions/continue-stream/:session_id?message_id=` replays stored events from the Redis stream manager. The client reconnects only after holding an assistant message ID, up to 8 attempts, backoff `min(1000*2^(n-1), 5000)` ms, and never re-POSTs. [ref: frontend/src/api/chat/streame.ts] |
 | FR-AGT-62 | `tool_approval_required` pauses the run until resolution (it MAY emit `run_suspended`/`run_resumed`); stop (`POST /sessions/:id/stop {message_id}`) cancels it. |
+
+### 10.7 Evidence sufficiency check (NEW)
+Purpose: raise answer accuracy by checking, before the agent answers, that every claim the answer needs is backed by retrieved chunks. Pattern taken from RAGFlow 1.0 agentic mode (claim decomposition plus a decision model judging evidence sufficiency inside the tool loop; [RAGFlow 0.27 blog](https://ragflow.io/blog/ragflow-0.27-knowledge-compilation-and-agentic-retrieval), changelog v1.0.0-rc3). WeKnora has no equivalent (`reflection_enabled` is not consumed by the backend).
+
+| ID | Requirement |
+|---|---|
+| FR-AGT-70 | When the loop is about to answer (a model turn with no tool calls), the engine MUST run one **evidence check** call before streaming the final answer. Hook point (around `think.go` / `finalize.go`) is left to the planning agent. The check is engine code, not a tool, so the model cannot skip it. |
+| FR-AGT-71 | Check input: user question, `page_context`, and the evidence gathered this turn as registry handles with text (`chunk://N`, `wiki://N`). Output (JSON, lenient parse): `{"question_type":"factual\|navigational\|chitchat","claims":[{"id":"k1","text":"...","status":"supported\|partial\|unsupported","evidence":["chunk://3"]}],"sufficient":true,"next_queries":["..."]}`. Only `chunk://` handles count as support; `wiki://` alone never makes a claim `supported` (FR-AGT-32). |
+| FR-AGT-72 | If `sufficient=false` and rounds used < `evidence_check_max_rounds` (default 2) and iterations remain: inject a system note listing unsupported/partial claims and `next_queries`, then continue the loop. Each round re-runs the check at the next answer attempt. |
+| FR-AGT-73 | When rounds are exhausted and claims are still `unsupported`, the answer MUST NOT state them as facts. It MUST say they were not found in the selected knowledge bases. The final-answer instructions receive the claim list with statuses. |
+| FR-AGT-74 | Skip the check for `question_type` `navigational`/`chitchat` when the turn made no retrieval calls, and when `evidence_check_enabled=false`. A check failure (timeout 20 s, parse error, model error) MUST NOT fail the turn: log a warning, emit `progress`, and answer under the normal citation rules. |
+| FR-AGT-75 | Agent config (YAML for `builtin-docs-wiki-agent`): `evidence_check_enabled` bool, default true; `evidence_check_max_rounds` int, default 2, max 3; `evidence_model_id` optional, falls back to the agent's model (a cheaper model is allowed). |
+| FR-AGT-76 | Each check emits `progress` with `{stage:"evidence_check", detail:{round, sufficient, supported, partial, unsupported}}`; the FE shows it as one timeline row. The final claim list is persisted with the assistant message (field left to the planning agent) and feeds the evaluation harness (NFR-Q-02). |
 
 ---
 
@@ -958,7 +971,7 @@ RBAC matrix:
 | NFR-SCL-01 | Defaults per §1.5; Redis per-model concurrency semaphores; errgroup fan-out 4 for multi-store retrieval. |
 | NFR-SCL-02 | Links in `wiki_links`; page FTS removed in favour of retrieval-index search (#5829); lint and finalize cursor-batched at 200 pages. |
 | NFR-SCL-03 | `app` scales horizontally only with object storage (not local RWO volume) and the Redis stream manager. Add Helm HPA for `app` driven by queue depth; run docreader as its own deployment (upstream chart ships no HPA). |
-| NFR-COST-01 | Unchanged doc costs 0 LLM calls (FR-ING-06); unchanged-hash page costs 0 (FR-WGEN-20); candidates+citations share one call per batch. |
+| NFR-COST-01 | Unchanged doc costs 0 LLM calls (FR-ING-06); unchanged-hash page costs 0 (FR-WGEN-20); candidates+citations share one call per batch. The evidence check adds at most `evidence_check_max_rounds` + 1 calls per answer (FR-AGT-72). |
 | NFR-COST-02 | Every run has a pre-flight estimate and hard `run_token_budget`; per-doc and per-run token accounting is shown in S9. No published per-doc cost figures exist: P0 MUST measure on a reference corpus before budget defaults are set. |
 | NFR-COST-03 | Baseline: stock cache-hit ratio 26.4% (#6775) is the P0 baseline for `wiki_cache_hit_ratio`. |
 
@@ -966,7 +979,7 @@ RBAC matrix:
 | ID | Requirement |
 |---|---|
 | NFR-Q-01 | Lint health >= 80 on the reference corpus (~50 mixed-format docs). |
-| NFR-Q-02 | Agent evaluation harness (NEW; upstream evaluator reports only IR and BLEU/ROUGE [ref: website-docs/03-features/15-evaluation.md]): citation precision (each cited chunk supports its sentence), answer faithfulness, navigation success on a scripted question set. Thresholds set at P3 from the baseline **(author's call)**. |
+| NFR-Q-02 | Agent evaluation harness (NEW; upstream evaluator reports only IR and BLEU/ROUGE [ref: website-docs/03-features/15-evaluation.md]): citation precision (each cited chunk supports its sentence), answer faithfulness, unsupported-claim rate (claims stated as fact without `chunk://` support, FR-AGT-73), navigation success on a scripted question set. Thresholds set at P3 from the baseline **(author's call)**. |
 
 ---
 
@@ -1024,7 +1037,7 @@ Defect reports are user reports, not maintainer-confirmed; several were verified
 | P0 Fork and baseline | Fork at v0.9.1 (`3e7749a`); CI; reproduce #4372, #4826, #5188, #6116, #6752; reference corpus (~50 mixed-format docs) with cost and quality baseline from the stock wiki | Baseline report: pages, tokens, cache-hit ratio, lint health, defects reproduced or closed |
 | P1 Wiki integrity | Migrations for new tables/columns; `wiki_page_citations` backfill; `wiki_links`; `version`/`If-Match` handling, lock, proposals; writable citations; `WikiIndexer` with boost and merge expansion; wiki decoupled from finalizing; portable `wiki_search`; upgrade of existing wiki KBs (§19.3) | AC-01..AC-12 pass; wiki chunks returned by `/knowledge-search`; zero overwrites of locked pages under concurrency test |
 | P2 Planner and incremental | S0-S2 planner + Plan editor; `topic` pages; merged candidate+citation batches; dirty-set hashing; runs, budgets, cost view; page validator, `review_state` | AC-13..AC-22 pass; unchanged re-import = 0 page writes; 200k-char doc fully covered; cache-hit ratio above P0 baseline; health >= 80 on reference corpus |
-| P3 Agent and chat | `builtin-docs-wiki-agent` with 8 tools; `wiki://N` citations, two-tab drawer; `page_context`; approval-gated `wiki_propose_edit`; MCP `ask`, `wiki_*`, `wiki_get_citations` | AC-23..AC-36 pass; evaluation harness reports citation precision, faithfulness, navigation success |
+| P3 Agent and chat | `builtin-docs-wiki-agent` with 8 tools; `wiki://N` citations, two-tab drawer; `page_context`; approval-gated `wiki_propose_edit`; evidence sufficiency check (§10.7); MCP `ask`, `wiki_*`, `wiki_get_citations` | AC-23..AC-36 and AC-45..AC-48 pass; evaluation harness reports citation precision, faithfulness, navigation success |
 | P4 Hardening and ops | Sniffing and AV hook; cookie sessions; injection test suite (poisoned docs); `/readyz`, `/metrics`, HPA; Markdown export; load test at 10k docs/KB | AC-37..AC-44 pass; red-team suite passes; SLOs defined from load test; upgrade runbook (backup DB, storage, config, `SYSTEM_AES_KEY`; no downgrade) |
 
 ### 19.2 Acceptance tests
@@ -1074,6 +1087,10 @@ Defect reports are user reports, not maintainer-confirmed; several were verified
 | AC-42 | Given `GET /wiki/export?format=zip`, then the zip has one `.md` per page with `[[slug\|title]]` links and imports into Obsidian without broken links for existing slugs. |
 | AC-43 | Given 10,000 docs in a KB, then S4 tree, search and chat meet SLOs defined in P4 and lint/finalize stay in 200-page batches without memory growth. **(SLO values: Q-n open)** |
 | AC-44 | Given user B in tenant 2, when requesting tenant 1 pages, chunks, runs, proposals or sessions by id, then every endpoint returns 404 and a probe is logged (AR-7). |
+| AC-45 | Given a question with two claims where the first round retrieves evidence for only one, when the agent tries to answer, then an `evidence_check` round reports `sufficient=false`, a second retrieval round runs using `next_queries`, and the check repeats (FR-AGT-70..72). |
+| AC-46 | Given a claim with no supporting chunk in the KB, when `evidence_check_max_rounds` is exhausted, then the answer states the claim was not found and contains no sentence asserting it; no factual sentence lacks a `chunk://` citation (FR-AGT-73). |
+| AC-47 | Given a navigational question ("where is the release process page?") answered without retrieval calls, then no evidence check call is made (FR-AGT-74). |
+| AC-48 | Given the evidence model times out, then the turn still completes with a normal cited answer, a warning is logged and a `progress` event with `stage=evidence_check` reports the failure (FR-AGT-74, FR-AGT-76). |
 
 ### 19.3 Upgrade of existing wiki KBs
 
@@ -1104,6 +1121,7 @@ Defect reports are user reports, not maintainer-confirmed; several were verified
 | D-13 | Evaluation harness (citation precision) is the ship gate for P3 (new, as upstream evaluator lacks it). |
 | D-14 | One hidden `knowledges` row per wiki KB (e.g. type `wiki_virtual`, `parse_status=completed`) owns all `wiki_page` chunks, because `chunks.knowledge_id` is NOT NULL (`000000_init.up.sql:183`) and search enrichment drops hits without a `knowledges` row (`knowledgebase_search_results.go:57-60`, `search_entity.go:162`). The row is excluded from document lists, counts, dedup, lint `stale_ref` and wiki ingest. Non-PG retrievers get the same `knowledge_id` string. |
 | D-15 | The docs-wiki agent gets NEW variant tools registered separately; shared upstream tools used by `wiki-researcher` / `wiki-fixer` are not modified. |
+| D-16 | Before answering, the agent runs an engine-level evidence sufficiency check (claim decomposition + decision model, up to 2 extra retrieval rounds); unsupported claims are reported as not found, never stated (§10.7). Adopted from RAGFlow 1.0 agentic mode. |
 
 ### 20.2 Open points
 | ID | Question | Default until decided |

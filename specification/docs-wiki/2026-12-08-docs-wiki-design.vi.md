@@ -3,13 +3,13 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-DWIKI-001 |
-| Phiên bản | 1.1 (bản nháp) |
+| Phiên bản | 1.2 (bản nháp) |
 | Ngày | 2026-12-08 |
 | Đối tượng | Các agent triển khai và kỹ sư |
 | Language | Tiếng Việt (bản gốc: `2026-12-08-docs-wiki-design.en.md`; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
 | Nền tảng | Fork của Tencent WeKnora tag v0.9.1 (2026-11-24), commit `3e7749a` |
 | Trạng thái | Đã ghi nhận quyết định của tác giả (§20.1); các điểm còn mở ở §20.2 |
-| Ghi chú thay đổi | 1.1: căn chỉnh với mã upstream tại `3e7749a` (kiểu id, handle citation, hợp đồng approval/SSE, route, tool, tái dùng pipeline, trạng thái wiki dẫn xuất); thêm §0.1, §19.3, D-14, D-15; đóng Q1, Q2, Q11 |
+| Ghi chú thay đổi | 1.2: thêm §10.7 kiểm tra đủ bằng chứng (FR-AGT-70..76, D-16, AC-45..AC-48). 1.1: căn chỉnh với mã upstream tại `3e7749a` (kiểu id, handle citation, hợp đồng approval/SSE, route, tool, tái dùng pipeline, trạng thái wiki dẫn xuất); thêm §0.1, §19.3, D-14, D-15; đóng Q1, Q2, Q11 |
 
 ---
 
@@ -756,7 +756,7 @@ Header: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-B
 | `response_type` | Khi nào | Payload `data` | Hành vi FE |
 |---|---|---|---|
 | `session_title` | Lượt đầu | `{title}` | Cập nhật sidebar |
-| `progress` | Đổi stage (retrieval, compaction) | `{stage, detail}` | Dòng trạng thái |
+| `progress` | Đổi stage (retrieval, compaction, `evidence_check` §10.7) | `{stage, detail}` | Dòng trạng thái; `evidence_check` là một dòng timeline |
 | `thinking` | Delta suy luận (nếu bật) | không | Khối thu gọn được |
 | `tool_call` | Trước khi một tool chạy | `{tool_name, arguments, tool_call_id}` | Dòng timeline, spinner |
 | `tool_result` | Sau khi một tool chạy | `{tool_name, success, error, duration_ms, tool_call_id, kind?}`; `kind="wiki_edit_proposal"` -> `{proposal_id, slug, base_version, diff}` | Card renderer |
@@ -774,6 +774,19 @@ Header: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-B
 | FR-AGT-60 | Văn bản được stream trước một tool call là lời dẫn và MUST NOT được lưu thành câu trả lời cuối (`supersedeAnswerSegments`). [ref: internal/handler/session/agent_stream_handler.go] |
 | FR-AGT-61 | Stream có thể tiếp tục: `GET /sessions/continue-stream/:session_id?message_id=` phát lại các sự kiện đã lưu từ Redis stream manager. Client chỉ kết nối lại sau khi đã có assistant message ID, tối đa 8 lần thử, backoff `min(1000*2^(n-1), 5000)` ms, và không bao giờ POST lại. [ref: frontend/src/api/chat/streame.ts] |
 | FR-AGT-62 | `tool_approval_required` tạm dừng run cho đến khi được xử lý (có thể phát `run_suspended`/`run_resumed`); stop (`POST /sessions/:id/stop {message_id}`) hủy nó. |
+
+### 10.7 Kiểm tra đủ bằng chứng (NEW)
+Mục đích: tăng độ chính xác câu trả lời bằng cách kiểm tra, trước khi agent trả lời, rằng mọi claim mà câu trả lời cần đều có chunk đã truy xuất làm căn cứ. Pattern lấy từ agentic mode của RAGFlow 1.0 (tách claim cộng một decision model đánh giá mức đủ bằng chứng trong vòng lặp tool; [RAGFlow 0.27 blog](https://ragflow.io/blog/ragflow-0.27-knowledge-compilation-and-agentic-retrieval), changelog v1.0.0-rc3). WeKnora không có cơ chế tương đương (`reflection_enabled` không được backend sử dụng).
+
+| ID | Yêu cầu |
+|---|---|
+| FR-AGT-70 | Khi vòng lặp sắp trả lời (một lượt model không có tool call), engine MUST chạy một lần gọi **evidence check** trước khi stream câu trả lời cuối. Điểm hook (quanh `think.go` / `finalize.go`) để agent lập plan quyết định. Bước kiểm tra là code của engine, không phải tool, nên model không thể bỏ qua. |
+| FR-AGT-71 | Đầu vào: câu hỏi của người dùng, `page_context`, và bằng chứng thu được trong lượt này dưới dạng handle của registry kèm nội dung (`chunk://N`, `wiki://N`). Đầu ra (JSON, parse lỏng): `{"question_type":"factual\|navigational\|chitchat","claims":[{"id":"k1","text":"...","status":"supported\|partial\|unsupported","evidence":["chunk://3"]}],"sufficient":true,"next_queries":["..."]}`. Chỉ handle `chunk://` mới được tính là căn cứ; riêng `wiki://` không bao giờ làm một claim thành `supported` (FR-AGT-32). |
+| FR-AGT-72 | Nếu `sufficient=false`, số vòng đã dùng < `evidence_check_max_rounds` (mặc định 2) và còn iteration: chèn một system note liệt kê các claim unsupported/partial và `next_queries`, rồi tiếp tục vòng lặp. Mỗi vòng chạy lại bước kiểm tra ở lần định trả lời kế tiếp. |
+| FR-AGT-73 | Khi đã hết số vòng mà vẫn còn claim `unsupported`, câu trả lời MUST NOT khẳng định chúng như sự thật. Câu trả lời MUST nói rằng không tìm thấy chúng trong các knowledge base đã chọn. Chỉ dẫn cho câu trả lời cuối nhận danh sách claim kèm trạng thái. |
+| FR-AGT-74 | Bỏ qua bước kiểm tra với `question_type` `navigational`/`chitchat` khi lượt đó không gọi retrieval, và khi `evidence_check_enabled=false`. Lỗi của bước kiểm tra (timeout 20 s, lỗi parse, lỗi model) MUST NOT làm hỏng lượt: ghi log warning, phát `progress`, và trả lời theo luật citation thông thường. |
+| FR-AGT-75 | Cấu hình agent (YAML cho `builtin-docs-wiki-agent`): `evidence_check_enabled` bool, mặc định true; `evidence_check_max_rounds` int, mặc định 2, tối đa 3; `evidence_model_id` tùy chọn, fallback về model của agent (cho phép dùng model rẻ hơn). |
+| FR-AGT-76 | Mỗi lần kiểm tra phát `progress` với `{stage:"evidence_check", detail:{round, sufficient, supported, partial, unsupported}}`; FE hiển thị thành một dòng trong timeline. Danh sách claim cuối được lưu cùng assistant message (field để agent lập plan quyết định) và cấp dữ liệu cho evaluation harness (NFR-Q-02). |
 
 ---
 
@@ -958,7 +971,7 @@ Ma trận RBAC:
 | NFR-SCL-01 | Mặc định theo §1.5; semaphore đồng thời theo model trên Redis; errgroup fan-out 4 cho retrieval đa store. |
 | NFR-SCL-02 | Link nằm trong `wiki_links`; page FTS bị bỏ để chuyển sang search bằng chỉ mục retrieval (#5829); lint và finalize chia batch theo cursor 200 page. |
 | NFR-SCL-03 | `app` chỉ scale ngang được khi có object storage (không dùng volume RWO cục bộ) và Redis stream manager. Thêm Helm HPA cho `app` dựa trên độ sâu queue; chạy docreader như deployment riêng (chart upstream không kèm HPA). |
-| NFR-COST-01 | Doc không đổi tốn 0 lần gọi LLM (FR-ING-06); page có hash không đổi tốn 0 (FR-WGEN-20); candidate+citation dùng chung một lần gọi cho mỗi batch. |
+| NFR-COST-01 | Doc không đổi tốn 0 lần gọi LLM (FR-ING-06); page có hash không đổi tốn 0 (FR-WGEN-20); candidate+citation dùng chung một lần gọi cho mỗi batch. Bước evidence check thêm tối đa `evidence_check_max_rounds` + 1 lần gọi cho mỗi câu trả lời (FR-AGT-72). |
 | NFR-COST-02 | Mỗi run có ước lượng trước và `run_token_budget` cứng; kế toán token theo doc và theo run được hiển thị ở S9. Không có số liệu chi phí theo doc đã công bố: P0 MUST đo trên một reference corpus trước khi đặt mặc định ngân sách. |
 | NFR-COST-03 | Baseline: tỷ lệ cache-hit mặc định 26,4% (#6775) là baseline P0 cho `wiki_cache_hit_ratio`. |
 
@@ -966,7 +979,7 @@ Ma trận RBAC:
 | ID | Yêu cầu |
 |---|---|
 | NFR-Q-01 | Lint health >= 80 trên reference corpus (~50 doc nhiều định dạng). |
-| NFR-Q-02 | Evaluation harness cho agent (NEW; evaluator của upstream chỉ báo cáo IR và BLEU/ROUGE [ref: website-docs/03-features/15-evaluation.md]): độ chính xác citation (mỗi chunk được trích dẫn hỗ trợ câu của nó), độ trung thực của câu trả lời, tỷ lệ điều hướng thành công trên một bộ câu hỏi theo kịch bản. Ngưỡng được đặt ở P3 từ baseline **(quyết định của tác giả)**. |
+| NFR-Q-02 | Evaluation harness cho agent (NEW; evaluator của upstream chỉ báo cáo IR và BLEU/ROUGE [ref: website-docs/03-features/15-evaluation.md]): độ chính xác citation (mỗi chunk được trích dẫn hỗ trợ câu của nó), độ trung thực của câu trả lời, tỷ lệ claim không có căn cứ (claim được khẳng định như sự thật mà không có `chunk://`, FR-AGT-73), tỷ lệ điều hướng thành công trên một bộ câu hỏi theo kịch bản. Ngưỡng được đặt ở P3 từ baseline **(quyết định của tác giả)**. |
 
 ---
 
@@ -1024,7 +1037,7 @@ Các báo cáo lỗi là báo cáo của người dùng, không phải do mainta
 | P0 Fork và baseline | Fork tại v0.9.1 (`3e7749a`); CI; tái hiện #4372, #4826, #5188, #6116, #6752; reference corpus (~50 doc nhiều định dạng) với baseline chi phí và chất lượng từ wiki mặc định | Báo cáo baseline: page, token, tỷ lệ cache-hit, lint health, các lỗi đã tái hiện hoặc đã đóng |
 | P1 Toàn vẹn wiki | Migration cho bảng/cột mới; backfill `wiki_page_citations`; `wiki_links`; xử lý `version`/`If-Match`, lock, proposal; citation ghi được; `WikiIndexer` với boost và mở rộng merge; wiki tách khỏi finalizing; `wiki_search` portable; nâng cấp các KB wiki hiện có (§19.3) | AC-01..AC-12 đạt; chunk wiki được `/knowledge-search` trả về; không có lần ghi đè nào lên page locked trong concurrency test |
 | P2 Planner và incremental | Planner S0-S2 + Plan editor; page `topic`; batch candidate+citation gộp; hashing dirty-set; run, ngân sách, view chi phí; page validator, `review_state` | AC-13..AC-22 đạt; nhập lại không đổi = 0 lần ghi page; doc 200k ký tự được phủ đầy đủ; tỷ lệ cache-hit trên baseline P0; health >= 80 trên reference corpus |
-| P3 Agent và chat | `builtin-docs-wiki-agent` với 8 tool; citation `wiki://N`, drawer hai tab; `page_context`; `wiki_propose_edit` có cổng phê duyệt; MCP `ask`, `wiki_*`, `wiki_get_citations` | AC-23..AC-36 đạt; evaluation harness báo cáo độ chính xác citation, độ trung thực, tỷ lệ điều hướng thành công |
+| P3 Agent và chat | `builtin-docs-wiki-agent` với 8 tool; citation `wiki://N`, drawer hai tab; `page_context`; `wiki_propose_edit` có cổng phê duyệt; kiểm tra đủ bằng chứng (§10.7); MCP `ask`, `wiki_*`, `wiki_get_citations` | AC-23..AC-36 và AC-45..AC-48 đạt; evaluation harness báo cáo độ chính xác citation, độ trung thực, tỷ lệ điều hướng thành công |
 | P4 Hardening và vận hành | Sniffing và hook AV; cookie session; bộ test injection (doc bị đầu độc); `/readyz`, `/metrics`, HPA; xuất Markdown; load test ở 10k doc/KB | AC-37..AC-44 đạt; bộ red-team đạt; SLO được định nghĩa từ load test; runbook nâng cấp (backup DB, storage, config, `SYSTEM_AES_KEY`; không downgrade) |
 
 ### 19.2 Kiểm thử chấp nhận
@@ -1074,6 +1087,10 @@ Các báo cáo lỗi là báo cáo của người dùng, không phải do mainta
 | AC-42 | Given `GET /wiki/export?format=zip`, then zip có một `.md` cho mỗi page với link `[[slug\|title]]` và import vào Obsidian không có link hỏng cho các slug hiện có. |
 | AC-43 | Given 10.000 doc trong một KB, then cây S4, search và chat đạt SLO được định nghĩa ở P4 và lint/finalize giữ ở các batch 200 page mà bộ nhớ không tăng. **(Giá trị SLO: Q-n còn mở)** |
 | AC-44 | Given người dùng B ở tenant 2, when yêu cầu page, chunk, run, proposal hoặc session của tenant 1 theo id, then mọi endpoint trả 404 và một lần dò được ghi log (AR-7). |
+| AC-45 | Given một câu hỏi có hai claim mà vòng đầu chỉ truy xuất được bằng chứng cho một claim, when agent định trả lời, then một vòng `evidence_check` báo `sufficient=false`, một vòng truy xuất thứ hai chạy với `next_queries`, và bước kiểm tra lặp lại (FR-AGT-70..72). |
+| AC-46 | Given một claim không có chunk nào làm căn cứ trong KB, when đã hết `evidence_check_max_rounds`, then câu trả lời nói claim đó không tìm thấy và không có câu nào khẳng định nó; không câu fact nào thiếu citation `chunk://` (FR-AGT-73). |
+| AC-47 | Given một câu hỏi điều hướng ("trang release process ở đâu?") được trả lời mà không gọi retrieval, then không có lần gọi evidence check nào (FR-AGT-74). |
+| AC-48 | Given evidence model bị timeout, then lượt vẫn hoàn tất với câu trả lời có citation bình thường, một warning được ghi log và một sự kiện `progress` với `stage=evidence_check` báo lỗi (FR-AGT-74, FR-AGT-76). |
 
 ### 19.3 Nâng cấp các KB wiki hiện có
 
@@ -1104,6 +1121,7 @@ Các báo cáo lỗi là báo cáo của người dùng, không phải do mainta
 | D-13 | Evaluation harness (độ chính xác citation) là cổng phát hành cho P3 (mới, vì evaluator upstream thiếu). |
 | D-14 | Mỗi KB wiki có một dòng `knowledges` ẩn (vd type `wiki_virtual`, `parse_status=completed`) sở hữu mọi chunk `wiki_page`, vì `chunks.knowledge_id` là NOT NULL (`000000_init.up.sql:183`) và bước enrichment của search loại bỏ hit không có dòng `knowledges` (`knowledgebase_search_results.go:57-60`, `search_entity.go:162`). Dòng này bị loại khỏi danh sách doc, số đếm, dedup, lint `stale_ref` và wiki ingest. Các retriever không phải PG nhận cùng chuỗi `knowledge_id`. |
 | D-15 | Agent docs-wiki có các tool biến thể MỚI được đăng ký riêng; các tool upstream dùng chung bởi `wiki-researcher` / `wiki-fixer` không bị sửa. |
+| D-16 | Trước khi trả lời, agent chạy bước kiểm tra đủ bằng chứng ở cấp engine (tách claim + decision model, tối đa 2 vòng truy xuất thêm); claim không có căn cứ được báo là không tìm thấy, không bao giờ được khẳng định (§10.7). Lấy từ agentic mode của RAGFlow 1.0. |
 
 ### 20.2 Điểm còn mở
 | ID | Câu hỏi | Mặc định cho đến khi quyết định |
