@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wiki revisions - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to WikiRevisionDrawer.vue (SettingDrawer, 760px, list left + detail right). edit_source labels:
+   user=Manually edited, agent=AI edited, revert=Reverted, pipeline(default)=Auto-generated. */
+var ic = W.ic;
+var REVS = [['4', 'Manually edited', 'Dec 8 09:41', 'cur'], ['3', 'Reverted', 'Dec 7 16:20'], ['2', 'AI edited', 'Dec 5 11:02'], ['1', 'Auto-generated', 'Dec 3 14:35']];
+function list(sel, empty) {
+  if (empty) return '<aside class="wiki-rev-list"><div class="wiki-rev-empty">No history yet — snapshots are recorded automatically when the content changes</div></aside>';
+  return '<aside class="wiki-rev-list"><div class="wiki-rev-list-items">' + REVS.map(function (r) {
+    return '<div class="wiki-rev-item' + (sel === r[0] ? ' wiki-rev-item--active' : '') + '" data-v="' + r[0] + '"><div class="wiki-rev-item-primary"><span class="wiki-rev-version">v' + r[0] + '</span>' + (r[3] ? '<span class="wiki-rev-current-label">Current</span>' : '') + '</div><div class="wiki-rev-item-secondary"><span>' + r[1] + '</span><span class="wiki-rev-time">' + r[2] + '</span></div></div>';
+  }).join('') + '<div class="wiki-rev-load-more"><button class="t-btn sm block">Load more</button></div></div></aside>';
+}
+function ln(t, s) { return '<span class="wiki-rev-diff-line wiki-rev-diff-line--' + t + '">' + ({add: '+ ', del: '- ', same: '  '}[t]) + s + '\n</span>'; }
+function block(label, lines) { return '<div class="wiki-rev-diff-block"><div class="wiki-rev-diff-block-label">' + label + '</div><pre class="wiki-rev-diff-block-body">' + lines.join('') + '</pre></div>'; }
+function head(range, sub, mode, canRevert, modes) {
+  var sw = modes ? '<div class="wiki-rev-view-switch">' + modes.map(function (m) { return '<button class="wiki-rev-view-switch-btn' + (m[0] === mode ? ' active' : '') + '" data-k="' + m[1] + '">' + m[2] + '</button>'; }).join('') + '</div>' : '';
+  return '<div class="wiki-rev-detail-head"><div><div class="wiki-rev-detail-range">' + range + '</div>' + (sub ? '<div class="wiki-rev-detail-sub">' + sub + '</div>' : '') + '</div><div class="wiki-rev-detail-controls">' + sw +
+    (canRevert ? '<button class="t-btn text sm warning" data-k="revert">' + ic('rollback') + 'Revert to this version</button>' : '') + '</div></div>';
+}
+var M3 = [['inc', 'incremental', 'Version change'], ['cum', 'cumulative', 'Vs current'], ['raw', 'raw', 'Raw content']];
+function diffBody(full) {
+  return '<div class="wiki-rev-diff">' + block('Summary', [ln('del', 'Path from merged PR to production.'), ln('add', 'End-to-end path from a merged pull request to production, including canary stages, approvals and rollback criteria.')]) +
+    block('Body', [ln('same', '## Strategy selection'), ln('same', '| Service tier | Strategy | Bake time |'), ln('del', '| Tier 1 | Canary 10% | 10 min |'), ln('add', '| Tier 1 | Canary 5% -> 25% -> 100% | 15 min |'), ln('add', '| Tier 2 | Rolling update | 5 min |'), ln('same', ''), ln('same', '## Rollback')]) + '</div>';
+}
+function detail(k) {
+  if (k === 'none') return '<div class="wiki-rev-detail"><div class="wiki-rev-detail-hint">Select a version on the left</div></div>';
+  if (k === 'loading') return '<div class="wiki-rev-detail">' + head('v2 → v3', 'Changes that produced v3', 'incremental', true, M3.slice(0, 3)) + '<div class="wiki-rev-detail-loading"><span class="t-loading"></span><span>Loading…</span></div></div>';
+  if (k === 'current') return '<div class="wiki-rev-detail">' + head('v3 → v4', 'Changes from the previous version to current', 'incremental', false, null) + diffBody() + '</div>';
+  if (k === 'cumulative') return '<div class="wiki-rev-detail">' + head('v2 → v4', 'All changes from this version to current', 'cumulative', true, M3) + diffBody() + '</div>';
+  if (k === 'raw') return '<div class="wiki-rev-detail">' + head('v2', 'AI edited · Dec 5 11:02', 'raw', true, M3) + '<div class="wiki-rev-raw" style="overflow:auto"><pre class="wiki-rev-raw-body">Release Process Overview\n\nPath from merged PR to production.\n\n## Overview\nEvery change to a production service ships through the same pipeline: review, build, [[canary-release]], and promotion.\n\n## Strategy selection\n| Service tier | Strategy | Bake time |\n| Tier 1 | Canary 10% | 10 min |</pre></div></div>';
+  if (k === 'initial') return '<div class="wiki-rev-detail">' + head('Initial → v1', 'Initial content at creation', 'incremental', true, [M3[0], M3[2]]) + '<div class="wiki-rev-diff">' + block('Title', [ln('add', 'Release Process Overview')]) + block('Body', [ln('add', '## Overview'), ln('add', 'Every change to a production service ships through the same pipeline.')]) + '</div></div>';
+  if (k === 'notRetained') return '<div class="wiki-rev-detail">' + head('v2 · full content', 'No snapshot is retained for the previous version v1 (versions from before the upgrade were not snapshotted; old snapshots may also have been pruned) — showing the full content of v2 from scratch.', 'incremental', true, [M3[0], M3[1], M3[2]]) + diffBody() + '</div>';
+  if (k === 'snapshotGone') return '<div class="wiki-rev-detail">' + head('v2', null, 'incremental', true, M3) + '<div class="wiki-rev-diff"><div class="wiki-rev-empty-diff">This version has no retained snapshot or it was cleaned up</div></div></div>';
+  if (k === 'noDiff') return '<div class="wiki-rev-detail">' + head('v2 → v3', 'Changes that produced v3', 'incremental', true, M3) + '<div class="wiki-rev-diff"><div class="wiki-rev-empty-diff">No differences in title, summary, or body vs current</div></div></div>';
+  return '<div class="wiki-rev-detail">' + head('v2 → v3', 'Changes that produced v3', 'incremental', true, M3) + diffBody() + '</div>';
+}
+function render(k) {
+  var sel = {none: null, current: '4', cumulative: '2', raw: '2', initial: '1', notRetained: '2', snapshotGone: '2', noDiff: '3', revert: '3', reverted: '3', loading: '3'}[k];
+  if (sel === undefined) sel = '3';
+  var h = W.header('wiki') + '<div class="wiki-main-area"><div class="wiki-browser"><aside class="wiki-sidebar"></aside><div class="wiki-content"><div class="wiki-reader"><div class="wiki-reader-header"><h2 class="wiki-reader-title">Release Process Overview</h2></div></div></div></div></div>' +
+    '<div class="mask"></div><div class="t-drawer" style="width:760px"><div class="t-drawer-head">' + ic('history', 18) + 'Revision history · Release Process Overview<span class="x">' + ic('close') + '</span></div><div style="flex:1;min-height:0;display:flex">' +
+    '<div class="wiki-rev-layout" style="width:100%">' + list(sel, k === 'emptyList') + (k === 'emptyList' ? '<div class="wiki-rev-detail"><div class="wiki-rev-detail-hint">Select a version on the left</div></div>' : detail(k === 'revert' ? 'default' : k === 'reverted' ? 'default' : k)) + '</div></div></div>';
+  if (k === 'revert') h += '<div class="popup" style="right:36px;top:178px;padding:14px 16px;width:320px"><div class="anchored-form-popup-body" style="margin:0">Revert to v3? The current content is snapshotted first, so the revert itself can be undone.</div><div class="anchored-form-popup-footer"><button class="t-btn sm" data-k="default">Cancel</button><button class="t-btn primary sm" data-k="reverted">Confirm</button></div></div>';
+  if (k === 'reverted') h += W.toast('success', 'Reverted to v3');
+  if (k === 'loadFailed') h += W.toast('error', 'Failed to load revision history');
+  document.getElementById('stage').innerHTML = h;
+}
+var go = W.states([['default', 'v3 → v4 (version change)'], ['current', 'Current selected'], ['cumulative', 'Vs current'], ['raw', 'Raw content'], ['initial', 'Initial v1'], '|', ['none', 'Nothing selected'], ['loading', 'Loading diff'], ['emptyList', 'No history'], ['notRetained', 'Prev snapshot not retained'], ['snapshotGone', 'Snapshot cleaned up'], ['noDiff', 'No differences'], '|', ['revert', 'Revert confirm'], ['reverted', 'Toast: reverted'], ['loadFailed', 'Toast: load failed']], render);
+document.getElementById('stage').addEventListener('click', function (e) { var k = e.target.closest('[data-k]'); if (k) { go(k.dataset.k); return; } var v = e.target.closest('[data-v]'); if (v) go({4: 'current', 3: 'default', 2: 'cumulative', 1: 'initial'}[v.dataset.v]); });
+</script></body></html>

@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wiki graph - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to WikiBrowser.vue view="graph" (.wiki-graph): canvas, search overlay + help popup, legend with type filters,
+   fit/arrows/unlinked/grow-frontier actions, detail slider, status card, focus bar, page drawer; layout from wikiGraphLayout.ts
+   (Louvain clusters, sqrt-scaled node radius 5..20, "Unlinked pages" shelf). SVG here is static. */
+var ic = W.ic;
+var COL = {summary: '#0052d9', entity: '#2ba471', concept: '#e37318', synthesis: '#0594fa', comparison: '#d54941'};
+var TYPE_LABEL = {summary: 'Summaries', entity: 'Entities', concept: 'Concepts', synthesis: 'Synthesis', comparison: 'Comparisons'};
+var CL = [
+  {n: 'Deployment', c: '#2ba471', cx: 330, cy: 260, nodes: [['Release Process Overview', 'synthesis', 14, 0, 0], ['Canary Release', 'concept', 9, -120, -70], ['Blue-Green Deployment', 'concept', 8, 120, -80], ['Canary vs Blue-Green', 'comparison', 5, 0, -120], ['Argo CD', 'entity', 7, -130, 70], ['Feature Flags', 'concept', 4, 130, 80], ['Deployment Runbook', 'summary', 6, 0, 115]]},
+  {n: 'Operations', c: '#e37318', cx: 760, cy: 230, nodes: [['Error Budget', 'concept', 10, 0, 0], ['Postmortem', 'concept', 8, 100, -80], ['PagerDuty', 'entity', 6, -105, -60], ['Grafana', 'entity', 7, 20, 100], ['Incident Response Handbook', 'summary', 9, 130, 50], ['On-call Rotation Policy', 'summary', 4, -110, 70]]},
+  {n: 'Code Review', c: '#0052d9', cx: 560, cy: 520, nodes: [['Code Review Guidelines', 'summary', 7, 0, 0], ['Review SLAs', 'concept', 3, -90, 50], ['CODEOWNERS', 'entity', 4, 90, 40], ['Pairing', 'concept', 2, 10, -85]]},
+  {n: 'Onboarding', c: '#0594fa', cx: 930, cy: 520, nodes: [['Engineering Onboarding', 'synthesis', 5, 0, 0], ['Dev Environment', 'concept', 3, 80, -60], ['Platform Team', 'entity', 4, -85, 50]]}
+];
+var CROSS = [['Release Process Overview', 'Error Budget'], ['Canary Release', 'Postmortem'], ['Argo CD', 'Grafana'], ['Code Review Guidelines', 'Release Process Overview'], ['Platform Team', 'Code Review Guidelines'], ['Incident Response Handbook', 'PagerDuty'], ['Engineering Onboarding', 'Platform Team']];
+var UNLINKED = [['Glossary', 'summary'], ['Holiday Calendar', 'summary'], ['Tooling Wishlist', 'concept'], ['Vendor Contacts', 'entity']];
+function r(l) { return Math.max(5, Math.min(20, 4 + Math.sqrt(l) * 1.8)); }
+function build(o) {
+  o = o || {};
+  var nodes = {}, edges = [], hulls = '', caps = '', ns = '', es = '', off = (o.focus ? function (c) { return c.n !== o.focus; } : function () { return false; });
+  CL.forEach(function (c) {
+    c.nodes.forEach(function (n, i) { nodes[n[0]] = {x: c.cx + n[3], y: c.cy + n[4], t: n[1], l: n[2], c: c, title: n[0]}; if (i) edges.push([c.nodes[0][0], n[0], c]); });
+    c.nodes.slice(1, 4).forEach(function (n, i, a) { if (a[i + 1]) edges.push([n[0], a[i + 1][0], c]); });
+  });
+  CROSS.forEach(function (e) { edges.push([e[0], e[1], null]); });
+  CL.forEach(function (c) {
+    var dim = off(c);
+    var pts = c.nodes.map(function (n) { return nodes[n[0]]; });
+    var rr = Math.max.apply(null, pts.map(function (p) { return Math.hypot(p.x - c.cx, p.y - c.cy); })) + 46;
+    hulls += '<ellipse cx="' + c.cx + '" cy="' + c.cy + '" rx="' + (rr * 1.15) + '" ry="' + rr + '" fill="' + c.c + '" fill-opacity="' + (o.hover === c.n ? .18 : .07) + '" stroke="' + c.c + '" stroke-opacity="' + (o.hover === c.n ? .6 : 0) + '" opacity="' + (dim ? .3 : 1) + '"/>';
+    caps += (dim ? '<g><rect x="' + (c.cx - 48) + '" y="' + (c.cy - rr - 22) + '" width="96" height="22" rx="11" fill="#fff" stroke="#dcdcdc"/><text x="' + c.cx + '" y="' + (c.cy - rr - 7) + '" text-anchor="middle" font-size="12" font-weight="500" fill="rgba(0,0,0,.6)">' + c.n + '</text></g>' :
+      '<text x="' + c.cx + '" y="' + (c.cy - rr - 6) + '" text-anchor="middle" font-size="14" font-weight="600" fill="rgba(0,0,0,.55)" stroke="#fff" stroke-width="4" paint-order="stroke" style="cursor:zoom-in">' + c.n + '</text>');
+  });
+  edges.forEach(function (e) {
+    var a = nodes[e[0]], b = nodes[e[1]]; if (!a || !b) return;
+    var hl = o.center && (e[0] === o.center || e[1] === o.center);
+    var inFocus = o.focus ? (e[2] && e[2].n === o.focus) : true;
+    var op = o.center ? (hl ? .85 : .08) : (o.focus ? (inFocus ? .42 : .05) : .3);
+    es += '<line x1="' + a.x + '" y1="' + a.y + '" x2="' + b.x + '" y2="' + b.y + '" stroke="' + (hl ? '#0052d9' : '#999') + '" stroke-opacity="' + op + '" stroke-width="' + (hl ? 1.5 : 1) + '"' + (o.arrows ? ' marker-end="url(#ah)"' : '') + '/>';
+  });
+  Object.keys(nodes).forEach(function (k) {
+    var n = nodes[k]; if (o.hideType && o.hideType[n.t]) return;
+    var dim = (o.focus && n.c.n !== o.focus) || (o.center && k !== o.center && !edges.some(function (e) { return (e[0] === o.center && e[1] === k) || (e[1] === o.center && e[0] === k); }));
+    ns += '<g opacity="' + (dim ? (o.focus ? .12 : .2) : 1) + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + r(n.l) + '" fill="' + COL[n.t] + '" stroke="#fff" stroke-width="1.5"/>' +
+      (o.center === k ? '<circle class="node-active-ring" cx="' + n.x + '" cy="' + n.y + '" r="' + (r(n.l) + 3) + '" fill="none" stroke="' + COL[n.t] + '" stroke-width="2"/>' : '') +
+      ((n.l >= 6 || o.center === k) ? '<text x="' + n.x + '" y="' + (n.y + r(n.l) + 13) + '" text-anchor="middle" font-size="11" fill="rgba(0,0,0,.75)" stroke="#fff" stroke-width="3" paint-order="stroke">' + n.title + '</text>' : '') + '</g>';
+  });
+  var shelf = '';
+  if (o.unlinked) {
+    shelf = '<rect x="40" y="640" width="1120" height="44" rx="8" fill="#f3f3f3" fill-opacity=".7"/><text x="54" y="660" font-size="11" font-weight="500" fill="rgba(0,0,0,.45)">Unlinked pages · 4</text>' +
+      UNLINKED.map(function (u, i) { return '<circle cx="' + (160 + i * 90) + '" cy="668" r="5" fill="' + COL[u[1]] + '"/><text x="' + (172 + i * 90) + '" y="672" font-size="10" fill="rgba(0,0,0,.6)">' + u[0].split(' ')[0] + '</text>'; }).join('');
+  }
+  return '<svg viewBox="0 0 1200 700" width="100%" height="100%" preserveAspectRatio="xMidYMid meet" style="display:block"><defs><marker id="ah" viewBox="0 0 10 10" refX="14" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#999"/></marker></defs>' + hulls + es + ns + caps + shelf + '</svg>';
+}
+function legend(o) {
+  var off = o.hideType || {};
+  var items = Object.keys(COL).map(function (t) { return '<div class="legend-item' + (off[t] ? ' disabled' : '') + '"><span class="legend-dot" style="background:' + COL[t] + '"></span>' + TYPE_LABEL[t] + '</div>'; }).join('');
+  var h = '<div class="wiki-graph-legend' + (o.drawer ? ' legend-shifted' : '') + '"><div class="legend-items">' + items + '<div class="legend-item"><span class="legend-familiar-ring"></span>Sources you use often</div></div><div class="legend-divider"></div><div class="legend-actions">' +
+    '<div class="legend-action">' + ic('browse' + (o.unlinked ? '-off' : '')) + '<span>' + (o.unlinked ? 'Hide unlinked pages (4)' : 'Show unlinked pages (4)') + '</span></div>' +
+    '<div class="legend-action">' + ic('focus') + '<span>Fit to View</span></div><div class="legend-action">' + ic('browse' + (o.arrows ? '-off' : '')) + '<span>' + (o.arrows ? 'Hide arrows' : 'Show arrows') + '</span></div>';
+  if (o.mode === 'ego') h += '<div class="legend-action">' + ic('chart-bubble') + '<span>Grow frontier (3)</span></div><div class="legend-action" data-k="overview">' + ic('rollback') + '<span>Back to overview</span></div>';
+  h += '</div>';
+  if (o.mode !== 'ego') {
+    h += '<div><div class="legend-detail-label"><span>Expand graph</span><span>' + (o.level === 'all' ? 'All' : 'Overview') + '</span></div><div class="t-slider"><div class="fill" style="width:' + (o.level === 'all' ? '100' : '0') + '%"></div><div class="knob" style="left:' + (o.level === 'all' ? '100' : '0') + '%"></div>' +
+      '<span class="mk" style="left:0">Overview</span><span class="mk" style="left:33%">1 hop</span><span class="mk" style="left:66%">2 hops</span><span class="mk" style="left:100%">All</span></div><div class="legend-detail-hint">Move right to expand connections, or to the end to show all pages.</div></div>';
+  }
+  var card = o.mode === 'ego' ? ['focus', 'Current focus', 'Release Process Overview', 'Synthesis · 12 related nodes'] :
+    (o.level === 'all' ? ['chart-bubble', 'KB overview', (o.unlinked ? '20 / 20 nodes' : '16 / 20 nodes'), o.unlinked ? 'Showing every node in the knowledge base' : '4 unlinked pages hidden'] : ['chart-bubble', 'KB overview', '7 / 20 nodes', 'Simplified view. Move the slider right to see more pages.']);
+  h += '<div class="wiki-graph-status-card"><div class="status-card-header">' + ic(card[0]) + '<span>' + card[1] + '</span></div><div class="status-card-primary">' + card[2] + '</div><div class="status-card-secondary">' + card[3] + '</div></div></div>';
+  return h;
+}
+function search(o) {
+  return '<div class="wiki-graph-search-container"><div class="wiki-graph-search-row"><button class="recovery-trigger" style="background:#fff;box-shadow:var(--td-shadow-1)">' + ic('file') + '<span>Document Wiki results</span></button>' +
+    '<div class="wiki-graph-search"><div class="t-input">' + ic('search') + '<input placeholder="Search wiki pages..."></div></div><div class="wiki-graph-help-trigger" data-k="help">' + ic('help-circle') + '</div></div>' +
+    (o.issues ? '<div class="wiki-global-issues-status graph-issues-badge">' + ic('error-circle') + '<span>2 Pending Content Issues</span></div>' : '') + '</div>';
+}
+function drawerHtml() {
+  return '<div class="t-drawer shadow-left" style="width:480px"><div class="t-drawer-head">Release Process Overview<span class="x">' + ic('close') + '</span></div><div class="t-drawer-body"><div class="wiki-reader-meta" style="margin-bottom:8px"><span class="t-tag sm primary" style="background:#e0f3fe;color:#0594fa">Synthesis</span><span class="wiki-reader-meta-text">v4</span><span style="margin-left:auto"></span><button class="t-btn sm primary" style="background:#fff;color:var(--td-brand-color)" data-k="ego">Expand neighbors</button></div>' +
+    '<div class="wiki-drawer-neighbor-hint">All 12 neighbors are already on the canvas (click Expand to focus on this node’s subgraph)</div><div class="wiki-reader-body"><p>Every change to a production service ships through the same pipeline: review, build, <a class="wiki-content-link">Canary Release</a>, and promotion…</p><h2>Strategy selection</h2><table><thead><tr><th>Service tier</th><th>Strategy</th></tr></thead><tbody><tr><td>Tier 0</td><td><a class="wiki-content-link">Blue-Green Deployment</a></td></tr><tr><td>Tier 1</td><td>Canary</td></tr></tbody></table></div></div></div>';
+}
+function render(k) {
+  var o = {level: 'all', mode: 'overview'}, body = '';
+  var empty = null;
+  if (k === 'loading') empty = '<span class="t-loading lg"></span><p class="wiki-empty-desc" style="margin-top:16px">Loading graph...</p>';
+  if (k === 'noData') empty = '<div class="wiki-empty-icon">' + ic('chart-bubble', 48) + '</div><p class="wiki-empty-desc" style="max-width:480px">No graph data yet. Upload documents first. (This view shows links between Wiki pages, which is different from the entity-relationship graph configured under "KB Settings → Knowledge Graph".)</p>';
+  if (k === 'overview') o.level = 'overview';
+  if (k === 'all') { o.level = 'all'; }
+  if (k === 'unlinked') o.unlinked = true;
+  if (k === 'arrows') o.arrows = true;
+  if (k === 'filtered') o.hideType = {comparison: 1, summary: 1};
+  if (k === 'hover') o.hover = 'Operations';
+  if (k === 'focus') o.focus = 'Deployment';
+  if (k === 'ego' || k === 'drawer') { o.mode = 'ego'; o.center = 'Release Process Overview'; }
+  if (k === 'drawer') o.drawer = true;
+  if (k === 'issues') o.issues = true;
+  var showCtl = !empty;
+  var gh = '<div class="wiki-graph"><div class="wiki-graph-canvas">' + (empty ? '' : build(o)) + '</div>';
+  if (showCtl) {
+    gh += '<div class="graph-navigation-hint">Drag the canvas to pan · Scroll to zoom</div>';
+    if (k === 'focus') gh += '<div class="graph-focus-bar"><button class="graph-focus-name"><span>Viewing: Deployment</span>' + ic('chevron-up') + '</button><button class="graph-focus-back">' + ic('rollback') + '<span>Back to full graph</span><kbd>Esc</kbd></button></div>';
+    gh += search(o) + legend(o);
+    if (k === 'help') gh += '<div class="popup" style="left:290px;top:112px;z-index:30"><div class="wiki-graph-help"><div class="help-section-title">Canvas actions</div><div class="help-rows">' +
+      [['Click', 'Open node details'], ['Double-click', 'Focus on this node'], ['Shift + click', 'Bloom neighbors onto canvas'], ['Hover → ⊕', 'Same as Shift + click'], ['Drag node', 'Reposition the node'], ['Drag empty space', 'Pan the canvas'], ['Scroll wheel', 'Zoom the canvas']].map(function (x) { return '<div class="help-row"><span class="help-key">' + x[0] + '</span><span class="help-desc">' + x[1] + '</span></div>'; }).join('') + '</div></div></div>';
+  } else gh += '<div class="wiki-reader-empty wiki-graph-empty">' + empty + '</div>';
+  gh += (k === 'drawer' ? drawerHtml() : '') + '</div>';
+  document.getElementById('stage').innerHTML = W.header('graph', false) + '<div class="wiki-main-area" style="padding:0"><div class="wiki-browser">' + gh + '</div></div>';
+}
+var go = W.states([['all', 'Overview (all pages)'], ['overview', 'Simplified overview (slider left)'], ['hover', 'Cluster hover'], ['focus', 'Focus group'], ['ego', 'Ego (focus a page)'], ['drawer', 'Node drawer open'], '|', ['unlinked', 'Show unlinked pages'], ['arrows', 'Show arrows'], ['filtered', 'Type filter off'], ['help', 'Help popup'], ['issues', 'Pending issues badge'], '|', ['loading', 'Loading'], ['noData', 'No graph data']], render);
+document.getElementById('stage').addEventListener('click', function (e) { var k = e.target.closest('[data-k]'); if (k) go(k.dataset.k); });
+if (location.hash === '#ego') go('ego');
+</script></body></html>

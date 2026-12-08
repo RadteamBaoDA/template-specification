@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wiki folders - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to WikiFolderActions.vue (anchored popup: menu / create / delete) plus the inline create-root-folder row,
+   inline rename input, drag-and-drop highlight and the in-place move confirmation in WikiBrowser.vue (tree mode). */
+var ic = W.ic;
+function dir(label, n, d, o) {
+  o = o || {};
+  var inner;
+  if (o.rename) inner = '<input class="wiki-directory-rename-input" value="' + label + '" placeholder="Enter folder name">';
+  else inner = '<span class="wiki-directory-title">' + label + '</span><div class="wiki-tree-trailing"><span class="wiki-directory-count">' + n + '</span><span class="wiki-directory-action wiki-directory-action--reveal' + (o.open ? ' is-open' : '') + '" title="Folder actions" data-k="' + (o.menu || 'menu') + '">' + ic('more') + '</span></div>';
+  return '<div class="wiki-directory-item' + (o.drop ? ' wiki-directory-item--drop' : '') + '" style="--d:' + d + '" draggable="true">' + ic(o.collapsed ? 'chevron-right' : 'chevron-down') + inner + '</div>';
+}
+function pg(t, i, d, dragging) {
+  return '<div class="wiki-page-item wiki-page-item--tree" style="--d:' + d + ';' + (dragging ? 'opacity:.5;background:var(--td-bg-color-container-hover)' : '') + '"><span class="wiki-page-file-icon">' + ic(i) + '</span><span class="wiki-page-item-title">' + t + '</span></div>';
+}
+function tabs(disabledNew) {
+  return '<div class="wiki-tab-bar"><div class="wiki-tab-bar-scroll"><div class="wiki-tab active"><span>Knowledge</span><span class="wiki-tab-count">14</span></div><div class="wiki-tab"><span>Summaries</span><span class="wiki-tab-count">6</span></div></div><div class="wiki-tab-bar-actions"><div class="wiki-view-toggle"><button class="wiki-view-toggle-btn active">' + ic('tree-list') + '</button><button class="wiki-view-toggle-btn">' + ic('view-list') + '</button></div><button class="wiki-tab-bar-action" title="New Folder" data-k="createRoot">' + ic('folder-add') + '</button><button class="wiki-tab-bar-action">' + ic('file-add') + '</button></div></div>';
+}
+var POP_TOP = 110, POP_LEFT = 240;
+function render(k) {
+  var rootDrop = k === 'dragRoot', creating = k === 'createRoot';
+  var tr = '<div class="wiki-tree-list' + (rootDrop ? ' wiki-tree-list--root-drop' : '') + '">';
+  if (creating) tr += '<div class="wiki-directory-item wiki-directory-item--editing" style="--d:0"><input class="wiki-directory-rename-input" placeholder="Enter folder name" value="Security"><div class="wiki-tree-trailing"><button class="wiki-folder-action-btn confirm" data-k="created">' + ic('check', 16) + '</button><button class="wiki-folder-action-btn cancel" data-k="tree">' + ic('close', 16) + '</button></div></div>';
+  var menuOn = /^(menu|createSub|delete|deleteBlocked)$/.test(k);
+  tr += dir('Deployment', 6, 0, {open: menuOn && k !== 'deleteBlocked', menu: 'menu'}) + dir('Strategies', 3, 1, {rename: k === 'rename'}) + pg('Blue-Green Deployment', 'lightbulb', 2) + pg('Canary Release', 'lightbulb', 2) + pg('Canary vs Blue-Green', 'view-module', 2, k === 'dragPage' || k === 'moveConfirm') +
+    pg('Release Process Overview', 'relativity', 1) + pg('Argo CD', 'tag', 1) +
+    dir('Operations', 4, 0, {drop: k === 'dragPage' || k === 'moveConfirm'}) + pg('Error Budget', 'lightbulb', 1) + pg('Postmortem', 'lightbulb', 1) +
+    dir('Archive', 0, 0, {open: k === 'deleteBlocked' && false, menu: 'deleteBlocked'}) + dir('Code Review', 2, 0, {collapsed: true}) + pg('Platform Team', 'tag', 0) + '</div>';
+  var h = W.header('wiki') + '<div class="wiki-main-area"><div class="wiki-browser" style="position:relative"><aside class="wiki-sidebar"><div class="wiki-sidebar-header"><div class="t-input">' + ic('search') + '<input placeholder="Search wiki pages..."></div></div><div class="wiki-page-list"><div class="wiki-tree-panel">' + tabs() + tr + '</div></div></aside>' +
+    '<div class="wiki-content"><div class="wiki-reader"><div class="wiki-reader-empty"><div class="wiki-empty-icon">' + ic('browse', 48) + '</div><p class="wiki-empty-title">Select a page from the left to view its content</p></div></div></div>';
+  var pop = function (inner, top) { return '<div class="popup" style="left:' + POP_LEFT + 'px;top:' + (top || POP_TOP) + 'px">' + inner + '</div>'; };
+  if (k === 'menu') h += pop('<div class="popup-menu"><div class="popup-menu-item" data-k="createSub"><span class="menu-icon">' + ic('folder-add') + '</span>New Subfolder</div><div class="popup-menu-item" data-k="rename"><span class="menu-icon">' + ic('edit') + '</span>Rename Folder</div><div class="popup-menu-item delete" data-k="delete"><span class="menu-icon">' + ic('delete') + '</span>Delete Folder</div></div>');
+  if (k === 'createSub') h += pop('<div class="anchored-form-popup-inner"><div class="anchored-form-popup-title">New Subfolder</div><div class="t-input focus"><span class="v">Rollouts</span></div><div class="anchored-form-popup-footer"><button class="t-btn" data-k="tree">Cancel</button><button class="t-btn primary" data-k="created">Confirm</button></div></div>');
+  if (k === 'delete') h += pop('<div class="anchored-form-popup-inner"><div class="anchored-form-popup-title">Delete Folder</div><div class="anchored-form-popup-body">Delete folder "Deployment"?</div><div class="anchored-form-popup-footer"><button class="t-btn" data-k="tree">Cancel</button><button class="t-btn danger" data-k="deleted">Confirm</button></div></div>');
+  if (k === 'deleteBlocked') h += pop('<div class="anchored-form-popup-inner"><div class="anchored-form-popup-title">Delete Folder</div><div class="anchored-form-popup-body">Folder is not empty. Remove its pages and sub-folders first.</div><div class="anchored-form-popup-footer"><button class="t-btn" data-k="tree">Confirm</button></div></div>', 452);
+  if (k === 'moveConfirm' || k === 'dragRoot') h += '<div class="popup anchored-form-popup-card" style="left:' + (k === 'moveConfirm' ? 150 : 100) + 'px;top:' + (k === 'moveConfirm' ? 300 : 440) + 'px"><div class="anchored-form-popup-title">Confirm move</div><div class="anchored-form-popup-body">Move to "' + (k === 'moveConfirm' ? 'Operations' : 'Root') + '"?</div><div class="anchored-form-popup-footer"><button class="t-btn" data-k="tree">Cancel</button><button class="t-btn primary" data-k="' + (k === 'moveConfirm' ? 'moved' : 'tree') + '">Confirm</button></div></div>';
+  if (k === 'created') h += W.toast('success', 'Folder created');
+  if (k === 'deleted') h += W.toast('success', 'Folder deleted');
+  if (k === 'moved') h += W.toast('success', 'Page moved');
+  if (k === 'moveError') h += W.toast('error', 'Cannot move a folder into itself or its descendant');
+  document.getElementById('stage').innerHTML = h + '</div></div>';
+}
+var go = W.states([['tree', 'Tree (hover folder row to see ...)'], ['createRoot', 'New root folder (inline)'], ['menu', 'Folder menu'], ['createSub', 'New subfolder popup'], ['rename', 'Rename (inline)'], ['delete', 'Delete confirm'], ['deleteBlocked', 'Delete: not empty'], '|', ['dragPage', 'Drag page over folder'], ['moveConfirm', 'Move confirm'], ['dragRoot', 'Drop on root'], ['moveError', 'Move into self (error)'], ['created', 'Toast: created'], ['deleted', 'Toast: deleted'], ['moved', 'Toast: moved']], render);
+document.getElementById('stage').addEventListener('click', function (e) { var k = e.target.closest('[data-k]'); if (k) go(k.dataset.k); });
+</script></body></html>

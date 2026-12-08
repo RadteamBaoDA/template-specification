@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wiki settings - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to KnowledgeBaseEditorModal.vue ("Knowledge Base Settings", Basic Information section: indexing checkboxes +
+   Wiki options when wikiEnabled) and settings/KBModelConfig.vue (Wiki Synthesis Model, optional embedding). */
+var ic = W.ic;
+var HINT = {
+  focused: 'Extract only the document’s main subjects (e.g. a resume yields the person and their projects). Cleanest, may miss secondary entities.',
+  standard: 'Main subjects plus secondary entities/concepts that receive substantial discussion. Skips name-dropped terms. Recommended default.',
+  exhaustive: 'Extract every named entity and concept, including passing mentions of stacks/tools. Use when the KB serves as a glossary.'
+};
+function chk(on, label, dis) { return '<span class="t-checkbox' + (on ? ' on' : '') + '"><i>' + (on ? ic('check', 12) : '') + '</i>' + label + '</span>'; }
+function basic(o) {
+  var h = '<h3 class="section-title">Basic Information</h3><p class="section-desc">Configure the knowledge base name and description</p>';
+  h += '<div class="form-item"><label class="form-label">Knowledge Base ID</label><p class="form-tip">Use this ID to target the knowledge base in API integrations</p><div class="t-input" style="width:380px"><span class="v" style="font-family:var(--app-font-family-mono);font-size:12px">kb_7f3c91a2e5d84b60</span>' + ic('file-copy') + '</div></div>';
+  h += '<div class="form-item"><label class="form-label required">Knowledge Base Type</label><div class="t-radio-group"><span class="t-radio-btn on dis" style="color:var(--td-brand-color)">Document-based</span><span class="t-radio-btn dis">FAQ Q&amp;A</span></div><p class="form-tip" style="margin-top:8px">FAQ suits structured Q&amp;A datasets; document type supports file parsing and chunking; Wiki type auto-builds interlinked knowledge pages via LLM.</p></div>';
+  h += '<div class="form-item"><label class="form-label required">Indexing Strategy</label><p class="form-tip">Configure document processing pipelines. Each indexing method can be enabled or disabled independently.</p><div class="indexing-checks">' +
+    '<div class="indexing-check-item is-checked">' + chk(true, 'RAG Search') + '<p class="indexing-check-desc">Chunk, vectorize and keyword-index documents for hybrid retrieval</p></div>' +
+    '<div class="indexing-check-item' + (o.wiki ? ' is-checked' : '') + '">' + chk(o.wiki, 'Wiki Knowledge Base <span class="indexing-new-badge">NEW</span>') + '<p class="indexing-check-desc">Auto-generate interlinked wiki pages to build a structured knowledge system</p></div></div>' +
+    (o.locked ? '<p class="locked-tip">' + ic('lock-on') + '<span>The indexing strategy cannot be changed once the knowledge base contains content. Please clear the knowledge base first.</span></p>' : '') + '</div>';
+  if (o.wiki) {
+    h += '<div class="form-item"><label class="form-label">Automatically generate Wiki pages</label><p class="form-tip">When disabled, Wiki pages remain available for browsing and manual editing, but document processing will not call the LLM to generate or update pages</p><span class="t-switch' + (o.auto ? ' on' : '') + '" data-k="' + (o.auto ? 'autoOff' : 'default') + '"></span></div>';
+    h += '<div class="form-item"><label class="form-label">Extraction Granularity</label><p class="form-tip">Controls how many Wiki entities/concepts are extracted per document. Finer = tighter index, coarser = more comprehensive</p><div class="t-radio-group">' +
+      ['focused', 'standard', 'exhaustive'].map(function (g) { return '<span class="t-radio-btn' + (o.gran === g ? ' on' : '') + '" data-k="gran-' + g + '">' + g[0].toUpperCase() + g.slice(1) + '</span>'; }).join('') + '</div><p class="form-tip granularity-hint">' + HINT[o.gran] + '</p></div>';
+    h += '<div class="form-item"><label class="form-label">Wiki Content Instructions</label><p class="form-tip">Control emphasis and tone for summaries, pages, and the index. Citation, merge, and factuality rules remain system-owned. Reprocess existing content to apply changes.</p><textarea class="t-textarea" rows="3" placeholder="For example: use a legal-review tone and emphasize owners, timelines, and risks…">Write in an operational runbook tone. Always name the owning team and the approver for each process.</textarea><div class="wiki-instructions-footer"><span class="assistant-btn">Refine rules</span><span class="wiki-instructions-counter">93/4000</span></div></div>';
+    h += '<div class="form-item"><label class="form-label">Wiki Extraction Focus</label><p class="form-tip">Describe domain entities and concepts to prioritize without replacing the system JSON and citation protocol.</p><textarea class="t-textarea" rows="3" placeholder="For example: prioritize products, versions, organizations, owners, and core technical concepts…"></textarea><div class="wiki-instructions-footer"><span class="assistant-btn">Write prompt</span><span class="wiki-instructions-counter">0/4000</span></div></div>';
+  }
+  h += '<div class="form-item"><label class="form-label required">Knowledge Base Name</label><div class="t-input"><span class="v">Engineering Handbook</span></div></div>';
+  return h;
+}
+function models(o) {
+  return '<h3 class="section-title">Model Configuration</h3><p class="section-desc">Select appropriate AI models for the knowledge base</p>' +
+    '<div class="setting-row"><label class="form-label">Embedding Model <span style="color:var(--td-text-color-placeholder);font-weight:400">(Optional)</span></label><p class="form-tip">Optional. When set, it powers similarity matching for Wiki directory classification so new pages reuse existing folders better; otherwise the full directory tree is used.</p><div class="t-select" style="width:360px"><span>bge-m3</span>' + ic('chevron-down') + '</div></div>' +
+    '<div class="setting-row"><label class="form-label">Wiki Synthesis Model</label><p class="form-tip">Falls back to the summary model if not set</p><div class="t-select" style="width:360px">' + (o.model ? '<span>qwen3-32b-instruct</span>' : '<span style="color:var(--td-text-color-placeholder)">Select the LLM model for Wiki generation</span>') + ic('chevron-down') + '</div></div>';
+}
+function render(k) {
+  var o = {wiki: true, auto: true, gran: 'standard', model: true}, sec = 'basic';
+  if (k === 'autoOff') o.auto = false;
+  if (/^gran-/.test(k)) o.gran = k.slice(5);
+  if (k === 'wikiOff') o.wiki = false;
+  if (k === 'locked') o.locked = true;
+  if (k === 'models') sec = 'models';
+  if (k === 'modelsEmpty') { sec = 'models'; o.model = false; }
+  var nav = ['Basic Information', 'Model Configuration', 'Vector Store'].map(function (n, i) { return '<a class="' + ((sec === 'basic' && i === 0) || (sec === 'models' && i === 1) ? 'on' : '') + '">' + n + '</a>'; }).join('');
+  var nav2 = '<div style="font-size:11px;color:var(--td-text-color-placeholder);padding:10px 10px 4px">Indexing &amp; Parsing</div><a>Chunking Settings</a><a>Knowledge Graph</a><a>Advanced Settings</a>';
+  document.getElementById('stage').innerHTML = W.header('wiki') +
+    '<div class="mask"></div><div class="settings-shell" style="position:absolute;inset:0;z-index:2001;background:transparent;align-items:flex-start"><div class="settings-modal" style="margin-top:32px"><div class="settings-nav"><div class="settings-nav-title">Knowledge Base Settings</div><div style="font-size:11px;color:var(--td-text-color-placeholder);padding:0 10px 4px">Basics</div>' + nav + nav2 +
+    '</div><div class="settings-body"><div style="text-align:right;margin:-10px 0 0;color:var(--td-text-color-secondary)">' + ic('close', 18) + '</div>' + (sec === 'basic' ? basic(o) : models(o)) +
+    '<p class="form-tip" style="border-top:1px solid var(--td-component-stroke);padding-top:12px">Changes on this page take effect immediately; no save needed</p></div></div></div>';
+}
+var go = W.states([['default', 'Wiki on (standard)'], ['gran-focused', 'Granularity: Focused'], ['gran-exhaustive', 'Granularity: Exhaustive'], ['autoOff', 'Auto-generate off'], ['wikiOff', 'Wiki disabled'], ['locked', 'Indexing locked'], '|', ['models', 'Models: synthesis model set'], ['modelsEmpty', 'Models: synthesis model unset']], render);
+document.getElementById('stage').addEventListener('click', function (e) { var k = e.target.closest('[data-k]'); if (k) go(k.dataset.k); });
+</script></body></html>

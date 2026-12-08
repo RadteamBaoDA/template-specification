@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Document Wiki results - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to WikiDocumentRecovery.vue: sidebar trigger button + "Document Wiki results" drawer (size min(900px,95vw)),
+   filter select, batch retry, per-document card, related Wiki pages dialog, pagination. */
+var ic = W.ic;
+var DOCS = [
+  {t: 'deployment-runbook.pdf', st: 'failed', th: 'danger', src: 'Completed', retries: 2, pr: 0, calls: 14, rep: 14, tok: '48,210', when: 'Dec 8, 2026, 09:12', err: 'wiki synthesis: model request timed out after 120s (page "release-process-overview", attempt 3/3)', pages: null},
+  {t: 'sre-handbook.md', st: 'partial', th: 'warning', src: 'Completed', retries: 0, pr: 2, calls: 31, rep: 30, tok: '102,946', when: 'Dec 8, 2026, 08:57', err: '2 of 18 pages failed validation: unresolved [[wiki-link]] "error-budget-policy"', pages: [16, 18]},
+  {t: 'oncall-rotation-policy.docx', st: 'failed', th: 'danger', src: 'Completed', retries: 1, pr: 0, calls: 6, rep: 6, tok: '17,508', when: 'Dec 7, 2026, 17:40', err: 'rate limit exceeded (429) from synthesis model', pages: null},
+  {t: 'code-review-guidelines.md', st: 'completed', th: 'success', src: 'Completed', retries: 0, pr: 0, calls: 9, rep: 9, tok: '22,310', when: 'Dec 7, 2026, 11:03', pages: [7, 7]},
+  {t: 'architecture-overview.pptx', st: 'running', th: 'primary', src: 'Completed', retries: 0, pr: 0, calls: 4, rep: 3, tok: '9,872', when: 'Dec 8, 2026, 09:40', pages: [3, 11]}
+];
+function card(d, sel, selectable) {
+  var can = d.st === 'failed' || d.st === 'partial';
+  var lbl = {failed: 'Wiki failed', partial: 'Partially completed', completed: 'Completed', running: 'Building', pending: 'Queued'}[d.st];
+  return '<article class="recovery-document"><div class="recovery-document-heading"><div class="recovery-document-title">' +
+    (selectable && can ? '<span class="t-checkbox' + (sel ? ' on' : '') + '"><i>' + (sel ? ic('check', 12) : '') + '</i></span>' : '') + '<span>' + d.t + '</span></div><span class="t-tag sm ' + d.th + '">' + lbl + '</span></div>' +
+    '<div class="recovery-source-status">Source ingestion：' + d.src + '</div>' +
+    '<div class="recovery-source-status">' + (d.pages ? 'Pages completed ' + d.pages[0] + '/' + d.pages[1] + ' · ' : '') + 'Document retries ' + d.retries + ' · Page retries ' + d.pr + ' · ' + d.when + '<br>Model calls ' + d.calls + ' · Tokens ' + d.tok + ' reported by ' + d.rep + ' calls</div>' +
+    (can ? '<details class="recovery-error"><summary>Failure details</summary><pre>' + d.err + '</pre></details>' : '') +
+    '<div class="recovery-document-actions"><button class="t-btn text sm" data-k="pages">Related Wiki pages</button>' + (can ? '<button class="t-btn sm" data-k="retried">Retry Wiki</button>' : '') + '</div></article>';
+}
+function drawer(k) {
+  var list = DOCS, filter = 'Partially completed', body;
+  if (k === 'all') filter = 'All documents';
+  if (k === 'empty') { list = []; }
+  if (k === 'drawer' || k === 'selected' || k === 'retried' || k === 'pages') list = DOCS.filter(function (d) { return d.st === 'failed' || d.st === 'partial'; }), filter = 'Wiki failed';
+  var sel = k === 'selected' || k === 'retried';
+  var failedIds = list.filter(function (d) { return d.st === 'failed' || d.st === 'partial'; });
+  var b = '<section class="recovery-panel"><div class="recovery-intro">' + ic('info-circle', 16) + '<p>Source ingestion and Wiki construction have separate results. Retry Wiki reuses existing chunks, indexes and pages. Shared requests appear on each participating document. Counts exclude index refreshes and cannot be summed for billing.</p></div>' +
+    '<div class="recovery-controls"><div class="recovery-filters"><div class="t-select" style="width:180px"><span>' + filter + '</span>' + ic('chevron-down') + '</div><button class="t-btn" data-k="loading">Refresh</button></div>' +
+    (failedIds.length ? '<div class="recovery-batch-actions"><span class="t-checkbox' + (sel ? ' on' : '') + '"><i>' + (sel ? ic('check', 12) : '') + '</i>Select failed documents on this page</span><button class="t-btn" ' + (sel ? '' : 'disabled') + ' data-k="retried">Retry selected (' + (sel ? failedIds.length : 0) + ')</button></div>' : '') + '</div>';
+  if (k === 'error') b += '<div class="t-alert error">' + ic('error-circle', 18) + 'Could not load Wiki results</div>';
+  if (k === 'loading') b += '<div style="display:flex;justify-content:center;padding:80px 0"><span class="t-loading lg"></span></div>';
+  else if (list.length === 0) b += k === 'error' ? '' : '<div class="recovery-empty" role="status">' + ic('file', 40) + '<p>No matching documents</p></div>';
+  else b += '<div>' + list.map(function (d) { return card(d, sel && (d.st === 'failed' || d.st === 'partial'), true); }).join('') + '</div>';
+  if (list.length) b += '<div class="t-pagination"><b>&lsaquo;</b><b class="on">1</b><b>2</b><b>&rsaquo;</b><span>Total ' + (k === 'all' ? 47 : list.length) + '</span></div>';
+  return b + '</section>';
+}
+function render(k) {
+  var trig = k === 'zero' ? ic('file') + '<span>Document Wiki results</span>' : ic('error-circle') + '<span>Document Wiki results</span><span class="recovery-trigger-count">3</span>';
+  var h = W.header('wiki') + '<div class="wiki-main-area"><div class="wiki-browser"><aside class="wiki-sidebar"><div class="wiki-sidebar-header"><button class="recovery-trigger" data-k="drawer">' + trig + '</button><div class="t-input">' + ic('search') + '<input placeholder="Search wiki pages..."></div></div></aside><div class="wiki-content"><div class="wiki-reader"><div class="wiki-reader-empty"><div class="wiki-empty-icon">' + ic('browse', 48) + '</div><p class="wiki-empty-title">Select a page from the left to view its content</p></div></div></div></div></div>';
+  if (k !== 'trigger' && k !== 'zero') {
+    h += '<div class="mask" data-k="trigger"></div><div class="t-drawer" style="width:min(900px,95vw)"><div class="t-drawer-head">Document Wiki results<span class="x" data-k="trigger">' + ic('close') + '</span></div><div class="t-drawer-body">' + drawer(k) + '</div></div>';
+    if (k === 'pages') h += '<div class="mask" style="z-index:2500"></div><div class="t-dialog" style="z-index:2600;width:480px"><h4>Related Wiki pages</h4><div><button class="t-btn text">Release Process Overview</button></div><div><button class="t-btn text">Canary Release</button></div><div><button class="t-btn text">Argo CD</button></div><div class="foot"><button class="t-btn" data-k="drawer">Close</button></div></div>';
+    if (k === 'retried') h += W.toast('success', 'Queued 3 documents for Wiki construction');
+  }
+  document.getElementById('stage').innerHTML = h;
+}
+var go = W.states([['trigger', 'Sidebar trigger (3 failed)'], ['zero', 'Trigger: none failed'], '|', ['drawer', 'Drawer: failed/partial'], ['selected', 'Batch selected'], ['retried', 'Retry queued (toast)'], ['all', 'Filter: all documents'], ['pages', 'Related pages dialog'], ['loading', 'Loading'], ['empty', 'Empty'], ['error', 'Load error']], render);
+document.getElementById('stage').addEventListener('click', function (e) { var k = e.target.closest('[data-k]'); if (k) go(k.dataset.k); });
+</script></body></html>

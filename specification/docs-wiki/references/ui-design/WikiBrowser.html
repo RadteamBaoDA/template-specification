@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Wiki browser - WeKnora wiki mockup</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="docs-wiki.css"></head>
+<body><div class="stage" id="stage"></div>
+<script src="docs-wiki.js"></script>
+<script>
+/* Maps to WikiBrowser.vue: browser view (left .wiki-sidebar + right .wiki-content), page issues popup,
+   global issues badge, queue status, create-page dialog, inline editor with 409 conflict alert. */
+var ic = W.ic;
+function mermaidSvg() {
+  var n = function (x, y, w, t, c) { return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="36" rx="6" fill="' + (c || '#ecf2fe') + '" stroke="#0052d9" stroke-width="1"/><text x="' + (x + w / 2) + '" y="' + (y + 23) + '" text-anchor="middle" font-size="13" fill="#1f2329">' + t + '</text>'; };
+  var a = function (d) { return '<path d="' + d + '" stroke="#333" fill="none" marker-end="url(#ar)"/>'; };
+  return '<svg viewBox="0 0 700 190" width="700" height="190"><defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#333"/></marker></defs>' +
+    n(10, 20, 100, 'Merge PR') + n(150, 20, 100, 'CI build') + n(290, 20, 120, 'Canary 5%') + n(450, 20, 130, 'Metrics OK?', '#fff4e5') +
+    n(450, 120, 130, 'Rollback', '#fdecee') + n(620, 20, 70, 'Full', '#e8f8f2') +
+    a('M110 38H148') + a('M250 38H288') + a('M410 38H448') + a('M580 38H618') + a('M515 56V118') +
+    '<text x="590" y="30" font-size="11" fill="#555">yes</text><text x="522" y="92" font-size="11" fill="#555">no</text></svg>';
+}
+var BODY =
+  '<h2>Overview</h2><p>Every change to a production service ships through the same pipeline: review, build, <a class="wiki-content-link">Canary Release</a>, and promotion. The platform team owns the pipeline; service teams own the rollout decision. Deploys are executed by <a class="wiki-content-link">Argo CD</a> and observed in <a class="wiki-content-link">Grafana</a>.</p>' +
+  '<h2>Pipeline</h2><pre class="mermaid">' + mermaidSvg() + '</pre>' +
+  '<h2>Strategy selection</h2><table><thead><tr><th>Service tier</th><th>Strategy</th><th>Bake time</th><th>Approver</th></tr></thead><tbody>' +
+  '<tr><td>Tier 0 (payments, auth)</td><td><a class="wiki-content-link">Blue-Green Deployment</a></td><td>30 min</td><td>On-call lead</td></tr>' +
+  '<tr><td>Tier 1</td><td>Canary 5% &rarr; 25% &rarr; 100%</td><td>15 min</td><td>Service owner</td></tr>' +
+  '<tr><td>Tier 2</td><td>Rolling update</td><td>5 min</td><td>None</td></tr></tbody></table>' +
+  '<h2>Rollback</h2><ul><li>Rollback is automatic when the error rate exceeds the <a class="wiki-content-link">Error Budget</a> burn threshold for 3 consecutive minutes.</li><li>Manual rollback: <code>argocd app rollback &lt;app&gt; --prune</code>.</li><li>Every rollback requires a <a class="wiki-content-link">Postmortem</a> within 5 working days.</li></ul>' +
+  '<blockquote>Freeze windows: no Tier 0 deploys between 22:00 Friday and 08:00 Monday (local time of the owning team).</blockquote>';
+
+function tabsHtml(act, k, s) {
+  return '<div class="wiki-tab-bar"><div class="wiki-tab-bar-scroll">' +
+    '<div class="wiki-tab' + (act === 'knowledge' ? ' active' : '') + '"><span>Knowledge</span><span class="wiki-tab-count">' + k + '</span></div>' +
+    '<div class="wiki-tab' + (act === 'summary' ? ' active' : '') + '"><span>Summaries</span><span class="wiki-tab-count">' + s + '</span></div></div>' +
+    '<div class="wiki-tab-bar-actions"><div class="wiki-view-toggle"><button class="wiki-view-toggle-btn' + (S.list ? '' : ' active') + '" title="Tree view">' + ic('tree-list') + '</button><button class="wiki-view-toggle-btn' + (S.list ? ' active' : '') + '" title="List view">' + ic('view-list') + '</button></div>' +
+    '<button class="wiki-tab-bar-action" title="New Folder"' + (S.list ? ' disabled' : '') + '>' + ic('folder-add') + '</button><button class="wiki-tab-bar-action" title="New page">' + ic('file-add') + '</button></div></div>';
+}
+var S = {};
+function dir(label, n, d, open) {
+  return '<div class="wiki-directory-item" style="--d:' + d + '">' + ic(open ? 'chevron-down' : 'chevron-right') + '<span class="wiki-directory-title">' + label + '</span><div class="wiki-tree-trailing"><span class="wiki-directory-count">' + n + '</span><span class="wiki-directory-action wiki-directory-action--reveal">' + ic('more') + '</span></div></div>';
+}
+function pg(title, icon, d, act) {
+  return '<div class="wiki-page-item wiki-page-item--tree' + (act ? ' active' : '') + '" style="--d:' + d + '">' + '<span class="wiki-page-file-icon">' + ic(icon) + '</span><span class="wiki-page-item-title">' + title + '</span></div>';
+}
+function tree() {
+  return '<div class="wiki-tree-list">' +
+    dir('Deployment', 6, 0, true) + dir('Strategies', 3, 1, true) + pg('Blue-Green Deployment', 'lightbulb', 2) + pg('Canary Release', 'lightbulb', 2) + pg('Canary vs Blue-Green', 'view-module', 2) +
+    pg('Release Process Overview', 'relativity', 1, true) + pg('Argo CD', 'tag', 1) + pg('Feature Flags', 'lightbulb', 1) +
+    dir('Operations', 4, 0, true) + pg('Error Budget', 'lightbulb', 1) + pg('Postmortem', 'lightbulb', 1) + pg('PagerDuty', 'tag', 1) + pg('Grafana', 'tag', 1) +
+    dir('Code Review', 2, 0, false) +
+    pg('Platform Team', 'tag', 0) +
+    '<div class="wiki-directory-load-more" style="--d:0">' + ic('chevron-down') + '<span>Load more</span></div></div>';
+}
+function listView() {
+  var it = [['Release Process Overview', 'End-to-end path from merged PR to production, including canary stages and rollback criteria.', 'Dec 8, 2026', 1], ['Blue-Green Deployment', 'Two identical production environments; traffic switches atomically after smoke tests pass.', 'Dec 7, 2026'], ['Canary Release', 'Gradual traffic shift to a new version while watching error-rate and latency SLIs.', 'Dec 7, 2026'], ['Error Budget', 'Allowed unreliability derived from the SLO; consumed by incidents and risky rollouts.', 'Dec 5, 2026']];
+  return '<div style="margin:4px 0">' + it.map(function (x) { return '<div class="wiki-page-item wiki-page-item--list' + (x[3] ? ' active' : '') + '"><div class="wiki-page-item-title">' + x[0] + '</div><div class="wiki-page-item-summary">' + x[1] + '</div><div class="wiki-page-item-meta"><span>' + x[2] + '</span></div></div>'; }).join('') + '</div>';
+}
+function sidebar(st) {
+  var h = '<aside class="wiki-sidebar"><div class="wiki-sidebar-header">' +
+    '<button class="recovery-trigger">' + ic(st.failed ? 'error-circle' : 'file') + '<span>Document Wiki results</span>' + (st.failed ? '<span class="recovery-trigger-count">3</span>' : '') + '</button>';
+  if (st.queue) h += '<div class="wiki-queue-status"><span class="t-loading"></span><span>7 pending tasks in Wiki queue</span></div>';
+  if (st.issues) h += '<div class="wiki-global-issues-status" data-open="issuesDrawer">' + ic('error-circle') + '<span>2 Pending Content Issues</span></div>';
+  h += '<div class="t-input">' + ic('search') + '<input placeholder="Search wiki pages..." value="' + (st.q || '') + '"></div></div><div class="wiki-page-list">';
+  if (st.loading) {
+    h += [60, 80, 70, 90, 65, 75, 55].map(function (w) { return '<div style="padding:8px 10px"><div class="skel" style="height:14px;width:' + w + '%"></div></div>'; }).join('');
+  } else if (st.search) {
+    h += (st.search === 'none') ? '<div class="wiki-empty-state"><p class="wiki-empty-desc">No matching pages found</p></div>' :
+      ['Canary Release|Gradual traffic shift to a new version while watching error-rate and latency SLIs.|Dec 7, 2026', 'Canary vs Blue-Green|Side-by-side comparison of risk, cost and rollback speed.|Dec 3, 2026'].map(function (r, i) {
+        r = r.split('|'); return '<div class="wiki-page-item"><div class="wiki-page-item-title">' + r[0] + '</div><div class="wiki-page-item-summary">' + r[1] + '</div><div class="wiki-page-item-meta"><span>' + r[2] + '</span></div></div>'; }).join('');
+  } else if (st.empty) {
+    h += '<div class="wiki-empty-state"><div class="wiki-empty-icon">' + ic('file-unknown', 36) + '</div><p class="wiki-empty-title">No wiki pages yet</p><p class="wiki-empty-desc">Upload documents with Wiki enabled to auto-generate knowledge pages</p></div>';
+  } else {
+    h += '<div class="wiki-nav-item' + (st.index ? ' active' : '') + '"><span class="wiki-nav-icon">' + ic('catalog') + '</span><span class="wiki-nav-text">Index</span></div><div class="wiki-sidebar-divider"></div>';
+    h += '<div class="wiki-tree-panel">' + tabsHtml('knowledge', 14, 6) + (st.list ? listView() : tree()) + '</div>';
+  }
+  return h + '</div></aside>';
+}
+function badges(extra) {
+  return '<div class="wiki-reader-title-badges">' + (extra || '') + '<span class="wiki-badge">' + ic('relativity') + 'Synthesis</span><span class="wiki-badge wiki-badge--ver">v4</span>' +
+    '<span class="wiki-badge" title="Manually edited">' + ic('user') + 'Manually edited</span><span class="wiki-badge">' + ic('link') + 'release-flow</span><span class="wiki-badge">' + ic('link') + 'deploy pipeline</span></div>';
+}
+function actions(editing) {
+  if (editing) return '<div class="wiki-reader-actions"><button class="t-btn primary sm">Save</button><button class="t-btn text sm">Cancel</button></div>';
+  return '<div class="wiki-reader-actions"><span class="assistant-btn" title="Read content">' + ic('book-open') + '</span>' +
+    '<button class="wiki-action-btn" title="Edit">' + ic('edit') + '</button><button class="wiki-action-btn" data-open="rev" title="History">' + ic('history') + '</button>' +
+    '<button class="wiki-action-btn" onclick="location.href=\'WikiGraph.html#ego\'" title="View in Graph">' + ic('chart-bubble') + '</button>' +
+    '<button class="wiki-action-btn wiki-action-btn--danger" data-open="del" title="Delete">' + ic('delete') + '</button></div><div class="wiki-reader-aside-meta-item">' + ic('time', 14) + 'Dec 8, 2026, 09:41</div>';
+}
+function reader(st) {
+  if (st.loading) return '<div class="wiki-reader"><div class="skel" style="height:30px;width:40%;margin:12px 0"></div><div class="skel" style="height:14px;width:90%;margin:10px 0"></div><div class="skel" style="height:14px;width:80%;margin:10px 0"></div><div class="skel" style="height:180px;margin:24px 0"></div></div>';
+  if (st.index) return '<div class="wiki-reader"><div class="wiki-reader-header"><h2 class="wiki-reader-title">Index</h2><div class="wiki-reader-meta" style="margin-top:8px"><span class="t-tag sm outline">Directory</span></div></div><div class="wiki-reader-body"><h2>Knowledge</h2><ul><li><a class="wiki-content-link">Release Process Overview</a> - End-to-end path from merged PR to production.</li><li><a class="wiki-content-link">Blue-Green Deployment</a> - Atomic traffic switch between two environments.</li><li><a class="wiki-content-link">Error Budget</a> - Allowed unreliability derived from the SLO.</li></ul><h2>Summaries</h2><ul><li><a class="wiki-content-link">Incident Response Handbook</a></li><li><a class="wiki-content-link">Code Review Guidelines</a></li></ul></div><div style="text-align:center;color:var(--td-text-color-placeholder);font-size:13px;padding:16px">Loading…</div></div>';
+  if (st.empty) return '<div class="wiki-reader"><div class="wiki-reader-empty"><div class="wiki-empty-icon">' + ic('browse', 48) + '</div><p class="wiki-empty-title">No wiki pages yet</p><p class="wiki-empty-desc">Upload documents with Wiki enabled to auto-generate knowledge pages</p></div></div>';
+  if (st.none) return '<div class="wiki-reader"><div class="wiki-reader-empty"><div class="wiki-empty-icon">' + ic('browse', 48) + '</div><p class="wiki-empty-title">Select a page from the left to view its content</p></div></div>';
+  var title = st.editing ? '<div class="t-input wiki-edit-title"><span class="v">Release Process Overview</span></div>' :
+    '<h2 class="wiki-reader-title"><span>Release Process Overview</span>' + (st.issueIcon ? '<span class="wiki-issue-trigger" data-open="issuePop" title="This page has 2 pending knowledge conflicts or errors">' + ic('error-circle-filled', 20) + '</span>' : '') + '</h2>';
+  var lead = st.editing ? '<textarea class="t-textarea" rows="2" style="margin-top:10px" placeholder="One-line summary (shown in the index)">End-to-end path from a merged pull request to production, including canary stages, approvals and rollback criteria.</textarea>' :
+    '<p class="wiki-reader-lead">End-to-end path from a merged pull request to production, including canary stages, approvals and rollback criteria.</p>';
+  var h = '<div class="wiki-reader"><div class="wiki-nav-bar"><a class="wiki-nav-back">' + ic('arrow-left', 14) + '<span>Back to Canary Release</span></a></div><div class="wiki-reader-header"><div class="wiki-reader-title-row"><div class="wiki-reader-title-block">' + title +
+    badges(st.editing ? '<span class="wiki-badge wiki-badge--editing">Editing</span>' : '') + lead + '</div><div class="wiki-reader-aside">' + actions(st.editing) + '</div></div></div>';
+  if (st.editing) {
+    h += '<div class="wiki-page-editor"><textarea class="t-textarea mono" rows="14">## Overview\nEvery change to a production service ships through the same pipeline: review, build, [[canary-release]], and promotion. Deploys are executed by [[argo-cd]] and observed in [[grafana]].\n\n## Strategy selection\n| Service tier | Strategy | Bake time |\n|---|---|---|\n| Tier 0 | [[blue-green-deployment]] | 30 min |</textarea>';
+    if (st.conflict) h += '<div class="t-alert warning">' + ic('error-circle', 18) + '<span>Save conflict: the page was updated to v5 by someone else. Reload the latest version (discarding your draft) or overwrite (the overwritten version stays in history).</span><span class="op"><span class="t-link">Load latest</span><span class="t-link warning">Overwrite</span></span></div>';
+    return h + '</div></div>';
+  }
+  h += '<div class="wiki-reader-body">' + BODY + '</div><footer class="wiki-reader-footer">' +
+    '<div class="wiki-reader-footer-row"><span class="wiki-reader-footer-label">Linked from</span><span class="wiki-reader-footer-value"><a class="wiki-content-link">Canary Release</a><a class="wiki-content-link">Blue-Green Deployment</a><a class="wiki-content-link">Incident Response Handbook</a><a class="wiki-content-link">Platform Team</a></span></div>' +
+    '<div class="wiki-reader-footer-row"><span class="wiki-reader-footer-label">Source documents</span><span class="wiki-reader-footer-value"><a class="wiki-content-link">deployment-runbook.pdf</a><a class="wiki-content-link">release-policy-2026.docx</a><a class="wiki-content-link">sre-handbook.md</a></span></div></footer></div>';
+  return h;
+}
+var STATES = {
+  ready: {}, loading: {loading: 1}, empty: {empty: 1}, building: {queue: 1, issues: 0, failed: 1}, issues: {issues: 1, issueIcon: 1}, issuePop: {issues: 1, issueIcon: 1, pop: 1},
+  search: {q: 'canary', search: 'hits'}, searchNone: {q: 'kubernetez', search: 'none'}, index: {index: 1}, none: {none: 1}, list: {list: 1},
+  editing: {editing: 1}, conflict: {editing: 1, conflict: 1}, create: {dlg: 'create'}, del: {pop: 'del'}, rev: {dlg: 'rev'}, issuesDrawer: {issues: 1, issueIcon: 1, dlg: 'issues'}
+};
+function render(k) {
+  var st = STATES[k] || {}; S = st;
+  var h = W.header('wiki', k === 'building') + '<div class="wiki-main-area"><div class="wiki-browser" style="position:relative">' + sidebar(st) + '<div class="wiki-content">' + reader(st) + '</div>';
+  if (st.pop === 1) h += '<div class="popup" style="left:300px;top:112px"><div class="wiki-issue-popup-content"><div class="wiki-issue-popup-header"><span>Content Optimization Suggestions (2)</span><span class="assistant-btn">AI Auto-Fix</span></div><div class="wiki-issue-popup-list">' +
+    issue('warning', 'Mixed Info', 'Section "Strategy selection" mixes Tier 1 canary steps with the Tier 0 blue-green policy; consider splitting by tier.', 1) + issue('danger', 'Factual Conflict', 'Bake time for Tier 1 is 15 min here but 10 min in "Canary Release".', 1) + '</div></div></div>';
+  if (st.pop === 'del') h += '<div class="popup" style="right:56px;top:128px;padding:14px 16px;width:300px"><div class="anchored-form-popup-body" style="margin:0">Delete page "Release Process Overview"? It will disappear from the wiki.</div><div class="anchored-form-popup-footer"><button class="t-btn sm" data-k="ready">Cancel</button><button class="t-btn danger sm">Confirm</button></div></div>';
+  h += '</div></div>';
+  if (st.dlg === 'create') h += '<div class="mask"></div><div class="t-dialog" style="width:520px"><h4>Create wiki page</h4><div class="wiki-create-page-form" style="width:auto">' +
+    f('Title', '<div class="t-input"><span class="v">Feature Flag Lifecycle</span></div>') + f('Slug (page address)', '<div class="t-input"><span class="v">concept/feature-flag-lifecycle</span></div><div class="wiki-create-page-hint">Letters/digits/dashes, "/" for hierarchy; cannot be changed later</div>') +
+    f('Page type', '<div class="t-select"><span>Concepts</span>' + ic('chevron-down') + '</div>') + f('Content (optional)', '<textarea class="t-textarea mono" rows="5" placeholder="Markdown body, [[wiki-link]] syntax supported"></textarea>') +
+    '</div><div class="foot"><button class="t-btn">Cancel</button><button class="t-btn primary">Confirm</button></div></div>';
+  if (st.dlg === 'issues') h += '<div class="mask"></div><div class="t-drawer" style="width:480px"><div class="t-drawer-head">Global Pending Content Issues<span class="x">' + ic('close') + '</span></div><div class="wiki-issue-popup-list" style="padding:16px 24px;max-height:none;overflow:auto">' +
+    issue('warning', 'Mixed Info', null, 0, 'Release Process Overview', 'Section "Strategy selection" mixes Tier 1 canary steps with the Tier 0 blue-green policy.') + issue('danger', 'Factual Conflict', null, 0, 'Canary Release', 'Bake time 10 min contradicts "Release Process Overview" (15 min).') + '</div></div>';
+  if (st.dlg === 'rev') h += '<div class="toast success" style="top:auto;bottom:24px">' + ic('history', 16) + 'Open <a href="WikiRevisions.html" style="color:var(--td-brand-color)">WikiRevisions.html</a> for the drawer</div>';
+  document.getElementById('stage').innerHTML = h;
+}
+function f(l, c) { return '<div class="wiki-create-page-field"><label>' + l + '</label>' + c + '</div>'; }
+function issue(th, label, desc, fix, page, d2) {
+  return '<div class="wiki-issue-popup-item"><div class="wiki-issue-popup-main"><div class="wiki-issue-popup-tags"><span class="t-tag sm ' + th + '">' + label + '</span></div><div class="wiki-issue-popup-desc">' +
+    (page ? '<div style="font-weight:500;margin-bottom:4px;color:var(--td-brand-color);cursor:pointer">' + ic('link', 12) + ' Page: ' + page + '</div>' + d2 : desc) + '</div><div class="wiki-issue-popup-meta"><span>AI Linter</span><div class="wiki-issue-popup-actions">' +
+    (page ? '<span class="wiki-issue-popup-action" style="font-weight:500;color:var(--td-brand-color)">' + ic('arrow-right-circle') + '&nbsp;Go to fix</span>' : '<span class="assistant-btn">Fix</span>') + '<span class="wiki-issue-popup-action" style="color:var(--td-text-color-placeholder)">Ignore False Alarm</span></div></div></div></div>';
+}
+var go = W.states([['ready', 'Ready (tree)'], ['loading', 'Loading'], ['empty', 'Empty KB'], ['building', 'Building (queue + failed docs)'], '|', ['list', 'List view'], ['search', 'Search hits'], ['searchNone', 'Search: no results'], ['index', 'Index overview'], ['none', 'No page selected'], '|',
+  ['issues', 'Pending issues'], ['issuePop', 'Page issues popup'], ['issuesDrawer', 'Global issues drawer'], '|', ['editing', 'Editing'], ['conflict', 'Edit conflict (409)'], ['create', 'Create page dialog'], ['del', 'Delete confirm']], render);
+document.getElementById('stage').addEventListener('click', function (e) {
+  var o = e.target.closest('[data-open]'); if (o) { go(o.dataset.open === 'rev' ? 'rev' : o.dataset.open); return; }
+  var k = e.target.closest('[data-k]'); if (k) go(k.dataset.k);
+  if (e.target.closest('.wiki-tab-bar-action[title="New page"]')) go('create');
+  if (e.target.closest('.t-btn') && S.dlg === 'create' && /Cancel|Confirm/.test(e.target.textContent)) go('ready');
+  if (e.target.closest('.mask')) go('ready');
+});
+</script></body></html>
