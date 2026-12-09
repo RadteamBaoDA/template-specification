@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python ≥ 3.11, FastAPI + Uvicorn, psycopg 3 (+ `psycopg_pool`), pydantic v2, PyYAML, httpx, `tree-sitter` ≥ 0.25 + `tree-sitter-language-pack`, Jinja2 (`SandboxedEnvironment`), `regex` (timeouts for glossary patterns), python-multipart, pytest.
 
-**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.5; v1.4–v1.5 changed only §9 S5–S10, §13 and config, so P1a is affected only by `max_override`, the `repo.rollup` job kind and the `context_too_small` admission check) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
+**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.6; v1.4–v1.6 changed only §9 S5–S10, §13 and config, so P1a is affected only by `max_override`, the `repo.rollup` job kind and the `context_too_small` admission check) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
 
 **Repository:** new git repository `codewiki` (location chosen at execution). All paths below are relative to its root.
 
@@ -21,7 +21,7 @@
 - Python `>=3.11`; PostgreSQL schema name from config `postgres.schema` (default `codewiki`); psycopg 3, never psycopg2.
 - Deployment config is the YAML of §16.5, loaded from `CODEWIKI_CONFIG` (path). Secrets come only from the env vars named by `*_env` keys.
 - Workspace/repo defaults, verbatim from §16.5: `wiki.language: en`, `depth: comprehensive`, `merge: false`, `max_pages: 120`, `components {max_files: 150, min_files: 3}`, `summaries {scope: non_test, file_max_tokens: 6000}`, `writer.retries: 2`, `validate {mermaid: true, min_chars: 800}`, `flows.max_depth: 6`, `eval {l1: sample, l1_ratio: 0.3, l2: on, page_min: 0.8, repo_min_coverage: 0.9, repair_on_fail: false, judge_votes: 3, judge_models: [], judge_min_precision: 0.85}`.
-- Limits, verbatim: `max_active_runs: 2`, `max_repos_per_run: 30`, `max_files_per_repo: 10000`, `max_loc_per_repo: 500000`, `max_loc_per_run: 2000000`, `max_tokens_per_run: {input: 60000000, output: 10000000}`, `max_run_hours: 24`, `max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}`.
+- Limits, verbatim: `max_active_runs: 2`, `max_repos_per_run: 30`, `max_files_per_repo: 10000`, `max_loc_per_repo: 500000`, `max_loc_per_run: 2000000`, `max_tokens_per_run: {input: 60000000, output: 10000000}`, `max_run_hours: 24`, `max_override: {max_loc_per_repo: 2000000, max_loc_per_run: 4000000, max_tokens_per_run: {input: 150000000, output: 25000000}}`.
 - Redaction config, verbatim: `redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}`.
 - Redaction placeholder: `«redacted:<kind>»`. Redaction keeps line count and is deterministic.
 - The module stores no raw source (NFR-03). Raw bytes live only in the in-memory/disk LRU (FR-IN-01, default 2 GB).
@@ -102,7 +102,7 @@ tests/ (mirrors src; tests/conftest.py; tests/tools/mkgraph.py; tests/fixtures/�
 def test_example_config_loads():
     cfg = load_config("config/codewiki.example.yaml", env={})
     assert cfg.limits.max_files_per_repo == 10000
-    assert cfg.limits.max_override == {"max_loc_per_repo": 2000000, "max_tokens_per_run": {"input": 150000000, "output": 25000000}}
+    assert cfg.limits.max_override == {"max_loc_per_repo": 2000000, "max_loc_per_run": 4000000, "max_tokens_per_run": {"input": 150000000, "output": 25000000}}
     assert cfg.llm.catalogue["gemma-4-12b"].locality == "local"
     assert cfg.llm.catalogue["public-large"].locality == "public"
     assert cfg.redaction.entropy_min == 4.0 and cfg.redaction.max_findings_per_file == 50

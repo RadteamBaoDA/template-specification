@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-CWIKI-001 |
-| Version | 1.5 |
+| Version | 1.6 |
 | Date | 2026-12-09 |
 | Audience | Implementation agents and engineers |
 | Language | English. Vietnamese translation: `2026-12-09-code-wiki-design.vi.md`; this English file is normative on conflict |
-| Companion | `2026-12-09-code-wiki-skill-packs.en.md` — skill pack format and catalogue (normative for §7) |
+| Companion | `2026-12-09-code-wiki-skill-packs.en.md` — skill pack format and catalogue (normative for §7); `2026-12-09-code-wiki-functional-algorithms.en.md` — System Brief and functional wiki algorithms (normative for §8 profile `functional@1` and steps S3b, S4b, S5b, S5c); `2026-12-09-code-wiki-generation-algorithms.en.md` — worked algorithms for §9 S5–S10 (procedures, record shapes, prompt skeletons; this spec wins on conflict) |
 | Reference | `deepwiki-open` (AsyncFuncAI/deepwiki-open), local clone at commit `327da97`, reference only. Product references: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
 | Status | Approved by the user 2026-12-09 (v1.3); v1.4 and v1.5 add the generation algorithm detail, model sizing and the small-context strategy the user asked for the same day. Decisions in §23.1; open points in §23.2 run on their accepted defaults |
-| Change note | 1.5: small context windows (§9.8: stateless bounded calls, split rules, section mode, quality rules); budgets derived from `context_window`, minimum 16K; `parallel_requests` is the only capacity setting (model infrastructure out of scope); repair per section; L2 one call per probe. 1.4: generation algorithm detailed (§9.2–§9.7: roll-up summaries, code-first planning in two passes with a code fallback, depth changes the structure, context block caps, prompt layout, code-generated parts, merged wiki); model requirements and capacity (FR-LLM-08..10); `repo.rollup` job; admin override for the token limit. 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
+| Change note | 1.6: System Brief (S5b) and the functional wiki profile `functional@1` for PM/PO/BA/testers, with new signal facts and business labels, by reference to the companion SPEC-CWIKI-001-FA; `wiki.profiles` replaces `wiki.profile`; `max_loc_per_run` may be overridden up to 4M. 1.5: small context windows (§9.8: stateless bounded calls, split rules, section mode, quality rules); budgets derived from `context_window`, minimum 16K; `parallel_requests` is the only capacity setting (model infrastructure out of scope); repair per section; L2 one call per probe. 1.4: generation algorithm detailed (§9.2–§9.7: roll-up summaries, code-first planning in two passes with a code fallback, depth changes the structure, context block caps, prompt layout, code-generated parts, merged wiki); model requirements and capacity (FR-LLM-08..10); `repo.rollup` job; admin override for the token limit. 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
 
 ---
 
@@ -322,10 +322,13 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), othe
 
   Merged workspace wiki (`wiki.merge: true`): System Overview, Service Catalog (table by code), Service Map (diagram by code), End-to-end Flows across repos, Cross-cutting Concerns, Unresolved Integrations, Glossary.
 - FR-PROF-04. Profiles are data (YAML + templates) stored and versioned like packs; v1 ships `wiki` and a test profile (AC-30). SDLC profiles (V-model, Agile, Agentic) are later specs and MUST NOT require pipeline code changes beyond new `builtin:` extractors.
+- FR-PROF-05. The **Functional profile** `functional@1` (UI → use case → behavior, for PM, PO, BA and testers) and its document types, outlines and writing rules are defined in the companion SPEC-CWIKI-001-FA §5. It is enabled per workspace through `wiki.profiles`; profiles share S1–S5c and run planning, writing, validation, publishing and evaluation separately.
 
 ---
 
 ## 9. Generation pipeline (FR-GEN)
+
+Worked procedures, record shapes and prompt skeletons for S5–S10 are in the companion SPEC-CWIKI-001-GA.
 
 ### 9.1 Steps
 
@@ -344,6 +347,8 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), othe
 | S9b Evaluate (pre-publish) | page → L0 page checks, L1 claims (sampled), optional regeneration (FR-EVAL-02) | judge |
 | S10 Publish | pages → store, index, pointer | embed |
 | S11 Evaluate (post-publish) | published repo → L0 coverage, L2 probes (need the search index) | judge |
+
+Steps added by the companion SPEC-CWIKI-001-FA, all before S6: **S3b Signals** (new fact kinds: user-visible texts, messages, validations, guards, state transitions, permissions, data effects, test cases; inside S3), **S4b Labels** (business labels moved along flows; inside S4), **S5b System Brief** (evidence-backed model of actors, capabilities, entities, external systems and open questions; its digest is in the shared part of every planner and writer prompt), **S5c Functional model** (use cases, rules, lifecycles, permission matrix, test scenarios; only with profile `functional`).
 
 ### 9.2 Summaries (S5)
 
@@ -510,14 +515,14 @@ No step needs a whole file, component, page or repo in one call. Every LLM call 
 ## 12. Job queue, execution and run limits (FR-JOB)
 
 - FR-JOB-01. Queue = PostgreSQL table `job`; claim with `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)` ordered by `priority, fair_rank, created_at` (`fair_rank` = running jobs of the same run) so runs share workers.
-- FR-JOB-02. Job kinds: `run.admit` (cpu) → per repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, once all repos of the run have facts) → `repo.summarize` × batches of 50 files (llm) → `repo.rollup` (llm, component/screen/repo summaries, FR-GEN-14) → `repo.plan` (llm, passes A and B, FR-GEN-25..26) → `page.write` × pages (llm, includes S7–S9b: L1 for sampled pages before publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu for L0 coverage; llm for L2, after publish) → merged `workspace.plan/page/publish` if enabled → `run.finalize`.
+- FR-JOB-02. Job kinds: `run.admit` (cpu) → per repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, once all repos of the run have facts) → `repo.summarize` × batches of 50 files (llm) → `repo.rollup` (llm, component/screen/repo summaries, FR-GEN-14) → `repo.brief` (llm, System Brief, FA §3) → `repo.functional` (llm, only with profile `functional`, FA §4) → `repo.plan` per enabled profile (llm, passes A and B, FR-GEN-25..26) → `page.write` × pages (llm, includes S7–S9b: L1 for sampled pages before publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu for L0 coverage; llm for L2, after publish) → merged `workspace.plan/page/publish` if enabled → `run.finalize`.
 - FR-JOB-03. Fan-in counters decremented in the same transaction that completes a child; the transaction reaching 0 enqueues the next job; unique index on `(run_id, repo_id, kind, payload->>'key')` prevents double enqueue.
 - FR-JOB-04. Leases with heartbeat (30 s) and a reaper (60 s); jobs idempotent (outputs keyed by hashes or `(run_id, key)` upserts).
 - FR-JOB-05. Retries for transient errors (timeouts, 429, 5xx, connection) with exponential backoff + jitter (30 s → 15 min), `max_attempts` 4; permanent errors fail at once; a failed page still decrements its counter; a failed repo-level job marks the repo failed.
 - FR-JOB-06. Cancel: run `CANCELLING`, queued jobs cancelled, running jobs stop between LLM calls; pointers untouched.
 - FR-JOB-07. One active run per workspace (partial unique index); a second request returns 409 with the active run id.
 - FR-JOB-10. Admission limits (overridable by admins within `limits.max_override`): repos per run 30, files per repo 10K, LOC per repo 500K, LOC per run 2M, estimated tokens per run (60M in / 10M out). Estimate from file token counts, cache hit rate, page budget, evaluation settings; stored in `run.estimate`.
-- FR-JOB-11. Runtime budgets: stop enqueuing LLM jobs at 120% of the estimate or `limits.max_tokens_per_run`; remaining pages `failed: budget`, run `COMPLETED_WITH_ERRORS`. Run wall clock ≤ 24 h. Job timeouts: import 30 min, detect 10, facts 60, summarize batch 20, rollup 30, plan 15, page 10, publish 30, evaluate 60. Per-file tree-sitter query timeout 10 s in a child process pool, RSS cap 1 GB.
+- FR-JOB-11. Runtime budgets: stop enqueuing LLM jobs at 120% of the estimate or `limits.max_tokens_per_run`; remaining pages `failed: budget`, run `COMPLETED_WITH_ERRORS`. Run wall clock ≤ 24 h. Job timeouts: import 30 min, detect 10, facts 60, summarize batch 20, rollup 30, brief 30, functional 30, plan 15, page 10, publish 30, evaluate 60. Per-file tree-sitter query timeout 10 s in a child process pool, RSS cap 1 GB.
 - FR-JOB-12. Parallel LLM requests per model: `limits.llm.<model>.parallel_requests` (default 16) is the module's only capacity setting; model serving is outside this spec. Slots are PostgreSQL advisory locks shared by all workers. Workers issue calls asynchronously, and calls inside one job (files of a summary batch, sections of a page, judge votes, planner batches) run in parallel within the free slots. RPM/TPM are enforced by LiteLLM; 429 is transient. `reserved_interactive` slots (default 1) are kept free for read API query embeddings and future interactive use.
 - FR-JOB-13. At most `limits.max_active_runs` (2) runs `RUNNING`; others wait FIFO.
 - FR-JOB-14. Metrics at `/metrics`: queue depth by kind, latency, retries, slot waits, tokens by model/role/run.
@@ -661,7 +666,9 @@ Library: packs (version, tier, status, fixtures ✓) · overlays · profiles
 | `admin_groups` | string[] | `[]` | group names from the web app's IdP |
 | `repos` | `{source_repo_id, name}`[] | `[]` | `source_repo_id` must exist in the Source module; ≤ `limits.max_repos_per_run` |
 | `wiki.language` | enum (lang codes, deepwiki-open list) | `en` | one per workspace |
-| `wiki.profile` | string (profile id@version) | `wiki@1` | enabled profiles only |
+| `wiki.profiles` | string[] (profile id@version) | `["wiki@1"]` | enabled profiles only; `functional@1` adds the functional wiki (FR-PROF-05) |
+| `brief.consensus_votes` / `brief.max_questions` / `brief.review` | int / int / enum `off|on` | 3 / 20 / `off` | FA §7; `brief.review: on` makes a run wait after S5b |
+| `functional.max_use_case_pages` / `functional.max_pages` | int / int | 150 / 250 | FA §5 |
 | `wiki.depth` | enum `concise|comprehensive` | `comprehensive` | |
 | `wiki.merge` | bool | `false` | merged system wiki (FR-PROF-03) |
 | `wiki.max_pages` | int | 120 | 10–300 |
@@ -784,7 +791,7 @@ limits:
   max_tokens_per_run: {input: 60000000, output: 10000000}
   max_run_hours: 24
   llm: {gemma-4-12b: {parallel_requests: 16, reserved_interactive: 1}, public-large: {parallel_requests: 16, reserved_interactive: 1}}
-  max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
+  max_override: {max_loc_per_repo: 2000000, max_loc_per_run: 4000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
 retention: {keep_runs: 3, audit_days: 365, eval_days: 365}
 redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}
 read: {max_code_lines: 150, max_results: 30}
@@ -912,6 +919,7 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | P1a | Schema, queue, cpu workers, Source/Graph adapters + importer (+ derived features), detection engine, pack loader (declarative + builtin), wave-1 language packs, core facts, linking engine, settings API | AC-01, AC-02, AC-04, AC-50..AC-55 |
 | P1b | llm workers, gate, slots, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, generated parts, publishing, `cw_code` copy, read API subset used by the mock UI (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-19, AC-22, AC-23, AC-30 |
 | P1c | Wave-1 framework/platform packs (FE, BE, desktop/legacy, embedded) with fixtures; app units; UI facts + wireframes; cross-repo links; flows | AC-03, AC-05, AC-06, AC-60..AC-68 |
+| P1d | Signals (S3b), business labels (S4b), System Brief (S5b), functional model (S5c), profile `functional@1`, exception queue API (companion SPEC-CWIKI-001-FA) | AC-70..AC-83 |
 | P2 | Rest of the read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), L1/L2 evaluation, feedback, L3 support | AC-20, AC-21, AC-24..AC-26, AC-40..AC-44 |
 | Later | Wave-2 packs; SDLC profiles (V-model, Agile, Agentic) as separate specs; agent; incremental update; codemap / code tours (D-29) | – |
 
@@ -954,6 +962,7 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | AC-54 | `confidential` workspace with a `public` writer model is rejected at admission; no request reaches it |
 | AC-55 | Uploading a pack that references a `builtin:` extractor absent from the release is rejected; a declarative pack with fixtures validates and runs |
 | AC-60..AC-68 | Per wave-1 pack fixture: expected facts extracted (companion §5 lists the fixture expectations for `angular`, `react`, `node-*`, `java-spring-boot`, `go-http`, `csharp-winforms`, `csharp-netfx`, `cpp-mfc`, `c-embedded`+`rtos`) |
+| AC-70..AC-83 | System Brief and functional wiki: listed in the companion SPEC-CWIKI-001-FA §7 |
 
 ---
 
@@ -1025,6 +1034,9 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | D-31 | Planning is code first (frame, ranking, selection by code; the LLM names, ranks, merges and proposes ≤ 5 topics) with a code fallback; context blocks have fixed caps (FR-GEN-34) | Author's call |
 | D-32 | Minimum one chat model (≥ 16K context) + one embedding model; a second chat model is recommended for judge consensus; throughput is set only by `parallel_requests`, model serving is out of scope; admins may raise the token limit up to 150M in / 25M out (FR-LLM-08..10, FR-JOB-12) | User (parallel requests, no infra), author's call (rest) |
 | D-33 | Small context windows: stateless bounded calls, split rules, section mode, completeness and grounding owned by code (§9.8) | User (quality must hold), author's call (design) |
+| D-34 | System Brief before planning: built by code from facts, named by LLM consensus, verified by code, with self-resolved open questions; no person is required and none blocks a run (FA §3) | User (minimize human work), author's call (design) |
+| D-35 | Functional wiki as a separate profile `functional@1` for PM, PO, BA and testers (UI → use case → behavior), delivered in P1d; behavior comes from the functional model, the LLM only phrases it (FA §4–§5) | User |
+| D-36 | The algorithms of D-34 and D-35 are tried first on the local deepwiki-open clone (GA Appendix A and FA Appendix A) before the module implements them | User |
 
 ### 23.2 Open points
 

@@ -3,14 +3,14 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-CWIKI-001 |
-| Phiên bản | 1.5 |
+| Phiên bản | 1.6 |
 | Ngày | 2026-12-09 |
 | Đối tượng | Các agent triển khai và kỹ sư |
 | Ngôn ngữ | Tiếng Việt (bản gốc: `2026-12-09-code-wiki-design.en.md`; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
-| Tài liệu đi kèm | `2026-12-09-code-wiki-skill-packs.en.md` — định dạng và danh mục skill pack (có hiệu lực cho §7) |
+| Tài liệu đi kèm | `2026-12-09-code-wiki-skill-packs.en.md` — định dạng và danh mục skill pack (có hiệu lực cho §7); `2026-12-09-code-wiki-functional-algorithms.en.md` — thuật toán System Brief và wiki functional (có hiệu lực cho §8 profile `functional@1` và các bước S3b, S4b, S5b, S5c); `2026-12-09-code-wiki-generation-algorithms.en.md` — thuật toán chi tiết cho §9 S5–S10 (thủ tục, cấu trúc bản ghi, khung prompt; spec này thắng khi mâu thuẫn) |
 | Tham chiếu | `deepwiki-open` (AsyncFuncAI/deepwiki-open), bản clone cục bộ tại commit `327da97`, chỉ để tham khảo. Tham chiếu sản phẩm: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
 | Trạng thái | Đã được người dùng phê duyệt ngày 2026-12-09 (v1.3); v1.4 và v1.5 bổ sung chi tiết thuật toán sinh nội dung, cấu hình model và chiến lược cho context nhỏ mà người dùng yêu cầu cùng ngày. Các quyết định ở §23.1; các điểm còn mở ở §23.2 chạy theo giá trị mặc định đã chấp nhận |
-| Ghi chú thay đổi | 1.5: context window nhỏ (§9.8: call độc lập có giới hạn, quy tắc tách, section mode, quy tắc chất lượng); budget lấy từ `context_window`, tối thiểu 16K; `parallel_requests` là setting năng lực xử lý duy nhất (hạ tầng model nằm ngoài phạm vi); repair theo section; L2 một call mỗi probe. 1.4: chi tiết hóa thuật toán sinh nội dung (§9.2–§9.7: summary roll-up, planning bằng code trước với hai lượt và fallback bằng code, depth thay đổi cấu trúc, mức trần các khối context, bố cục prompt, phần do code sinh, wiki gộp); yêu cầu model và năng lực xử lý (FR-LLM-08..10); job `repo.rollup`; admin override cho giới hạn token. 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
+| Ghi chú thay đổi | 1.6: System Brief (S5b) và profile wiki functional `functional@1` cho PM/PO/BA/tester, kèm các fact tín hiệu mới và nhãn nghiệp vụ, tham chiếu tới tài liệu đi kèm SPEC-CWIKI-001-FA; `wiki.profiles` thay cho `wiki.profile`; `max_loc_per_run` có thể được override tới 4M. 1.5: context window nhỏ (§9.8: call độc lập có giới hạn, quy tắc tách, section mode, quy tắc chất lượng); budget lấy từ `context_window`, tối thiểu 16K; `parallel_requests` là setting năng lực xử lý duy nhất (hạ tầng model nằm ngoài phạm vi); repair theo section; L2 một call mỗi probe. 1.4: chi tiết hóa thuật toán sinh nội dung (§9.2–§9.7: summary roll-up, planning bằng code trước với hai lượt và fallback bằng code, depth thay đổi cấu trúc, mức trần các khối context, bố cục prompt, phần do code sinh, wiki gộp); yêu cầu model và năng lực xử lý (FR-LLM-08..10); job `repo.rollup`; admin override cho giới hạn token. 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
 
 ---
 
@@ -322,10 +322,13 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), các
 
   Wiki workspace đã gộp (`wiki.merge: true`): System Overview, Service Catalog (bảng do code sinh), Service Map (diagram do code sinh), End-to-end Flows across repos, Cross-cutting Concerns, Unresolved Integrations, Glossary.
 - FR-PROF-04. Profile là dữ liệu (YAML + template), được lưu và đánh phiên bản như pack; v1 đi kèm `wiki` và một profile test (AC-30). Các profile SDLC (V-model, Agile, Agentic) là các spec sau và MUST NOT đòi hỏi thay đổi code pipeline ngoài các extractor `builtin:` mới.
+- FR-PROF-05. **Profile Functional** `functional@1` (UI → use case → behavior, cho PM, PO, BA và tester) cùng các document type, outline và quy tắc viết của nó được định nghĩa trong tài liệu đi kèm SPEC-CWIKI-001-FA §5. Nó được bật theo workspace qua `wiki.profiles`; các profile dùng chung S1–S5c và chạy planning, writing, validation, publishing và evaluation riêng.
 
 ---
 
 ## 9. Pipeline sinh nội dung (FR-GEN)
+
+Thủ tục chi tiết, cấu trúc bản ghi và khung prompt cho S5–S10 nằm trong tài liệu đi kèm SPEC-CWIKI-001-GA.
 
 ### 9.1 Các bước
 
@@ -344,6 +347,8 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), các
 | S9b Evaluate (trước publish) | page → check page L0, claim L1 (lấy mẫu), tùy chọn sinh lại (FR-EVAL-02) | judge |
 | S10 Publish | page → store, index, pointer | embed |
 | S11 Evaluate (sau publish) | repo đã publish → coverage L0, probe L2 (cần search index) | judge |
+
+Các bước do tài liệu đi kèm SPEC-CWIKI-001-FA bổ sung, đều trước S6: **S3b Signals** (các kind fact mới: văn bản người dùng nhìn thấy, message, validation, guard, state transition, permission, data effect, test case; nằm trong S3), **S4b Labels** (nhãn nghiệp vụ được truyền dọc theo flow; nằm trong S4), **S5b System Brief** (mô hình có bằng chứng về actor, capability, entity, hệ thống bên ngoài và các câu hỏi còn mở; digest của nó nằm trong phần dùng chung của mọi prompt planner và writer), **S5c Functional model** (use case, rule, lifecycle, permission matrix, test scenario; chỉ khi bật profile `functional`).
 
 ### 9.2 Summary (S5)
 
@@ -510,14 +515,14 @@ Không bước nào cần cả một file, component, page hay repo trong một 
 ## 12. Job queue, thực thi và giới hạn run (FR-JOB)
 
 - FR-JOB-01. Queue = bảng PostgreSQL `job`; claim bằng `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)` sắp theo `priority, fair_rank, created_at` (`fair_rank` = số job đang chạy của cùng run) để các run chia sẻ worker.
-- FR-JOB-02. Các loại job: `run.admit` (cpu) → theo từng repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, khi mọi repo của run đã có fact) → `repo.summarize` × các batch 50 file (llm) → `repo.rollup` (llm, summary component/screen/repo, FR-GEN-14) → `repo.plan` (llm, lượt A và B, FR-GEN-25..26) → `page.write` × các page (llm, gồm S7–S9b: L1 cho các page được lấy mẫu trước khi publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu cho coverage L0; llm cho L2, sau khi publish) → `workspace.plan/page/publish` gộp nếu bật → `run.finalize`.
+- FR-JOB-02. Các loại job: `run.admit` (cpu) → theo từng repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, khi mọi repo của run đã có fact) → `repo.summarize` × các batch 50 file (llm) → `repo.rollup` (llm, summary component/screen/repo, FR-GEN-14) → `repo.brief` (llm, System Brief, FA §3) → `repo.functional` (llm, chỉ khi bật profile `functional`, FA §4) → `repo.plan` cho từng profile đang bật (llm, lượt A và B, FR-GEN-25..26) → `page.write` × các page (llm, gồm S7–S9b: L1 cho các page được lấy mẫu trước khi publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu cho coverage L0; llm cho L2, sau khi publish) → `workspace.plan/page/publish` gộp nếu bật → `run.finalize`.
 - FR-JOB-03. Bộ đếm fan-in được giảm trong cùng transaction hoàn tất một job con; transaction đưa bộ đếm về 0 sẽ enqueue job kế tiếp; unique index trên `(run_id, repo_id, kind, payload->>'key')` ngăn enqueue trùng.
 - FR-JOB-04. Lease kèm heartbeat (30 s) và reaper (60 s); job idempotent (đầu ra khóa theo hash hoặc upsert `(run_id, key)`).
 - FR-JOB-05. Retry cho lỗi tạm thời (timeout, 429, 5xx, connection) với exponential backoff + jitter (30 s → 15 min), `max_attempts` 4; lỗi vĩnh viễn fail ngay; một page lỗi vẫn giảm bộ đếm của nó; một job cấp repo lỗi đánh dấu repo là failed.
 - FR-JOB-06. Cancel: run `CANCELLING`, các job đang xếp hàng bị hủy, các job đang chạy dừng giữa các lần gọi LLM; pointer không bị đụng tới.
 - FR-JOB-07. Một run active cho mỗi workspace (partial unique index); request thứ hai trả 409 kèm id của run đang active.
 - FR-JOB-10. Giới hạn admission (admin có thể ghi đè trong `limits.max_override`): repo mỗi run 30, file mỗi repo 10K, LOC mỗi repo 500K, LOC mỗi run 2M, token ước lượng mỗi run (60M vào / 10M ra). Ước lượng từ số token của file, tỷ lệ cache hit, page budget, settings đánh giá; lưu trong `run.estimate`.
-- FR-JOB-11. Budget lúc chạy: ngừng enqueue các job LLM ở mức 120% ước lượng hoặc `limits.max_tokens_per_run`; các page còn lại `failed: budget`, run `COMPLETED_WITH_ERRORS`. Thời gian wall clock của run ≤ 24 h. Timeout của job: import 30 phút, detect 10, facts 60, summarize batch 20, rollup 30, plan 15, page 10, publish 30, evaluate 60. Timeout truy vấn tree-sitter mỗi file 10 s trong một process pool con, giới hạn RSS 1 GB.
+- FR-JOB-11. Budget lúc chạy: ngừng enqueue các job LLM ở mức 120% ước lượng hoặc `limits.max_tokens_per_run`; các page còn lại `failed: budget`, run `COMPLETED_WITH_ERRORS`. Thời gian wall clock của run ≤ 24 h. Timeout của job: import 30 phút, detect 10, facts 60, summarize batch 20, rollup 30, brief 30, functional 30, plan 15, page 10, publish 30, evaluate 60. Timeout truy vấn tree-sitter mỗi file 10 s trong một process pool con, giới hạn RSS 1 GB.
 - FR-JOB-12. Số request LLM song song theo từng model: `limits.llm.<model>.parallel_requests` (mặc định 16) là setting năng lực xử lý duy nhất của module; việc serve model nằm ngoài spec này. Slot là advisory lock của PostgreSQL dùng chung cho mọi worker. Worker gửi call bất đồng bộ, và các call trong một job (các file của một batch summary, các section của một page, các phiếu của judge, các batch của planner) chạy song song trong số slot còn trống. RPM/TPM do LiteLLM thực thi; 429 là lỗi tạm thời. Các slot `reserved_interactive` (mặc định 1) được giữ trống cho query embeddings của read API và việc dùng tương tác sau này.
 - FR-JOB-13. Tối đa `limits.max_active_runs` (2) run ở trạng thái `RUNNING`; các run khác chờ theo FIFO.
 - FR-JOB-14. Metric tại `/metrics`: độ sâu queue theo kind, latency, retry, thời gian chờ slot, token theo model/role/run.
@@ -661,7 +666,9 @@ Library: packs (version, tier, status, fixtures ✓) · overlays · profiles
 | `admin_groups` | string[] | `[]` | tên group từ IdP của web app |
 | `repos` | `{source_repo_id, name}`[] | `[]` | `source_repo_id` phải tồn tại trong Source module; ≤ `limits.max_repos_per_run` |
 | `wiki.language` | enum (lang codes, danh sách của deepwiki-open) | `en` | một ngôn ngữ cho mỗi workspace |
-| `wiki.profile` | string (profile id@version) | `wiki@1` | chỉ profile đã enable |
+| `wiki.profiles` | string[] (profile id@version) | `["wiki@1"]` | chỉ profile đã enable; `functional@1` thêm wiki functional (FR-PROF-05) |
+| `brief.consensus_votes` / `brief.max_questions` / `brief.review` | int / int / enum `off|on` | 3 / 20 / `off` | FA §7; `brief.review: on` làm run chờ sau S5b |
+| `functional.max_use_case_pages` / `functional.max_pages` | int / int | 150 / 250 | FA §5 |
 | `wiki.depth` | enum `concise|comprehensive` | `comprehensive` | |
 | `wiki.merge` | bool | `false` | wiki hệ thống được merge (FR-PROF-03) |
 | `wiki.max_pages` | int | 120 | 10–300 |
@@ -784,7 +791,7 @@ limits:
   max_tokens_per_run: {input: 60000000, output: 10000000}
   max_run_hours: 24
   llm: {gemma-4-12b: {parallel_requests: 16, reserved_interactive: 1}, public-large: {parallel_requests: 16, reserved_interactive: 1}}
-  max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
+  max_override: {max_loc_per_repo: 2000000, max_loc_per_run: 4000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
 retention: {keep_runs: 3, audit_days: 365, eval_days: 365}
 redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}
 read: {max_code_lines: 150, max_results: 30}
@@ -912,6 +919,7 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | P1a | Schema, queue, cpu worker, Source/Graph adapter + importer (+ derived feature), detection engine, pack loader (declarative + builtin), language pack wave-1, core fact, linking engine, settings API | AC-01, AC-02, AC-04, AC-50..AC-55 |
 | P1b | llm worker, gate, slot, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, phần do code sinh, publishing, bản sao `cw_code`, tập con read API mà mock UI dùng (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-19, AC-22, AC-23, AC-30 |
 | P1c | Framework/platform pack wave-1 (FE, BE, desktop/legacy, embedded) kèm fixture; app unit; UI fact + wireframe; cross-repo link; flow | AC-03, AC-05, AC-06, AC-60..AC-68 |
+| P1d | Signals (S3b), nhãn nghiệp vụ (S4b), System Brief (S5b), functional model (S5c), profile `functional@1`, API hàng đợi ngoại lệ (tài liệu đi kèm SPEC-CWIKI-001-FA) | AC-70..AC-83 |
 | P2 | Phần còn lại của read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), evaluation L1/L2, feedback, hỗ trợ L3 | AC-20, AC-21, AC-24..AC-26, AC-40..AC-44 |
 | Sau này | Pack wave-2; profile SDLC (V-model, Agile, Agentic) làm spec riêng; agent; incremental update; codemap / code tour (D-29) | – |
 
@@ -954,6 +962,7 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | AC-54 | Workspace `confidential` với model writer `public` bị từ chối lúc admission; không request nào tới được nó |
 | AC-55 | Upload một pack tham chiếu extractor `builtin:` không có trong bản release bị từ chối; một pack declarative kèm fixture được validate và chạy |
 | AC-60..AC-68 | Theo từng fixture pack wave-1: các fact kỳ vọng được trích xuất (companion §5 liệt kê các kỳ vọng fixture cho `angular`, `react`, `node-*`, `java-spring-boot`, `go-http`, `csharp-winforms`, `csharp-netfx`, `cpp-mfc`, `c-embedded`+`rtos`) |
+| AC-70..AC-83 | System Brief và wiki functional: liệt kê trong tài liệu đi kèm SPEC-CWIKI-001-FA §7 |
 
 ---
 
@@ -1025,6 +1034,9 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | D-31 | Planning làm bằng code trước (khung, xếp hạng, chọn lọc bằng code; LLM đặt tên, xếp hạng, gộp và đề xuất ≤ 5 chủ đề) với fallback bằng code; các khối context có mức trần cố định (FR-GEN-34) | Tác giả quyết định |
 | D-32 | Tối thiểu một chat model (context ≥ 16K) + một embedding model; khuyến nghị chat model thứ hai cho đồng thuận của judge; năng lực xử lý chỉ do `parallel_requests` quyết định, việc serve model nằm ngoài phạm vi; admin có thể nâng giới hạn token tới 150M vào / 25M ra (FR-LLM-08..10, FR-JOB-12) | User (request song song, không lo hạ tầng), tác giả quyết định (phần còn lại) |
 | D-33 | Context window nhỏ: call độc lập có giới hạn, quy tắc tách, section mode, độ đầy đủ và grounding do code đảm nhận (§9.8) | User (chất lượng phải giữ), tác giả quyết định (thiết kế) |
+| D-34 | System Brief trước khi planning: code dựng từ fact, LLM đặt tên theo đồng thuận, code kiểm chứng, tự giải các câu hỏi còn mở; không bắt buộc có người và không ai chặn run (FA §3) | User (giảm tối đa việc của người), tác giả quyết định (thiết kế) |
+| D-35 | Wiki functional là một profile riêng `functional@1` cho PM, PO, BA và tester (UI → use case → behavior), giao ở P1d; behavior lấy từ functional model, LLM chỉ diễn đạt (FA §4–§5) | User |
+| D-36 | Thuật toán của D-34 và D-35 được thử trước trên bản clone deepwiki-open cục bộ (GA Phụ lục A và FA Phụ lục A) trước khi module triển khai | User |
 
 ### 23.2 Các điểm còn mở
 
