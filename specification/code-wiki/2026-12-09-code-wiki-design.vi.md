@@ -3,14 +3,14 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-CWIKI-001 |
-| Phiên bản | 1.3 |
+| Phiên bản | 1.4 |
 | Ngày | 2026-12-09 |
 | Đối tượng | Các agent triển khai và kỹ sư |
 | Ngôn ngữ | Tiếng Việt (bản gốc: `2026-12-09-code-wiki-design.en.md`; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
 | Tài liệu đi kèm | `2026-12-09-code-wiki-skill-packs.en.md` — định dạng và danh mục skill pack (có hiệu lực cho §7) |
 | Tham chiếu | `deepwiki-open` (AsyncFuncAI/deepwiki-open), bản clone cục bộ tại commit `327da97`, chỉ để tham khảo. Tham chiếu sản phẩm: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
-| Trạng thái | Đã được người dùng phê duyệt ngày 2026-12-09. Các quyết định ở §23.1; các điểm còn mở ở §23.2 chạy theo giá trị mặc định đã chấp nhận |
-| Ghi chú thay đổi | 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
+| Trạng thái | Đã được người dùng phê duyệt ngày 2026-12-09 (v1.3); v1.4 bổ sung chi tiết thuật toán sinh nội dung và cấu hình model mà người dùng yêu cầu cùng ngày. Các quyết định ở §23.1; các điểm còn mở ở §23.2 chạy theo giá trị mặc định đã chấp nhận |
+| Ghi chú thay đổi | 1.4: chi tiết hóa thuật toán sinh nội dung (§9.2–§9.7: summary roll-up, planning bằng code trước với hai lượt và fallback bằng code, depth thay đổi cấu trúc, mức trần các khối context, bố cục prompt, phần do code sinh, wiki gộp); yêu cầu model và năng lực xử lý (FR-LLM-08..10); job `repo.rollup`; admin override cho giới hạn token. 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
 
 ---
 
@@ -84,7 +84,8 @@ Module biến một snapshot và code graph của nó thành một wiki bền v�
 | Repo | tối đa 500K dòng, 10K file nguồn (giới hạn admission, §12) |
 | Page mỗi repo | concise 6–12, comprehensive 15–60, cộng pack page (screens, APIs …) tối đa `wiki.max_pages` (120) |
 | Model mặc định | Gemma 4 12B, context 64K, tool calling, cục bộ (vLLM/Ollama) sau LiteLLM; public provider là tùy chọn, có gate (§13) |
-| Token budget mỗi call | writer 24K vào + 8K ra; planner ≤ 40K vào; summarizer ≤ 8K vào; judge ≤ 16K vào |
+| Token budget mỗi call | writer 24K vào + 8K ra (concise 4K ra); planner ≤ 40K vào; summarizer ≤ 8K vào; judge ≤ 16K vào |
+| Model (tối thiểu) | một chat model (context ≥ 64K, đầu ra theo JSON schema, tool calling) + một embedding model; khuyến nghị thêm chat model thứ hai cho đồng thuận của judge (FR-LLM-09) |
 | Lưu trữ | PostgreSQL, OpenSearch, S3 hiện có |
 | Worker | `cpu` 2 CPU / 4 GB, `llm` 0.5 CPU / 1 GB (LLM được phục vụ ở nơi khác) |
 
@@ -344,33 +345,102 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), các
 | S10 Publish | page → store, index, pointer | embed |
 | S11 Evaluate (sau publish) | repo đã publish → coverage L0, probe L2 (cần search index) | judge |
 
-### 9.2 Summary
+### 9.2 Summary (S5)
 
 - FR-GEN-10. Summary file cho các file được chọn bởi `summaries.scope` (mặc định `non_test`): đầu vào = path, outline từ các node graph (signature, doc comment), fact của file, nội dung file tối đa `summaries.file_max_tokens` (6,000) và các gợi ý `SKILL.md` liên quan. Đầu ra JSON (validate theo schema): `purpose`, `key_symbols[{name, role}]`, `side_effects`, `notes`. Code gắn `sources` (khoảng toàn file + khoảng của các key symbol).
-- FR-GEN-11. Summary của component, repo, service và screen được dựng từ các summary cấp thấp hơn và fact; mỗi cái giữ `sources` (≤ 20 khoảng).
+- FR-GEN-11. Summary của component, repo, service và screen được dựng từ các summary cấp thấp hơn và fact (FR-GEN-14); mỗi cái giữ `sources` (≤ 20 khoảng).
 - FR-GEN-12. Cache key `(target, content_hash, model, prompt_version, pack_versions_hash, language)`.
+- FR-GEN-13. Chọn file và chia batch:
+  - `non_test` loại các file khớp `test_globs` của các pack đang bật và các mặc định `**/test/**`, `**/tests/**`, `**/__tests__/**`, `*Test.*`, `*Tests.*`, `*_test.*`, `*.spec.*`, `*.test.*`; `all` giữ lại chúng.
+  - File dưới 10 dòng, hoặc không có node graph và không có fact, nhận summary do code dựng (path, outline, fact; `purpose: null`), không gọi LLM.
+  - File vượt `file_max_tokens` được gửi dưới dạng outline của mọi node, sau đó thân các node theo fan-in (giảm dần) cho đến hết budget; summary được đánh dấu `partial: true`.
+  - File được chia 50 file mỗi job `repo.summarize`, sắp theo key component, rồi theo path; mỗi file là một call LLM.
+- FR-GEN-14. Roll-up (job `repo.rollup`, được enqueue khi batch file cuối cùng xong; từ dưới lên, mỗi cấp dùng cấp bên dưới):
+  1. **Summary component.** Đầu vào: tên, loại, các path, thống kê của component; summary các file của nó (`purpose` + `key_symbols`) theo fan-in của file (giảm dần); fact của nó dạng bảng gọn; 10 cạnh liên component có số lượng lớn nhất. Đầu ra JSON: `purpose`, `responsibilities[]`, `key_files[{path, role}]` (≤ 10), `interfaces[{name, kind, role}]`, `depends_on[]` (key component), `notes`. Code loại các mục `key_files` và `depends_on` không có trong đầu vào.
+  2. **Map-reduce** khi đầu vào của một component vượt `llm.budgets.summarizer_in`: summary file được chia thành các nhóm vừa budget, mỗi nhóm cho một summary bộ phận (cùng schema), rồi các summary bộ phận được gộp lại; tối đa 3 cấp.
+  3. **Summary screen**, chỉ khi một pack đang bật có page theo phạm vi screen: với mỗi fact `ui.screen`, đầu vào = các fact field, action, navigation và API call của nó cùng summary file của các handler; đầu ra `purpose`, `user_tasks[]`, `notes`; 10 screen mỗi call (mảng JSON).
+  4. **Summary repo.** Đầu vào: preset và pack, build unit, entry point, summary component (`purpose`, `responsibilities`), 2,000 token đầu của README (đã che) nếu có, `guidance.notes`. Đầu ra: `purpose`, `domain`, `architecture_style`, `main_flows[]` (≤ 8, mỗi cái nêu tên component), `notes`.
+  5. **Summary service** (chỉ wiki gộp) = summary repo + các contract repo cung cấp và tiêu thụ, do code dựng.
+- FR-GEN-15. Call summary vẫn không hợp lệ sau repair và salvage (FR-LLM-02) sẽ lưu summary do code dựng, đánh dấu `degraded: true`; run tiếp tục.
 
-### 9.3 Planning
+### 9.3 Planning (S6)
 
-- FR-GEN-20. Planner nhận khung profile (§8), page template của pack cùng các scope item của chúng (ví dụ danh sách screen, nhóm API), summary và thống kê của component, và repo guidance từ settings (§16.2). Nó trả về JSON (validate theo schema): page tree với `id`, `number`, `title`, `parent`, `purpose`, `doc_type`, `scope_item?`, `components`, `files` (≤ 25), `symbols` (≤ 40), `facts` (key), `related`.
-- FR-GEN-21. Page budget: concise `max(6, min(12, components))`, comprehensive `max(15, min(60, 2 × components))`, cộng pack page, tổng ≤ `wiki.max_pages`. Các scope item vượt budget được planner nhóm lại (ví dụ screen theo khu vực tính năng).
-- FR-GEN-22. Nếu đầu vào vượt `llm.budgets.planner_in`, lập kế hoạch hai lượt: các section trước, sau đó page cho mỗi section.
-- FR-GEN-23. Planner MUST chỉ chọn file, symbol và fact từ các danh sách được cung cấp; những thứ khác bị code loại bỏ. Các page bắt buộc từ profile, pack và repo guidance được code chèn vào nếu planner bỏ sót.
-- FR-GEN-24. `id` của page ổn định giữa các run: suy ra từ `[<unit>--]` + `doc_type` + key của scope item (hoặc key của component), nên key của page vẫn hợp lệ với người đọc (FR-READ-01).
+Planning làm bằng code trước. Code dựng khung các slot page và chọn ứng viên cho mỗi slot; LLM đặt tên, mô tả, xếp hạng, gộp slot và có thể đề xuất vài page chủ đề. Planner lỗi không bao giờ làm repo thất bại.
 
-### 9.4 Lắp ráp context (xác định)
+- FR-GEN-20. Bản ghi page (đầu ra S6, lưu theo run): `page_key`, `number`, `title`, `section`, `parent`, `purpose`, `importance` (`high | medium | low`), `doc_type`, `scope_item?`, `components`, `files` (≤ 25), `symbols` (≤ 40), `facts` (key), `related` (page key), `generated` (id các phần do code sinh).
+- FR-GEN-21. Page budget: concise `max(6, min(12, components))`, comprehensive `max(15, min(60, 2 × components))`, cộng pack page, tổng ≤ `wiki.max_pages`. Budget là mức trần; page lõi của profile và page component tính vào budget, pack page và page mục lục section thì không.
+- FR-GEN-22. Khung (code):
+  1. Slot profile: mỗi document type của profile là `required` hoặc có fact `sources`; một slot nếu granularity là "một page tổng", ngược lại một slot cho mỗi scope item.
+  2. Slot pack: mỗi page template của các pack đang bật (sau khi ghép, FR-PACK-02) có `required: true` hoặc thỏa `required_if`; cùng quy tắc granularity.
+  3. Slot guidance: `guidance.required_pages` (doc type `topic`).
+  4. Mỗi slot nhận key ổn định (FR-GEN-24), section và ứng viên. Các section theo thứ tự: Overview, Architecture, Components, mỗi nhóm page của pack một section (theo thứ tự tier), Flows, Topics, Operations (config, deployment, job), Reference (glossary). Ứng viên theo scope: `repo` → mọi file; `component` → file của nó; `screen` → file trong bằng chứng và handler của nó; `contract-group` và `fact-kind` → file trong bằng chứng của các fact.
+- FR-GEN-23. Xếp hạng và khớp budget (code):
+  - Độ quan trọng component `s = 0.5·n(LOC) + 0.3·n(Σ fan-in) + 0.2·n(số fact)`, `n` = chuẩn hóa min-max trên các component của repo. Component trong `guidance.emphasize` xếp đầu; component trong `guidance.ignore` bị bỏ.
+  - Số slot component = budget − số slot lõi của profile (tối thiểu 1). Các component có `s` cao nhất có page riêng; phần còn lại được nhóm theo build unit, rồi theo thư mục cha, thành page "Other components in <unit>" (comprehensive) hoặc chỉ xuất hiện trong bảng component của trang Architecture (concise).
+  - Slot pack theo scope item được nhóm khi một doc type vượt giới hạn của nó (FR-GEN-29): theo key `group_by` của template (ví dụ tiền tố route, thư mục tính năng), không có thì theo thư mục chung dài nhất; nhóm có hơn 25 file ứng viên bị tách.
+  - File trong slot được xếp hạng: file mang fact của slot trước, rồi theo Σ fan-in của các node, rồi theo LOC, rồi theo path. Symbol: node của fact trước, rồi theo fan-in. Mỗi slot giữ 40 file ứng viên và 60 symbol ứng viên đứng đầu.
+- FR-GEN-24. `id` của page ổn định giữa các run: suy ra từ `[<unit>--]` + `doc_type` + key của scope item (hoặc key của component), nên key của page vẫn hợp lệ với người đọc (FR-READ-01). Page được nhóm hoặc gộp lấy key của thành viên xếp hạng đầu; key của các thành viên khác được giữ làm alias trỏ về nó.
+- FR-GEN-25. Planner lượt A (cấu trúc), một call LLM. Đầu vào: summary repo; danh sách slot (key, section, doc type, tên scope item, cờ required, purpose của các component ứng viên, số fact); depth; `wiki.language`; `guidance.notes` và `guidance.emphasize`. Đầu ra JSON cho mỗi slot: `title` (≤ 80 ký tự, theo `wiki.language`), `purpose` (≤ 300 ký tự), `importance`, tùy chọn `merge_into` (một slot cùng section và doc type; không áp dụng cho slot required). Thêm `topics[]`, các page xuyên suốt mới (ví dụ xử lý lỗi, xác thực, cache): `{title, purpose, components[], keywords[]}`, comprehensive ≤ 5, concise không có. Khi có hơn 60 slot, hoặc đầu vào vượt `llm.budgets.planner_in`, lượt A chạy một lần cho mỗi section, mỗi call lặp lại summary repo và danh sách section.
+- FR-GEN-26. Planner lượt B (chọn lọc), chỉ cho page chủ đề và slot có hơn 25 file ứng viên, 8 page mỗi call. Ứng viên: ứng viên của slot; với chủ đề, file của các component của nó xếp hạng theo BM25 của `keywords` trên summary file (`purpose` + `key_symbols`), rồi fan-in, lấy 40 đầu. Đầu ra mỗi page: `files` (≤ 25) và `related` (page key). Với các slot còn lại code chọn: 25 file đầu, 40 symbol đầu trong các file đó, mọi fact trong phạm vi, và `related` = tối đa 5 page chung nhiều component hoặc fact liên kết nhất.
+- FR-GEN-27. Hậu xử lý (code, luôn chạy): loại các tên không có trong danh sách đầu vào (AC-13); chèn lại các slot required bị thiếu; áp dụng các lần gộp; loại page không required mà không có file và không có fact; title thiếu hoặc trùng thành title của template theo `wiki.language` (tên component cho page component); đánh số theo thứ tự section, rồi `importance`, rồi title; vượt `wiki.max_pages` thì loại page không required có importance thấp nhất, page chủ đề trước.
+- FR-GEN-28. Fallback: lượt A vẫn không hợp lệ sau repair và salvage → title từ template và tên component, purpose từ summary, `importance` theo hạng (một phần ba đầu `high`, giữa `medium`, còn lại `low`); lượt B không hợp lệ → code chọn. Các page bị ảnh hưởng mang `issues: [planner_fallback]`, được liệt kê trong run report.
+- FR-GEN-29. Depth thay đổi cấu trúc, không chỉ số page:
+
+| | concise | comprehensive |
+|---|---|---|
+| Cây | danh sách page phẳng | section → page; mỗi section có page mục lục do code dựng (các page con kèm purpose), không dùng LLM |
+| Page lõi của profile | Overview (gồm build/run và config), Architecture (gồm bảng component), Key Flows (khi có fact flow), Glossary | Overview, Architecture, Key Flows, Configuration and Deployment, Glossary |
+| Component | component đứng đầu có page; còn lại chỉ nằm trong bảng của Architecture | một page cho mỗi component đáng kể; còn lại được nhóm |
+| Pack page | một page cho mỗi doc type; scope item thành section H3 hoặc dòng bảng | một page cho mỗi scope item, tối đa 20 mỗi doc type, sau đó nhóm lại |
+| Page chủ đề | không có | ≤ 5 (lượt A) |
+| Mỗi page | ≤ 4 section H2, ≤ 2 diagram do LLM sinh, đầu ra writer ≤ 4,000 token | ≤ 6 section H2, ≤ 3 diagram do LLM sinh, đầu ra writer ≤ 8,000 token |
+
+### 9.4 Lắp ráp context (S7, xác định)
 
 - FR-GEN-30. Thứ tự cho đến `llm.budgets.writer_in`: page plan và outline; repo summary; fact của page (render thành bảng gọn với nhãn bằng chứng); summary của các component/file của nó kèm `sources`; thân symbol theo fan-in với nhãn `[<repo>/<path>:<a>-<b>]`; caller/callee một bước (signature); văn bản config/layout/SQL liên quan; gợi ý Write và glossary của pack.
 - FR-GEN-31. Các nhãn tạo thành **tập citation được phép**; citation toàn file là hợp lệ và grounded khi file nằm trong tập.
 - FR-GEN-32. Thân dài: 120 dòng đầu + 30 dòng cuối với một marker lược bỏ; nhãn ghi các khoảng thực.
-- FR-GEN-33. Các phần do code sinh (bảng catalog, service map, component diagram, flow diagram, wireframe) được chèn tại các marker `<!-- gen:<id> -->` với citation lấy từ bằng chứng của fact; writer được dặn không vẽ lại chúng.
+- FR-GEN-33. Các phần do code sinh (§9.6) được chèn tại các marker `<!-- gen:<id> -->` với citation lấy từ bằng chứng của fact; writer được dặn không vẽ lại chúng.
+- FR-GEN-34. Số token được đếm bằng tokenizer của model writer (token counter của LiteLLM). Budget `B = llm.budgets.writer_in − tokens(system prompt + page plan + outline)`. Các khối được lấp theo thứ tự sau, mỗi khối tối đa đến mức trần của nó:
 
-### 9.5 Writing
+| # | Khối | Mức trần (phần của B) | Khi vượt mức trần |
+|---|---|---|---|
+| 1 | Summary repo | 5% | chỉ `purpose` và `architecture_style` |
+| 2 | Fact của page, dòng bảng gọn kèm nhãn bằng chứng | 20% | fact được check của pack nêu tên trước, rồi theo key; phần còn lại thành "+N more (bảng sinh tự động)" |
+| 3 | Summary component và file kèm `sources` | 20% | component của page, rồi file của page theo hạng |
+| 4 | Thân symbol kèm nhãn | 40%, cộng toàn bộ phần chưa dùng của các khối khác | symbol của page theo hạng; thân dài bị cắt (FR-GEN-32) |
+| 5 | Caller/callee một bước, chỉ signature | 5% | theo fan-in |
+| 6 | Văn bản config, layout và SQL từ bằng chứng của fact của page | 5% | theo thứ tự fact |
+| 7 | Gợi ý Write của pack, thuật ngữ glossary xuất hiện trong khối 1–6, các điểm sai được báo (FR-EVAL-03) | 5% | gợi ý theo thứ tự tier |
+
+  Hòa thì xét path, rồi dòng bắt đầu, để cùng đầu vào cho cùng context (NFR-12).
+- FR-GEN-35. `wiki_page.source_hash` = SHA-256 của các nhãn, key fact và hash file của context đã sắp xếp (§9.9).
+
+### 9.5 Writing (S8)
 
 - FR-GEN-40. Page prompt = các quy tắc page prompt của deepwiki-open [ref: `api/services/wiki/prompts.py:25-210`] đã điều chỉnh: context là các đoạn trích đã lắp ráp (không tuyên bố "full file access", không có quy tắc "≥ 5 files"); section mở đầu **Purpose and Scope**; theo outline; `Sources: [repo/path:a-b]()` sau mỗi đoạn/bảng/diagram dùng các nhãn được phép; tên symbol đặt trong backtick; quy tắc Mermaid (`graph TD` dọc, cú pháp sequence diagram); các đoạn trích được bọc trong thẻ `<source>` như dữ liệu (AR-4); ngôn ngữ `wiki.language`.
 - FR-GEN-41. Loại bỏ các fence bao ngoài; retry các lỗi tạm thời (`writer.retries`, 2); lỗi dai dẳng → page `failed` kèm lỗi được hiển thị, run tiếp tục.
+- FR-GEN-42. Bố cục prompt. System: các quy tắc của FR-GEN-40 và giới hạn theo depth của FR-GEN-29. User, theo thứ tự: `<page>` (title, purpose, doc type, importance); `<outline>` (các heading H2 bắt buộc theo thứ tự, từ template/profile và `guidance.outline_overrides`); `<related_pages>` (`[title](page_key)`, các link nội bộ duy nhất được phép); `<generated>` (id và mô tả một dòng của từng phần do code sinh: đã có trong page, hãy dẫn tới, không vẽ lại); `<context>` (các khối của FR-GEN-34, mỗi đoạn trích trong `<source label="…">`). Đầu ra: chỉ page Markdown.
+- FR-GEN-43. Writer có thể đặt marker `<!-- gen:<id> -->`. Code chèn marker nào writer chưa đặt vào cuối section outline mà template gán cho nó (không có thì sau section đầu tiên) và xóa các marker không rõ.
+- FR-GEN-44. Chặn lặp (FR-LLM-04): một đoạn ≥ 50 ký tự lặp ≥ 3 lần, hoặc đầu ra chạm `max_output_tokens` khi section chưa kết thúc, sẽ hủy call; call được retry một lần.
 
-### 9.6 – 9.8 Validation, publishing, evaluation: §10, §11, §14.
+### 9.6 Phần do code sinh
+
+Tất cả đều xác định (AC-14): dòng và node sắp theo key, citation lấy từ bằng chứng của fact.
+
+- FR-GEN-50. Bảng catalog (endpoint, screen, job, topic, entity, config key …): mỗi fact thuộc các kind của page một dòng; cột lấy từ trường `table` của template (mặc định: key, thuộc tính chính, nhãn vị trí).
+- FR-GEN-51. Component diagram (`graph TD`): node = component (vượt 30 thì nhóm theo build unit như FR-GEN-23), mỗi build unit một `subgraph`; cạnh = các cạnh `calls`/`imports` giữa các component có confidence ≥ `inferred`, gộp lại, nhãn là số lượng; lấy 60 cạnh có số lượng lớn nhất.
+- FR-GEN-52. Service map: node = repo hoặc app unit; cạnh = fact liên kết contract, nhãn là kind và key (ví dụ `HTTP GET /orders/{}`, `topic orders.created`); contract chưa giải quyết được vẽ nét đứt tới node `unresolved`. Các cạnh đúng bằng các fact liên kết (AC-12).
+- FR-GEN-53. Flow diagram (`sequenceDiagram`), một diagram cho mỗi fact `flow` được chọn cho page: participant = các node trên đường đi nhóm theo component (screen, handler, service, repository, entity); message = cạnh, nhãn là tên hàm được gọi; tối đa 12 message, đường dài hơn bị cắt kèm ghi chú số bước đã lược.
+- FR-GEN-54. Data model (`erDiagram`): entity và field từ thuộc tính của `data.entity`, quan hệ từ thuộc tính của chúng; tối đa 40 entity mỗi diagram, vượt thì một diagram cho mỗi component.
+- FR-GEN-55. Glossary: thuật ngữ ứng viên = glossary của workspace/repo, glossary seed của overlay và pack có mặt trong repo, kiểu enum và giá trị enum, và từ miền nghiệp vụ (token tên class tách theo chữ hoa xuất hiện trong ≥ 3 component), xếp theo thứ tự đó; tối đa 150 thuật ngữ (concise 50). Mỗi thuật ngữ được gửi cho writer kèm tối đa 2 đoạn trích cách dùng; định nghĩa không có citation hợp lệ bị validation xóa; nghĩa trong glossary của người dùng được chép nguyên văn.
+- FR-GEN-56. Wireframe: FR-FACT-31.
+
+### 9.7 Wiki workspace gộp
+
+- FR-GEN-60. Với `wiki.merge: true`, sau khi mọi repo của run đã xong: danh sách page cố định theo profile (danh sách gộp của FR-PROF-03), không có lượt planner. Context mỗi page = summary service (FR-GEN-14) + fact liên kết và flow giữa các repo + các phần do code sinh (bảng Service Catalog, Service Map, flow diagram liên repo). Writing và validation như page của repo; citation trỏ tới bằng chứng của fact trong từng repo.
+
+### 9.8 Validation, publishing, evaluation: §10, §11, §14.
 
 ### 9.9 Dữ liệu giữ lại cho cập nhật tăng dần (sau này)
 
@@ -404,14 +474,14 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), các
 ## 12. Job queue, thực thi và giới hạn run (FR-JOB)
 
 - FR-JOB-01. Queue = bảng PostgreSQL `job`; claim bằng `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)` sắp theo `priority, fair_rank, created_at` (`fair_rank` = số job đang chạy của cùng run) để các run chia sẻ worker.
-- FR-JOB-02. Các loại job: `run.admit` (cpu) → theo từng repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, khi mọi repo của run đã có fact) → `repo.summarize` × các batch 50 file (llm) → `repo.plan` (llm) → `page.write` × các page (llm, gồm S7–S9b: L1 cho các page được lấy mẫu trước khi publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu cho coverage L0; llm cho L2, sau khi publish) → `workspace.plan/page/publish` gộp nếu bật → `run.finalize`.
+- FR-JOB-02. Các loại job: `run.admit` (cpu) → theo từng repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, khi mọi repo của run đã có fact) → `repo.summarize` × các batch 50 file (llm) → `repo.rollup` (llm, summary component/screen/repo, FR-GEN-14) → `repo.plan` (llm, lượt A và B, FR-GEN-25..26) → `page.write` × các page (llm, gồm S7–S9b: L1 cho các page được lấy mẫu trước khi publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu cho coverage L0; llm cho L2, sau khi publish) → `workspace.plan/page/publish` gộp nếu bật → `run.finalize`.
 - FR-JOB-03. Bộ đếm fan-in được giảm trong cùng transaction hoàn tất một job con; transaction đưa bộ đếm về 0 sẽ enqueue job kế tiếp; unique index trên `(run_id, repo_id, kind, payload->>'key')` ngăn enqueue trùng.
 - FR-JOB-04. Lease kèm heartbeat (30 s) và reaper (60 s); job idempotent (đầu ra khóa theo hash hoặc upsert `(run_id, key)`).
 - FR-JOB-05. Retry cho lỗi tạm thời (timeout, 429, 5xx, connection) với exponential backoff + jitter (30 s → 15 min), `max_attempts` 4; lỗi vĩnh viễn fail ngay; một page lỗi vẫn giảm bộ đếm của nó; một job cấp repo lỗi đánh dấu repo là failed.
 - FR-JOB-06. Cancel: run `CANCELLING`, các job đang xếp hàng bị hủy, các job đang chạy dừng giữa các lần gọi LLM; pointer không bị đụng tới.
 - FR-JOB-07. Một run active cho mỗi workspace (partial unique index); request thứ hai trả 409 kèm id của run đang active.
 - FR-JOB-10. Giới hạn admission (admin có thể ghi đè trong `limits.max_override`): repo mỗi run 30, file mỗi repo 10K, LOC mỗi repo 500K, LOC mỗi run 2M, token ước lượng mỗi run (60M vào / 10M ra). Ước lượng từ số token của file, tỷ lệ cache hit, page budget, settings đánh giá; lưu trong `run.estimate`.
-- FR-JOB-11. Budget lúc chạy: ngừng enqueue các job LLM ở mức 120% ước lượng hoặc `limits.max_tokens_per_run`; các page còn lại `failed: budget`, run `COMPLETED_WITH_ERRORS`. Thời gian wall clock của run ≤ 24 h. Timeout của job: import 30 phút, detect 10, facts 60, summarize batch 20, plan 15, page 10, publish 30, evaluate 60. Timeout truy vấn tree-sitter mỗi file 10 s trong một process pool con, giới hạn RSS 1 GB.
+- FR-JOB-11. Budget lúc chạy: ngừng enqueue các job LLM ở mức 120% ước lượng hoặc `limits.max_tokens_per_run`; các page còn lại `failed: budget`, run `COMPLETED_WITH_ERRORS`. Thời gian wall clock của run ≤ 24 h. Timeout của job: import 30 phút, detect 10, facts 60, summarize batch 20, rollup 30, plan 15, page 10, publish 30, evaluate 60. Timeout truy vấn tree-sitter mỗi file 10 s trong một process pool con, giới hạn RSS 1 GB.
 - FR-JOB-12. Đồng thời LLM theo từng model deployment qua các slot advisory-lock của PostgreSQL (`limits.llm.<model>.concurrency`, mặc định 4 cho Gemma cục bộ); RPM/TPM do LiteLLM thực thi; 429 là lỗi tạm thời. Các slot `reserved_interactive` (mặc định 1) được giữ trống cho query embeddings của read API và việc dùng tương tác sau này.
 - FR-JOB-13. Tối đa `limits.max_active_runs` (2) run ở trạng thái `RUNNING`; các run khác chờ theo FIFO.
 - FR-JOB-14. Metric tại `/metrics`: độ sâu queue theo kind, latency, retry, thời gian chờ slot, token theo model/role/run.
@@ -424,10 +494,29 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), các
 - FR-LLM-01. Mặc định: Gemma 4 12B, 64K, tool calling, cục bộ sau LiteLLM; các role `summarizer`, `planner`, `writer`, `repair`, `judge` ánh xạ tới tên model LiteLLM (có thể ghi đè theo workspace).
 - FR-LLM-02. Structured output qua `response_format: json_schema` khi mục model có `structured_output: true`; validate schema; một call repair; salvage parsing; sau đó là lỗi vĩnh viễn.
 - FR-LLM-03. Trước mỗi call: `prompt_tokens + max_output_tokens ≤ 0.9 × context_window`; việc lắp ráp context và planning dùng các budget đã cấu hình.
-- FR-LLM-04. Các rào chắn cho model nhỏ: outline do plan/profile cung cấp, ≤ 6 section H2 và ≤ 3 diagram do LLM sinh mỗi page, temperature ≤ 0.3, phát hiện vòng lặp lặp lại sẽ hủy và retry.
+- FR-LLM-04. Các rào chắn cho model nhỏ: outline do plan/profile cung cấp, giới hạn mỗi page theo depth (FR-GEN-29), temperature ≤ 0.3, phát hiện vòng lặp lặp lại sẽ hủy và retry.
 - FR-LLM-05. Classification gate: các mục model được gắn thẻ `locality: local|public`; workspace `confidential`/`restricted` (mặc định `confidential`) chỉ dùng model `local` (AR-8); workspace `internal` MAY dùng model public theo từng role khi `llm.allow_public` là true.
 - FR-LLM-06. Judge không phụ thuộc model: bất kỳ model nào trong catalogue được gate cho phép; độ tin cậy đến từ chiến lược judge ở §14.2, không đến từ một model cụ thể.
 - FR-LLM-07. Embeddings tuân theo gate; mặc định dùng embedding model cục bộ. Nội dung prompt/response không được log (`llm.log_bodies: false`).
+- FR-LLM-08. Yêu cầu model theo role; context tối thiểu = (budget đầu vào + giới hạn đầu ra) / 0.9 (FR-LLM-03):
+
+| Role | Số call (repo comprehensive, ~1,000 file, ~20 component) | Context tối thiểu | Đầu ra | Cần |
+|---|---|---|---|---|
+| `summarizer` (file, roll-up) | ~1,000 + ~30 | 12K | JSON, ≤ 800 (roll-up ≤ 1,500) | JSON schema |
+| `planner` | 1–6 | 54K | JSON, ≤ 8,000 | JSON schema |
+| `writer`, `repair` | 40–60 page, mỗi page ≤ 1 repair | 36K | Markdown, ≤ 8,000 (concise ≤ 4,000) | Mermaid, `wiki.language` |
+| `judge` (L1), trả lời probe (L2) | ~46 mỗi page được judge; ≤ 50 probe mỗi repo | 20K | JSON, ≤ 2,000 | temperature 0; tool calling cho L2 |
+| embedding | section của page, summary, query của read API | – | vector 1,024 chiều | đa ngôn ngữ khi `wiki.language ≠ en` |
+
+- FR-LLM-09. Bộ model. Tối thiểu: một chat model đáp ứng mọi role (context ≥ 64K, đầu ra theo JSON schema, tool calling) và một embedding model; Gemma 4 12B 64K mặc định cộng một embedding model cục bộ là đủ. Với một chat model, judge chính là writer: report hiển thị `self_judged` và gate L1 chỉ có hiệu lực sau calibration (FR-EVAL-15). Khuyến nghị: thêm một chat model thứ hai thuộc họ model khác, được gate cho phép, vào `eval.judge_models` để có đồng thuận chéo model (FR-EVAL-13). Tùy chọn: một model lớn hơn được gate cho phép, chỉ dùng cho `planner` (1–6 call mỗi repo). Thêm model không tăng năng lực xử lý; thêm replica mới tăng (FR-LLM-10).
+- FR-LLM-10. Năng lực xử lý (tham khảo). `số giờ của run ≈ (tokens_out / (S × d) + tokens_in / (R × p)) / 3600`, với token lấy từ ước lượng (FR-JOB-10), `R` số replica của model, `S` = tổng slot (`limits.llm.<model>.concurrency` × `R`), `d` = token decode/giây mỗi luồng, `p` = token prefill/giây mỗi replica. Với giả định `d = 50`, `p = 5,000` và 4 slot mỗi replica (đo lại trên phần cứng thật ở P1b):
+
+| Run | Ước lượng vào / ra | 1 replica | 2 replica |
+|---|---|---|---|
+| Một repo, 100K LOC, ~1,000 file, comprehensive | ~3.2M / ~0.6M | ~1 h | ~0.5 h |
+| Workspace tối đa: 30 repo, 2M LOC, ~20K file | ~66M / ~12M | ~20 h | ~10 h |
+
+  Workspace tối đa không còn khoảng dư dưới `max_run_hours` (24) với một replica, nên các run đầy đủ đầu tiên cần 2 replica. Ước lượng của nó cũng vượt `max_tokens_per_run` mặc định (60M / 10M) và cần admin override (`max_override.max_tokens_per_run`). Chạy lại trên snapshot không đổi sẽ bỏ qua summary file (cache, FR-GEN-12).
 
 ---
 
@@ -653,7 +742,7 @@ llm:
     public-large: {locality: public, context_window: 200000, tool_calling: true, structured_output: true}
   defaults: {summarizer: gemma-4-12b, planner: gemma-4-12b, writer: gemma-4-12b, repair: gemma-4-12b, judge: gemma-4-12b}
   temperature: {summarizer: 0.1, planner: 0.2, writer: 0.3, judge: 0.0}
-  max_output_tokens: {summarizer: 800, planner: 8000, writer: 8000, judge: 2000}
+  max_output_tokens: {summarizer: 800, rollup: 1500, planner: 8000, writer: 8000, writer_concise: 4000, judge: 2000}
   budgets: {writer_in: 24000, planner_in: 40000, summarizer_in: 8000, judge_in: 16000}
   log_bodies: false
 embedding: {model: local-embed, locality: local, dimensions: 1024}
@@ -666,7 +755,7 @@ limits:
   max_tokens_per_run: {input: 60000000, output: 10000000}
   max_run_hours: 24
   llm: {gemma-4-12b: {concurrency: 4, reserved_interactive: 1}, public-large: {concurrency: 8, reserved_interactive: 1}}
-  max_override: {max_loc_per_repo: 2000000}
+  max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
 retention: {keep_runs: 3, audit_days: 365, eval_days: 365}
 redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}
 read: {max_code_lines: 150, max_results: 30}
@@ -743,6 +832,8 @@ Wiki viewer chỉ đọc, static file do module phục vụ, dùng read API (D-7
 | Hạng mục | Mục tiêu |
 |---|---|
 | S1–S4 cho 500K LOC | ≤ 15 phút trên một cpu worker (2 CPU) |
+| Run đầy đủ, một repo 100K LOC, comprehensive | ~1 h trên một replica model cục bộ (giả định của FR-LLM-10, đo ở P1b) |
+| Run đầy đủ, workspace tối đa (2M LOC) | ≤ 24 h trên 2 replica |
 | Chạy lại, snapshot không đổi | 0 lời gọi summarizer |
 | Queue claim + complete | ≤ 50 ms p95 với 10K job trong queue |
 | Read API page / search | ≤ 300 ms / ≤ 800 ms p95 |
@@ -792,7 +883,7 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | Phase | Phạm vi | Điều kiện hoàn thành |
 |---|---|---|
 | P1a | Schema, queue, cpu worker, Source/Graph adapter + importer (+ derived feature), detection engine, pack loader (declarative + builtin), language pack wave-1, core fact, linking engine, settings API | AC-01, AC-02, AC-04, AC-50..AC-55 |
-| P1b | llm worker, gate, slot, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, phần do code sinh, publishing, bản sao `cw_code`, tập con read API mà mock UI dùng (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-18, AC-22, AC-23, AC-30 |
+| P1b | llm worker, gate, slot, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, phần do code sinh, publishing, bản sao `cw_code`, tập con read API mà mock UI dùng (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-19, AC-22, AC-23, AC-30 |
 | P1c | Framework/platform pack wave-1 (FE, BE, desktop/legacy, embedded) kèm fixture; app unit; UI fact + wireframe; cross-repo link; flow | AC-03, AC-05, AC-06, AC-60..AC-68 |
 | P2 | Phần còn lại của read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), evaluation L1/L2, feedback, hỗ trợ L3 | AC-20, AC-21, AC-24, AC-25, AC-40..AC-44 |
 | Sau này | Pack wave-2; profile SDLC (V-model, Agile, Agentic) làm spec riêng; agent; incremental update; codemap / code tour (D-29) | – |
@@ -809,12 +900,13 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | AC-10 | Một secret trong `appsettings.json` và một CCCD trong comment C# không bao giờ xuất hiện trong bất kỳ request LLM (fake LLM), page, fact, summary hoặc index document nào |
 | AC-11 | Mọi page đã publish có ≥ 1 citation hợp lệ; citation bịa bị loại bỏ; citation ngoài phạm vi bị loại bỏ |
 | AC-12 | Service map liệt kê mọi contract fact; edge của diagram bằng các link fact (không có edge thừa) |
-| AC-13 | Output của planner nêu một file/fact không được cung cấp sẽ bị loại; các page bắt buộc theo profile bị thiếu trong plan sẽ được chèn vào |
+| AC-13 | Output của planner nêu một file/fact không được cung cấp sẽ bị loại; các page bắt buộc theo profile bị thiếu trong plan sẽ được chèn vào; phản hồi của planner vẫn không hợp lệ sẽ cho ra plan fallback (FR-GEN-28) và repo vẫn được publish |
 | AC-14 | Bảng và diagram do code sinh giống nhau từng byte qua hai run với cùng input |
 | AC-15 | Kill một llm worker giữa chừng một page: job được queue lại khi lease hết hạn và hoàn tất đúng một lần; không summary nào bị tính lại |
 | AC-16 | Một repo thất bại giữ publication hiện tại của nó được đánh dấu stale; các repo khác vẫn publish |
 | AC-17 | Mock UI render cây, page, Mermaid, wireframe và code view khi offline |
 | AC-18 | `wiki.language: vi` cho ra văn xuôi tiếng Việt với identifier không đổi |
+| AC-19 | Cùng fixture: `depth: concise` cho cây page phẳng, một page cho mỗi doc type của pack và ≤ 12 page lõi và page component; `depth: comprehensive` cho các section kèm page mục lục do code dựng và một pack page cho mỗi scope item |
 | AC-20 | `index.md` liệt kê mọi page đã publish kèm key, số thứ tự, title, purpose |
 | AC-21 | Page key giữ ổn định qua một lần sinh lại với cùng các scope item |
 | AC-22 | `read_page` với một `run_id` cũ hơn còn được giữ lại trả về nội dung của run đó |
@@ -901,6 +993,9 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | D-27 | Chiến lược judge không phụ thuộc model: kiểm tra code-first, verdict mù có quote làm căn cứ, consensus, calibration, chỉ gating khi đã calibrate | User (giải pháp, không nêu model), tác giả quyết định (thiết kế) |
 | D-28 | Các điểm mở Q-3, Q-8, Q-12 chạy theo mặc định trong §23.2 cho đến khi user ghi đè | User |
 | D-29 | Codemap / code tour (dựng sẵn từ fact `flow` hoặc theo câu hỏi như deepwiki-open) không nằm trong v1; hoãn sang spec sau cùng giai đoạn agent | User |
+| D-30 | `wiki.depth` thay đổi cả cấu trúc lẫn số page: concise phẳng, comprehensive chia section (FR-GEN-29) | User |
+| D-31 | Planning làm bằng code trước (khung, xếp hạng, chọn lọc bằng code; LLM đặt tên, xếp hạng, gộp và đề xuất ≤ 5 chủ đề) với fallback bằng code; các khối context có mức trần cố định (FR-GEN-34) | Tác giả quyết định |
+| D-32 | Tối thiểu một chat model + một embedding model; khuyến nghị chat model thứ hai cho đồng thuận của judge; năng lực xử lý đến từ replica; admin có thể nâng giới hạn token tới 150M vào / 25M ra (FR-LLM-08..10) | Tác giả quyết định (người dùng hỏi về sizing) |
 
 ### 23.2 Các điểm còn mở
 

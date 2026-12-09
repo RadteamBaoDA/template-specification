@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-CWIKI-001 |
-| Version | 1.3 |
+| Version | 1.4 |
 | Date | 2026-12-09 |
 | Audience | Implementation agents and engineers |
 | Language | English. Vietnamese translation: `2026-12-09-code-wiki-design.vi.md`; this English file is normative on conflict |
 | Companion | `2026-12-09-code-wiki-skill-packs.en.md` — skill pack format and catalogue (normative for §7) |
 | Reference | `deepwiki-open` (AsyncFuncAI/deepwiki-open), local clone at commit `327da97`, reference only. Product references: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
-| Status | Approved by the user 2026-12-09. Decisions in §23.1; open points in §23.2 run on their accepted defaults |
-| Change note | 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
+| Status | Approved by the user 2026-12-09 (v1.3); v1.4 adds the generation algorithm detail and model sizing the user asked for the same day. Decisions in §23.1; open points in §23.2 run on their accepted defaults |
+| Change note | 1.4: generation algorithm detailed (§9.2–§9.7: roll-up summaries, code-first planning in two passes with a code fallback, depth changes the structure, context block caps, prompt layout, code-generated parts, merged wiki); model requirements and capacity (FR-LLM-08..10); `repo.rollup` job; admin override for the token limit. 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
 
 ---
 
@@ -84,7 +84,8 @@ The module turns a snapshot and its code graph into a durable, cited wiki, using
 | Repo | up to 500K lines, 10K source files (admission limit, §12) |
 | Pages per repo | concise 6–12, comprehensive 15–60, plus pack pages (screens, APIs …) up to `wiki.max_pages` (120) |
 | Default model | Gemma 4 12B, 64K context, tool calling, local (vLLM/Ollama) behind LiteLLM; public providers optional, gated (§13) |
-| Token budget per call | writer 24K in + 8K out; planner ≤ 40K in; summarizer ≤ 8K in; judge ≤ 16K in |
+| Token budget per call | writer 24K in + 8K out (concise 4K out); planner ≤ 40K in; summarizer ≤ 8K in; judge ≤ 16K in |
+| Models (minimum) | one chat model (≥ 64K context, JSON-schema output, tool calling) + one embedding model; a second chat model is recommended for judge consensus (FR-LLM-09) |
 | Storage | existing PostgreSQL, OpenSearch, S3 |
 | Workers | `cpu` 2 CPU / 4 GB, `llm` 0.5 CPU / 1 GB (LLM served elsewhere) |
 
@@ -344,33 +345,102 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), othe
 | S10 Publish | pages → store, index, pointer | embed |
 | S11 Evaluate (post-publish) | published repo → L0 coverage, L2 probes (need the search index) | judge |
 
-### 9.2 Summaries
+### 9.2 Summaries (S5)
 
 - FR-GEN-10. File summaries for files selected by `summaries.scope` (default `non_test`): input = path, outline from graph nodes (signatures, doc comments), facts of the file, file text up to `summaries.file_max_tokens` (6,000) and the relevant `SKILL.md` hints. Output JSON (schema-validated): `purpose`, `key_symbols[{name, role}]`, `side_effects`, `notes`. Code attaches `sources` (whole-file range + key symbol ranges).
-- FR-GEN-11. Component, repo, service and screen summaries are built from lower summaries and facts; each keeps `sources` (≤ 20 ranges).
+- FR-GEN-11. Component, repo, service and screen summaries are built from lower summaries and facts (FR-GEN-14); each keeps `sources` (≤ 20 ranges).
 - FR-GEN-12. Cache key `(target, content_hash, model, prompt_version, pack_versions_hash, language)`.
+- FR-GEN-13. File selection and batching:
+  - `non_test` excludes files matching the `test_globs` of active packs and the defaults `**/test/**`, `**/tests/**`, `**/__tests__/**`, `*Test.*`, `*Tests.*`, `*_test.*`, `*.spec.*`, `*.test.*`; `all` keeps them.
+  - A file under 10 lines, or with no graph node and no fact, gets a summary built by code (path, outline, facts; `purpose: null`) without an LLM call.
+  - A file over `file_max_tokens` is sent as the outline of all its nodes, then node bodies by fan-in (descending) until the budget; its summary is marked `partial: true`.
+  - Files are batched 50 per `repo.summarize` job, ordered by component key, then path; each file is one LLM call.
+- FR-GEN-14. Roll-up (job `repo.rollup`, enqueued when the last file batch completes; bottom-up, each level uses the level below):
+  1. **Component summary.** Input: component name, kind, paths, stats; its file summaries (`purpose` + `key_symbols`) by file fan-in (descending); its facts as a compact table; its top 10 cross-component edges by count. Output JSON: `purpose`, `responsibilities[]`, `key_files[{path, role}]` (≤ 10), `interfaces[{name, kind, role}]`, `depends_on[]` (component keys), `notes`. Code drops `key_files` and `depends_on` entries that are not in the input.
+  2. **Map-reduce** when a component's input exceeds `llm.budgets.summarizer_in`: file summaries are split into groups that fit, each group gives a partial summary (same schema), and the partials are combined; at most 3 levels.
+  3. **Screen summary**, only when an active pack has screen-scoped pages: per `ui.screen` fact, input = its field, action, navigation and API-call facts plus the file summaries of its handlers; output `purpose`, `user_tasks[]`, `notes`; 10 screens per call (JSON array).
+  4. **Repo summary.** Input: preset and packs, build units, entry points, component summaries (`purpose`, `responsibilities`), the README's first 2,000 tokens (redacted) when present, `guidance.notes`. Output: `purpose`, `domain`, `architecture_style`, `main_flows[]` (≤ 8, each naming components), `notes`.
+  5. **Service summary** (merged wiki only) = repo summary + the repo's provided and consumed contracts, built by code.
+- FR-GEN-15. A summary call still invalid after repair and salvage (FR-LLM-02) stores a code-built summary marked `degraded: true`; the run continues.
 
-### 9.3 Planning
+### 9.3 Planning (S6)
 
-- FR-GEN-20. The planner receives the profile frame (§8), pack page templates with their scope items (e.g. the list of screens, API groups), component summaries and stats, and repo guidance from settings (§16.2). It returns JSON (schema-validated): page tree with `id`, `number`, `title`, `parent`, `purpose`, `doc_type`, `scope_item?`, `components`, `files` (≤ 25), `symbols` (≤ 40), `facts` (keys), `related`.
-- FR-GEN-21. Page budget: concise `max(6, min(12, components))`, comprehensive `max(15, min(60, 2 × components))`, plus pack pages, total ≤ `wiki.max_pages`. Scope items beyond the budget are grouped (e.g. screens per feature area) by the planner.
-- FR-GEN-22. If input exceeds `llm.budgets.planner_in`, plan in two passes: sections first, then pages per section.
-- FR-GEN-23. The planner MUST pick files, symbols and facts only from the lists given; others are dropped by code. Required pages from the profile, packs and repo guidance are inserted by code if the planner omits them.
-- FR-GEN-24. Page `id`s are stable across runs: derived from `[<unit>--]` + `doc_type` + scope item key (or component key), so page keys stay valid for readers (FR-READ-01).
+Planning is code first. Code builds a frame of page slots and picks each slot's candidates; the LLM names, describes, ranks and merges slots and may propose a few topic pages. A planner failure never fails the repo.
 
-### 9.4 Context assembly (deterministic)
+- FR-GEN-20. Page record (S6 output, stored per run): `page_key`, `number`, `title`, `section`, `parent`, `purpose`, `importance` (`high | medium | low`), `doc_type`, `scope_item?`, `components`, `files` (≤ 25), `symbols` (≤ 40), `facts` (keys), `related` (page keys), `generated` (ids of code-generated parts).
+- FR-GEN-21. Page budget: concise `max(6, min(12, components))`, comprehensive `max(15, min(60, 2 × components))`, plus pack pages, total ≤ `wiki.max_pages`. The budget is a ceiling; core profile pages and component pages count in it, pack pages and section index pages do not.
+- FR-GEN-22. Frame (code):
+  1. Profile slots: each profile document type that is `required` or whose `sources` facts exist; one slot for granularity "one page total", one per scope item otherwise.
+  2. Pack slots: each page template of the active packs (after composition, FR-PACK-02) that is `required: true` or whose `required_if` holds; same granularity rule.
+  3. Guidance slots: `guidance.required_pages` (doc type `topic`).
+  4. Each slot gets its stable key (FR-GEN-24), its section and its candidates. Sections, in order: Overview, Architecture, Components, one section per pack page group (pack tier order), Flows, Topics, Operations (configuration, deployment, jobs), Reference (glossary). Candidates by scope: `repo` → all files; `component` → its files; `screen` → files of its evidence and handlers; `contract-group` and `fact-kind` → files of the facts' evidence.
+- FR-GEN-23. Ranking and fitting the budget (code):
+  - Component significance `s = 0.5·n(LOC) + 0.3·n(Σ fan-in) + 0.2·n(fact count)`, `n` = min-max normalization over the repo's components. `guidance.emphasize` components rank first; `guidance.ignore` components are removed.
+  - Component slots = budget − core profile slots (at least 1). The top components by `s` get their own page; the rest are grouped by build unit, then by parent directory, into "Other components in <unit>" pages (comprehensive) or appear only in the Architecture component table (concise).
+  - Pack slots per scope item are grouped when a doc type has more than its limit (FR-GEN-29): by the template's `group_by` key (e.g. route prefix, feature directory), else by longest common directory; a group over 25 candidate files is split.
+  - Files in a slot are ranked: files carrying the slot's facts first, then by Σ fan-in of their nodes, then by LOC, then by path. Symbols: fact nodes first, then fan-in. A slot keeps its top 40 candidate files and top 60 candidate symbols.
+- FR-GEN-24. Page `id`s are stable across runs: derived from `[<unit>--]` + `doc_type` + scope item key (or component key), so page keys stay valid for readers (FR-READ-01). A grouped or merged page takes the key of its first member by rank; the other members' keys are kept as aliases that resolve to it.
+- FR-GEN-25. Planner pass A (structure), one LLM call. Input: repo summary; the slot list (key, section, doc type, scope item name, required flag, candidate component purposes, fact counts); depth; `wiki.language`; `guidance.notes` and `guidance.emphasize`. Output JSON per slot: `title` (≤ 80 characters, in `wiki.language`), `purpose` (≤ 300 characters), `importance`, optional `merge_into` (a slot of the same section and doc type; never for required slots). Plus `topics[]`, new cross-cutting pages (e.g. error handling, authentication, caching): `{title, purpose, components[], keywords[]}`, comprehensive ≤ 5, concise none. With more than 60 slots, or input over `llm.budgets.planner_in`, pass A runs once per section, with the repo summary and the section list repeated in each call.
+- FR-GEN-26. Planner pass B (selection), only for topic pages and slots with more than 25 candidate files, 8 pages per call. Candidates: the slot's candidates; for a topic, files of its components ranked by BM25 of its `keywords` over file summaries (`purpose` + `key_symbols`), then fan-in, top 40. Output per page: `files` (≤ 25) and `related` (page keys). For all other slots code selects: top 25 files, top 40 symbols within those files, all facts in scope, and `related` = up to 5 pages sharing the most components or linked facts.
+- FR-GEN-27. Post-processing (code, always): drop names not in the input lists (AC-13); reinsert missing required slots; apply merges; drop non-required pages with no files and no facts; a missing or duplicate title becomes the template title in `wiki.language` (component name for component pages); numbering by section order, then `importance`, then title; over `wiki.max_pages`, drop non-required pages with the lowest importance, topic pages first.
+- FR-GEN-28. Fallback: pass A still invalid after repair and salvage → titles from templates and component names, purposes from summaries, `importance` from rank (top third `high`, middle `medium`, rest `low`); pass B invalid → code selection. Affected pages carry `issues: [planner_fallback]`, listed in the run report.
+- FR-GEN-29. Depth changes the structure, not only the page count:
+
+| | concise | comprehensive |
+|---|---|---|
+| Tree | flat list of pages | sections → pages; each section has an index page built by code (child pages with purpose), no LLM |
+| Core profile pages | Overview (incl. build/run and configuration), Architecture (incl. component table), Key Flows (when flow facts exist), Glossary | Overview, Architecture, Key Flows, Configuration and Deployment, Glossary |
+| Components | top components get pages; others only in the Architecture table | one page per significant component; others grouped |
+| Pack pages | one page per doc type; scope items become H3 sections or table rows | one page per scope item up to 20 per doc type, then grouped |
+| Topic pages | none | ≤ 5 (pass A) |
+| Per page | ≤ 4 H2 sections, ≤ 2 LLM diagrams, writer output ≤ 4,000 tokens | ≤ 6 H2 sections, ≤ 3 LLM diagrams, writer output ≤ 8,000 tokens |
+
+### 9.4 Context assembly (S7, deterministic)
 
 - FR-GEN-30. Order until `llm.budgets.writer_in`: page plan and outline; repo summary; facts of the page (rendered as compact tables with evidence labels); summaries of its components/files with `sources`; symbol bodies by fan-in with labels `[<repo>/<path>:<a>-<b>]`; one-hop callers/callees (signatures); relevant config/layout/SQL text; pack Write hints and glossary.
 - FR-GEN-31. The labels form the **allowed citation set**; whole-file citations are valid and grounded when the file is in the set.
 - FR-GEN-32. Long bodies: first 120 + last 30 lines with an omission marker; labels state real ranges.
-- FR-GEN-33. Code-generated parts (catalog tables, service map, component diagram, flow diagrams, wireframes) are inserted at markers `<!-- gen:<id> -->` with citations from fact evidence; the writer is told not to redraw them.
+- FR-GEN-33. Code-generated parts (§9.6) are inserted at markers `<!-- gen:<id> -->` with citations from fact evidence; the writer is told not to redraw them.
+- FR-GEN-34. Token counts use the writer model's tokenizer (LiteLLM token counter). Budget `B = llm.budgets.writer_in − tokens(system prompt + page plan + outline)`. Blocks are filled in this order, each up to its cap:
 
-### 9.5 Writing
+| # | Block | Cap (share of B) | When over the cap |
+|---|---|---|---|
+| 1 | Repo summary | 5% | `purpose` and `architecture_style` only |
+| 2 | Page facts, compact table rows with evidence labels | 20% | facts named by pack checks first, then by key; the rest as "+N more (generated table)" |
+| 3 | Component and file summaries with `sources` | 20% | page components, then page files in rank order |
+| 4 | Symbol bodies with labels | 40%, plus all unused share of the other blocks | page symbols in rank order; long bodies cut (FR-GEN-32) |
+| 5 | One-hop callers/callees, signatures only | 5% | by fan-in |
+| 6 | Config, layout and SQL text from the evidence of page facts | 5% | in fact order |
+| 7 | Pack Write hints, glossary terms that occur in blocks 1–6, reported inaccuracies (FR-EVAL-03) | 5% | hints in tier order |
+
+  Ties break by path, then start line, so the same input gives the same context (NFR-12).
+- FR-GEN-35. `wiki_page.source_hash` = SHA-256 of the sorted labels, fact keys and file hashes of the context (§9.9).
+
+### 9.5 Writing (S8)
 
 - FR-GEN-40. Page prompt = deepwiki-open page prompt rules [ref: `api/services/wiki/prompts.py:25-210`] adapted: context is the assembled excerpts (no "full file access" claim, no "≥ 5 files" rule); opening section **Purpose and Scope**; follow the outline; `Sources: [repo/path:a-b]()` after each paragraph/table/diagram using allowed labels; symbol names in backticks; Mermaid rules (vertical `graph TD`, sequence diagram syntax); excerpts wrapped in `<source>` tags as data (AR-4); language `wiki.language`.
 - FR-GEN-41. Strip wrapping fences; retry transient errors (`writer.retries`, 2); persistent failure → page `failed` with the error shown, run continues.
+- FR-GEN-42. Prompt layout. System: the rules of FR-GEN-40 and the depth limits of FR-GEN-29. User, in this order: `<page>` (title, purpose, doc type, importance); `<outline>` (required H2 headings in order, from the template/profile and `guidance.outline_overrides`); `<related_pages>` (`[title](page_key)`, the only internal links allowed); `<generated>` (id and one-line description of each code-generated part: already in the page, refer to it, do not redraw it); `<context>` (the blocks of FR-GEN-34, each excerpt in `<source label="…">`). Output: the Markdown page only.
+- FR-GEN-43. The writer may place `<!-- gen:<id> -->` markers. Code inserts each marker it did not place at the end of the outline section the template assigns to it (else after the first section) and removes unknown markers.
+- FR-GEN-44. Repetition guard (FR-LLM-04): a span of ≥ 50 characters repeated ≥ 3 times, or output that hits `max_output_tokens` inside an unfinished section, aborts the call; it is retried once.
 
-### 9.6 – 9.8 Validation, publishing, evaluation: §10, §11, §14.
+### 9.6 Code-generated parts
+
+All are deterministic (AC-14): rows and nodes sorted by key, citations from fact evidence.
+
+- FR-GEN-50. Catalog tables (endpoints, screens, jobs, topics, entities, config keys …): one row per fact of the page's kinds; columns from the template's `table` field (default: key, main attributes, location label).
+- FR-GEN-51. Component diagram (`graph TD`): nodes = components (beyond 30, grouped by build unit as in FR-GEN-23), one `subgraph` per build unit; edges = `calls`/`imports` edges between components with confidence ≥ `inferred`, aggregated, labelled with their count; top 60 edges by count.
+- FR-GEN-52. Service map: nodes = repos or app units; edges = contract link facts, labelled with kind and key (e.g. `HTTP GET /orders/{}`, `topic orders.created`); unresolved contracts go dashed to an `unresolved` node. The edges equal the link facts exactly (AC-12).
+- FR-GEN-53. Flow diagram (`sequenceDiagram`), one per `flow` fact selected for the page: participants = path nodes grouped by component (screen, handler, service, repository, entity); messages = edges labelled with the callee name; at most 12 messages, a longer path is cut with a note giving the number of omitted steps.
+- FR-GEN-54. Data model (`erDiagram`): entities and fields from `data.entity` attributes, relations from their attributes; at most 40 entities per diagram, else one diagram per component.
+- FR-GEN-55. Glossary: candidate terms = workspace/repo glossary, overlay and pack glossary seeds found in the repo, enum types and values, and domain words (class-name tokens split on case that occur in ≥ 3 components), ranked in that order; at most 150 terms (concise 50). Each term goes to the writer with up to 2 usage excerpts; a definition without a valid citation is removed by validation; user glossary meanings are copied verbatim.
+- FR-GEN-56. Wireframes: FR-FACT-31.
+
+### 9.7 Merged workspace wiki
+
+- FR-GEN-60. With `wiki.merge: true`, after every repo of the run has finished: the page list is fixed by the profile (FR-PROF-03 merged list) and there is no planner pass. Context per page = service summaries (FR-GEN-14) + link and flow facts across repos + generated parts (Service Catalog table, Service Map, cross-repo flow diagrams). Writing and validation are as for repo pages; citations point to fact evidence in each repo.
+
+### 9.8 Validation, publishing, evaluation: §10, §11, §14.
 
 ### 9.9 Data kept for incremental update (later)
 
@@ -404,14 +474,14 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), othe
 ## 12. Job queue, execution and run limits (FR-JOB)
 
 - FR-JOB-01. Queue = PostgreSQL table `job`; claim with `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)` ordered by `priority, fair_rank, created_at` (`fair_rank` = running jobs of the same run) so runs share workers.
-- FR-JOB-02. Job kinds: `run.admit` (cpu) → per repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, once all repos of the run have facts) → `repo.summarize` × batches of 50 files (llm) → `repo.plan` (llm) → `page.write` × pages (llm, includes S7–S9b: L1 for sampled pages before publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu for L0 coverage; llm for L2, after publish) → merged `workspace.plan/page/publish` if enabled → `run.finalize`.
+- FR-JOB-02. Job kinds: `run.admit` (cpu) → per repo `repo.import` (cpu) → `repo.detect` (cpu) → `repo.facts` (cpu) → `run.link` (cpu, once all repos of the run have facts) → `repo.summarize` × batches of 50 files (llm) → `repo.rollup` (llm, component/screen/repo summaries, FR-GEN-14) → `repo.plan` (llm, passes A and B, FR-GEN-25..26) → `page.write` × pages (llm, includes S7–S9b: L1 for sampled pages before publish) → `repo.publish` (cpu) → `repo.evaluate` (cpu for L0 coverage; llm for L2, after publish) → merged `workspace.plan/page/publish` if enabled → `run.finalize`.
 - FR-JOB-03. Fan-in counters decremented in the same transaction that completes a child; the transaction reaching 0 enqueues the next job; unique index on `(run_id, repo_id, kind, payload->>'key')` prevents double enqueue.
 - FR-JOB-04. Leases with heartbeat (30 s) and a reaper (60 s); jobs idempotent (outputs keyed by hashes or `(run_id, key)` upserts).
 - FR-JOB-05. Retries for transient errors (timeouts, 429, 5xx, connection) with exponential backoff + jitter (30 s → 15 min), `max_attempts` 4; permanent errors fail at once; a failed page still decrements its counter; a failed repo-level job marks the repo failed.
 - FR-JOB-06. Cancel: run `CANCELLING`, queued jobs cancelled, running jobs stop between LLM calls; pointers untouched.
 - FR-JOB-07. One active run per workspace (partial unique index); a second request returns 409 with the active run id.
 - FR-JOB-10. Admission limits (overridable by admins within `limits.max_override`): repos per run 30, files per repo 10K, LOC per repo 500K, LOC per run 2M, estimated tokens per run (60M in / 10M out). Estimate from file token counts, cache hit rate, page budget, evaluation settings; stored in `run.estimate`.
-- FR-JOB-11. Runtime budgets: stop enqueuing LLM jobs at 120% of the estimate or `limits.max_tokens_per_run`; remaining pages `failed: budget`, run `COMPLETED_WITH_ERRORS`. Run wall clock ≤ 24 h. Job timeouts: import 30 min, detect 10, facts 60, summarize batch 20, plan 15, page 10, publish 30, evaluate 60. Per-file tree-sitter query timeout 10 s in a child process pool, RSS cap 1 GB.
+- FR-JOB-11. Runtime budgets: stop enqueuing LLM jobs at 120% of the estimate or `limits.max_tokens_per_run`; remaining pages `failed: budget`, run `COMPLETED_WITH_ERRORS`. Run wall clock ≤ 24 h. Job timeouts: import 30 min, detect 10, facts 60, summarize batch 20, rollup 30, plan 15, page 10, publish 30, evaluate 60. Per-file tree-sitter query timeout 10 s in a child process pool, RSS cap 1 GB.
 - FR-JOB-12. LLM concurrency per model deployment via PostgreSQL advisory-lock slots (`limits.llm.<model>.concurrency`, default 4 for local Gemma); RPM/TPM enforced by LiteLLM; 429 is transient. `reserved_interactive` slots (default 1) are kept free for read API query embeddings and future interactive use.
 - FR-JOB-13. At most `limits.max_active_runs` (2) runs `RUNNING`; others wait FIFO.
 - FR-JOB-14. Metrics at `/metrics`: queue depth by kind, latency, retries, slot waits, tokens by model/role/run.
@@ -424,10 +494,29 @@ Wave 2: `csharp-wpf`, `cpp-qt`, `cpp-service`, `cpp-legacy` (COM/ATL, VC6), othe
 - FR-LLM-01. Default: Gemma 4 12B, 64K, tool calling, local behind LiteLLM; roles `summarizer`, `planner`, `writer`, `repair`, `judge` map to LiteLLM model names (per workspace overridable).
 - FR-LLM-02. Structured output via `response_format: json_schema` when the model entry has `structured_output: true`; schema validation; one repair call; salvage parsing; then permanent failure.
 - FR-LLM-03. Before each call: `prompt_tokens + max_output_tokens ≤ 0.9 × context_window`; context assembly and planning use the configured budgets.
-- FR-LLM-04. Small-model guardrails: outline given by plan/profile, ≤ 6 H2 sections and ≤ 3 LLM diagrams per page, temperature ≤ 0.3, repetition-loop detection aborts and retries.
+- FR-LLM-04. Small-model guardrails: outline given by plan/profile, per-page limits by depth (FR-GEN-29), temperature ≤ 0.3, repetition-loop detection aborts and retries.
 - FR-LLM-05. Classification gate: model entries tagged `locality: local|public`; `confidential`/`restricted` workspaces (default `confidential`) use only `local` models (AR-8); `internal` workspaces MAY use public models per role when `llm.allow_public` is true.
 - FR-LLM-06. The judge is model-agnostic: any catalogue model allowed by the gate; reliability comes from the judge strategy in §14.2, not from a specific model.
 - FR-LLM-07. Embeddings follow the gate; default local embedding model. Prompt/response bodies are not logged (`llm.log_bodies: false`).
+- FR-LLM-08. Model requirements per role; minimum context = (input budget + output cap) / 0.9 (FR-LLM-03):
+
+| Role | Calls (comprehensive repo, ~1,000 files, ~20 components) | Min context | Output | Needs |
+|---|---|---|---|---|
+| `summarizer` (files, roll-up) | ~1,000 + ~30 | 12K | JSON, ≤ 800 (roll-up ≤ 1,500) | JSON schema |
+| `planner` | 1–6 | 54K | JSON, ≤ 8,000 | JSON schema |
+| `writer`, `repair` | 40–60 pages, ≤ 1 repair each | 36K | Markdown, ≤ 8,000 (concise ≤ 4,000) | Mermaid, `wiki.language` |
+| `judge` (L1), probe answers (L2) | ~46 per judged page; ≤ 50 probes per repo | 20K | JSON, ≤ 2,000 | temperature 0; tool calling for L2 |
+| embedding | page sections, summaries, read API queries | – | 1,024-dim vector | multilingual when `wiki.language ≠ en` |
+
+- FR-LLM-09. Model set. Minimum: one chat model that meets every role (≥ 64K context, JSON-schema output, tool calling) and one embedding model; the default Gemma 4 12B 64K plus a local embedding model is enough. With one chat model the judge equals the writer: the report shows `self_judged` and L1 gates act only after calibration (FR-EVAL-15). Recommended: a second gate-allowed chat model of another model family in `eval.judge_models` for cross-model consensus (FR-EVAL-13). Optional: a larger gate-allowed model for `planner` only (1–6 calls per repo). More models do not add throughput; replicas do (FR-LLM-10).
+- FR-LLM-10. Capacity (informative). `run hours ≈ (tokens_out / (S × d) + tokens_in / (R × p)) / 3600`, with tokens from the estimate (FR-JOB-10), `R` replicas of the model, `S` = total slots (`limits.llm.<model>.concurrency` × `R`), `d` = decode tokens/s per stream, `p` = prefill tokens/s per replica. With the assumed `d = 50`, `p = 5,000` and 4 slots per replica (to be measured on the target hardware in P1b):
+
+| Run | Estimate in / out | 1 replica | 2 replicas |
+|---|---|---|---|
+| One repo, 100K LOC, ~1,000 files, comprehensive | ~3.2M / ~0.6M | ~1 h | ~0.5 h |
+| Maximum workspace: 30 repos, 2M LOC, ~20K files | ~66M / ~12M | ~20 h | ~10 h |
+
+  The maximum workspace leaves no margin under `max_run_hours` (24) on one replica, so first full runs need 2 replicas. Its estimate also exceeds the default `max_tokens_per_run` (60M / 10M) and needs an admin override (`max_override.max_tokens_per_run`). Re-runs on unchanged snapshots skip file summaries (cache, FR-GEN-12).
 
 ---
 
@@ -653,7 +742,7 @@ llm:
     public-large: {locality: public, context_window: 200000, tool_calling: true, structured_output: true}
   defaults: {summarizer: gemma-4-12b, planner: gemma-4-12b, writer: gemma-4-12b, repair: gemma-4-12b, judge: gemma-4-12b}
   temperature: {summarizer: 0.1, planner: 0.2, writer: 0.3, judge: 0.0}
-  max_output_tokens: {summarizer: 800, planner: 8000, writer: 8000, judge: 2000}
+  max_output_tokens: {summarizer: 800, rollup: 1500, planner: 8000, writer: 8000, writer_concise: 4000, judge: 2000}
   budgets: {writer_in: 24000, planner_in: 40000, summarizer_in: 8000, judge_in: 16000}
   log_bodies: false
 embedding: {model: local-embed, locality: local, dimensions: 1024}
@@ -666,7 +755,7 @@ limits:
   max_tokens_per_run: {input: 60000000, output: 10000000}
   max_run_hours: 24
   llm: {gemma-4-12b: {concurrency: 4, reserved_interactive: 1}, public-large: {concurrency: 8, reserved_interactive: 1}}
-  max_override: {max_loc_per_repo: 2000000}
+  max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}
 retention: {keep_runs: 3, audit_days: 365, eval_days: 365}
 redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}
 read: {max_code_lines: 150, max_results: 30}
@@ -743,6 +832,8 @@ Read-only wiki viewer, static files served by the module, using the read API (D-
 | Item | Target |
 |---|---|
 | S1–S4 for 500K LOC | ≤ 15 min on one cpu worker (2 CPU) |
+| Full run, one 100K-LOC repo, comprehensive | ~1 h on one local model replica (FR-LLM-10 assumptions, measured in P1b) |
+| Full run, maximum workspace (2M LOC) | ≤ 24 h on 2 replicas |
 | Re-run, unchanged snapshot | 0 summarizer calls |
 | Queue claim + complete | ≤ 50 ms p95 at 10K queued jobs |
 | Read API page / search | ≤ 300 ms / ≤ 800 ms p95 |
@@ -792,7 +883,7 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | Phase | Scope | Exit |
 |---|---|---|
 | P1a | Schema, queue, cpu workers, Source/Graph adapters + importer (+ derived features), detection engine, pack loader (declarative + builtin), wave-1 language packs, core facts, linking engine, settings API | AC-01, AC-02, AC-04, AC-50..AC-55 |
-| P1b | llm workers, gate, slots, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, generated parts, publishing, `cw_code` copy, read API subset used by the mock UI (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-18, AC-22, AC-23, AC-30 |
+| P1b | llm workers, gate, slots, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, generated parts, publishing, `cw_code` copy, read API subset used by the mock UI (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-19, AC-22, AC-23, AC-30 |
 | P1c | Wave-1 framework/platform packs (FE, BE, desktop/legacy, embedded) with fixtures; app units; UI facts + wireframes; cross-repo links; flows | AC-03, AC-05, AC-06, AC-60..AC-68 |
 | P2 | Rest of the read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), L1/L2 evaluation, feedback, L3 support | AC-20, AC-21, AC-24, AC-25, AC-40..AC-44 |
 | Later | Wave-2 packs; SDLC profiles (V-model, Agile, Agentic) as separate specs; agent; incremental update; codemap / code tours (D-29) | – |
@@ -809,12 +900,13 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | AC-10 | A secret in `appsettings.json` and a CCCD in a C# comment never appear in any LLM request (fake LLM), page, fact, summary or index document |
 | AC-11 | Every published page has ≥ 1 valid citation; a fabricated citation is removed; an out-of-range one is removed |
 | AC-12 | Service map lists every contract fact; diagram edges equal link facts (no extra edges) |
-| AC-13 | Planner output naming a file/fact not provided is dropped; profile-required pages missing from the plan are inserted |
+| AC-13 | Planner output naming a file/fact not provided is dropped; profile-required pages missing from the plan are inserted; a planner response that stays invalid yields the fallback plan (FR-GEN-28) and the repo still publishes |
 | AC-14 | Code-generated tables and diagrams are byte-identical across two runs with the same input |
 | AC-15 | Killing an llm worker mid-page: the job is re-queued by lease expiry and completes once; no summary recomputed |
 | AC-16 | A failed repo keeps its current publication marked stale; other repos publish |
 | AC-17 | Mock UI renders tree, page, Mermaid, wireframe and code view offline |
 | AC-18 | `wiki.language: vi` yields Vietnamese prose with unchanged identifiers |
+| AC-19 | Same fixture: `depth: concise` gives a flat page tree, one page per pack doc type and ≤ 12 core and component pages; `depth: comprehensive` gives sections with code-built index pages and one pack page per scope item |
 | AC-20 | `index.md` lists every published page with key, number, title, purpose |
 | AC-21 | Page keys stay stable across a regeneration with the same scope items |
 | AC-22 | `read_page` with an older retained `run_id` returns that run's content |
@@ -901,6 +993,9 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | D-27 | Judge strategy is model-agnostic: code-first checks, blind quote-grounded verdicts, consensus, calibration, gating only when calibrated | User (solution, no model named), author's call (design) |
 | D-28 | Open points Q-3, Q-8, Q-12 run on the defaults in §23.2 until the user overrides them | User |
 | D-29 | Codemap / code tours (pre-built from `flow` facts or question-driven as in deepwiki-open) are not in v1; deferred to a later spec with the agent phase | User |
+| D-30 | `wiki.depth` changes the structure as well as the page count: concise flat, comprehensive in sections (FR-GEN-29) | User |
+| D-31 | Planning is code first (frame, ranking, selection by code; the LLM names, ranks, merges and proposes ≤ 5 topics) with a code fallback; context blocks have fixed caps (FR-GEN-34) | Author's call |
+| D-32 | Minimum one chat model + one embedding model; a second chat model is recommended for judge consensus; capacity comes from replicas; admins may raise the token limit up to 150M in / 25M out (FR-LLM-08..10) | Author's call (user asked for sizing) |
 
 ### 23.2 Open points
 

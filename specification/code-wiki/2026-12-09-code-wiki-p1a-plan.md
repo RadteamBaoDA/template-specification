@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python ≥ 3.11, FastAPI + Uvicorn, psycopg 3 (+ `psycopg_pool`), pydantic v2, PyYAML, httpx, `tree-sitter` ≥ 0.25 + `tree-sitter-language-pack`, Jinja2 (`SandboxedEnvironment`), `regex` (timeouts for glossary patterns), python-multipart, pytest.
 
-**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.3) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
+**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.4; v1.4 changed only §9 S5–S10, §13 and config, so P1a is unaffected apart from `max_override` and the `repo.rollup` job kind) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
 
 **Repository:** new git repository `codewiki` (location chosen at execution). All paths below are relative to its root.
 
@@ -21,7 +21,7 @@
 - Python `>=3.11`; PostgreSQL schema name from config `postgres.schema` (default `codewiki`); psycopg 3, never psycopg2.
 - Deployment config is the YAML of §16.5, loaded from `CODEWIKI_CONFIG` (path). Secrets come only from the env vars named by `*_env` keys.
 - Workspace/repo defaults, verbatim from §16.5: `wiki.language: en`, `depth: comprehensive`, `merge: false`, `max_pages: 120`, `components {max_files: 150, min_files: 3}`, `summaries {scope: non_test, file_max_tokens: 6000}`, `writer.retries: 2`, `validate {mermaid: true, min_chars: 800}`, `flows.max_depth: 6`, `eval {l1: sample, l1_ratio: 0.3, l2: on, page_min: 0.8, repo_min_coverage: 0.9, repair_on_fail: false, judge_votes: 3, judge_models: [], judge_min_precision: 0.85}`.
-- Limits, verbatim: `max_active_runs: 2`, `max_repos_per_run: 30`, `max_files_per_repo: 10000`, `max_loc_per_repo: 500000`, `max_loc_per_run: 2000000`, `max_tokens_per_run: {input: 60000000, output: 10000000}`, `max_run_hours: 24`, `max_override: {max_loc_per_repo: 2000000}`.
+- Limits, verbatim: `max_active_runs: 2`, `max_repos_per_run: 30`, `max_files_per_repo: 10000`, `max_loc_per_repo: 500000`, `max_loc_per_run: 2000000`, `max_tokens_per_run: {input: 60000000, output: 10000000}`, `max_run_hours: 24`, `max_override: {max_loc_per_repo: 2000000, max_tokens_per_run: {input: 150000000, output: 25000000}}`.
 - Redaction config, verbatim: `redaction: {rules_version: builtin-1, data_files: schema_only, entropy_min: 4.0, max_findings_per_file: 50}`.
 - Redaction placeholder: `«redacted:<kind>»`. Redaction keeps line count and is deterministic.
 - The module stores no raw source (NFR-03). Raw bytes live only in the in-memory/disk LRU (FR-IN-01, default 2 GB).
@@ -102,7 +102,7 @@ tests/ (mirrors src; tests/conftest.py; tests/tools/mkgraph.py; tests/fixtures/�
 def test_example_config_loads():
     cfg = load_config("config/codewiki.example.yaml", env={})
     assert cfg.limits.max_files_per_repo == 10000
-    assert cfg.limits.max_override == {"max_loc_per_repo": 2000000}
+    assert cfg.limits.max_override == {"max_loc_per_repo": 2000000, "max_tokens_per_run": {"input": 150000000, "output": 25000000}}
     assert cfg.llm.catalogue["gemma-4-12b"].locality == "local"
     assert cfg.llm.catalogue["public-large"].locality == "public"
     assert cfg.redaction.entropy_min == 4.0 and cfg.redaction.max_findings_per_file == 50
@@ -1198,9 +1198,9 @@ def test_flow_bfs_depth_and_cycles(pg, flow_graph):     # action → h → s →
 @dataclass class Job: id: int; run_id: str; repo_id: str | None; kind: str; payload: dict; worker_class: str
     attempts: int; max_attempts: int
 WORKER_CLASS = {"run.admit": "cpu", "repo.import": "cpu", "repo.detect": "cpu", "repo.facts": "cpu", "run.link": "cpu",
-                "run.finalize": "cpu", "repo.summarize": "llm", "repo.plan": "llm", "page.write": "llm", "repo.publish": "cpu", "repo.evaluate": "cpu"}
+                "run.finalize": "cpu", "repo.summarize": "llm", "repo.rollup": "llm", "repo.plan": "llm", "page.write": "llm", "repo.publish": "cpu", "repo.evaluate": "cpu"}
 TIMEOUT_MIN = {"run.admit": 5, "repo.import": 30, "repo.detect": 10, "repo.facts": 60, "run.link": 60, "run.finalize": 5,
-               "repo.summarize": 20, "repo.plan": 15, "page.write": 10, "repo.publish": 30, "repo.evaluate": 60}
+               "repo.summarize": 20, "repo.rollup": 30, "repo.plan": 15, "page.write": 10, "repo.publish": 30, "repo.evaluate": 60}
 LLM_KINDS = {k for k, v in WORKER_CLASS.items() if v == "llm"}
 class LostLease(Exception)
 def enqueue(cur, run_id: str, kind: str, payload: dict | None = None, repo_id: str | None = None,
@@ -1357,6 +1357,7 @@ def enqueue_llm(cur, cfg: Config, run_id: str, kind: str, **kw) -> int | None   
 - **Overrides:**
   - Non-global-admin with overrides → 403 `override_forbidden`.
   - A key absent from `cfg.limits.max_override`, or a value above it → 422 `override_exceeds_max`.
+  - Dict-valued limits (`max_tokens_per_run`) compare per field (`input`, `output`); an override may set one field, the other keeps its default.
   - The global admin role name is `cfg.auth.global_admin_role`.
 - **`submit_run` order:**
   1. Load workspace settings.
@@ -1398,6 +1399,8 @@ def test_override_rules(cfg):
     assert effective_limits(cfg, {"max_loc_per_repo": 1_500_000}, admin)["max_loc_per_repo"] == 1_500_000
     with pytest.raises(AdmissionError) as e: effective_limits(cfg, {"max_loc_per_repo": 3_000_000}, admin)
     assert e.value.code == "override_exceeds_max"
+    assert effective_limits(cfg, {"max_tokens_per_run": {"input": 100_000_000}}, admin)["max_tokens_per_run"] == {"input": 100_000_000, "output": 10_000_000}
+    with pytest.raises(AdmissionError): effective_limits(cfg, {"max_tokens_per_run": {"output": 30_000_000}}, admin)
     with pytest.raises(AdmissionError) as e: effective_limits(cfg, {"max_loc_per_repo": 1}, user)
     assert e.value.status == 403
 

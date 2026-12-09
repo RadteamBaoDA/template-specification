@@ -3,7 +3,7 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-CWIKI-001-SP |
-| Phiên bản | 1.3, khớp với SPEC-CWIKI-001 v1.3 (đã duyệt 2026-12-09) |
+| Phiên bản | 1.4, khớp với SPEC-CWIKI-001 v1.4 (2026-12-09) |
 | Ngôn ngữ | Tiếng Việt (bản gốc: `2026-12-09-code-wiki-skill-packs.en.md`; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
 | Ngày | 2026-12-09 |
 | Đối tượng | Các agent triển khai và tác giả pack |
@@ -39,6 +39,7 @@ tier: framework                      # language | framework | platform | overlay
 title: Spring Boot
 requires: [java]                     # packs that must also be active
 requires_graph: [annotations]        # optional graph features; derived by the module if missing (main spec FR-IN-10a)
+test_globs: ["**/src/test/**"]      # test files, excluded from summaries when scope is non_test (main spec FR-GEN-13)
 detect:
   min_score: 0.6
   signals:                           # weights sum is normalized to 1
@@ -76,6 +77,7 @@ pages:
     template: templates/api-catalog.md
     facts: [contract.http.provides]
     generated: [table:http_endpoints]   # code-generated parts
+    table: {columns: [method, path, handler]}   # columns of the generated catalog table (main spec FR-GEN-50)
     required: true
   - id: data-model
     doc_type: data_model
@@ -100,6 +102,8 @@ probes:                               # L2 question templates
     question: {en: "When does {attrs.method} run?"}
     answer: "{attrs.cron}"
 ```
+
+Page template có granularity theo từng scope item (ví dụ một page cho mỗi screen) MAY đặt `group_by` (`path_prefix`, `route_prefix`, `directory`, hoặc một biểu thức thuộc tính); planner nhóm các scope item theo key này khi một doc type vượt giới hạn theo depth (spec chính FR-GEN-23, FR-GEN-29).
 
 ### 2.3 Các loại extractor
 

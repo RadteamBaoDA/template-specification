@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-CWIKI-001-SP |
-| Version | 1.3, aligned with SPEC-CWIKI-001 v1.3 (approved 2026-12-09). Vietnamese translation: `2026-12-09-code-wiki-skill-packs.vi.md`; English is normative on conflict |
+| Version | 1.4, aligned with SPEC-CWIKI-001 v1.4 (2026-12-09). Vietnamese translation: `2026-12-09-code-wiki-skill-packs.vi.md`; English is normative on conflict |
 | Date | 2026-12-09 |
 | Audience | Implementation agents and pack authors |
 | Normative for | SPEC-CWIKI-001 §6, §7, §14 (pack checks and probes) |
@@ -38,6 +38,7 @@ tier: framework                      # language | framework | platform | overlay
 title: Spring Boot
 requires: [java]                     # packs that must also be active
 requires_graph: [annotations]        # optional graph features; derived by the module if missing (main spec FR-IN-10a)
+test_globs: ["**/src/test/**"]      # test files, excluded from summaries when scope is non_test (main spec FR-GEN-13)
 detect:
   min_score: 0.6
   signals:                           # weights sum is normalized to 1
@@ -75,6 +76,7 @@ pages:
     template: templates/api-catalog.md
     facts: [contract.http.provides]
     generated: [table:http_endpoints]   # code-generated parts
+    table: {columns: [method, path, handler]}   # columns of the generated catalog table (main spec FR-GEN-50)
     required: true
   - id: data-model
     doc_type: data_model
@@ -99,6 +101,8 @@ probes:                               # L2 question templates
     question: {en: "When does {attrs.method} run?"}
     answer: "{attrs.cron}"
 ```
+
+Page templates with a per-scope-item granularity (e.g. one page per screen) MAY set `group_by` (`path_prefix`, `route_prefix`, `directory`, or an attribute expression); the planner groups scope items by it when a doc type exceeds its depth limit (main spec FR-GEN-23, FR-GEN-29).
 
 ### 2.3 Extractor kinds
 
