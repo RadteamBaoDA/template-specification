@@ -94,7 +94,7 @@ Goal: give every node on a flow a business name without asking anyone, by moving
 - FA-LBL-03. Propagation along edges, weight multiplied by 0.7 per hop, at most 4 hops:
   - operation labels: action → handler → FE→BE link → endpoint handler → the functions on the flow path;
   - thing labels: field → (binding) → DTO property → (same normalized name, or mapper assignment) → entity attribute → column; screen title → the entity most used by the screen's entries.
-- FA-LBL-04. A node reached by the same label through several paths gets score `1 − Π(1 − wᵢ)`. A function reached by operation labels of more than 5 distinct entries is shared code: it keeps only its identifier label.
+- FA-LBL-04. A node reached by the same label through several paths gets score `1 − Π(1 − wᵢ)`. A function reached by operation labels of more than 5 distinct entries (of any kind, read or write) is shared code: it keeps only its identifier label.
 - FA-LBL-05. Output: one `biz.label` fact per node, `labels[]` = top 3 `{text, lang, class, score, from[]}` (ties by text). Labels stay in their source language; translation to `wiki.language` happens when the Brief names things (§3.3). Preferred language order when one key has several: `wiki.language`, the default locale file, any.
 
 ---
@@ -191,7 +191,7 @@ Goal: give every node on a flow a business name without asking anyone, by moving
 
 ### 3.7 Stability across runs
 
-- FA-BRF-40. Item ids are stable (FA-BRF-03.7); a capability of the new run matches a previous one when the Jaccard of their entry keys ≥ 0.6, and then keeps the previous id, code and name unless the new consensus name wins with mean similarity ≥ 0.7 (avoids renaming on every run).
+- FA-BRF-40. Item ids are stable (FA-BRF-03, step 7); a capability of the new run matches a previous one when the Jaccard of their entry keys ≥ 0.6, and then keeps the previous id, code and name unless the new consensus name wins with mean similarity ≥ 0.7 (avoids renaming on every run).
 - FA-BRF-41. Feedback lowers confidence in the next run: a capability whose L2 probes failed (accuracy < 0.5), or with a reader flag on its pages, becomes `inferred` and gets an unknown of its kind.
 
 ### 3.8 Digest
@@ -321,7 +321,7 @@ Derived by code from facts and the Brief; stored as facts of pack `core`: `fn.us
   3. Wording follows confidence (§3.6); every page with `inferred` or `unknown` content shows a confidence note at the top.
   4. Behavior comes only from the functional model: the writer does not add steps, rules, roles or states (FA-UC-07 for use cases; for other pages, validation removes sentences that name a role, state, rule id or use case id not in the page's context).
 - FA-PRF-06. Code leak check (validation): outside Traceability, a token that equals a symbol name of the graph in camel case, snake case or dotted form (≥ 2 parts), or a path of the snapshot, is a leak; the sentence goes to section repair once, then the token is replaced by its top business label.
-- FA-PRF-07. Repos without UI (services, embedded): documents 5 are skipped; use cases come from endpoints, jobs, consumers, ISRs and tasks with system, timer or device actors; "screen" in outlines is replaced by "interface".
+- FA-PRF-07. Repos without UI (services, embedded): document 5 (Screen Specification) is skipped; use cases come from endpoints, jobs, consumers, ISRs and tasks with system, timer or device actors; "screen" in outlines is replaced by "interface".
 - FA-PRF-08. Context for these pages is mostly structured records, not code. Code excerpts are included only for conditions that need phrasing (±5 lines). Typical cost per repo with 40 screens and 120 use cases: ~120 use case calls (≤ 4K in, ≤ 1K out), ~10 rule batches, ~60 page calls; about 40–80% of the tokens of the developer wiki for the same repo.
 
 ---
