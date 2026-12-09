@@ -60,6 +60,7 @@ The module turns a snapshot and its code graph into a durable, cited wiki, using
 - Running applications (e2e capture, screenshots). UI documentation comes from static sources; screenshots are a later optional input (§6.4).
 - Human editing of generated pages. Human input enters through settings (repo guidance, glossary, required pages) and evaluation feedback (§14).
 - Incremental regeneration: v1 regenerates the selected repos fully but stores the hashes needed later (§9.9).
+- Codemap / code tours (deepwiki-open `api/services/codemap.py`: question-driven, step-by-step tours with grounded snippets and per-section diagrams): later, with the agent phase (D-29).
 - Uploading executable extractor code through the UI (§7.3, AR-10).
 
 ### 1.4 Anti-requirements (MUST NOT happen)
@@ -794,7 +795,7 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | P1b | llm workers, gate, slots, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, generated parts, publishing, `cw_code` copy, read API subset used by the mock UI (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-18, AC-22, AC-23, AC-30 |
 | P1c | Wave-1 framework/platform packs (FE, BE, desktop/legacy, embedded) with fixtures; app units; UI facts + wireframes; cross-repo links; flows | AC-03, AC-05, AC-06, AC-60..AC-68 |
 | P2 | Rest of the read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), L1/L2 evaluation, feedback, L3 support | AC-20, AC-21, AC-24, AC-25, AC-40..AC-44 |
-| Later | Wave-2 packs; SDLC profiles (V-model, Agile, Agentic) as separate specs; agent; incremental update | – |
+| Later | Wave-2 packs; SDLC profiles (V-model, Agile, Agentic) as separate specs; agent; incremental update; codemap / code tours (D-29) | – |
 
 | ID | Test |
 |---|---|
@@ -899,6 +900,7 @@ OpenSearch: `cw_chunks` (page sections, summaries; BM25 + `knn_vector`), `cw_fac
 | D-26 | Sub-frameworks are chosen in settings per app unit (preset + extra packs), proposed by detection | User (setting), author's call (mechanism) |
 | D-27 | Judge strategy is model-agnostic: code-first checks, blind quote-grounded verdicts, consensus, calibration, gating only when calibrated | User (solution, no model named), author's call (design) |
 | D-28 | Open points Q-3, Q-8, Q-12 run on the defaults in §23.2 until the user overrides them | User |
+| D-29 | Codemap / code tours (pre-built from `flow` facts or question-driven as in deepwiki-open) are not in v1; deferred to a later spec with the agent phase | User |
 
 ### 23.2 Open points
 

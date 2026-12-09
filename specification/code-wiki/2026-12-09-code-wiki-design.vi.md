@@ -60,6 +60,7 @@ Module biến một snapshot và code graph của nó thành một wiki bền v�
 - Chạy ứng dụng (e2e capture, screenshot). Tài liệu UI lấy từ nguồn tĩnh; screenshot là đầu vào tùy chọn về sau (§6.4).
 - Con người chỉnh sửa page đã sinh. Đầu vào của con người đi qua settings (repo guidance, glossary, required pages) và phản hồi đánh giá (§14).
 - Sinh lại tăng dần: v1 sinh lại toàn bộ các repo được chọn nhưng lưu sẵn các hash cần cho sau này (§9.9).
+- Codemap / code tour (deepwiki-open `api/services/codemap.py`: tour từng bước theo câu hỏi, có snippet được grounding và sơ đồ cho từng section): làm sau, cùng giai đoạn agent (D-29).
 - Upload mã extractor thực thi được qua UI (§7.3, AR-10).
 
 ### 1.4 Phản-yêu-cầu (điều MUST NOT xảy ra)
@@ -794,7 +795,7 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | P1b | llm worker, gate, slot, summaries, profile engine + Wiki profile, planner, assembly, writer, validation, phần do code sinh, publishing, bản sao `cw_code`, tập con read API mà mock UI dùng (`list_pages`, `read_page`, `search_wiki`, `read_code`, `find_symbol`), mock UI, L0 | AC-10..AC-18, AC-22, AC-23, AC-30 |
 | P1c | Framework/platform pack wave-1 (FE, BE, desktop/legacy, embedded) kèm fixture; app unit; UI fact + wireframe; cross-repo link; flow | AC-03, AC-05, AC-06, AC-60..AC-68 |
 | P2 | Phần còn lại của read contract (`index`, `get_summary`, `list_facts`, `get_relations`, `get_flows`, `get_service_map`, `search_code`, `resolve`), evaluation L1/L2, feedback, hỗ trợ L3 | AC-20, AC-21, AC-24, AC-25, AC-40..AC-44 |
-| Sau này | Pack wave-2; profile SDLC (V-model, Agile, Agentic) làm spec riêng; agent; incremental update | – |
+| Sau này | Pack wave-2; profile SDLC (V-model, Agile, Agentic) làm spec riêng; agent; incremental update; codemap / code tour (D-29) | – |
 
 | ID | Test |
 |---|---|
@@ -899,6 +900,7 @@ OpenSearch: `cw_chunks` (các section của page, summaries; BM25 + `knn_vector`
 | D-26 | Sub-framework được chọn trong settings theo từng app unit (preset + extra pack), do detection đề xuất | User (setting), tác giả quyết định (cơ chế) |
 | D-27 | Chiến lược judge không phụ thuộc model: kiểm tra code-first, verdict mù có quote làm căn cứ, consensus, calibration, chỉ gating khi đã calibrate | User (giải pháp, không nêu model), tác giả quyết định (thiết kế) |
 | D-28 | Các điểm mở Q-3, Q-8, Q-12 chạy theo mặc định trong §23.2 cho đến khi user ghi đè | User |
+| D-29 | Codemap / code tour (dựng sẵn từ fact `flow` hoặc theo câu hỏi như deepwiki-open) không nằm trong v1; hoãn sang spec sau cùng giai đoạn agent | User |
 
 ### 23.2 Các điểm còn mở
 
