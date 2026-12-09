@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python ≥ 3.11, FastAPI + Uvicorn, psycopg 3 (+ `psycopg_pool`), pydantic v2, PyYAML, httpx, `tree-sitter` ≥ 0.25 + `tree-sitter-language-pack`, Jinja2 (`SandboxedEnvironment`), `regex` (timeouts for glossary patterns), python-multipart, pytest.
 
-**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.4; v1.4 changed only §9 S5–S10, §13 and config, so P1a is unaffected apart from `max_override` and the `repo.rollup` job kind) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
+**Spec:** `specification/code-wiki/2026-12-09-code-wiki-design.en.md` (SPEC-CWIKI-001 v1.5; v1.4–v1.5 changed only §9 S5–S10, §13 and config, so P1a is affected only by `max_override`, the `repo.rollup` job kind and the `context_too_small` admission check) and companion `specification/code-wiki/2026-12-09-code-wiki-skill-packs.en.md` (SPEC-CWIKI-001-SP). Section numbers below (§n) refer to the main spec; "SP §n" refers to the companion.
 
 **Repository:** new git repository `codewiki` (location chosen at execution). All paths below are relative to its root.
 
@@ -1354,6 +1354,7 @@ def enqueue_llm(cur, cfg: Config, run_id: str, kind: str, **kw) -> int | None   
 - **Gate (FR-LLM-05):**
   - For `classification` in (`confidential`, `restricted`), every model in `llm.models.*` and `eval.judge_models` (falling back to `cfg.llm.defaults`) must have `locality == "local"`.
   - For `internal`, public models need `llm.allow_public: true`.
+  - Every model used by a role must have `context_window ≥ 16384` in `cfg.llm.catalogue`, else 422 `context_too_small` `{role, model}` (FR-LLM-03).
 - **Overrides:**
   - Non-global-admin with overrides → 403 `override_forbidden`.
   - A key absent from `cfg.limits.max_override`, or a value above it → 422 `override_exceeds_max`.
@@ -1389,6 +1390,11 @@ def test_ac54_gate_rejects_public_writer(cfg):
     ws = {"classification": "confidential", "llm": {"models": {"writer": "public-large"}}}
     with pytest.raises(AdmissionError) as e: check_gate(cfg, ws)
     assert (e.value.status, e.value.code, e.value.detail["role"]) == (422, "model_not_allowed", "writer")
+
+def test_gate_rejects_small_context(cfg):
+    cfg.llm.catalogue["tiny-local"] = cfg.llm.catalogue["gemma-4-12b"].model_copy(update={"context_window": 8192})
+    with pytest.raises(AdmissionError) as e: check_gate(cfg, {"classification": "confidential", "llm": {"models": {"writer": "tiny-local"}}})
+    assert (e.value.status, e.value.code, e.value.detail["role"]) == (422, "context_too_small", "writer")
 
 def test_internal_needs_allow_public(cfg):
     with pytest.raises(AdmissionError): check_gate(cfg, {"classification": "internal", "llm": {"models": {"writer": "public-large"}}})

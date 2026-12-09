@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-CWIKI-001-SP |
-| Version | 1.4, aligned with SPEC-CWIKI-001 v1.4 (2026-12-09). Vietnamese translation: `2026-12-09-code-wiki-skill-packs.vi.md`; English is normative on conflict |
+| Version | 1.5, aligned with SPEC-CWIKI-001 v1.5 (2026-12-09). Vietnamese translation: `2026-12-09-code-wiki-skill-packs.vi.md`; English is normative on conflict |
 | Date | 2026-12-09 |
 | Audience | Implementation agents and pack authors |
 | Normative for | SPEC-CWIKI-001 §6, §7, §14 (pack checks and probes) |
@@ -102,7 +102,7 @@ probes:                               # L2 question templates
     answer: "{attrs.cron}"
 ```
 
-Page templates with a per-scope-item granularity (e.g. one page per screen) MAY set `group_by` (`path_prefix`, `route_prefix`, `directory`, or an attribute expression); the planner groups scope items by it when a doc type exceeds its depth limit (main spec FR-GEN-23, FR-GEN-29).
+Page templates with a per-scope-item granularity (e.g. one page per screen) MAY set `group_by` (`path_prefix`, `route_prefix`, `directory`, or an attribute expression); the planner groups scope items by it when a doc type exceeds its depth limit (main spec FR-GEN-23, FR-GEN-29). Outline sections in `templates/*.md` MAY declare `uses` (fact kinds and symbol roles `entry`, `api`, `data`, `config`, `ui`, `job`) in their heading's front matter list; section mode assigns context items by it (main spec FR-GEN-73).
 
 ### 2.3 Extractor kinds
 

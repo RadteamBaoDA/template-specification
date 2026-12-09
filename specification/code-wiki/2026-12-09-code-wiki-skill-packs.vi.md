@@ -3,7 +3,7 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-CWIKI-001-SP |
-| Phiên bản | 1.4, khớp với SPEC-CWIKI-001 v1.4 (2026-12-09) |
+| Phiên bản | 1.5, khớp với SPEC-CWIKI-001 v1.5 (2026-12-09) |
 | Ngôn ngữ | Tiếng Việt (bản gốc: `2026-12-09-code-wiki-skill-packs.en.md`; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
 | Ngày | 2026-12-09 |
 | Đối tượng | Các agent triển khai và tác giả pack |
@@ -103,7 +103,7 @@ probes:                               # L2 question templates
     answer: "{attrs.cron}"
 ```
 
-Page template có granularity theo từng scope item (ví dụ một page cho mỗi screen) MAY đặt `group_by` (`path_prefix`, `route_prefix`, `directory`, hoặc một biểu thức thuộc tính); planner nhóm các scope item theo key này khi một doc type vượt giới hạn theo depth (spec chính FR-GEN-23, FR-GEN-29).
+Page template có granularity theo từng scope item (ví dụ một page cho mỗi screen) MAY đặt `group_by` (`path_prefix`, `route_prefix`, `directory`, hoặc một biểu thức thuộc tính); planner nhóm các scope item theo key này khi một doc type vượt giới hạn theo depth (spec chính FR-GEN-23, FR-GEN-29). Các section outline trong `templates/*.md` MAY khai báo `uses` (kind của fact và role của symbol `entry`, `api`, `data`, `config`, `ui`, `job`) trong danh sách front matter của heading; section mode gán các mục context theo trường này (spec chính FR-GEN-73).
 
 ### 2.3 Các loại extractor
 
