@@ -1,0 +1,26 @@
+# Origin: RAGFlow commit 62210c651 — api/db/init_data/compilation_templates/wiki/user_interview.yaml
+preset_id: user_interview
+topic: product
+instruction: |
+  - Each page must be a proper encyclopedic research synthesis article, NOT a flat bullet list:
+  - 1. Treat ">" and "-" lines in "example" as structural guidance; omit any section that has no evidence in the cited chunks.
+  - 2. Sections with H2 headings, each starting with prose before sub-bullets.
+example: |
+  # User interview (Title)
+
+  ## Takeaways
+  - Key synthesized insights backed by cited interview chunks
+
+  ## Goal
+  > What the research/interview set out to discover.
+
+  ## Feedback
+  ### Theme / Question 1
+  > Synthesized participant answers with chunk citations.
+
+  ### Alternatives evaluated
+  - Competitors
+  - Current workflow / process
+
+  ## Resources
+  > Linked source transcripts, screenshots, or recordings referenced in the chunks.

@@ -1,0 +1,40 @@
+# Origin: RAGFlow commit 62210c651 — api/db/init_data/compilation_templates/wiki/brand.yaml
+preset_id: brand
+topic: marketing
+instruction: |
+  - Each page must be a proper encyclopedic brand guideline article, NOT a flat bullet list:
+  - 1. Treat ">" and "-" lines in "example" as structural guidance; omit any section that has no evidence in the cited chunks.
+  - 2. Sections with H2 headings, each starting with prose before sub-bullets or comparison tables.
+example: |
+  # Tone of voice
+
+  ## Principles
+  > The tonal principles that shape the way you communicate.
+  ### Principle 1
+  > Details
+  ### Principle 2
+  > Details
+
+  ## Voice
+  > Qualify what the organization's public personality is and is not.
+
+  ### We are [adjective], not [adjective]
+  > Details
+
+  ## Tone
+  > Describe general tone and channel matrix from the sources.
+  | Channel | Leading tonal principle | Copy examples |
+  | :--- | :---: | :--- |
+  | Website | Principle | Example |
+  | Advertising | Principle | Example |
+  | Social | Principle | Example |
+
+  ## Stylistic guidance
+  > Rules and tactics on punctuation, lexicon, and formatting.
+  ### Tip 1
+  > Details
+
+  ## Dos & Don'ts
+  | We say | We don't say |
+  | :--- | :--- |
+  | Example | Example |

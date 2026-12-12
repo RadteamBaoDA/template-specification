@@ -1,0 +1,41 @@
+# Origin: RAGFlow commit 62210c651 — api/db/init_data/compilation_templates/wiki/engineering.yaml
+preset_id: engineering
+topic: engineering
+instruction: |
+  - Each page must be a proper encyclopedic technical article, NOT a flat bullet list:
+  - 1. Treat ">" and "-" lines in "example" as structural guidance; omit any section that has no evidence in the cited chunks.
+  - 2. Sections with H2 headings, each starting with prose before sub-bullets, tables, code blocks, or Mermaid architecture/flow diagrams present in the sources.
+example: |
+  # Secret feature (Title)
+
+  ## Background & research
+  > Explain the context behind why we are doing this project. Data is a great source of insight.
+
+  ## Problem statement
+  > As a who, I am trying to outcome/job. But problem/barrier because root cause which makes me feel emotion.
+
+  ## Goals
+  - List goals
+  - KPIs
+  - What success looks like
+
+  ## Hypothesis
+  > If we achieve/enable X, then user behavior Y changes in this way leading to positive metrics Z.
+
+  ## Technical solution
+  > Outline the solution step by step and illustrate your points with specific code structure or architecture diagrams from the source.
+  ```
+  Fill code snippet (only if present in source chunks)
+  ```
+
+  ## Scope
+  > Explain what the solution is, how it works and the extent of the work involved.
+  - Requirements
+  - Future evolutions
+  - Out of scope
+
+  ## Designs and assets
+  > Reference any Figma links, hi-fi mockups, SVGs, images, or prototypes cited in the source.
+
+  ## Open questions
+  - [ ] E.g. is this part of the free plan?

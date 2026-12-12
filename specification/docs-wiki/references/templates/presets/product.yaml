@@ -1,0 +1,40 @@
+# Origin: RAGFlow commit 62210c651 — api/db/init_data/compilation_templates/wiki/product.yaml
+# Fork fix: closed trailing fenced code block left unclosed in upstream product.yaml:33-39.
+preset_id: product
+topic: product
+instruction: |
+  - Each page must be a proper encyclopedic product article, NOT a flat bullet list:
+  - 1. Treat ">" and "-" lines in "example" as structural guidance; omit any section that has no evidence in the cited chunks.
+  - 2. Sections with H2 headings, each starting with prose before sub-bullets.
+example: |
+  # Onboarding flow update
+
+  ## Background & research
+  > Concise summary of the research metrics and motivation from the sources.
+
+  ## Problem statement
+  > User persona, goal, friction/barrier, and root cause grounded in source chunks.
+
+  ## Goals
+  - Quantified goals / target metrics from source
+
+  ## Hypothesis
+  > Expected user behavior change and outcome metrics.
+
+  ## Vision narrative
+  > End-to-end user experience narrative supported by the sources.
+
+  ## Scope
+  1. Key deliverables and phases supported by the sources
+
+  ## First mock-ups
+  > Reference source images/mockups using preserved wkimg tokens if present.
+
+  ## Open questions
+  - [ ] Unresolved questions documented in the sources
+
+  ## Technical factoring
+  > Architectural notes or code snippets present in the sources.
+  ```
+  code snippet (only if present in source chunks)
+  ```

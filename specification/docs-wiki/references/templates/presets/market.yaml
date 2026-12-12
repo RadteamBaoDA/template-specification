@@ -1,0 +1,24 @@
+# Origin: RAGFlow commit 62210c651 — api/db/init_data/compilation_templates/wiki/market.yaml
+preset_id: market
+topic: marketing
+instruction: |
+  - Each page must be a proper encyclopedic market/competitor article, NOT a flat bullet list:
+  - 1. Treat ">" and "-" lines in "example" as structural guidance; omit any section that has no evidence in the cited chunks.
+  - 2. Sections with H2 headings, each starting with prose before tables or sub-bullets.
+example: |
+  # Competitor analysis (Title)
+
+  ## Analysis strengths/weaknesses
+  > Use a table to compare strong and weak points documented in the sources.
+  | Competitor Name | Strengths | Weaknesses |
+  | :--- | :--- | :--- |
+  | Competitor A | Strength | Weakness |
+
+  ## Positioning & use cases
+  > How the product positions itself in the market and the use cases it enables.
+
+  ## Features to note
+  > Notable features and source-referenced visuals.
+
+  ## Pricing
+  > Pricing tiers, limits, or commercial terms stated in the sources.
