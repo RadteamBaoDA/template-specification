@@ -3,14 +3,14 @@
 | Trường | Giá trị |
 |---|---|
 | Mã tài liệu | SPEC-CWIKI-001 |
-| Phiên bản | 1.6 |
+| Phiên bản | 1.7 |
 | Ngày | 2026-12-09 |
 | Đối tượng | Các agent triển khai và kỹ sư |
 | Ngôn ngữ | Tiếng Việt (bản gốc: 2026-12-09-code-wiki-design.en.md; bản tiếng Anh có hiệu lực khi có mâu thuẫn) |
 | Tài liệu đi kèm | 2026-12-09-code-wiki-skill-packs.en.md — định dạng và danh mục skill pack (có hiệu lực cho §7); 2026-12-09-code-wiki-functional-algorithms.en.md — thuật toán System Brief và wiki functional (có hiệu lực cho §8 profile functional@1 và các bước S3b, S4b, S5b, S5c); 2026-12-09-code-wiki-generation-algorithms.en.md — thuật toán chi tiết cho §9 S5–S10 (thủ tục, cấu trúc bản ghi, khung prompt; spec này thắng khi mâu thuẫn) |
 | Tham chiếu | deepwiki-open (AsyncFuncAI/deepwiki-open), bản clone cục bộ tại commit 327da97, chỉ để tham khảo. Tham chiếu sản phẩm: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
 | Trạng thái | Đã được người dùng phê duyệt ngày 2026-12-09 (v1.3); v1.4 và v1.5 bổ sung chi tiết thuật toán sinh nội dung, cấu hình model và chiến lược cho context nhỏ mà người dùng yêu cầu cùng ngày. Các quyết định ở §23.1; các điểm còn mở ở §23.2 chạy theo giá trị mặc định đã chấp nhận |
-| Ghi chú thay đổi | 1.6: System Brief (S5b) và profile wiki functional functional@1 cho PM/PO/BA/tester, kèm các fact tín hiệu mới và nhãn nghiệp vụ, tham chiếu tới tài liệu đi kèm SPEC-CWIKI-001-FA; wiki.profiles thay cho wiki.profile; max_loc_per_run có thể được override tới 4M. 1.5: context window nhỏ (§9.8: call độc lập có giới hạn, quy tắc tách, section mode, quy tắc chất lượng); budget lấy từ context_window, tối thiểu 16K; parallel_requests là setting năng lực xử lý duy nhất (hạ tầng model nằm ngoài phạm vi); repair theo section; L2 một call mỗi probe. 1.4: chi tiết hóa thuật toán sinh nội dung (§9.2–§9.7: summary roll-up, planning bằng code trước với hai lượt và fallback bằng code, depth thay đổi cấu trúc, mức trần các khối context, bố cục prompt, phần do code sinh, wiki gộp); yêu cầu model và năng lực xử lý (FR-LLM-08..10); job repo.rollup; admin override cho giới hạn token. 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
+| Ghi chú thay đổi | 1.7: Phụ lục B, tham chiếu triển khai: bản đồ file của fork thử nghiệm (nên lấy file nào cho từng bước và yêu cầu, điều chỉnh gì, còn thiếu gì, không nên lấy gì); §22 trỏ tới phụ lục này; không có yêu cầu nào thay đổi. 1.6: System Brief (S5b) và profile wiki functional functional@1 cho PM/PO/BA/tester, kèm các fact tín hiệu mới và nhãn nghiệp vụ, tham chiếu tới tài liệu đi kèm SPEC-CWIKI-001-FA; wiki.profiles thay cho wiki.profile; max_loc_per_run có thể được override tới 4M. 1.5: context window nhỏ (§9.8: call độc lập có giới hạn, quy tắc tách, section mode, quy tắc chất lượng); budget lấy từ context_window, tối thiểu 16K; parallel_requests là setting năng lực xử lý duy nhất (hạ tầng model nằm ngoài phạm vi); repair theo section; L2 một call mỗi probe. 1.4: chi tiết hóa thuật toán sinh nội dung (§9.2–§9.7: summary roll-up, planning bằng code trước với hai lượt và fallback bằng code, depth thay đổi cấu trúc, mức trần các khối context, bố cục prompt, phần do code sinh, wiki gộp); yêu cầu model và năng lực xử lý (FR-LLM-08..10); job repo.rollup; admin override cho giới hạn token. 1.3: viết lại. Màn hình settings thuộc team web app (D-22): §16.2 là danh sách thuộc tính + mock. Che (redact) credentials + glossary redaction (NFR-01), chiến lược judge không phụ thuộc model (§14.2). Module giờ là một wiki engine nằm trong web app hiện có: source snapshot và code graph là **đầu vào** do các module khác của web app sở hữu (§5); phân tích bằng skill pack và preset theo loại ứng dụng (§6–§7); document profile engine với profile Wiki trước, các profile SDLC sau (§8); settings quản lý phía server (§16); đánh giá độ chính xác bốn tầng (§14); trích xuất UI cho web và desktop; embedded C/C++. 1.2: bỏ thiết kế agent, thêm read contract. 1.1: PostgreSQL + OpenSearch + S3, queue và limits, Gemma cục bộ, PII và compliance. 1.0: bản nháp đầu tiên |
 
 ---
 
@@ -994,6 +994,8 @@ OpenSearch: cw_chunks (các section của page, summaries; BM25 + knn_vector), c
 | api/services/codemap.py grounded snippets | Ý tưởng cho việc xác định vị trí evidence (FR-IN-11) |
 | api/rag/*, api/services/research.py, UI Next.js | Không dùng |
 
+Code của fork thử nghiệm (engine v2 và track functional, xây trên reuse map này) được ánh xạ từng file trong Phụ lục B.
+
 ---
 
 ## 23. Quyết định và các điểm còn mở
@@ -1101,3 +1103,246 @@ api/config/generator.json (provider mặc định, model mặc định theo prov
 ### A.7 Hạn chế đã biết (liên quan ở đây)
 
 Xem §2. Ngoài ra: một repo cho mỗi wiki, link theo branch chứ không theo commit, không lưu bền trạng thái task qua các lần restart, các tính năng chỉ có ở frontend (slides, workshop) phụ thuộc cùng RAG đó.
+
+## Phụ lục B. Tham chiếu triển khai: fork thử nghiệm (bản đồ file)
+
+Phụ lục này cho người xây dựng biết nên lấy file nào của fork thử nghiệm cho từng phần của spec này, lấy bao nhiêu, và còn thiếu gì. Đây là tài liệu tham chiếu, không phải yêu cầu: spec và các tài liệu đi kèm thắng khi mâu thuẫn. Các đường dẫn tính từ thư mục gốc của fork.
+
+### B.1 Pin và trạng thái
+
+- Repository: https://github.com/RadteamBaoDA/deepwiki-open, branch `code-wiki-experiment`, commit `7c196bd`. Nền: deepwiki-open upstream `327da97` (Phụ lục A). File thay đổi: `git diff --name-status 327da97 7c196bd -- api src tests`.
+- Đây là gì: một engine thử nghiệm nằm trong deepwiki-open. Engine v2 xây wiki cho developer (GA A1–A10); track functional xây System Brief và wiki functional (FA §1–§5). Cả hai chạy như một wiki task của deepwiki-open (`engine: v2`, `wiki_type: functional`) và dùng chung một stage-1 understanding.
+- Test: 81 file test (79 trong `tests/backend/understanding`, 1 trong `tests/backend/services`, 1 trong `tests/frontend`), một helper fixture LLM giả và một ứng dụng fixture Spring + Angular. Kết quả bộ test gần nhất: 1324 passed.
+- Audit: 15 vòng audit chạy thật trên một ứng dụng web, dùng một model nhỏ cho mọi call và giới hạn prompt 8,000 token (GA Appendix A, FA Appendix A).
+- Không phải là: không có lưu trữ PostgreSQL, OpenSearch hay S3 (§19); nó ghi vào JSON file cache của deepwiki-open (`wikicache/`). Chỉ một đường LLM provider (`ChatStreamer` của deepwiki-open, một provider và model cho mỗi task). Không có authentication, tenancy, settings API, job queue, skill pack, graph import hay redaction.
+- Phạm vi ngôn ngữ: các route parser biết Spring, FastAPI, Angular và Next.js; các phân tích reachability (`reach`, `catches`, `fresh`, `provenance`, `lifecycle`, `origins`) chỉ đọc Python (`ast` của stdlib). Ngôn ngữ khác nhận các fact do LLM trích xuất và các fallback trung tính.
+- Các comment `ponytail:` trong 21 module nêu một giới hạn đã biết của một cách đơn giản hóa (ví dụ "indentation only", "Python only"). Người xây dựng NÊN đọc chúng trước khi lấy một module.
+
+### B.2 Bản đồ pipeline
+
+| Bước của spec | Hàm đầu vào | File |
+|---|---|---|
+| S0 Admit (§12) | không có | không có trong fork (B.4) |
+| S1 Import (§5.2) | không có: call graph được dựng trong process từ các function đã trích xuất và import đã parse | `graph.py`, `imports.py` |
+| S2 Detect (§7.2) | không có: route parser của framework được hard-code | `parsers.py` |
+| S3 Facts, S3b Signals (FA §1) | `run_parsers`, `sniff_writes`, `sniff_permissions`, `sniff_enums`, `sniff_assigns`, `sniff_guards`, `resolve_message_constants`, `sniff_navigation`, `sniff_controls`; `extract_all` (LLM, fact có trích dẫn nguyên văn); `repair_function_ranges`; `unique_fact_keys` | `parsers.py`, `extract.py`, `ranges.py`, `understand.py` |
+| S4 Link (một repo) | `resolve_calls`, `link_http`, `complete_provider_paths`, `bind_templates`, `compute_type_uses`, `resolve_test_targets`, `fan_in`, `find_entries`, `build_components` | `graph.py` |
+| S4b Labels (FA §2) | `compute_labels` | `labels.py` |
+| S5 Summaries: A1 file summaries | `extract_all` (file summary đi kèm call trích xuất) | `extract.py` |
+| S5: A2 roll-up | `summarize_components`, `summarize_repo` | `rollup.py` |
+| S5b System Brief (FA §3) | `build_skeleton`; `build_brief` (đặt tên, xác minh, unknowns, tự giải quyết, digest) | `brief.py`, `brief_naming.py` |
+| Điều phối stage-1 | `understand` | `understand.py` |
+| S6 Plan: A3 frame, A4 rank và budget | `build_frame`, `rank_components`, `budget` | `frame.py` |
+| S6: A5 planner | `plan_wiki` (`pass_a`, `pass_b`, `post`, `fallback`) | `planner.py` |
+| S7 Assemble: A6 | `assemble`, `render` | `context.py` |
+| S8 Write: A7 | `write_page`, `write_section`, `finish_answer` | `writer.py` |
+| A8 generated parts | `render_parts`, `insert` | `generated.py` |
+| S9 Validate: A9, check 1–40 | `validate_page` (gọi các check của `page_checks.py`, rồi một vòng repair) | `validate.py`, `page_checks.py` |
+| Engine wiki developer | `generate_v2` | `engine_v2.py` |
+| S5c Functional model (FA §4.1–§4.6) | `merge_rules`, `build_use_cases`, `build_state_machines`, `label_transitions`, `build_matrix`, `build_scenarios`, `mark_coverage`, `phrase_rules`, `phrase_use_case` | `fn_rules.py`, `fn_usecases.py`, `fn_matrix.py`, `fn_phrase.py` (+ các phân tích ở B.3.3) |
+| FA §4.7 diagram, §4.2 mock screen | `use_case_flow`, `feature_map`, `screen_navigation`, `data_model`, `system_overview`, `render_state_diagram`; `render_mock`, `mock_table` | `fn_diagrams.py`, `fn_rules.py`, `fn_mock.py` |
+| FA §5 profile functional@1 | `PageBuilder.shells`, `fix_leaks`, `check_citations`, `render_citations` | `fn_pages.py` |
+| Engine functional | `generate_functional` | `engine_functional.py` |
+| S9b, S11 Evaluate (§14) | không có | không có trong fork (B.4) |
+| S10 Publish: A10 | `run_understanding_task` → `save_wiki_cache` (file cache); `merge_functional` (một cây, FA-PRF-10); link citation bằng `post_process_wiki_content` của upstream | `run.py`, `api/services/wiki/io.py` |
+| Điểm vào task | `generate_repo_wiki` chuyển `engine: v2` và `wiki_type: functional` tới `run_understanding_task` | `api/services/wiki/tasks.py` |
+
+### B.3 Bảng file
+
+`Take`: **as is** = lấy nguyên logic, chỉ nối lại import; **adapt** = lấy logic, đổi phần được nêu; **skip** = không lấy. Mọi module của `api/services/wiki/understanding/` (package dưới đây viết là `und/`) xuất hiện đúng một lần. "fw" trong cột Tests nghĩa là `tests/backend/understanding/test_und_fixwave_<name>.py`; các tên test khác bỏ tiền tố `tests/backend/understanding/test_und_`.
+
+Điều chỉnh chung cho mọi module `und/`: các record `Understanding` và `Snapshot` nằm trong bộ nhớ và trong file cache; module PHẢI đọc và ghi các bảng §19 thay vào đó (fact, component, summary, wiki page) qua lớp lưu trữ của người xây dựng. Điều này không nhắc lại ở từng dòng.
+
+#### B.3.1 Lõi dùng chung
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `und/__init__.py` | đánh dấu package rỗng | – | skip (rỗng) | – |
+| `und/model.py` | record Pydantic của mọi bước: `Fact`, `Function`, `Edge`, `Component`, `Entry`, `Label`, `FileSummary`, `RepoSummary`, `Brief` và các mục của nó, `Understanding` | FR-FACT-01; record GA §1; record Brief FA §3.1 | adapt: `Understanding` là một object trong bộ nhớ; tách nó thành các dòng §19 (fact, component, summary, brief) và thêm `run_id`, `repo_id`, `pack`, `confidence` | dùng bởi gần như mọi test |
+| `und/llm.py` | một seam LLM duy nhất: map step → role, `Settings` (budget từ `context_window`, tối thiểu 16K, giới hạn prompt), `Meter`, `Run.call`/`call_json` (retry, schema repair, JSON salvage), `GeneratorLLM` | FR-LLM-02; FR-LLM-03 (budget từ `context_window`); FR-LLM-08 (tối thiểu 16K); FR-GEN-70 (call độc lập); §16.4 "Llm object"; ký hiệu GA `call(role, …)`, B(role), out(role) | adapt: thay `GeneratorLLM` (`ChatStreamer` của deepwiki-open, một provider) bằng client LiteLLM và model theo từng role của §16.5; thay `Settings.from_env` (`DEEPWIKI_UND_*`) bằng settings model; thêm các role judge và embed | `llm` |
+| `und/files.py` | bộ đọc repo với các filter của deepwiki-open, loại file, đường dẫn test, id component (`component_of`) và thư mục hiển thị (`component_dir`), scope hint cho các run từng phần | FR-IN-03; FR-FACT-20 (component); GA §9 đường dẫn hiển thị component; GA check 27 (scope hint, D-41) | adapt: đọc qua Source adapter (§5.1) và bản sao đã redact (FR-IN-01), không đọc từ bản clone cục bộ; giữ nguyên `component_of` (wiki functional phụ thuộc vào nó) | `files` |
+| `und/textutil.py` | từ, tên, stem, Jaccard, BM25, từ điều kiện, `ai_unsupported` | helper; FA-RUL-29 (khẳng định AI không được hỗ trợ) | as is | `textutil` |
+| `und/imports.py` | bảng import và resolve module, dựa trên regex | FA-SIG-05 (call qua import); GA check 2, 17 (import làm bằng chứng) | adapt: Graph adapter (§5.2) cung cấp các edge import; giữ module này làm fallback cho graph không có chúng (FR-IN-11) | fw `k` |
+| `und/parsers.py` | code parser: catalogue i18n, tên test, route Spring/FastAPI/Angular/Next, heading tài liệu; sniffer cho write, permission, enum, phép gán state, guard, message constant, navigation, form control | §6.2–§6.4; FA §1 FA-SIG-03, -04, -07, -08, -09, -10, -11, -12, -13; FA-LBL-06 | adapt: chuyển từng parser vào skill pack sở hữu framework của nó (§7, tài liệu đi kèm SP); fork hard-code chúng | `parsers`, fw `g`, `k`, `m`, `n`, `o`, `s`, `t`, `x2`, `x4` |
+| `und/extract.py` | một call LLM cho mỗi file (hoặc chunk): fact có trích dẫn nguyên văn, function, file summary; chia chunk; salvage câu trả lời bị cắt; extraction cache khóa theo prompt version, model, path, sha256 | A1 (FR-GEN-10..15); FR-GEN-72 (quy tắc tách, chia chunk file); FR-LLM-02 | adapt: spec tạo fact bằng code (§6, S3 không dùng LLM) và summary bằng summarizer (A1). Tách call: giữ phần summary làm A1; chỉ giữ phần fact làm phần bổ sung tùy chọn, có trích dẫn nguyên văn, cho ngôn ngữ chưa có pack (quyết định của tác giả); chuyển cache sang khóa của bảng `summary` trong §19 | `extract`, fw `a2`, `c`, `y`, `y4` |
+| `und/ranges.py` | kéo dài range của function bị cắt ở ranh giới chunk và thêm các call tìm thấy trong các dòng được thêm | FR-IN-11 (range suy ra) | adapt: chỉ cần khi range đến từ trích xuất LLM theo chunk; với range lấy từ graph thì nó thành fallback | fw `o` |
+| `und/graph.py` | gắn template, resolve call qua import, link HTTP (FE→BE), fan-in, entry, reach, component và edge giữa component, test target | §6.3 FR-FACT-20; §6.5 link FE→BE trong một repo; FR-FACT-12 (fan-in); FA-SIG-05, -06 | adapt: import graph của §5.2 thay vì tự dựng; giữ `link_http`, `find_entries`, `build_components`, `compute_type_uses` chạy trên đó; link xuyên repo (FR-FACT-40..42) không có ở đây | `graph`, fw `b2`, `d`, `j`, `k`, `l`, `m`, `q1`, `w`, `x1`–`x3` |
+| `und/understand.py` | bộ điều phối stage-1: file → parser → trích xuất → range → sniffer → graph → component → roll-up → label → Brief; thống kê | §9.1 S3, S3b, S4, S4b, S5, S5b | adapt: trở thành chuỗi job repo.facts → run.link → repo.summarize → repo.rollup → repo.brief (§12, FA §7 Jobs); hiện là một lần gọi hàm | `understand`, `fixture`, fw `a`, `g`, `x10b`, `z1`, `z2` |
+| `und/fake.py` | LLM giả có tính xác định | §16.4 ("test dùng fake") | skip với vai trò code module; đưa vào cây test (B.5) | dùng bởi khoảng 30 file test |
+| `und/labels.py` | nhãn nghiệp vụ được chuyển dọc graph với trọng số theo từng hop; tên màn hình; tra nhãn theo key | FA §2, FA-LBL-01..08; S4b | as is | `labels`, fw `g`, `l`, `o` |
+| `und/brief.py` | khung System Brief bằng code: actor, capability (id và mã ổn định), entity, hệ thống ngoài, key flow, deployment unit, stack, ứng viên glossary | FA §3.2, FA-BRF-01..07 | as is (stack và deployment unit NÊN lấy từ preset khi đã có pack) | `brief` |
+| `und/brief_naming.py` | đặt tên Brief bằng vote và đồng thuận, xác minh claim, unknowns, tự giải quyết, glossary, mục đích, digest | FA §3.3–§3.6, §3.8: FA-BRF-10..15, -20..24, -30..33, -50; AC-71..AC-73 | adapt: unknowns và câu trả lời PHẢI đi vào `brief_question` và exception queue API (FA §7); tính ổn định giữa các run bằng đối chiếu run trước (FA-BRF-40, `brief_alias`) không có ở đây | `brief_naming`, fw `a`, `a2`, `c`, `x12` |
+
+Cả hai engine dùng `labels.py`, `brief.py` và `brief_naming.py`: digest của Brief đi vào mọi prompt của planner và writer trong engine v2 (§9.1 S5b).
+
+#### B.3.2 Engine wiki developer v2
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `und/rollup.py` | rút gọn file summary thành summary của component và repository (gộp bằng code, pack, reduce) | A2; §9.2 FR-GEN-10..15 | as is | `rollup`, fw `c`, `q2`, `z1`, `z3` |
+| `und/frame.py` | khung các slot trang (trang cốt lõi, một trang cho mỗi component đã xếp hạng, các trang "other" được gom nhóm), xếp hạng component, page budget theo depth | A3, A4; §9.3 FR-GEN-20..24; AC-19 | adapt: danh sách trang cốt lõi được hard-code theo depth (`CORE`); chúng PHẢI đến từ profile engine (§8, FR-PROF); slot Glossary bị bỏ khỏi frame (thiếu FR-GEN-55, B.4) | `frame`, fw `a`, `a2`, `c`, `r`, `y`, `y2`–`y5`, `y12`, `y13` |
+| `und/planner.py` | planner pass A (cấu trúc) và pass B (chọn file) dưới dạng call LLM; hậu xử lý; fallback bằng code; giới hạn số trang | A5 (GA §6.1–§6.3); FR-GEN-25..29; AC-13 | adapt: giới hạn số trang dùng `Settings.max_pages` = 80, mặc định của spec là 120 (§16.5); các trang bắt buộc của profile đến từ `frame.py`, không từ profile | `planner`, fw `c`, `y`, `y13` |
+| `und/context.py` | context xác định của một trang: bảy block với giới hạn token, chuyển phần dư sang block 4 (thân symbol), cắt thân, các label citation được phép | A6; §9.4 FR-GEN-30..35; FR-GEN-75 | as is | `context`, fw `c`, `r`, `y`, `y2`–`y5`, `y7`–`y10`, `y12` |
+| `und/writer.py` | page mode hoặc section mode (một call cho mỗi H2, rồi một call mục đích); bỏ fence, guard cho nội dung rỗng và lặp, một call tiếp tục, cắt phần đuôi tới đơn vị hoàn chỉnh cuối cùng (`finish_answer`); `fact_shower` chỉ hiển thị tên thật | A7 (GA §8 quy tắc 1–3); §9.5 FR-GEN-40..44, FR-GEN-71, -73; §9.8 FR-GEN-74, -76; GA check 5 (tên thật trong prompt) | adapt: thêm GA §8 quy tắc 4 (section code-first D-42) và mục 7 của Z5 (stub cho phần đuôi bị cắt); cả hai đều chưa có (B.4) | `writer`, fw `c`, `y`, `y4`, `y5`, `y8` |
+| `und/generated.py` | các part A8: `component_diagram` (edge có import hoặc call đã resolve làm bằng chứng), `endpoint_table`, `insert` tại marker `<!-- gen:id -->` hoặc ở cuối section được giao | A8; FR-GEN-50 (chỉ HTTP endpoint), FR-GEN-51; AC-14 | adapt: `endpoint_table` hiện toàn repo với các cột Method, Path, Handler, Source; D-42 yêu cầu một bảng cho mỗi component kèm id guard. Thêm các part còn thiếu của B.4 (`function_table`, `guard_table`, bảng catalog, service map, flow, ER, glossary) | `generated`, fw `r`, `y12` |
+| `und/engine_v2.py` | engine wiki developer: understand → frame → plan → từng trang (context, write, generated part, validate, hậu xử lý); trang index do code dựng; placeholder lỗi của v1 cho trang thất bại; run report (`removed_units`, `rewritten_units`, `pre_check_pages`, `truncated_tails`, meter, stats) | §9.1 S6–S9; FR-GEN-41; GA check 21; §12 (một trang không bao giờ làm dừng wiki) | adapt: hiện là một `asyncio.gather`; PHẢI thành job theo từng trang trên queue (§12) và ghi trang vào `wiki_page` (FR-PUB-01) thay vì trả về chúng | `engine_v2`, fw `a`, `y2`–`y5`, `y10`, `z3` |
+
+#### B.3.3 Wiki functional
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `und/fn_usecases.py` | use case từ entry: ứng viên, id, bước theo ngữ pháp cố định, exception, postcondition, screen graph và đường điều hướng, biến thể client-call | FA §4.1: FA-UC-01..05, -09..18, -27..32; AC-74, AC-81, AC-87..AC-90, AC-99, AC-116..AC-120 | as is | `fn_usecases`, nhiều fw (`b2`…`x8`) |
+| `und/actors.py` | actor của một use case từ chuỗi handler (access guard, kiểm tra browser, không có màn hình, chỉ UI) | FA-UC-20, FA-UC-23, FA-UC-39 (actor trung tính); AC-97, AC-105 | as is | fw `q1`, `s`, `x12` |
+| `und/branches.py` | điều kiện của nhánh chứa một guard, đọc theo thụt lề; giá trị được gửi tại các call site | FA-UC-19 (branch qualifier); AC-96 | as is (chỉ Python và TS/JS đã format, xem ghi chú `ponytail:` của nó) | fw `o`, `p` |
+| `und/guards.py` | hướng của một guard (reject / hold / neutral) từ các dòng nguồn của nó | FA-RUL-11, FA-UC-26; AC-98 | as is | fw `p`, `x11` |
+| `und/reach.py` | guard, bước và effect nào một use case có thể chạm tới, từ các argument trên đường đi của nó; giới hạn kích thước và tính duy nhất (`Shape`); dead fact | FA-UC-22, FA-UC-34, FA-UC-37; AC-101..AC-104, AC-121 | as is (chỉ Python) | fw `q1`, `w`, `x1`–`x3`, `x6`–`x9` |
+| `und/fresh.py` | fresh identity: id được sinh trong call này không bao giờ bằng giá trị đã lưu (method gắn vào `Reach`) | FA-UC-33; AC-125 | as is | fw `x3` (qua `Reach`) |
+| `und/provenance.py` | giới hạn kích thước của một giá trị đã lưu từ mọi vị trí ghi nó; các repository class mà một route dựng (method gắn vào `Reach`) | FA-SIG-16, FA-UC-37; FA-SIG-15 **(unverified)** | as is | fw `x3` (qua `Reach`) |
+| `und/catches.py` | một rejection trở thành gì giữa guard của nó và entry: bị nuốt, hoặc được map sang HTTP status và message | FA-UC-15, FA-UC-25, FA-UC-30, FA-UC-35; AC-89, AC-108, AC-128 | as is (chỉ Python) | fw `x3` |
+| `und/ui_errors.py` | văn bản người dùng thấy cho một rejection, tìm trong code client và resolve qua catalogue; điều kiện enable của control | FA-UC-24, FA-UC-36; FA-SCR-07, FA-SIG-14; AC-106, AC-107, AC-123, AC-126 | as is | fw `q1`, `s`, `x1`, `x2`, `x4`, `x5`, `x7` |
+| `und/origins.py` | các from-state của một phép gán state theo dominance trong cùng function; operand của guard và các phần còn thiếu | FA-SIG-02, FA-STM-09; FA-RUL-17, FA-RUL-28 **(unverified)** | as is | fw `x2`, `x6`–`x9` |
+| `und/lifecycle.py` | các state và thứ tự của một field lifecycle từ code dùng nó | FA-STM-08; AC-93, AC-131 | as is (chỉ Python) | fw `x5` |
+| `und/fn_rules.py` | gộp business rule, rule class và capability; state machine của entity, rule phụ thuộc state, state diagram | FA §4.3: FA-RUL-01..03, -05..07, -10, -15, -16, -25; FA §4.4: FA-STM-01..07, -10; FA-DGM-07; AC-76, AC-77, AC-122, AC-127, AC-151, AC-172 | as is | `fn_rules`, nhiều fw |
+| `und/fn_calc.py` | một calculation rule tính gì, đọc từ chính các dòng của fact (bộ quét ký tự) | FA-RUL-13; AC-115 | as is | fw `q2` |
+| `und/fn_phrase.py` | diễn đạt use case và rule: template (en, vi), khóa bước, kiểm tra slot, sửa câu và fallback | FA-UC-06..08, -11, -38, -39; FA-RUL-04, -08, -09, -12, -17..24, -26..28; AC-75, AC-91, AC-109, AC-130, AC-152, AC-153, AC-167..AC-171, AC-178..AC-180, AC-193, AC-194 | as is (ngôn ngữ khác rơi về template en; FR-SET wiki.language CÓ THỂ cần thêm bộ template) | `fn_phrase`, nhiều fw |
+| `und/fn_matrix.py` | ma trận permission; kịch bản test cho mỗi use case; độ phủ bởi các test hiện có | FA §4.5 FA-PRM-01, -02; FA §4.6 FA-TST-01..04; AC-78, AC-79, AC-114 | as is | `fn_matrix`, fw `f`, `m`, `t`, `x1`, `x4` |
+| `und/fn_mock.py` | mock screen low-fidelity dưới dạng một dòng HTML inline-style đã escape, và bảng element của nó | FA §4.2 FA-SCR-02..06; FA-PRF-14; AC-110, AC-111 | as is | fw `t`, `w`, `x2`, `x4`, `x5`, `x7` |
+| `und/fn_diagrams.py` | diagram Mermaid bằng code: use case flow, feature map, screen navigation, data model, system overview | FA §4.7 FA-DGM-01..06, -08; AC-112 | as is | fw `t`, `w`, `x4`, `x6` |
+| `und/fn_pages.py` | page builder functional (`PageBuilder`, `Shell`), quy tắc bằng chứng cho phần do LLM viết, kiểm tra và sửa code-leak, kiểm tra và hiển thị citation | FA §5: FA-PRF-02, -04..09, -11..16; AC-80, AC-94, AC-113, AC-133 | adapt: outline trang được hard-code; chúng PHẢI đến từ định nghĩa profile functional@1 (§8, FR-PROF-01..05) | `fn_pages`, nhiều fw |
+| `und/engine_functional.py` | engine functional: understand → rule → use case → lifecycle → matrix → scenario → diễn đạt → trang → kiểm tra leak → citation; giới hạn số trang kèm gộp các use case nhỏ | FA §5, FA-PRF-03; FA §7 job repo.functional | adapt: hiện là một hàm; PHẢI thành job repo.functional và job theo từng trang (§12, FA §7 Jobs) | `engine_functional` |
+
+#### B.3.4 Validation và các check
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `und/validate.py` | A9 cho một trang: parse citation (mọi dạng), số lượng valid và grounded, xóa, link nội bộ, kiểm tra Mermaid nhẹ, section bắt buộc, marker `[F:]`, bước clean (chạy các check của `page_checks.py` theo thứ tự), một vòng repair cho mỗi section, log xóa | A9; §10 FR-VAL-01..07; FR-GEN-78; AC-11 | adapt: Mermaid chỉ được kiểm tra bằng luật nhẹ (`mermaid_ok`); FR-VAL-04 yêu cầu Mermaid parser khi có; thêm check 41 (B.4) sau bước clean | `validate`, fw `a`, `a2`, `c`, `r`, `t`, `y2`–`y4`, `y8`–`y13` |
+| `und/page_checks.py` | các check GA cần Understanding hoặc snapshot, bằng code, mỗi check trả về văn bản đã làm sạch và một số đếm | GA §10 check 1–20, 22–26, 28–40 (bản đồ bên dưới); D-41 (cờ `whole_repo`) | as is | fw `r`, `x12`, `y`, `y2`–`y14`, `z3`–`z5` |
+| `und/evaluate.py` | bộ chạy thử nghiệm: chạy v1, v2 và functional trên fixture và trên bản clone, đo các metric thử nghiệm G1–G4 và H1–H3, ghi `report.json`, `report.md` và các bản dump cache | GA và FA Appendix A (chỉ dành cho thử nghiệm) | skip: chỉ dành cho thử nghiệm; đánh giá §14 (L0–L3, judge) là một thiết kế khác (B.5) | `evaluate` |
+
+Bản đồ check → hàm cho `page_checks.py` (GA §10; thứ tự gọi nằm trong `validate.py`, hàm `_clean_page`):
+
+| Check GA | Hàm |
+|---|---|
+| 1, 4, 5, 29 identifier, tên, viết lại fact-key, expression span | `check_identifiers` (cùng `real_name`; các lần viết lại đi vào `rewritten_units`) |
+| 2 edge của diagram | `check_diagrams` (cùng `import_pairs`, `resolved_calls`) |
+| 3, 6 meta-text | `strip_meta` |
+| 7 trùng lặp | `drop_duplicate_sentences` |
+| 8, 9 tidy pass, dòng Sources mồ côi | `tidy_after_removal` |
+| 10, 32, 35 văn bản lửng | helper xóa câu với `_PRONOUN_LED` **(unverified: hàm chính xác)** |
+| 11 claim raise | `check_raise_claims` |
+| 12 cặp call, kiểm tra động từ | `check_call_pairs`, `check_verb_families` |
+| 13 tính độc quyền | `check_exclusive` |
+| 14 zero caller | `check_way_claims`, `check_unused_paths`, `has_callers` |
+| 15 "not stored" | `check_stored_claims` |
+| 16 số lượng endpoint | `check_endpoint_counts` |
+| 17, 28 quy kết, danh sách symbol, caller mơ hồ | `check_caller_claims`, `check_listed_symbols` |
+| 18, 24, 31, 38 guard exit và claim im lặng | `check_guard_exits` |
+| 19, 40 dòng Sources, realign | `strip_sources_prose`, `merge_sources`, `realign_sources` |
+| 20, 34, 36 label nội bộ | `strip_raw_labels`, `strip_internal_labels` |
+| 21 log xóa | `validate.py` (log) và `engine_v2.py` (`removed_units_report`, `pre_check_report`) |
+| 22 trigger | `check_triggers` |
+| 23 citation sai file | `repoint_citations` |
+| 25 số đếm so với bảng generated | `check_table_counts` |
+| 26 danh sách export | `check_export_claims` |
+| 27 scope hint (chỉ prompt) | `files.scope_hints`, dùng bởi prompt của context và writer |
+| 30 quy kết file | `check_file_attribution` |
+| 33 chuỗi dòng trống | `collapse_blank_runs` |
+| 37 khái quát hóa | `check_generalisations` |
+| 39 soft delete | `check_soft_delete` |
+| 41 verify pass | không có trong fork (B.4) |
+
+#### B.3.5 Tích hợp với deepwiki-open
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `und/run.py` | task runner: clone hoặc mở repo, trạng thái UNDERSTANDING → DETERMINING_STRUCTURE → GENERATING, chạy engine v2 hoặc engine functional, lưu file cache (phần functional gộp vào default cache) | thứ tự công việc A10; FR-PUB-01, -04, -05 (thay thế bằng file cache); FA-PRF-10 | skip: thay bằng chuỗi job (§12) và publish vào store §19 (FR-PUB-01..05); giữ thứ tự các bước làm tham chiếu | `run` |
+| `api/services/wiki/tasks.py` | `generate_repo_wiki` chuyển `engine: v2` hoặc `wiki_type: functional` tới `run_understanding_task`; kiểm tra cache-hit theo từng variant | §12 (thay thế tạm) | skip: task registry của deepwiki-open; module dùng queue riêng (§12) | `run`, `tests/backend/services/test_wiki_variant_cache.py` |
+| `api/services/wiki/io.py` | cache variant (tiền tố `deepwiki_v2cache_` cho v2), `merge_functional` / `strip_functional` (wiki functional là một cây section thêm vào wiki mặc định), `has_functional` | FA-PRF-10 (một cây wiki); AC-95; mẫu FR-PUB-06 | adapt: giữ logic merge và strip của cây cho FA-PRF-10 và AC-95; lưu trữ PHẢI là `wiki_page` và `publication` (§19) | `tests/backend/services/test_wiki_variant_cache.py` |
+| `api/routers/wiki.py` | query parameter `wiki_type` và `engine` trên GET và DELETE `/api/wiki_cache`; DELETE với `wiki_type=functional` chỉ xóa phần functional | không có trong §16.3 (B.4) | skip: endpoint của deepwiki-open; module cung cấp §16.3 | `tests/backend/services/test_wiki_variant_cache.py` |
+| `api/schemas/repo.py` | `WikiTaskRequest.engine` (v1, v2), `wiki_type` (comprehensive, concise, functional), `depth`; `TaskStatus.UNDERSTANDING` | §16.1 depth, wiki.profiles (thay thế tạm) | skip: thay bằng run request của §16.3 và settings model | `run`, test services |
+| `api/schemas/wiki.py` | `WikiCacheData` có thêm `engine`, `wiki_type`, `brief`, `functional_model`, `run_report` | §19 `brief`, `wiki_page`, `eval_result` (thay thế tạm) | skip: cho thấy một run lưu những gì; các bảng §19 thay thế nó | test services |
+
+#### B.3.6 Frontend
+
+| File | Vai trò | Mục spec / id | Take | Tests |
+|---|---|---|---|---|
+| `src/utils/wikiTask.ts` | `wiki_type` và `engine` trong submit request; `wikiVariantFromParams` đọc chúng từ URL; trạng thái `understanding` | không có (UI của deepwiki-open) | skip: nhóm web app xây các màn hình (D-22); UI mock §17 là phần riêng | `tests/frontend/wikiVariant.test.mjs` |
+| `src/app/[owner]/[repo]/page.tsx` | truyền variant cho các call cache và task; khóa local cache riêng cho v2; văn bản trạng thái "Understanding repository..." | không có (UI của deepwiki-open) | skip: như trên | – |
+
+#### B.3.7 Test
+
+| File | Vai trò | Take |
+|---|---|---|
+| `tests/backend/understanding/test_und_<module>.py` (27 file) | unit test cho mỗi module, đặt tên theo module | adapt: giữ làm regression test; thay file cache và record trong bộ nhớ bằng storage fake của người xây dựng |
+| `tests/backend/understanding/test_und_fixwave_<wave>.py` (52 file) | regression test của các fix wave; mỗi file chứa các case mà một wave audit đã tìm ra | adapt: giữ các case; đổi tên hoặc gom lại theo hành vi (tên wave không có nghĩa bên ngoài thử nghiệm) |
+| `tests/backend/understanding/fixture_llm.py` | LLM giả với trích xuất dựng sẵn theo từng file cho ứng dụng fixture; helper stage-1 | adapt: hỗ trợ test, cùng với `und/fake.py` |
+| `tests/fixtures/order_app/`, `order_app.extraction.json`, `order_app.golden.json` | ứng dụng order Spring + Angular kèm golden fact và trích xuất dựng sẵn | adapt: hạt giống cho fixture của pack (AC-60..AC-68) và test functional (AC-70..AC-83) |
+| `tests/backend/services/test_wiki_variant_cache.py` | cache variant, functional merge và strip, cache hit của task | chỉ adapt các case merge và strip (FA-PRF-10, AC-95); phần còn lại test plumbing của deepwiki-open |
+| `tests/frontend/wikiVariant.test.mjs` | parse variant từ URL | skip (UI của deepwiki-open) |
+
+### B.4 Không có trong fork (người xây dựng viết mới)
+
+Wiki developer, quyết định sau thử nghiệm:
+
+| Mục | Spec | Ghi chú |
+|---|---|---|
+| `function_table` | GA §9 (D-42); AC-202 | mới trong `generated.py`; các dòng lấy từ fact và call graph (`fan_in`, test target) |
+| `endpoint_table` cho mỗi component, kèm id guard | GA §9 (D-42) | mở rộng `generated.endpoint_table` toàn repo |
+| `guard_table` | GA §9 (D-42) | mới; loại exit có thể dùng lại `guards.guard_form` và cách đọc guard-exit của `page_checks.check_guard_exits` |
+| Quy tắc 4 của writer (section code-first) | GA §8 quy tắc 4 (D-42) | mới trong section mode của `writer.py`: liệt kê các generated part của section trong prompt; giới hạn số câu |
+| Check 41 verify pass, setting `validation.verify_pass` | GA §10 check 41 (D-42); AC-203 | bước mới trong `validate.py` sau bước clean; mặc định tắt |
+| Z5 mục 7, stub cho phần đuôi bị cắt | GA Q-GA-7 | `writer.finish_answer` cắt phần đuôi; stub cho nội dung bị mất chưa được xây |
+
+Các phần sinh nội dung của §9 chưa có code trong fork:
+
+- Bảng catalog khác ngoài HTTP endpoint: màn hình, job, topic, entity, config key (FR-GEN-50).
+- Service map (FR-GEN-52, AC-12), diagram flow cho developer (FR-GEN-53), diagram ER cho developer (FR-GEN-54). Track functional có các diagram sequence và ER riêng (`fn_diagrams.py`); chúng không phải các part của §9.6.
+- Trang Glossary (FR-GEN-55): `frame.py` bỏ slot glossary; glossary của Brief chỉ cấp cho block 7 của context.
+- Wireframe (FR-GEN-56, FR-FACT-31): `fn_mock.py` là mock screen functional, không phải wireframe cho developer.
+- Wiki workspace đã gộp (FR-GEN-60), dữ liệu cập nhật incremental (§9.9).
+
+Nền tảng và pipeline:
+
+- Data model §19 và lưu trữ của nó: schema PostgreSQL `codewiki`, các index OpenSearch `cw_chunks`, `cw_facts`, `cw_symbols`, `cw_code`, export S3. Fork ghi các file JSON dưới `wikicache/` (trang, Brief, functional model, run report) và một extraction cache dưới `wikicache/understanding/`.
+- Dữ liệu FA §7: `brief`, `brief_alias`, `brief_question`; tính ổn định của Brief giữa các run (FA-BRF-40, -41).
+- Admission S0, giới hạn, estimate, job queue, worker, lease, cancel, rollback (§12, FR-JOB). Fork chạy một task trong process cho mỗi repo với một semaphore `asyncio` (`parallel_requests`).
+- Graph import S1 và Graph adapter (§5.2, FR-IN-10..14); Source adapter và bản sao nguồn đã redact (§5.1, FR-IN-01, -02); trigger (§5.3).
+- Detection S2, skill pack, preset, app unit, overlay (§7, FR-PACK, tài liệu đi kèm SP). Route parser được hard-code trong `parsers.py`.
+- Build unit (FR-FACT-10) và config fact (FR-FACT-13). Component trong fork là các thư mục (`component_of`), lấy segment đường dẫn đầu tiên làm unit, và không tách theo `components.max_files` hay `min_files`.
+- Link và flow xuyên repo (FR-FACT-40..42, S4 xuyên repo).
+- Redaction secret và PII, redaction glossary (NFR-01, FR-SET-04, AC-10, AC-10a).
+- Profile engine với profile là dữ liệu (§8, FR-PROF-01..05); trong fork profile là code trong `frame.py` và `fn_pages.py`.
+- Đánh giá L0–L3, chiến lược judge, calibration, gate, badge (§14, FR-EVAL; FA §6 FA-EVAL-01..03). Metric Brief trong run report (FA-EVAL-04) tồn tại một phần dưới dạng `brief.stats` **(unverified: chưa kiểm tra từng field)**.
+- Publish vào store và search index, publication pointer, link ghim theo commit, export (FR-PUB-01..06). Link citation được `post_process_wiki_content` của upstream dựng thành host link với branch anchor.
+- Read contract cho agent đọc (§15, FR-READ).
+- Catalogue LLM, model theo role, locality gate, role judge và embed, slot interactive dành riêng (FR-LLM-06..10). Fork dùng một provider và model cho mỗi task; role chỉ chọn budget và giới hạn output.
+- Kiểm tra Mermaid bằng parser (FR-VAL-04): chỉ có check nhẹ.
+
+Các giao diện §16 so với fork:
+
+| Mục §16 | Trong fork |
+|---|---|
+| §16.3 HTTP API | không có route nào của nó. Các thay thế gần nhất: `POST /wiki/tasks` với `engine` và `wiki_type` (≈ POST runs), `GET /wiki/tasks/{id}` và `/stream` (≈ trạng thái run và event), `run_report` trong file cache (≈ GET runs/{id}/report), `GET`/`DELETE /api/wiki_cache` với `wiki_type` và `engine`. Không có route settings, schema, detection, library, estimate, cancel, rollback, feedback, events, read API, metrics hay health của §16.3; không có route Brief và exception-queue của FA §7 |
+| §16.4 Python API | có hàm tương đương cho `build_components` (`graph.build_components`), `link` (một repo: `graph.link_http`, `resolve_calls`), `summarize` (`extract.extract_all` + `rollup`), `plan` (`planner.plan_wiki`), `render_generated` (`generated.render_parts`), `assemble_context` (`context.assemble`), `write_page` (`writer.write_page`), `validate_page` / `repair_page` (`validate.validate_page`, repair nằm bên trong). Còn thiếu: Source và Graph adapter, `import_graph`, `detect`, `load_pack`, `validate_pack`, `run_extractors` (`parsers.run_parsers` là thay thế tạm), `publish_repo`, `evaluate`, `estimate`, các hàm queue, `read_*`. Các hàm gọi LLM nhận một `Run` bọc một protocol `LLM`, nên có thể truyền vào một fake, đúng như §16.4 yêu cầu |
+| §16.5 cấu hình triển khai | không có file này. Biến môi trường `DEEPWIKI_UND_CONTEXT_WINDOW`, `DEEPWIKI_UND_PARALLEL`, `DEEPWIKI_UND_PROMPT_MAX`, `DEEPWIKI_UND_EXTRACT_OUT`, `DEEPWIKI_UND_CACHE_DIR`, `DEEPWIKI_UND_OUT_HEADROOM` (output headroom cho model reasoning, GA §11) |
+| §16.5 mặc định workspace và setting FA §7 | nằm trong `llm.Settings`: `file_max_tokens` 6000 (= summaries.file_max_tokens), `retries` 2 (= writer.retries), `min_chars` 800 (= validate.min_chars), `flows_max_depth` 6, `consensus_votes` 3, `max_questions` 20, `max_use_case_pages` 150, `functional_max_pages` 250, `language`; `max_pages` 80 khác mặc định 120 của spec. Depth và profile đến từ request (`wiki_type`), không từ setting. `brief.review`, `merge`, `eval.*` và `components.*` không có |
+
+### B.5 Không lấy
+
+| File | Lý do |
+|---|---|
+| `api/chat/_stream.py`, `api/clients/anthropic.py`, `api/rag/pipeline.py` | các thay đổi cục bộ của owner để chạy thử nghiệm với một provider; không phải code của module |
+| `api/config/embedder.json`, `api/config/generator.json` | cấu hình provider và model cục bộ của owner; §16.5 thay thế nó |
+| `tests/test_token_budget_embeddings.py` | test thay đổi embedder cục bộ của owner, không phải của module |
+| Engine v1: `api/services/wiki/content.py`, `structure.py`, `prompts.py`, đường v1 của `tasks.py` | engine upstream, không thay đổi; §22 đã nói cần port gì từ nó (regex citation, luật Mermaid, mẫu error placeholder). Code mới import `RepoUrlContext`, `post_process_wiki_content` và `_citation_link` từ `content.py` và `language_name` từ `prompts.py`: người xây dựng port các phần đó theo §22, không lấy nguyên file |
+| `und/evaluate.py` | bộ chạy thử nghiệm cho các metric audit (G1–G4, H1–H3) trên fixture và trên bản clone, kèm một call preflight; §14 định nghĩa cách đánh giá của module |
+| `und/fake.py`, `tests/backend/understanding/fixture_llm.py` | test double: chỉ giữ trong cây test, không bao giờ đưa vào module phát hành |
+| `und/run.py`, `api/services/wiki/tasks.py` (routing v2), `api/routers/wiki.py`, `api/schemas/repo.py`, `api/schemas/wiki.py`, các thay đổi trong `src/` | plumbing của deepwiki-open cho thử nghiệm (task registry, file cache, cache variant, cờ URL); module có queue, store, API riêng và các màn hình của web app. Ngoại lệ: logic merge và strip cây của `io.py` (B.3.5) |
+| Các field run-report `pre_check_pages`, `removed_units`, `rewritten_units`, `truncated_tails` (trong `engine_v2.py`) | công cụ hỗ trợ audit cho thử nghiệm; GA check 21 nói chúng dành cho kỹ sư. Người xây dựng CÓ THỂ giữ chúng sau một debug setting **(quyết định của tác giả)** |
+
+### B.6 Công cụ thử nghiệm
+
+| Công cụ | Trạng thái | Vai trò |
+|---|---|---|
+| e2e driver | `experiment-tools/e2e_run.py` | gửi request sinh cho một repository, chờ task, lưu các trang và run report |
+| citation checker | `experiment-tools/check_citations.py` | kiểm tra mọi citation của các trang đã lưu: file tồn tại, range dòng nằm trong file, và các dòng được trích dẫn có chứa symbol mà câu nhắc tới |
