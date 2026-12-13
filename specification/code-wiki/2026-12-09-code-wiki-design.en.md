@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-CWIKI-001 |
-| Version | 1.7 |
-| Date | 2026-12-09 |
+| Version | 1.8 |
+| Date | 2026-12-13 |
 | Audience | Implementation agents and engineers |
 | Language | English. Vietnamese translation: 2026-12-09-code-wiki-design.vi.md; this English file is normative on conflict |
 | Companion | 2026-12-09-code-wiki-skill-packs.en.md — skill pack format and catalogue (normative for §7); 2026-12-09-code-wiki-functional-algorithms.en.md — System Brief and functional wiki algorithms (normative for §8 profile functional@1 and steps S3b, S4b, S5b, S5c); 2026-12-09-code-wiki-generation-algorithms.en.md — worked algorithms for §9 S5–S10 (procedures, record shapes, prompt skeletons; this spec wins on conflict) |
 | Reference | deepwiki-open (AsyncFuncAI/deepwiki-open), local clone at commit 327da97, reference only. Product references: deepwiki.com (Devin), codewiki.google (Google), graphify (Graphify-Labs) |
-| Status | Approved by the user 2026-12-09 (v1.3); v1.4 and v1.5 add the generation algorithm detail, model sizing and the small-context strategy the user asked for the same day. Decisions in §23.1; open points in §23.2 run on their accepted defaults |
-| Change note | 1.7: Appendix B, implementation reference: the file map of the experiment fork (which file to take for each stage and requirement, what to adapt, what is missing, what not to take); §22 points to it; no requirement changed. 1.6: System Brief (S5b) and the functional wiki profile functional@1 for PM/PO/BA/testers, with new signal facts and business labels, by reference to the companion SPEC-CWIKI-001-FA; wiki.profiles replaces wiki.profile; max_loc_per_run may be overridden up to 4M. 1.5: small context windows (§9.8: stateless bounded calls, split rules, section mode, quality rules); budgets derived from context_window, minimum 16K; parallel_requests is the only capacity setting (model infrastructure out of scope); repair per section; L2 one call per probe. 1.4: generation algorithm detailed (§9.2–§9.7: roll-up summaries, code-first planning in two passes with a code fallback, depth changes the structure, context block caps, prompt layout, code-generated parts, merged wiki); model requirements and capacity (FR-LLM-08..10); repo.rollup job; admin override for the token limit. 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
+| Status | Draft v1.8 for owner review. Approved by the user 2026-12-09 (v1.3); v1.4 and v1.5 add the generation algorithm detail, model sizing and the small-context strategy the user asked for the same day. Decisions in §23.1; open points in §23.2 run on their accepted defaults |
+| Change note | 1.8 (2026-12-13). Pin the post-round-15 patch in Appendix B. Map D-42, optional validation, site-specific rule evidence and scenario coverage to GA/FA v1.6. Add the product transfer checks in B.7 and the verify setting in §16. 1.7: Appendix B, implementation reference: the file map of the experiment fork (which file to take for each stage and requirement, what to adapt, what is missing, what not to take); §22 points to it; no requirement changed. 1.6: System Brief (S5b) and the functional wiki profile functional@1 for PM/PO/BA/testers, with new signal facts and business labels, by reference to the companion SPEC-CWIKI-001-FA; wiki.profiles replaces wiki.profile; max_loc_per_run may be overridden up to 4M. 1.5: small context windows (§9.8: stateless bounded calls, split rules, section mode, quality rules); budgets derived from context_window, minimum 16K; parallel_requests is the only capacity setting (model infrastructure out of scope); repair per section; L2 one call per probe. 1.4: generation algorithm detailed (§9.2–§9.7: roll-up summaries, code-first planning in two passes with a code fallback, depth changes the structure, context block caps, prompt layout, code-generated parts, merged wiki); model requirements and capacity (FR-LLM-08..10); repo.rollup job; admin override for the token limit. 1.3: rewritten. Settings screens are the web app team's (D-22): §16.2 is a property list + mock. Credentials redaction + redaction glossary (NFR-01), model-agnostic judge strategy (§14.2). The module is now a wiki engine inside the existing web app: source snapshots and the code graph are **inputs** owned by other web-app modules (§5); analysis by skill packs and app-type presets (§6–§7); document profile engine with the Wiki profile first, SDLC profiles later (§8); settings managed server-side (§16); four-layer accuracy evaluation (§14); UI extraction for web and desktop; embedded C/C++. 1.2: agent design removed, read contract added. 1.1: PostgreSQL + OpenSearch + S3, queue and limits, local Gemma, PII and compliance. 1.0: first draft |
 
 ---
 
@@ -675,6 +675,7 @@ Library: packs (version, tier, status, fixtures ✓) · overlays · profiles
 | auto_run | bool | false | run on graph.ready |
 | llm.models.{summarizer,planner,writer,repair,judge} | string (catalogue name) | deployment defaults | must pass the classification gate (FR-LLM-05); UI shows self_judged warning when judge = writer |
 | llm.allow_public | bool | false | only for internal; global admin |
+| validation.verify_pass | boolean | false | Developer profile only. GA §10 check 41, metered as verify under the repair budget. Separate from eval.l1. |
 | eval.l1 | enum all|sample|off | sample | |
 | eval.l1_ratio | float | 0.3 | 0.05–1.0 |
 | eval.l2 | bool | true | |
@@ -1111,8 +1112,9 @@ This appendix tells the builder which file of the experiment fork to take for ea
 ### B.1 Pin and status
 
 - Repository: https://github.com/RadteamBaoDA/deepwiki-open, branch `code-wiki-experiment`, commit `7c196bd`. Base: upstream deepwiki-open `327da97` (Appendix A). Changed files: `git diff --name-status 327da97 7c196bd -- api src tests`.
-- What it is: an experiment engine inside deepwiki-open. Engine v2 builds the developer wiki (GA A1–A10); the functional track builds the System Brief and the functional wiki (FA §1–§5). Both run as a deepwiki-open wiki task (`engine: v2`, `wiki_type: functional`) and share one stage-1 understanding.
-- Tests: 81 test files (79 under `tests/backend/understanding`, 1 under `tests/backend/services`, 1 under `tests/frontend`), a fake-LLM fixture helper and a Spring + Angular fixture app. Last suite result: 1324 passed.
+- **Post-round-15 reference (2026-12-13)**. Read the base plus [the 19-file source and test patch](references/2026-12-13-deepwiki-open-7c196bd.patch), SHA-256 `242746524db3fb8ac8a7593cd701102947a3e6e533f359bd6988c456b57199c4` (LF bytes). The base commit alone excludes these edits. Tables below describe the combined tree. In a clean reference checkout at that base, run `git apply --check <patch>`, then `git apply <patch>` once. Skip application in an already patched checkout. Preserve the fork's MIT copyright and permission notice for reused code.
+- What it is: an experiment engine inside deepwiki-open. Engine v2 builds the developer wiki (GA A1–A10); the functional track builds the System Brief and the functional wiki (FA §1–§5). Both run as a deepwiki-open wiki task (`engine: v2`, `wiki_type: functional`) and each calls the same `understand()` implementation. These separate calls can reuse cached extractions. FR-PROF-05 requires the product to share the actual S1–S5c result.
+- Base at `7c196bd` before the patch. Tests: 81 test files (79 under `tests/backend/understanding`, 1 under `tests/backend/services`, 1 under `tests/frontend`), a fake-LLM fixture helper and a Spring + Angular fixture app. Last suite result: 1324 passed.
 - Audits: 15 audit rounds of live runs on a web application, with one small model for every call and an 8,000-token prompt cap (GA Appendix A, FA Appendix A).
 - What it is not: no PostgreSQL, OpenSearch or S3 persistence (§19); it writes deepwiki-open's JSON file cache (`wikicache/`). One LLM provider path (deepwiki-open's `ChatStreamer`, one provider and model per task). No authentication, tenancy, settings API, job queue, skill packs, graph import or redaction.
 - Language coverage: the route parsers know Spring, FastAPI, Angular and Next.js; the reachability analyses (`reach`, `catches`, `fresh`, `provenance`, `lifecycle`, `origins`) read Python only (stdlib `ast`). Other languages get the LLM-extracted facts and the neutral fallbacks.
@@ -1136,8 +1138,8 @@ This appendix tells the builder which file of the experiment fork to take for ea
 | S6: A5 planner | `plan_wiki` (`pass_a`, `pass_b`, `post`, `fallback`) | `planner.py` |
 | S7 Assemble: A6 | `assemble`, `render` | `context.py` |
 | S8 Write: A7 | `write_page`, `write_section`, `finish_answer` | `writer.py` |
-| A8 generated parts | `render_parts`, `insert` | `generated.py` |
-| S9 Validate: A9, checks 1–40 | `validate_page` (calls the checks of `page_checks.py`, then one repair round) | `validate.py`, `page_checks.py` |
+| A8 generated parts | `prepare_tables`, `render_parts`, `insert` | `writer.py`, `generated.py` |
+| S9 Validate, A9 | `validate_page` runs checks 1–40 and at most one repair round, then optional check 41 | `validate.py`, `page_checks.py`, `verify.py` |
 | Developer wiki engine | `generate_v2` | `engine_v2.py` |
 | S5c Functional model (FA §4.1–§4.6) | `merge_rules`, `build_use_cases`, `build_state_machines`, `label_transitions`, `build_matrix`, `build_scenarios`, `mark_coverage`, `phrase_rules`, `phrase_use_case` | `fn_rules.py`, `fn_usecases.py`, `fn_matrix.py`, `fn_phrase.py` (+ analyses in B.3.3) |
 | FA §4.7 diagrams, §4.2 mock screens | `use_case_flow`, `feature_map`, `screen_navigation`, `data_model`, `system_overview`, `render_state_diagram`; `render_mock`, `mock_table` | `fn_diagrams.py`, `fn_rules.py`, `fn_mock.py` |
@@ -1183,8 +1185,8 @@ Both engines use `labels.py`, `brief.py` and `brief_naming.py`: the Brief digest
 | `und/frame.py` | frame of page slots (core pages, one page per ranked component, grouped "other" pages), component ranking, page budget by depth | A3, A4; §9.3 FR-GEN-20..24; AC-19 | adapt: core page lists are hard-coded per depth (`CORE`); they MUST come from the profile engine (§8, FR-PROF); the Glossary slot is dropped from the frame (FR-GEN-55 missing, B.4) | `frame`, fw `a`, `a2`, `c`, `r`, `y`, `y2`–`y5`, `y12`, `y13` |
 | `und/planner.py` | planner pass A (structure) and pass B (file selection) as LLM calls; post-processing; code fallback; page cap | A5 (GA §6.1–§6.3); FR-GEN-25..29; AC-13 | adapt: the page cap uses `Settings.max_pages` = 80, the spec default is 120 (§16.5); profile-required pages come from `frame.py`, not from a profile | `planner`, fw `c`, `y`, `y13` |
 | `und/context.py` | deterministic context of one page: seven blocks with token caps, roll-over to block 4 (symbol bodies), body trimming, allowed citation labels | A6; §9.4 FR-GEN-30..35; FR-GEN-75 | as is | `context`, fw `c`, `r`, `y`, `y2`–`y5`, `y7`–`y10`, `y12` |
-| `und/writer.py` | page mode or section mode (one call per H2, then a purpose call); fence strip, empty and repetition guards, one continuation call, tail cut to the last complete unit (`finish_answer`); `fact_shower` shows real names only | A7 (GA §8 rules 1–3); §9.5 FR-GEN-40..44, FR-GEN-71, -73; §9.8 FR-GEN-74, -76; GA check 5 (real names in the prompt) | adapt: add GA §8 rule 4 (D-42 code-first sections) and Z5 item 7 (tail-cut stub); both are missing (B.4) | `writer`, fw `c`, `y`, `y4`, `y5`, `y8` |
-| `und/generated.py` | A8 parts: `component_diagram` (edges backed by an import or a resolved call), `endpoint_table`, `insert` at `<!-- gen:id -->` markers or at the end of the assigned section | A8; FR-GEN-50 (HTTP endpoints only), FR-GEN-51; AC-14 | adapt: `endpoint_table` is repo-wide with columns Method, Path, Handler, Source; D-42 asks for one table per component with guard ids. Add the missing parts of B.4 (`function_table`, `guard_table`, catalog tables, service map, flow, ER, glossary) | `generated`, fw `r`, `y12` |
+| `und/writer.py` | A7 page and section prompts, `prepare_tables`, marker placement, one continuation, `finish_answer` | GA §8 rules 1–4, AC-202 | adapt to the product model budget. Sentence limits are prompt instructions. Only a complete citation missing its last parenthesis can be closed automatically | `writer`, `code_first`, `verify` |
+| `und/generated.py` | A8 `component_diagram`, `function_table`, `guard_table`, repo and scoped `endpoint_table`, `insert` | FR-GEN-50 (HTTP), FR-GEN-51, AC-14, AC-202 | adapt to pack facts, class symbols and snapshot links. Guard IDs attach to the direct handler only | `generated`, `code_first` |
 | `und/engine_v2.py` | developer wiki engine: understand → frame → plan → per page (context, write, generated parts, validate, post-process); code-built index pages; v1 error placeholder on a failed page; run report (`removed_units`, `rewritten_units`, `pre_check_pages`, `truncated_tails`, meter, stats) | §9.1 S6–S9; FR-GEN-41; GA check 21; §12 (one page never stops the wiki) | adapt: one `asyncio.gather` today; it MUST become per-page jobs on the queue (§12) and write pages to `wiki_page` (FR-PUB-01) instead of returning them | `engine_v2`, fw `a`, `y2`–`y5`, `y10`, `z3` |
 
 #### B.3.3 Functional wiki
@@ -1205,7 +1207,7 @@ Both engines use `labels.py`, `brief.py` and `brief_naming.py`: the Brief digest
 | `und/fn_rules.py` | business rule merge, rule classes and capabilities; entity state machines, state-dependent rules, state diagram | FA §4.3: FA-RUL-01..03, -05..07, -10, -15, -16, -25; FA §4.4: FA-STM-01..07, -10; FA-DGM-07; AC-76, AC-77, AC-122, AC-127, AC-151, AC-172 | as is | `fn_rules`, many fw |
 | `und/fn_calc.py` | what a calculation rule computes, read from the fact's own lines (character scanner) | FA-RUL-13; AC-115 | as is | fw `q2` |
 | `und/fn_phrase.py` | phrasing of use cases and rules: templates (en, vi), step lock, slot check, statement repair and fallbacks | FA-UC-06..08, -11, -38, -39; FA-RUL-04, -08, -09, -12, -17..24, -26..28; AC-75, AC-91, AC-109, AC-130, AC-152, AC-153, AC-167..AC-171, AC-178..AC-180, AC-193, AC-194 | as is (other languages fall back to en templates; FR-SET wiki.language MAY need more template sets) | `fn_phrase`, many fw |
-| `und/fn_matrix.py` | permission matrix; test scenarios per use case; coverage by existing tests | FA §4.5 FA-PRM-01, -02; FA §4.6 FA-TST-01..04; AC-78, AC-79, AC-114 | as is | `fn_matrix`, fw `f`, `m`, `t`, `x1`, `x4` |
+| `und/fn_matrix.py` | permission matrix; test scenarios per use case; coverage by existing tests | FA §4.5 FA-PRM-01, -02; FA §4.6 FA-TST-01..05, AC-78, AC-79, AC-114, AC-208 | as is | `fn_matrix`, fw `f`, `m`, `t`, `x1`, `x4` |
 | `und/fn_mock.py` | low-fidelity mock screen as one line of escaped inline-style HTML, and its element table | FA §4.2 FA-SCR-02..06; FA-PRF-14; AC-110, AC-111 | as is | fw `t`, `w`, `x2`, `x4`, `x5`, `x7` |
 | `und/fn_diagrams.py` | Mermaid diagrams by code: use case flow, feature map, screen navigation, data model, system overview | FA §4.7 FA-DGM-01..06, -08; AC-112 | as is | fw `t`, `w`, `x4`, `x6` |
 | `und/fn_pages.py` | functional page builders (`PageBuilder`, `Shell`), evidence rule for LLM-written parts, code-leak check and repair, citation check and display | FA §5: FA-PRF-02, -04..09, -11..16; AC-80, AC-94, AC-113, AC-133 | adapt: page outlines are hard-coded; they MUST come from the profile functional@1 definition (§8, FR-PROF-01..05) | `fn_pages`, many fw |
@@ -1215,7 +1217,8 @@ Both engines use `labels.py`, `brief.py` and `brief_naming.py`: the Brief digest
 
 | File | Role | Spec sections / ids | Take | Tests |
 |---|---|---|---|---|
-| `und/validate.py` | A9 for one page: citation parsing (all forms), valid and grounded counts, removal, internal links, Mermaid light check, required sections, `[F:]` markers, the clean step (runs the checks of `page_checks.py` in order), one repair round per section, removal log | A9; §10 FR-VAL-01..07; FR-GEN-78; AC-11 | adapt: Mermaid is checked by light rules only (`mermaid_ok`); FR-VAL-04 asks for the Mermaid parser when available; add check 41 (B.4) after the clean step | `validate`, fw `a`, `a2`, `c`, `r`, `t`, `y2`–`y4`, `y8`–`y13` |
+| `und/validate.py` | A9 for one page: citation parsing (all forms), valid and grounded counts, removal, internal links, Mermaid light check, required sections, `[F:]` markers, the clean step (runs the checks of `page_checks.py` in order), one repair round per section, removal log | A9; §10 FR-VAL-01..07; FR-GEN-78; AC-11 | adapt: Mermaid is checked by light rules only (`mermaid_ok`); FR-VAL-04 asks for the Mermaid parser when available; keep generated ranges separate from the model evidence set (AC-205) | `validate`, fw `a`, `a2`, `c`, `r`, `t`, `y2`–`y4`, `y8`–`y13` |
+| `und/verify.py` | Bounded JSON verdicts and quote validation | AC-203, AC-206 | use redacted snapshot excerpts, the permitted model and run budget. Never reuse these verdicts as calibrated L1 scores | `verify` |
 | `und/page_checks.py` | GA checks that need the Understanding or the snapshot, by code, each returning the cleaned text and a count | GA §10 checks 1–20, 22–26, 28–40 (map below); D-41 (`whole_repo` flag) | as is | fw `r`, `x12`, `y`, `y2`–`y14`, `z3`–`z5` |
 | `und/evaluate.py` | experiment runner: runs v1, v2 and functional on the fixture and on the clone, measures the experiment metrics G1–G4 and H1–H3, writes `report.json`, `report.md` and cache dumps | GA and FA Appendix A (experiment only) | skip: experiment-only; §14 evaluation (L0–L3, judge) is a different design (B.5) | `evaluate` |
 
@@ -1249,7 +1252,7 @@ Check → function map for `page_checks.py` (GA §10; the order of calls is in `
 | 33 blank-line runs | `collapse_blank_runs` |
 | 37 generalisation | `check_generalisations` |
 | 39 soft delete | `check_soft_delete` |
-| 41 verify pass | not in the fork (B.4) |
+| 41 verify pass | `validate._verify_page` and `verify.verify_batch` (AC-203, AC-206). The experiment implements the removal branch only |
 
 #### B.3.5 Integration with deepwiki-open
 
@@ -1280,18 +1283,9 @@ Check → function map for `page_checks.py` (GA §10; the order of calls is in `
 | `tests/backend/services/test_wiki_variant_cache.py` | cache variants, functional merge and strip, task cache hits | adapt only the merge and strip cases (FA-PRF-10, AC-95); the rest tests deepwiki-open plumbing |
 | `tests/frontend/wikiVariant.test.mjs` | URL variant parsing | skip (deepwiki-open UI) |
 
-### B.4 Not in the fork (the builder writes these new)
+### B.4 Remaining product work
 
-Developer wiki, decided after the experiment:
-
-| Item | Spec | Note |
-|---|---|---|
-| `function_table` | GA §9 (D-42); AC-202 | new in `generated.py`; rows from facts and the call graph (`fan_in`, test targets) |
-| `endpoint_table` per component, with guard ids | GA §9 (D-42) | extend the repo-wide `generated.endpoint_table` |
-| `guard_table` | GA §9 (D-42) | new; exit kind can reuse `guards.guard_form` and the guard-exit reading of `page_checks.check_guard_exits` |
-| Writer rule 4 (code-first sections) | GA §8 rule 4 (D-42) | new in `writer.py` section mode: list the section's generated parts in the prompt; sentence limits |
-| Check 41 verify pass, setting `validation.verify_pass` | GA §10 check 41 (D-42); AC-203 | new step in `validate.py` after the clean step; off by default |
-| Z5 item 7, tail-cut stub | GA Q-GA-7 | `writer.finish_answer` cuts the tail; the stub for the lost content is not built |
+D-42 still needs class-only symbols from product packs, translated count checks and measured live results. When a continuation still ends mid-unit, `finish_answer` records the cut and removes the unfinished tail. Q-GA-7 remains open for lost prose. A replacement sentence from check 41 needs independent evidence validation before the product may accept it (GA §10).
 
 Generation parts of §9 with no code in the fork:
 
@@ -1345,4 +1339,20 @@ Platform and pipeline:
 | Tool | Status | Role |
 |---|---|---|
 | e2e driver | `experiment-tools/e2e_run.py` | posts a generation request for a repository, waits for the task, saves the pages and the run report |
-| citation checker | `experiment-tools/check_citations.py` | checks every citation of the saved pages: the file exists, the line range is inside the file, and the cited lines name the symbols the sentence names |
+| citation checker | `experiment-tools/check_citations.py` | GitHub blob links outside triple-backtick fences. Optional `--commit <sha>` reads regular Git blobs at that revision. Report per profile, with exact and ±5-line matches for any backtick token on the Markdown line. Neither measure proves semantic support |
+
+### B.7 Transfer and verification (GA/FA v1.6)
+
+| Phase | Reuse from the reference | Acceptance in the product |
+|---|---|---|
+| P1a | Fixture source and facts, graph relationships, source ranges | Resolve Q-8 against the actual Source/Graph payload. Use the product's workspace checks and redaction before extraction, caching or prompts. Preserve snapshot, graph and pack versions. Check AC-02 and AC-04. |
+| P1b | `prepare_tables` → `write_page` → `insert` → `validate_page` | Use the same snapshot for facts, writers, verification and links. Verify AC-202..206 with the product model gateway and token limits. Keep generated citations out of the writer's allowed set and G2 totals. |
+| P1c | Handler and guard joins, test targets | A missing pack feature is unknown. Run each supported stack's fixture and record coverage separately. Python AST results alone do not prove other languages. |
+| P1d | `fn_rules.merge_rules`, `fn_phrase.rule_operands`, `fn_matrix.mark_coverage`, `fn_pages.tests_page` | Run AC-207..209 and FA-PRF-10. Reuse S1–S5c for both profiles of the same run. Regenerate each profile in turn and compare the other profile's bytes. Stage pages and indexes before switching the publication pointer. A failed write leaves the previous tree readable (FR-PUB-04). |
+| P2 | Reuse the fixture and review cases as regression inputs | Evaluate the final published candidate against FR-EVAL-05 with held-out facts and a calibrated judge. Record L0 coverage, L1 claims, L2 probes and L3 review separately by profile. |
+
+**Reference proof** (Windows, from the patched fork with its dependencies installed). Run `.venv/Scripts/python.exe -B -m pytest -p no:cacheprovider -q tests/backend/understanding tests/backend/services/test_wiki_variant_cache.py experiment-tools/test_check_citations.py` and `node --test tests/frontend/wikiVariant.test.mjs`. The 2026-12-13 run passed 1,288 Python tests (108 warnings) and 2 Node tests. This is a targeted run with scripted model replies. Its scope differs from the earlier suite in B.1.
+
+**Live comparison still required.** For each fixed snapshot, model, language, depth, filter and budget, compare the four combinations of `--no-code-first` (absent means enabled) and `--verify-pass` (absent means disabled) in `python -m api.services.wiki.understanding.evaluate --targets fixture --engines v2 --out <distinct-directory>`. For the task runner set `DEEPWIKI_UND_CODE_FIRST=0|1` and `DEEPWIKI_UND_VERIFY_PASS=0|1` and force fresh generation in an isolated cache. Record code revision, flags, model, input snapshot, cache hits, calls, tokens, failures, false removals, coverage, C/W/V and FR-EVAL-05 results. The switches isolate the two features within this patch. To reproduce round 15 use the original revision.
+
+**Historical citation replay.** Run `python experiment-tools/check_citations.py <wiki.json> <repo> <output.json> --commit 31d120c` against the audit checkout. Slice19 developer v2 has 796 valid ranges and 126 file-only links. Exact identifier matches are 40/64, versus 59/64 with the five-line window. Slice28 functional has 2,380 valid ranges and 248/882 versus 404/882 matches. Its merged developer v1 part contains the 27 invalid ranges. The selected commit controls local verification only. The old links still name a branch, so implement FR-PUB-02 separately.
