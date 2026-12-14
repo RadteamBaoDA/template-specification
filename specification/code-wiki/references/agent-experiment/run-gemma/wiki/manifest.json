@@ -1,0 +1,17 @@
+{
+  "repo": "RadteamBaoDA/Umwelt-OS",
+  "commit": "31d120c",
+  "profile": "developer",
+  "pages": [
+    {"id": "overview", "title": "Overview", "file": "overview.md"},
+    {"id": "architecture", "title": "Architecture", "file": "architecture.md"},
+    {"id": "key_flows", "title": "Key Flows", "file": "key_flows.md"},
+    {"id": "configuration", "title": "Configuration", "file": "configuration.md"},
+    {"id": "component--core-auth", "title": "Core Authentication and Session Layer", "file": "component--core-auth.md"},
+    {"id": "component--modules-goals", "title": "Goals Server Module", "file": "component--modules-goals.md"},
+    {"id": "component--modules-tasks", "title": "Tasks Server Module", "file": "component--modules-tasks.md"},
+    {"id": "component--apps-web-modules-account", "title": "Web Account Feature", "file": "component--apps-web-modules-account.md"},
+    {"id": "component--apps-web-modules-goals", "title": "Web Goals Feature", "file": "component--apps-web-modules-goals.md"},
+    {"id": "component--apps-web-modules-tasks", "title": "Web Tasks Feature", "file": "component--apps-web-modules-tasks.md"}
+  ]
+}

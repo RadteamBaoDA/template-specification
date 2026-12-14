@@ -1,0 +1,67 @@
+{
+  "wiki": "haiku2-wiki.json",
+  "engine": "v1",
+  "commit": "31d120c5d451beb4d166bab64b840b953991d93c",
+  "wiki_type": null,
+  "model": null,
+  "totals": {
+    "citations": 262,
+    "range_ok": 262,
+    "chars": 62812,
+    "pages": 5
+  },
+  "distinct_cited_files": 64,
+  "rates": {
+    "file_exists": 1.0,
+    "range_valid": 1.0,
+    "with_line_range": 1.0,
+    "names_supported": null,
+    "names_supported_exact": null
+  },
+  "profiles": {
+    "developer-v1": {
+      "totals": {
+        "citations": 262,
+        "range_ok": 262,
+        "chars": 62812,
+        "pages": 5
+      },
+      "rates": {
+        "file_exists": 1.0,
+        "range_valid": 1.0,
+        "with_line_range": 1.0,
+        "names_supported": null,
+        "names_supported_exact": null
+      },
+      "distinct_cited_files": 64
+    }
+  },
+  "problems": [],
+  "per_page": {
+    "component--apps-web-modules-account": {
+      "citations": 59,
+      "range_ok": 59,
+      "chars": 16102
+    },
+    "component--apps-web-modules-goals": {
+      "citations": 48,
+      "range_ok": 48,
+      "chars": 12659
+    },
+    "component--core-auth": {
+      "citations": 62,
+      "range_ok": 62,
+      "chars": 13691
+    },
+    "component--modules-goals": {
+      "citations": 43,
+      "range_ok": 43,
+      "chars": 9465
+    },
+    "component--modules-tasks": {
+      "citations": 50,
+      "range_ok": 50,
+      "chars": 10895
+    }
+  }
+}

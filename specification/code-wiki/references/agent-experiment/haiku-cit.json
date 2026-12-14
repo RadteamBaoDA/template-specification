@@ -1,0 +1,147 @@
+{
+  "wiki": "haiku-wiki.json",
+  "engine": "v1",
+  "commit": "31d120c5d451beb4d166bab64b840b953991d93c",
+  "wiki_type": null,
+  "model": null,
+  "totals": {
+    "citations": 391,
+    "range_ok": 391,
+    "with_names": 81,
+    "names_supported_exact": 78,
+    "names_supported": 78,
+    "chars": 86699,
+    "pages": 10
+  },
+  "distinct_cited_files": 31,
+  "rates": {
+    "file_exists": 1.0,
+    "range_valid": 1.0,
+    "with_line_range": 1.0,
+    "names_supported": 0.963,
+    "names_supported_exact": 0.963
+  },
+  "profiles": {
+    "developer-v1": {
+      "totals": {
+        "citations": 391,
+        "range_ok": 391,
+        "with_names": 81,
+        "names_supported_exact": 78,
+        "names_supported": 78,
+        "chars": 86699,
+        "pages": 10
+      },
+      "rates": {
+        "file_exists": 1.0,
+        "range_valid": 1.0,
+        "with_line_range": 1.0,
+        "names_supported": 0.963,
+        "names_supported_exact": 0.963
+      },
+      "distinct_cited_files": 31
+    }
+  },
+  "problems": [
+    {
+      "page": "component--apps-web-modules-account",
+      "cite": "apps/web/src/modules/account/index.ts:2-7",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "index"
+      ]
+    },
+    {
+      "page": "component--apps-web-modules-goals",
+      "cite": "apps/web/src/modules/goals/index.ts:2-5",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "index"
+      ]
+    },
+    {
+      "page": "component--apps-web-modules-tasks",
+      "cite": "apps/web/src/modules/tasks/index.ts:2-4",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "index"
+      ]
+    }
+  ],
+  "per_page": {
+    "architecture": {
+      "citations": 64,
+      "range_ok": 64,
+      "with_names": 29,
+      "names_supported_exact": 29,
+      "names_supported": 29,
+      "chars": 13118
+    },
+    "component--apps-web-modules-account": {
+      "citations": 27,
+      "range_ok": 27,
+      "with_names": 4,
+      "names_supported_exact": 3,
+      "names_supported": 3,
+      "chars": 7681
+    },
+    "component--apps-web-modules-goals": {
+      "citations": 26,
+      "range_ok": 26,
+      "with_names": 3,
+      "names_supported_exact": 2,
+      "names_supported": 2,
+      "chars": 6039
+    },
+    "component--apps-web-modules-tasks": {
+      "citations": 21,
+      "range_ok": 21,
+      "with_names": 3,
+      "names_supported_exact": 2,
+      "names_supported": 2,
+      "chars": 5237
+    },
+    "component--core-auth": {
+      "citations": 61,
+      "range_ok": 61,
+      "with_names": 14,
+      "names_supported_exact": 14,
+      "names_supported": 14,
+      "chars": 13051
+    },
+    "component--modules-goals": {
+      "citations": 34,
+      "range_ok": 34,
+      "with_names": 7,
+      "names_supported_exact": 7,
+      "names_supported": 7,
+      "chars": 8187
+    },
+    "component--modules-tasks": {
+      "citations": 32,
+      "range_ok": 32,
+      "with_names": 6,
+      "names_supported_exact": 6,
+      "names_supported": 6,
+      "chars": 7309
+    },
+    "configuration": {
+      "citations": 35,
+      "range_ok": 35,
+      "with_names": 15,
+      "names_supported_exact": 15,
+      "names_supported": 15,
+      "chars": 6887
+    },
+    "key_flows": {
+      "citations": 56,
+      "range_ok": 56,
+      "chars": 12839
+    },
+    "overview": {
+      "citations": 35,
+      "range_ok": 35,
+      "chars": 6351
+    }
+  }
+}

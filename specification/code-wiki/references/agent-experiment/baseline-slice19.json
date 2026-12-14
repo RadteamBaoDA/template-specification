@@ -1,0 +1,177 @@
+{
+  "wiki": "slice19-design_wiki.json",
+  "engine": "v2",
+  "commit": "31d120c5d451beb4d166bab64b840b953991d93c",
+  "wiki_type": "comprehensive",
+  "model": "claude-haiku-5-5",
+  "totals": {
+    "chars": 211532,
+    "pages": 15,
+    "pages_without_citation": 5,
+    "citations": 922,
+    "no_range": 126,
+    "range_ok": 796,
+    "with_names": 64,
+    "names_supported_exact": 40,
+    "names_supported": 59
+  },
+  "distinct_cited_files": 67,
+  "rates": {
+    "file_exists": 1.0,
+    "range_valid": 1.0,
+    "with_line_range": 0.8633,
+    "names_supported": 0.9219,
+    "names_supported_exact": 0.625
+  },
+  "profiles": {
+    "developer-v2": {
+      "totals": {
+        "chars": 211532,
+        "pages": 15,
+        "pages_without_citation": 5,
+        "citations": 922,
+        "no_range": 126,
+        "range_ok": 796,
+        "with_names": 64,
+        "names_supported_exact": 40,
+        "names_supported": 59
+      },
+      "rates": {
+        "file_exists": 1.0,
+        "range_valid": 1.0,
+        "with_line_range": 0.8633,
+        "names_supported": 0.9219,
+        "names_supported_exact": 0.625
+      },
+      "distinct_cited_files": 67
+    }
+  },
+  "problems": [
+    {
+      "page": "architecture",
+      "cite": "apps/web/src/modules/tasks/task-detail.tsx:357-357",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "toggleMutation"
+      ]
+    },
+    {
+      "page": "architecture",
+      "cite": "apps/web/src/modules/tasks/task-detail.tsx:405-405",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "toggleMutation"
+      ]
+    },
+    {
+      "page": "component--modules-tasks",
+      "cite": "modules/tasks/tools.py:42-51",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "register_task_tools"
+      ]
+    },
+    {
+      "page": "component--modules-tasks",
+      "cite": "modules/tasks/tools.py:74-82",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "register_task_tools"
+      ]
+    },
+    {
+      "page": "component--modules-tasks",
+      "cite": "modules/tasks/tools.py:85-101",
+      "why": "no named identifier in cited lines",
+      "names": [
+        "register_task_tools"
+      ]
+    }
+  ],
+  "per_page": {
+    "index--overview": {
+      "chars": 230
+    },
+    "overview": {
+      "citations": 97,
+      "no_range": 12,
+      "range_ok": 85,
+      "chars": 20475
+    },
+    "index--architecture": {
+      "chars": 291
+    },
+    "architecture": {
+      "citations": 197,
+      "no_range": 14,
+      "range_ok": 183,
+      "with_names": 42,
+      "names_supported_exact": 22,
+      "names_supported": 40,
+      "chars": 38272
+    },
+    "index--components": {
+      "chars": 1540
+    },
+    "component--core-auth": {
+      "citations": 119,
+      "no_range": 18,
+      "range_ok": 101,
+      "chars": 27062
+    },
+    "component--modules-goals": {
+      "citations": 88,
+      "no_range": 9,
+      "range_ok": 79,
+      "chars": 21332
+    },
+    "component--modules-tasks": {
+      "citations": 102,
+      "no_range": 12,
+      "range_ok": 90,
+      "with_names": 17,
+      "names_supported_exact": 13,
+      "names_supported": 14,
+      "chars": 23212
+    },
+    "component--apps-web-modules-account": {
+      "citations": 53,
+      "no_range": 12,
+      "range_ok": 41,
+      "chars": 14811
+    },
+    "component--apps-web-modules-goals": {
+      "citations": 63,
+      "no_range": 13,
+      "range_ok": 50,
+      "chars": 15833
+    },
+    "component--apps-web-modules-tasks": {
+      "citations": 56,
+      "no_range": 11,
+      "range_ok": 45,
+      "with_names": 5,
+      "names_supported_exact": 5,
+      "names_supported": 5,
+      "chars": 15277
+    },
+    "index--flows": {
+      "chars": 188
+    },
+    "key_flows": {
+      "citations": 112,
+      "no_range": 13,
+      "range_ok": 99,
+      "chars": 26228
+    },
+    "index--operations": {
+      "chars": 126
+    },
+    "configuration": {
+      "citations": 35,
+      "no_range": 12,
+      "range_ok": 23,
+      "chars": 6655
+    }
+  }
+}

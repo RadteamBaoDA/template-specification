@@ -1,0 +1,70 @@
+{
+  "wiki": "gemma-wiki.json",
+  "engine": "v1",
+  "commit": "31d120c5d451beb4d166bab64b840b953991d93c",
+  "wiki_type": null,
+  "model": null,
+  "totals": {
+    "chars": 9767,
+    "pages": 10,
+    "pages_without_citation": 10
+  },
+  "distinct_cited_files": 0,
+  "rates": {
+    "file_exists": null,
+    "range_valid": 0.0,
+    "with_line_range": null,
+    "names_supported": null,
+    "names_supported_exact": null
+  },
+  "profiles": {
+    "developer-v1": {
+      "totals": {
+        "chars": 9767,
+        "pages": 10,
+        "pages_without_citation": 10
+      },
+      "rates": {
+        "file_exists": null,
+        "range_valid": 0.0,
+        "with_line_range": null,
+        "names_supported": null,
+        "names_supported_exact": null
+      },
+      "distinct_cited_files": 0
+    }
+  },
+  "problems": [],
+  "per_page": {
+    "architecture": {
+      "chars": 1168
+    },
+    "component--apps-web-modules-account": {
+      "chars": 1050
+    },
+    "component--apps-web-modules-goals": {
+      "chars": 723
+    },
+    "component--apps-web-modules-tasks": {
+      "chars": 905
+    },
+    "component--core-auth": {
+      "chars": 1339
+    },
+    "component--modules-goals": {
+      "chars": 1365
+    },
+    "component--modules-tasks": {
+      "chars": 1210
+    },
+    "configuration": {
+      "chars": 492
+    },
+    "key_flows": {
+      "chars": 725
+    },
+    "overview": {
+      "chars": 790
+    }
+  }
+}
