@@ -1,0 +1,32 @@
+# Linux coding-agent sandbox runtime (Debian slim + bash/git/python3/openssl)
+# Separate from distroless `Dockerfile`, which remains strictly for fail-closed `bridge` worker mode (AR-2).
+
+FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+WORKDIR /work
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY third_party/pi/LICENSE ./third_party/pi/LICENSE
+RUN cargo build --release --locked --bin rust-lightweight-agent
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        git \
+        openssl \
+        procps \
+        python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 -s /bin/bash agent \
+    && mkdir -p /workspace \
+    && chown -R agent:agent /workspace
+
+COPY --from=builder /work/target/release/rust-lightweight-agent /usr/local/bin/rust-lightweight-agent
+COPY --from=builder /work/third_party/pi/LICENSE /usr/share/licenses/pi/LICENSE
+
+USER agent
+WORKDIR /workspace
+EXPOSE 8443
+ENTRYPOINT ["rust-lightweight-agent"]
+CMD ["wss-serve", "--help"]

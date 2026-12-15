@@ -1,0 +1,602 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rust_lightweight_agent::harness::{Harness, HarnessConfig, QueueMode};
+use rust_lightweight_agent::pi::prompt::SystemPromptModel;
+use rust_lightweight_agent::pi::tools::ToolExecutionMode;
+use rust_lightweight_agent::pi::types::{AgentEvent, Block, Message};
+use rust_lightweight_agent::provider::{
+    ApiProtocol, CacheRetention, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pi-harness-{prefix}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self { path: dir }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn start_mock_openai_server(
+    turns: Vec<Vec<Value>>,
+) -> (String, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let mut recorded_requests = Vec::new();
+        for sse_chunks in turns {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            reader.read_exact(&mut body_buf).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&body_buf).unwrap();
+            recorded_requests.push(parsed);
+
+            let mut body = String::new();
+            for chunk in sse_chunks {
+                body.push_str(&format!("data: {chunk}\n\n"));
+            }
+            body.push_str("data: [DONE]\n\n");
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        let _ = req_tx.send(recorded_requests);
+    });
+
+    (format!("http://{addr}"), req_rx)
+}
+
+#[tokio::test]
+async fn harness_loads_instructions_skills_and_executes_multi_turn_code_edits() {
+    let tmp = TempDir::new("e2e");
+    let ws = tmp.path.join("workspace");
+    fs::create_dir_all(ws.join(".pi").join("skills").join("code-review")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    fs::write(ws.join("AGENTS.md"), "Always run checks on src/lib.rs.").unwrap();
+    fs::write(
+        ws.join(".pi").join("skills").join("code-review").join("SKILL.md"),
+        "---\nname: code-review\ndescription: Inspect Rust code for issues\n---\nFollow workspace rules strictly.",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src").join("lib.rs"),
+        "pub fn version() -> u32 {\r\n    1\r\n}\r\n",
+    )
+    .unwrap();
+
+    let turns = vec![
+        // Turn 1: find files
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"find","arguments":"{\"pattern\":\"*\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}),
+        ],
+        // Turn 2: read src/lib.rs
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc2","type":"function","function":{"name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":140,"completion_tokens":15,"total_tokens":155}}),
+        ],
+        // Turn 3: edit src/lib.rs
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc3","type":"function","function":{"name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"1\",\"newText\":\"2\"}]}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":180,"completion_tokens":25,"total_tokens":205}}),
+        ],
+        // Turn 4: streamed text reply
+        vec![
+            json!({"choices":[{"delta":{"content":"Updated "}}]}),
+            json!({"choices":[{"delta":{"content":"version to 2."},"finish_reason":"stop"}],"usage":{"prompt_tokens":220,"completion_tokens":10,"total_tokens":230}}),
+        ],
+    ];
+
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: ws.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
+        model: SystemPromptModel {
+            id: "mock-coder".into(),
+            name: "Mock Coder".into(),
+            provider: "mock".into(),
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(harness.instructions().len(), 1);
+    assert_eq!(harness.skills().len(), 1);
+    assert!(harness.system_prompt().contains("<project_instructions"));
+    assert!(harness.system_prompt().contains("<available_skills>"));
+
+    let mut provider =
+        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-coder"));
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let msgs = harness
+        .prompt(
+            "/skill:code-review update version to 2",
+            &mut provider,
+            Some(ev_tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Verify expanded skill tag reached user prompt and tool calls worked
+    let requests = req_rx.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    let user_msg = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user_msg.contains("<skill name=\"code-review\""));
+    assert!(user_msg.contains("Follow workspace rules strictly."));
+
+    // Verify disk edit preserved CRLF
+    assert_eq!(
+        fs::read_to_string(ws.join("src").join("lib.rs")).unwrap(),
+        "pub fn version() -> u32 {\r\n    2\r\n}\r\n"
+    );
+
+    // Verify streamed events & usage summation
+    let mut deltas = String::new();
+    let mut tool_starts = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            AgentEvent::MessageUpdate {
+                assistant_message_event,
+                ..
+            } => {
+                if assistant_message_event["type"] == "text_delta" {
+                    deltas.push_str(assistant_message_event["delta"].as_str().unwrap());
+                }
+            }
+            AgentEvent::ToolExecutionStart { tool_name, .. } => tool_starts.push(tool_name),
+            _ => {}
+        }
+    }
+    assert_eq!(deltas, "Updated version to 2.");
+    assert_eq!(tool_starts, vec!["find", "read", "edit"]);
+    assert_eq!(harness.usage().input, 100 + 140 + 180 + 220);
+    assert_eq!(harness.usage().output, 20 + 15 + 25 + 10);
+    assert!(matches!(
+        msgs.last(),
+        Some(Message::Assistant { content, .. })
+            if matches!(content.first(), Some(Block::Text { text, .. }) if text == "Updated version to 2.")
+    ));
+}
+
+#[tokio::test]
+async fn harness_queues_follow_up_and_reset() {
+    let tmp = TempDir::new("queues");
+    let turns = vec![
+        vec![json!({"choices":[{"delta":{"content":"First."},"finish_reason":"stop"}]})],
+        vec![json!({"choices":[{"delta":{"content":"Follow-up."},"finish_reason":"stop"}]})],
+    ];
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        follow_up_mode: QueueMode::All,
+        ..Default::default()
+    })
+    .unwrap();
+    harness.follow_up("then summarize");
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    let out = harness
+        .prompt("start", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(req_rx.await.unwrap().len(), 2);
+    assert!(out.len() >= 4);
+
+    harness.reset();
+    assert_eq!(harness.messages().len(), 1);
+    assert_eq!(harness.usage().input, 0);
+}
+
+#[tokio::test]
+async fn harness_live_progress_plan_compaction_and_session_roundtrip() {
+    let tmp = TempDir::new("complex");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    let session_file = tmp.path.join("session.jsonl");
+
+    let turns = vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"tp1","type":"function","function":{"name":"update_plan","arguments":"{\"summary\":\"Build step\",\"items\":[{\"id\":\"s1\",\"title\":\"Run step 1\",\"state\":\"active\"}]}"}},
+                {"index":1,"id":"tb1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo live-part-1; sleep 0.25; echo live-part-2\"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":20,"total_tokens":60}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"First task done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10,"total_tokens":90}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"Second turn after reload."},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":8,"total_tokens":58}}),
+        ],
+    ];
+    let (base_url, _req_rx) = start_mock_openai_server(turns).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        context_window: 1024,
+        auto_compaction: false,
+        session_path: Some(session_file.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider =
+        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url.clone(), "mock-a"));
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    harness
+        .prompt(
+            "Run step 1",
+            &mut provider,
+            Some(ev_tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut saw_tool_update = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let AgentEvent::ToolExecutionUpdate {
+            tool_name,
+            partial_result,
+            ..
+        } = ev
+            && tool_name == "bash"
+            && partial_result["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("live-part-1"))
+        {
+            saw_tool_update = true;
+        }
+    }
+    assert!(saw_tool_update, "expected AgentEvent::ToolExecutionUpdate");
+    assert_eq!(harness.plan().items.len(), 1);
+    assert!(session_file.is_file());
+
+    let compact_res = harness.compact(Some("Keep plan s1"));
+    assert!(compact_res.compacted);
+    assert!(compact_res.removed_messages >= 1);
+    harness.save_session(None).unwrap();
+
+    // Reload persisted JSONL session into a fresh Harness instance
+    let mut reloaded = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        session_path: Some(session_file),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(reloaded.plan().items.len(), 1);
+    assert!(reloaded.messages().len() >= 3);
+    reloaded
+        .prompt("Continue", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn harness_level_b_context_breakdown_delegate_agent_and_llm_compaction() {
+    let tmp = TempDir::new("level-b");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(tmp.path.join(".agents").join("agents")).unwrap();
+    fs::write(tmp.path.join("AGENTS.md"), "Keep edits minimal and tested.").unwrap();
+    fs::write(tmp.path.join("notes.txt"), "important notes").unwrap();
+    fs::write(
+        tmp.path
+            .join(".agents")
+            .join("agents")
+            .join("auditor.md"),
+        "---\nname: auditor\ndescription: Read-only auditor\ntools: read\nread-only: true\n---\nInspect files.",
+    )
+    .unwrap();
+
+    // Turns:
+    // 1. Main agent delegates to custom subagent `auditor`
+    // 2. Subagent calls `read` on `notes.txt`
+    // 3. Subagent answers with summary
+    // 4. Main agent completes turn with usage.input = 600 (triggers usage calibration)
+    // 5. LLM compaction call summarizes dropped turns -> mode == "llm"
+    let turns = vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"auditor\",\"task\":\"Read notes.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":10,"total_tokens":410}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":10,"total_tokens":130}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"Auditor read important notes successfully."},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":8,"total_tokens":158}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"Delegation complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":6,"total_tokens":606}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"LLM compacted summary: auditor verified notes.txt cleanly."},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":12,"total_tokens":92}}),
+        ],
+    ];
+    let (base_url, _req_rx) = start_mock_openai_server(turns).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        deferred_tools: vec!["ls".into()],
+        context_window: 10_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider =
+        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-b"));
+
+    harness
+        .prompt(
+            "Ask auditor to inspect notes.txt",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let ctx = harness.context_breakdown();
+    assert!(ctx.calibrated);
+    assert_eq!(ctx.system_tools_deferred.count, 1);
+    assert_eq!(ctx.custom_agents.count, 1);
+    assert_eq!(ctx.memory_files.count, 1);
+    assert!(ctx.autocompact_buffer > 0);
+    assert!(ctx.free_tokens > 0);
+
+    let effective_at = harness.set_auto_compact_threshold(Some(7500)).unwrap();
+    assert_eq!(effective_at, 7500);
+    assert_eq!(harness.context_breakdown().auto_compact_mode, "custom");
+
+    let llm_compact = harness
+        .compact_with_provider(
+            &mut provider,
+            Some("Preserve auditor summary"),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(llm_compact.compacted);
+    assert_eq!(llm_compact.mode, "llm");
+    assert!(
+        llm_compact
+            .summary
+            .unwrap()
+            .contains("auditor verified notes.txt")
+    );
+}
+
+#[tokio::test]
+async fn harness_parallel_tool_batching_anthropic_cache_control_and_image_tool_result() {
+    let tmp = TempDir::new("parallel-cache-img");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    let png_bytes = BASE64_STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .unwrap();
+    fs::write(tmp.path.join("dot.png"), &png_bytes).unwrap();
+
+    // Turn 1: return 3 concurrency-safe tool calls in one batch (2 distinct writes + 1 PNG image read)
+    // Turn 2: verify provider received Anthropic `cache_control` blocks, `anthropic-beta` header,
+    // ordered tool_result entries, and base64 image block inside tool_result content!
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let mut recorded = Vec::new();
+        for turn_idx in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0usize;
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            reader.read_exact(&mut body_buf).await.unwrap();
+            let body: Value = serde_json::from_slice(&body_buf).unwrap();
+            recorded.push((headers, body));
+
+            let mut sse = String::new();
+            let push = |out: &mut String, ev: &str, v: Value| {
+                out.push_str(&format!("event: {ev}\ndata: {v}\n\n"));
+            };
+            if turn_idx == 0 {
+                push(
+                    &mut sse,
+                    "message_start",
+                    json!({"type":"message_start","message":{"id":"m1","model":"claude-mock","usage":{"input_tokens":120,"output_tokens":0,"cache_creation_input_tokens":500,"cache_read_input_tokens":0}}}),
+                );
+                let calls = [
+                    ("t_w1", "write", r#"{"path":"f1.txt","content":"one"}"#),
+                    ("t_w2", "write", r#"{"path":"f2.txt","content":"two"}"#),
+                    ("t_r1", "read", r#"{"path":"dot.png"}"#),
+                ];
+                for (i, (id, name, args)) in calls.iter().enumerate() {
+                    push(
+                        &mut sse,
+                        "content_block_start",
+                        json!({"type":"content_block_start","index":i,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+                    );
+                    push(
+                        &mut sse,
+                        "content_block_delta",
+                        json!({"type":"content_block_delta","index":i,"delta":{"type":"input_json_delta","partial_json":args}}),
+                    );
+                    push(
+                        &mut sse,
+                        "content_block_stop",
+                        json!({"type":"content_block_stop","index":i}),
+                    );
+                }
+                push(
+                    &mut sse,
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+                );
+            } else {
+                push(
+                    &mut sse,
+                    "message_start",
+                    json!({"type":"message_start","message":{"id":"m2","model":"claude-mock","usage":{"input_tokens":40,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":580}}}),
+                );
+                push(
+                    &mut sse,
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                );
+                push(
+                    &mut sse,
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All 3 tools finished cleanly."}}),
+                );
+                push(
+                    &mut sse,
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":0}),
+                );
+                push(
+                    &mut sse,
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+                );
+            }
+            push(&mut sse, "message_stop", json!({"type":"message_stop"}));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        let _ = req_tx.send(recorded);
+    });
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        model: SystemPromptModel {
+            id: "claude-mock".into(),
+            name: "Claude Mock".into(),
+            provider: "anthropic".into(),
+        },
+        tool_execution_mode: ToolExecutionMode::Parallel,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut prov_cfg = OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "claude-mock");
+    prov_cfg.provider_name = "anthropic".into();
+    prov_cfg.api_protocol = ApiProtocol::AnthropicMessages;
+    prov_cfg.cache_retention = CacheRetention::Long;
+    let mut provider = OpenAiCompatibleProvider::new(prov_cfg);
+
+    let new_msgs = harness
+        .prompt(
+            "Write f1/f2 and inspect dot.png",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(tmp.path.join("f1.txt")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(tmp.path.join("f2.txt")).unwrap(), "two");
+
+    // Verify ordered ToolResult messages were emitted
+    let tool_ids: Vec<&str> = new_msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_ids, vec!["t_w1", "t_w2", "t_r1"]);
+
+    // Verify Anthropic prompt caching + cache_control + multimodal image serialization on request 2
+    let recorded = req_rx.await.unwrap();
+    assert_eq!(recorded.len(), 2);
+    let (hdrs1, body1) = &recorded[0];
+    assert!(
+        hdrs1
+            .iter()
+            .any(|(k, v)| k == "anthropic-beta" && v.contains("prompt-caching-2024-07-31"))
+    );
+    assert_eq!(body1["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(body1["system"][0]["cache_control"]["ttl"], "1h");
+    assert_eq!(
+        body1["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral"
+    );
+
+    let (_, body2) = &recorded[1];
+    let tr_blocks = body2["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    let png_tr = &tr_blocks[2]["content"].as_array().unwrap();
+    assert_eq!(png_tr[1]["type"], "image");
+    assert_eq!(png_tr[1]["source"]["media_type"], "image/png");
+    assert_eq!(tr_blocks[2]["cache_control"]["type"], "ephemeral");
+
+    // Verify cache stats & usage calibration using total prompt tokens (input + cache_read + cache_write)
+    let stats = harness.cache_stats();
+    assert_eq!(stats.total_cache_write, 500);
+    assert_eq!(stats.total_cache_read, 580);
+    assert!(stats.cache_hit_rate > 40.0);
+    assert!(harness.context_breakdown().calibrated);
+}

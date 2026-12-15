@@ -1,0 +1,1539 @@
+//! CLI argument parser and command runner for `inspect`, `run`, `wss-serve`, and `bridge`.
+
+use std::io::{self, BufRead as _, Read as _, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::bridge::{self, Config as BridgeConfig};
+use crate::harness::{Harness, HarnessConfig};
+use crate::mcp_client::parse_mcp_servers_json_or_file;
+use crate::pi::prompt::SystemPromptModel;
+use crate::pi::skills::expand_skill_command;
+use crate::pi::tools::ToolExecutionMode;
+use crate::pi::trust::{DefaultProjectTrust, ProjectTrustStore, resolve_project_trust};
+use crate::pi::types::{AgentEvent, Block, Message};
+use crate::provider::{
+    ApiProtocol, CacheRetention, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig,
+    OpenAiCompatibleProvider, parse_models_json_or_file,
+};
+use crate::tools::plan::render_plan_markdown;
+use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
+use crate::wire::Fault;
+use crate::wss_stream::{
+    RpcCommand, WssServerConfig, drive_rpc_session, load_cert_or_key_der, serve_wss,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Jsonl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillsAction {
+    List,
+    Validate,
+    Show { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrustAction {
+    Status,
+    Allow,
+    Deny,
+    Reset,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Help,
+    Version,
+    Inspect {
+        harness: HarnessConfig,
+        json: bool,
+    },
+    Skills {
+        harness: HarnessConfig,
+        action: SkillsAction,
+        json: bool,
+    },
+    Trust {
+        harness: HarnessConfig,
+        action: TrustAction,
+        json: bool,
+    },
+    Chat {
+        harness: HarnessConfig,
+        provider: OpenAiCompatibleConfig,
+    },
+    Run {
+        harness: HarnessConfig,
+        provider: OpenAiCompatibleConfig,
+        format: OutputFormat,
+        rpc: bool,
+        prompt: Option<String>,
+    },
+    WssServe {
+        listen: SocketAddr,
+        cert_file: PathBuf,
+        key_file: PathBuf,
+        token_file: PathBuf,
+        harness: HarnessConfig,
+        provider: OpenAiCompatibleConfig,
+    },
+    Bridge {
+        config: Option<BridgeConfig>,
+    },
+}
+
+pub fn help_text() -> &'static str {
+    "\
+rust-lightweight-agent - Pi-ported coding agent harness, WSS server & batch sandbox worker
+
+USAGE:
+  rust-lightweight-agent [SUBCOMMAND] [OPTIONS]
+
+SUBCOMMANDS:
+  inspect       Discover AGENTS.md/CLAUDE.md, SKILL.md, tools and render system prompt
+  skills        List, validate, or show Agent Skills (agentskills.io)
+  trust         Inspect or manage per-workspace project trust (`status|allow|deny|reset`)
+  chat          Interactive multi-turn coding-agent CLI REPL
+  run           Run a prompt (arg or stdin, --format text|jsonl) or headless --rpc loop
+  wss-serve     Start an authenticated TLS WebSocket streaming RPC server (cw.agent.v1)
+  bridge        Connect outbound to BE WSS bridge (also default when no subcommand given)
+
+COMMON HARNESS OPTIONS:
+  --cwd <DIR>                  Workspace root (default: .)
+  --agent-dir <DIR>            Global agent config directory for user skills/AGENTS.md
+  --skill-dir <DIR>            Additional skill file or directory (repeatable)
+  --no-skills                  Disable default skill discovery
+  --no-instructions            Disable AGENTS.md / CLAUDE.md discovery
+  --system-prompt <TEXT>       Override default system prompt preamble
+  --append-system-prompt <TXT> Append text to system prompt
+  --tools <LIST>               Comma-separated tools (read,bash,powershell,edit,write,grep,find,ls,update_plan,tool_search,delegate_agent)
+  --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
+  --agent-path <PATH>          Additional custom subagent markdown dir/file (repeatable)
+  --mcp-config <JSON|PATH>     MCP servers JSON config or file path (or AGENT_MCP_SERVERS_JSON)
+  --no-mcp                     Disable automatic discovery of .mcp.json / .pi/mcp.json
+  --tool-execution <MODE>      parallel | sequential (default: parallel, or AGENT_TOOL_EXECUTION)
+  --trust                      Explicitly trust workspace project resources (.pi/*, .mcp.json)
+  --untrusted                  Do not load workspace project-local .pi/*, .mcp.json, .agents/*
+  --project-trust <POLICY>     always | ask | never (default: always, or AGENT_PROJECT_TRUST)
+  --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
+  --read-only                  Restrict tools to read, grep, find, ls
+  --no-shell                   Disable bash/powershell tools while keeping file edit tools
+  --allow-shell                Ensure bash tool is enabled unless --read-only (default in coding mode)
+  --no-auto-compaction         Disable automatic context compaction
+  --auto-compact-at <N>        Trigger auto-compaction at N tokens (or AGENT_AUTO_COMPACT_AT)
+  --autocompact-buffer <N>     Reserved compaction buffer tokens (or AGENT_AUTOCOMPACT_BUFFER)
+  --session <PATH>             JSONL session file to load & persist conversation + plan
+  --max-turns <N>              Maximum model turns per prompt
+
+PROVIDER OPTIONS (run, chat, wss-serve):
+  --api-url <URL>              Provider base URL (or OPENAI_BASE_URL / AGENT_API_URL)
+  --api-key-env <VAR>          Env var holding bearer/x-api-key (default: OPENAI_API_KEY)
+  --model <ID>                 Model ID (default: default, or AGENT_MODEL)
+  --provider <NAME>            Provider label (or AGENT_PROVIDER)
+  --api-protocol <PROTO>       openai-completions | anthropic-messages (or AGENT_API_PROTOCOL)
+  --thinking <LEVEL>           off|minimal|low|medium|high|xhigh (or AGENT_THINKING_LEVEL)
+  --temperature <FLOAT>        Sampling temperature (or AGENT_TEMPERATURE)
+  --max-tokens <N>             Max completion tokens (or AGENT_MAX_TOKENS)
+  --context-window <N>         Context window tokens for compaction (or AGENT_CONTEXT_WINDOW)
+  --timeout-secs <N>           Provider HTTP/TLS timeout seconds (or AGENT_TIMEOUT_SECS)
+  --max-retries <N>            Retry attempts on 429/5xx/network errors (or AGENT_MAX_RETRIES)
+  --no-retry                   Disable automatic retries (or AGENT_AUTO_RETRY=false)
+  --header <KEY:VAL>           Extra HTTP header (repeatable, or AGENT_EXTRA_HEADERS JSON)
+  --models-json <JSON|PATH>    Catalog of models for hot-swap (or AGENT_MODELS_JSON)
+  --ca-file <PATH>             Custom CA certificate for HTTPS provider (else webpki roots)
+
+RUN OPTIONS:
+  --format <text|jsonl>        Output format for one-shot prompt (default: text)
+  --rpc                        Headless JSONL RPC mode on stdin/stdout
+
+SKILLS SUBCOMMANDS:
+  skills list [--json]         List discovered skills and sources
+  skills validate [--json]     Validate Agent Skills spec compliance & collisions
+  skills show <NAME>           Print full expanded skill instructions
+
+WSS-SERVE OPTIONS:
+  --listen <ADDR>              Socket address to bind (default: 127.0.0.1:8443)
+  --tls-cert <PATH>            Server certificate (PEM or DER)
+  --tls-key <PATH>             Server PKCS#8 private key (PEM or DER)
+  --token-file <PATH>          File containing expected Bearer token
+
+BRIDGE OPTIONS:
+  --url <WSS_URL>              BE WSS URL (or AGENT_WSS_URL)
+  --allocation-id <ID>         Allocation ID (or AGENT_ALLOCATION_ID)
+  --generation <N>             Positive generation number (or AGENT_GENERATION)
+  --token-file <PATH>          Bootstrap token file (or AGENT_TOKEN_FILE)
+  --ca-file <PATH>             Bridge CA DER/PEM file (or AGENT_CA_FILE)
+"
+}
+
+pub fn parse_args(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Bridge { config: None });
+    }
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "inspect" => parse_inspect(&args[1..]),
+        "skills" => parse_skills(&args[1..]),
+        "trust" => parse_trust(&args[1..]),
+        "chat" => parse_chat(&args[1..]),
+        "run" => parse_run(&args[1..]),
+        "wss-serve" => parse_wss_serve(&args[1..]),
+        "bridge" => parse_bridge(&args[1..]),
+        other => Err(format!(
+            "Unknown subcommand {other:?}. Run with --help for usage."
+        )),
+    }
+}
+
+pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
+    match cmd {
+        Command::Help => {
+            println!("{}", help_text());
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("rust-lightweight-agent {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Inspect { harness, json } => match Harness::new(harness) {
+            Ok(h) => {
+                let info = h.inspect();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                } else {
+                    println!("cwd: {}", info.cwd.display());
+                    println!("readOnly: {}", info.read_only);
+                    println!("tools: {}", info.tools.join(", "));
+                    println!("instructions ({}):", info.instructions.len());
+                    for p in &info.instructions {
+                        println!("  - {}", p.display());
+                    }
+                    println!("skills ({}):", info.skills.len());
+                    for s in &info.skills {
+                        println!("  - {}: {}", s.name, s.description);
+                    }
+                    if !info.diagnostics.is_empty() {
+                        println!("diagnostics ({}):", info.diagnostics.len());
+                        for d in &info.diagnostics {
+                            println!("  - [{:?}] {}: {}", d.kind, d.path.display(), d.message);
+                        }
+                    }
+                    println!("\n--- system_prompt ---\n{}", info.system_prompt);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("inspect failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Skills {
+            harness,
+            action,
+            json,
+        } => execute_skills(harness, action, json),
+        Command::Trust {
+            harness,
+            action,
+            json,
+        } => execute_trust(harness, action, json),
+        Command::Chat { harness, provider } => execute_chat(harness, provider, cancel).await,
+        Command::Run {
+            harness,
+            provider,
+            format,
+            rpc,
+            prompt,
+        } => {
+            let mut h = match Harness::new(harness) {
+                Ok(h) => h,
+                Err(err) => {
+                    eprintln!("harness init failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut p = OpenAiCompatibleProvider::new(provider);
+            if rpc {
+                run_stdin_rpc(h, p, cancel).await;
+                return ExitCode::SUCCESS;
+            }
+            let prompt_text = match prompt {
+                Some(text) => text,
+                None => {
+                    let mut stdin_buf = String::new();
+                    if io::stdin().read_to_string(&mut stdin_buf).is_err()
+                        || stdin_buf.trim().is_empty()
+                    {
+                        eprintln!("run requires a prompt argument, piped stdin, or --rpc");
+                        return ExitCode::from(2);
+                    }
+                    stdin_buf.trim().to_owned()
+                }
+            };
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+            let print_task = tokio::spawn(stream_events_to_terminal(ev_rx, format));
+            let res = h.prompt(&prompt_text, &mut p, Some(ev_tx), cancel).await;
+            let _ = print_task.await;
+            match res {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("run failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::WssServe {
+            listen,
+            cert_file,
+            key_file,
+            token_file,
+            harness,
+            provider,
+        } => {
+            let Ok(cert_der) = load_cert_or_key_der(&cert_file) else {
+                eprintln!("wss-serve: invalid tls cert");
+                return ExitCode::from(2);
+            };
+            let Ok(key_der) = load_cert_or_key_der(&key_file) else {
+                eprintln!("wss-serve: invalid tls key");
+                return ExitCode::from(2);
+            };
+            let Ok(token) = std::fs::read_to_string(&token_file) else {
+                eprintln!("wss-serve: cannot read token file");
+                return ExitCode::from(2);
+            };
+            let cfg = WssServerConfig {
+                listen,
+                cert_der,
+                key_der,
+                token: token.trim().to_owned(),
+                harness,
+            };
+            match serve_wss(
+                cfg,
+                move || Ok(OpenAiCompatibleProvider::new(provider.clone())),
+                cancel,
+                None,
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(fault) => {
+                    eprintln!("wss-serve exit: {fault:?}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Bridge { config } => {
+            let cfg = match config {
+                Some(c) => c,
+                None => match bridge_config_from_env() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        eprintln!("agent exit: Denied");
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+            match bridge::run(cfg, cancel).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(fault) => {
+                    eprintln!("agent exit: {fault:?}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+async fn run_stdin_rpc(
+    harness: Harness,
+    provider: OpenAiCompatibleProvider,
+    cancel: CancellationToken,
+) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let rpc_cancel = cancel.clone();
+
+    let session = tokio::spawn(drive_rpc_session(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx.clone(),
+        rpc_cancel,
+    ));
+
+    let writer = tokio::spawn(async move {
+        let mut stdout = io::stdout();
+        while let Some(line) = out_rx.recv().await {
+            let _ = writeln!(stdout, "{line}");
+            let _ = stdout.flush();
+        }
+    });
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(32);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(text) => {
+                    if stdin_tx.blocking_send(text).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = stdin_rx.recv() => res,
+        };
+        let Some(line) = next else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RpcCommand>(trimmed) {
+            Ok(cmd) => {
+                let is_shutdown = matches!(cmd, RpcCommand::Shutdown { .. });
+                if cmd_tx.send(cmd).await.is_err() || is_shutdown {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = out_tx.send(
+                    json!({
+                        "type": "response",
+                        "command": "parse",
+                        "success": false,
+                        "error": format!("Invalid RPC command: {err}"),
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+
+    drop(cmd_tx);
+    let _ = session.await;
+    drop(out_tx);
+    let _ = writer.await;
+}
+
+pub fn bridge_config_from_env() -> Result<BridgeConfig, Fault> {
+    let url = std::env::var("AGENT_WSS_URL").map_err(|_| Fault::Denied)?;
+    let allocation_id = std::env::var("AGENT_ALLOCATION_ID").map_err(|_| Fault::Denied)?;
+    let generation = std::env::var("AGENT_GENERATION")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&gen_num| gen_num > 0)
+        .ok_or(Fault::Denied)?;
+    let token_file = PathBuf::from(std::env::var("AGENT_TOKEN_FILE").map_err(|_| Fault::Denied)?);
+    let ca_file = PathBuf::from(std::env::var("AGENT_CA_FILE").map_err(|_| Fault::Denied)?);
+    Ok(BridgeConfig {
+        url,
+        allocation_id,
+        generation,
+        token_file,
+        ca_file,
+    })
+}
+
+struct CommonOptions {
+    harness: HarnessConfig,
+    api_url: Option<String>,
+    api_key_env: String,
+    model_id: String,
+    provider_name: String,
+    api_protocol: ApiProtocol,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+    max_retries: usize,
+    auto_retry: bool,
+    extra_headers: std::collections::BTreeMap<String, String>,
+    available_models: Vec<ModelSpec>,
+    ca_file: Option<PathBuf>,
+    cache_retention: CacheRetention,
+    no_shell: bool,
+    allow_shell: bool,
+    rest: Vec<String>,
+}
+
+fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
+    let mut harness = HarnessConfig::default();
+    let mut api_url = std::env::var("OPENAI_BASE_URL")
+        .ok()
+        .or_else(|| std::env::var("AGENT_API_URL").ok());
+    let mut api_key_env = std::env::var("AGENT_API_KEY_ENV")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "OPENAI_API_KEY".to_owned());
+    let mut model_id = std::env::var("AGENT_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".into());
+    let mut provider_name = std::env::var("AGENT_PROVIDER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "openai-compatible".into());
+    let mut api_protocol = match std::env::var("AGENT_API_PROTOCOL") {
+        Ok(raw) if !raw.trim().is_empty() => ApiProtocol::parse_str(&raw)?,
+        _ => ApiProtocol::OpenaiCompletions,
+    };
+    if let Ok(tl) = std::env::var("AGENT_THINKING_LEVEL")
+        && !tl.trim().is_empty()
+    {
+        harness.thinking_level = tl.trim().to_ascii_lowercase();
+    }
+    let mut temperature = match std::env::var("AGENT_TEMPERATURE") {
+        Ok(raw) if !raw.trim().is_empty() => Some(
+            raw.trim()
+                .parse::<f32>()
+                .map_err(|_| format!("Invalid AGENT_TEMPERATURE {raw:?}"))?,
+        ),
+        _ => None,
+    };
+    let mut max_tokens = match std::env::var("AGENT_MAX_TOKENS") {
+        Ok(raw) if !raw.trim().is_empty() => Some(
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid AGENT_MAX_TOKENS {raw:?}"))?,
+        ),
+        _ => None,
+    };
+    if let Ok(cw) = std::env::var("AGENT_CONTEXT_WINDOW")
+        && !cw.trim().is_empty()
+    {
+        harness.context_window = cw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid AGENT_CONTEXT_WINDOW {cw:?}"))?;
+    }
+    let mut timeout_secs = match std::env::var("AGENT_TIMEOUT_SECS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid AGENT_TIMEOUT_SECS {raw:?}"))?
+            .max(1),
+        _ => 120,
+    };
+    let mut max_retries = match std::env::var("AGENT_MAX_RETRIES") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid AGENT_MAX_RETRIES {raw:?}"))?,
+        _ => 3,
+    };
+    let mut auto_retry = !matches!(
+        std::env::var("AGENT_AUTO_RETRY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    );
+    let mut extra_headers = match std::env::var("AGENT_EXTRA_HEADERS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+                .map_err(|e| format!("Invalid AGENT_EXTRA_HEADERS: {e}"))?
+        }
+        _ => std::collections::BTreeMap::new(),
+    };
+    let mut available_models = match std::env::var("AGENT_MODELS_JSON") {
+        Ok(raw) if !raw.trim().is_empty() => parse_models_json_or_file(&raw)?,
+        _ => Vec::new(),
+    };
+    if let Ok(raw_mcp) = std::env::var("AGENT_MCP_SERVERS_JSON")
+        && !raw_mcp.trim().is_empty()
+    {
+        harness.mcp_servers = parse_mcp_servers_json_or_file(&raw_mcp)?;
+    }
+    if let Ok(raw_defer) = std::env::var("AGENT_DEFER_TOOLS")
+        && !raw_defer.trim().is_empty()
+    {
+        harness.deferred_tools = raw_defer
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Ok(raw_at) = std::env::var("AGENT_AUTO_COMPACT_AT")
+        && !raw_at.trim().is_empty()
+    {
+        harness.auto_compact_threshold = Some(
+            raw_at
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid AGENT_AUTO_COMPACT_AT {raw_at:?}"))?,
+        );
+    }
+    if let Ok(raw_buf) = std::env::var("AGENT_AUTOCOMPACT_BUFFER")
+        && !raw_buf.trim().is_empty()
+    {
+        harness.autocompact_buffer = Some(
+            raw_buf
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid AGENT_AUTOCOMPACT_BUFFER {raw_buf:?}"))?,
+        );
+    }
+    if let Ok(te) = std::env::var("AGENT_TOOL_EXECUTION")
+        && !te.trim().is_empty()
+    {
+        harness.tool_execution_mode = match te.trim().to_ascii_lowercase().as_str() {
+            "parallel" => ToolExecutionMode::Parallel,
+            "sequential" => ToolExecutionMode::Sequential,
+            other => {
+                return Err(format!(
+                    "Invalid AGENT_TOOL_EXECUTION {other:?} (expected parallel or sequential)"
+                ));
+            }
+        };
+    }
+    if let Ok(pt) = std::env::var("AGENT_PROJECT_TRUST")
+        && !pt.trim().is_empty()
+    {
+        harness.default_project_trust = DefaultProjectTrust::parse_str(&pt)?;
+    }
+    if let Ok(to) = std::env::var("AGENT_TRUST_PROJECT")
+        && !to.trim().is_empty()
+    {
+        harness.trust_override = Some(!matches!(
+            to.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ));
+    }
+    let mut cache_retention = match std::env::var("AGENT_CACHE_RETENTION") {
+        Ok(raw) if !raw.trim().is_empty() => CacheRetention::parse_str(&raw)?,
+        _ => CacheRetention::Short,
+    };
+    let mut ca_file = None;
+    let mut no_shell = false;
+    let mut allow_shell = false;
+    let mut rest = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = |idx: usize| -> Result<&str, String> {
+            args.get(idx + 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("Flag {arg} requires a value"))
+        };
+        match arg {
+            "--cwd" => {
+                harness.cwd = PathBuf::from(next(i)?);
+                i += 2;
+            }
+            "--agent-dir" => {
+                harness.agent_dir = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--skill-dir" => {
+                harness.skill_paths.push(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--no-skills" => {
+                harness.include_default_skills = false;
+                i += 1;
+            }
+            "--no-instructions" => {
+                harness.load_instructions = false;
+                i += 1;
+            }
+            "--system-prompt" => {
+                harness.custom_prompt = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--append-system-prompt" => {
+                harness.append_system_prompt = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--tools" => {
+                harness.selected_tools = next(i)?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                i += 2;
+            }
+            "--read-only" => {
+                harness.read_only = true;
+                i += 1;
+            }
+            "--no-shell" => {
+                no_shell = true;
+                i += 1;
+            }
+            "--allow-shell" => {
+                allow_shell = true;
+                i += 1;
+            }
+            "--no-auto-compaction" => {
+                harness.auto_compaction = false;
+                i += 1;
+            }
+            "--session" => {
+                harness.session_path = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--max-turns" => {
+                let n: usize = next(i)?
+                    .parse()
+                    .map_err(|_| "Invalid --max-turns".to_owned())?;
+                harness.max_turns = Some(n);
+                i += 2;
+            }
+            "--api-url" => {
+                api_url = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--api-key-env" => {
+                api_key_env = next(i)?.to_owned();
+                i += 2;
+            }
+            "--model" => {
+                model_id = next(i)?.to_owned();
+                i += 2;
+            }
+            "--provider" => {
+                provider_name = next(i)?.to_owned();
+                i += 2;
+            }
+            "--api-protocol" => {
+                api_protocol = ApiProtocol::parse_str(next(i)?)?;
+                i += 2;
+            }
+            "--thinking" => {
+                harness.thinking_level = next(i)?.trim().to_ascii_lowercase();
+                i += 2;
+            }
+            "--temperature" => {
+                temperature = Some(
+                    next(i)?
+                        .parse::<f32>()
+                        .map_err(|_| "Invalid --temperature".to_owned())?,
+                );
+                i += 2;
+            }
+            "--max-tokens" => {
+                max_tokens = Some(
+                    next(i)?
+                        .parse::<u32>()
+                        .map_err(|_| "Invalid --max-tokens".to_owned())?,
+                );
+                i += 2;
+            }
+            "--context-window" => {
+                harness.context_window = next(i)?
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid --context-window".to_owned())?;
+                i += 2;
+            }
+            "--timeout-secs" => {
+                timeout_secs = next(i)?
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid --timeout-secs".to_owned())?
+                    .max(1);
+                i += 2;
+            }
+            "--max-retries" => {
+                max_retries = next(i)?
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid --max-retries".to_owned())?;
+                i += 2;
+            }
+            "--no-retry" => {
+                auto_retry = false;
+                i += 1;
+            }
+            "--header" => {
+                let raw = next(i)?;
+                let (k, v) = raw
+                    .split_once(':')
+                    .ok_or_else(|| "Flag --header requires KEY:VAL".to_owned())?;
+                extra_headers.insert(k.trim().to_owned(), v.trim().to_owned());
+                i += 2;
+            }
+            "--models-json" => {
+                available_models = parse_models_json_or_file(next(i)?)?;
+                i += 2;
+            }
+            "--mcp-config" => {
+                harness.mcp_servers = parse_mcp_servers_json_or_file(next(i)?)?;
+                i += 2;
+            }
+            "--no-mcp" => {
+                harness.auto_discover_mcp = false;
+                i += 1;
+            }
+            "--defer-tools" => {
+                harness.deferred_tools = next(i)?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                i += 2;
+            }
+            "--agent-path" => {
+                harness.custom_agent_paths.push(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--auto-compact-at" => {
+                harness.auto_compact_threshold = Some(
+                    next(i)?
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid --auto-compact-at".to_owned())?,
+                );
+                i += 2;
+            }
+            "--autocompact-buffer" => {
+                harness.autocompact_buffer = Some(
+                    next(i)?
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid --autocompact-buffer".to_owned())?,
+                );
+                i += 2;
+            }
+            "--ca-file" => {
+                ca_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--tool-execution" => {
+                let v = next(i)?.trim().to_ascii_lowercase();
+                harness.tool_execution_mode = match v.as_str() {
+                    "parallel" => ToolExecutionMode::Parallel,
+                    "sequential" => ToolExecutionMode::Sequential,
+                    _ => {
+                        return Err(
+                            "Invalid --tool-execution (expected parallel or sequential)".into()
+                        );
+                    }
+                };
+                i += 2;
+            }
+            "--trust" => {
+                harness.trust_override = Some(true);
+                i += 1;
+            }
+            "--untrusted" => {
+                harness.trust_override = Some(false);
+                i += 1;
+            }
+            "--project-trust" => {
+                harness.default_project_trust = DefaultProjectTrust::parse_str(next(i)?)?;
+                i += 2;
+            }
+            "--cache-retention" => {
+                cache_retention = CacheRetention::parse_str(next(i)?)?;
+                i += 2;
+            }
+            _ => {
+                rest.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    harness.model = SystemPromptModel {
+        id: model_id.clone(),
+        name: model_id.clone(),
+        provider: provider_name.clone(),
+    };
+
+    Ok(CommonOptions {
+        harness,
+        api_url,
+        api_key_env,
+        model_id,
+        provider_name,
+        api_protocol,
+        temperature,
+        max_tokens,
+        timeout_secs,
+        max_retries,
+        auto_retry,
+        extra_headers,
+        available_models,
+        ca_file,
+        cache_retention,
+        no_shell,
+        allow_shell,
+        rest,
+    })
+}
+
+fn apply_shell_flags(harness: &mut HarnessConfig, no_shell: bool, allow_shell: bool) {
+    if no_shell {
+        if harness.selected_tools.is_empty() {
+            let base = if harness.read_only {
+                READ_ONLY_TOOLS
+            } else {
+                DEFAULT_CODING_TOOLS
+            };
+            harness.selected_tools = base.iter().map(|s| (*s).to_owned()).collect();
+        }
+        harness
+            .selected_tools
+            .retain(|t| t != "bash" && t != "powershell");
+        return;
+    }
+    if allow_shell
+        && !harness.read_only
+        && !harness.selected_tools.is_empty()
+        && !harness
+            .selected_tools
+            .iter()
+            .any(|t| t == "bash" || t == "powershell")
+    {
+        harness.selected_tools.push("bash".into());
+    }
+}
+
+fn build_provider_config(common: &CommonOptions) -> Result<OpenAiCompatibleConfig, String> {
+    let base_url = common
+        .api_url
+        .clone()
+        .ok_or_else(|| "Missing --api-url (or OPENAI_BASE_URL)".to_owned())?;
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, common.model_id.clone());
+    cfg.provider_name = common.provider_name.clone();
+    cfg.api_protocol = common.api_protocol;
+    cfg.temperature = common.temperature;
+    cfg.max_tokens = common.max_tokens;
+    cfg.context_window = common.harness.context_window;
+    cfg.timeout = std::time::Duration::from_secs(common.timeout_secs);
+    cfg.max_retries = common.max_retries;
+    cfg.auto_retry = common.auto_retry;
+    cfg.extra_headers = common.extra_headers.clone();
+    cfg.available_models = common.available_models.clone();
+    cfg.api_key = std::env::var(&common.api_key_env).ok();
+    cfg.ca_file = common.ca_file.clone();
+    cfg.cache_retention = common.cache_retention;
+    Ok(cfg)
+}
+
+fn parse_inspect(args: &[String]) -> Result<Command, String> {
+    let mut common = parse_common(args)?;
+    let mut json = false;
+    for r in common.rest {
+        if r == "--json" {
+            json = true;
+        } else {
+            return Err(format!("Unexpected inspect argument: {r}"));
+        }
+    }
+    apply_shell_flags(&mut common.harness, common.no_shell, common.allow_shell);
+    Ok(Command::Inspect {
+        harness: common.harness,
+        json,
+    })
+}
+
+fn parse_skills(args: &[String]) -> Result<Command, String> {
+    let common = parse_common(args)?;
+    let mut json = false;
+    let mut positional = Vec::new();
+    for r in common.rest {
+        if r == "--json" {
+            json = true;
+        } else if r.starts_with('-') {
+            return Err(format!("Unknown skills flag: {r}"));
+        } else {
+            positional.push(r);
+        }
+    }
+    let action = match positional.first().map(String::as_str) {
+        None | Some("list") => SkillsAction::List,
+        Some("validate") => SkillsAction::Validate,
+        Some("show") => {
+            let Some(name) = positional.get(1) else {
+                return Err("skills show requires <NAME>".into());
+            };
+            SkillsAction::Show { name: name.clone() }
+        }
+        Some(other) => {
+            return Err(format!(
+                "Unknown skills subcommand {other:?} (expected list, validate, or show)"
+            ));
+        }
+    };
+    Ok(Command::Skills {
+        harness: common.harness,
+        action,
+        json,
+    })
+}
+
+fn parse_trust(args: &[String]) -> Result<Command, String> {
+    let common = parse_common(args)?;
+    let mut json = false;
+    let mut positional = Vec::new();
+    for r in common.rest {
+        if r == "--json" {
+            json = true;
+        } else if r.starts_with('-') {
+            return Err(format!("Unknown trust flag: {r}"));
+        } else {
+            positional.push(r);
+        }
+    }
+    let action = match positional.first().map(String::as_str) {
+        None | Some("status") => TrustAction::Status,
+        Some("allow") | Some("trust") => TrustAction::Allow,
+        Some("deny") | Some("untrust") => TrustAction::Deny,
+        Some("reset") | Some("clear") => TrustAction::Reset,
+        Some(other) => {
+            return Err(format!(
+                "Unknown trust subcommand {other:?} (expected status, allow, deny, or reset)"
+            ));
+        }
+    };
+    Ok(Command::Trust {
+        harness: common.harness,
+        action,
+        json,
+    })
+}
+
+fn parse_chat(args: &[String]) -> Result<Command, String> {
+    let mut common = parse_common(args)?;
+    if let Some(unexpected) = common.rest.first() {
+        return Err(format!("Unexpected chat argument: {unexpected}"));
+    }
+    apply_shell_flags(&mut common.harness, common.no_shell, common.allow_shell);
+    let provider = build_provider_config(&common)?;
+    Ok(Command::Chat {
+        harness: common.harness,
+        provider,
+    })
+}
+
+fn parse_run(args: &[String]) -> Result<Command, String> {
+    let mut common = parse_common(args)?;
+    let mut format = OutputFormat::Text;
+    let mut rpc = false;
+    let mut prompt_parts = Vec::new();
+    let mut i = 0;
+    while i < common.rest.len() {
+        match common.rest[i].as_str() {
+            "--format" => {
+                let val = common
+                    .rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--format requires text or jsonl".to_owned())?;
+                format = match val.as_str() {
+                    "text" => OutputFormat::Text,
+                    "jsonl" => OutputFormat::Jsonl,
+                    other => return Err(format!("Invalid --format {other:?}")),
+                };
+                i += 2;
+            }
+            "--rpc" => {
+                rpc = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown run flag: {other}"));
+            }
+            other => {
+                prompt_parts.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    apply_shell_flags(&mut common.harness, common.no_shell, common.allow_shell);
+    let provider = build_provider_config(&common)?;
+    let prompt = if prompt_parts.is_empty() {
+        None
+    } else {
+        Some(prompt_parts.join(" "))
+    };
+    Ok(Command::Run {
+        harness: common.harness,
+        provider,
+        format,
+        rpc,
+        prompt,
+    })
+}
+
+fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
+    let mut common = parse_common(args)?;
+    let mut listen: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+    let mut cert_file = None;
+    let mut key_file = None;
+    let mut token_file = None;
+    let mut i = 0;
+    while i < common.rest.len() {
+        let arg = common.rest[i].as_str();
+        let next = |idx: usize| -> Result<&str, String> {
+            common
+                .rest
+                .get(idx + 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("Flag {arg} requires a value"))
+        };
+        match arg {
+            "--listen" => {
+                listen = next(i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --listen address: {e}"))?;
+                i += 2;
+            }
+            "--tls-cert" => {
+                cert_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--tls-key" => {
+                key_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--token-file" => {
+                token_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            other => return Err(format!("Unknown wss-serve argument: {other}")),
+        }
+    }
+    apply_shell_flags(&mut common.harness, common.no_shell, common.allow_shell);
+    let provider = build_provider_config(&common)?;
+    Ok(Command::WssServe {
+        listen,
+        cert_file: cert_file.ok_or_else(|| "Missing --tls-cert".to_owned())?,
+        key_file: key_file.ok_or_else(|| "Missing --tls-key".to_owned())?,
+        token_file: token_file.ok_or_else(|| "Missing --token-file".to_owned())?,
+        harness: common.harness,
+        provider,
+    })
+}
+
+fn parse_bridge(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Bridge { config: None });
+    }
+    let mut url = std::env::var("AGENT_WSS_URL").ok();
+    let mut allocation_id = std::env::var("AGENT_ALLOCATION_ID").ok();
+    let mut generation = std::env::var("AGENT_GENERATION")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    let mut token_file = std::env::var("AGENT_TOKEN_FILE").ok().map(PathBuf::from);
+    let mut ca_file = std::env::var("AGENT_CA_FILE").ok().map(PathBuf::from);
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = |idx: usize| -> Result<&str, String> {
+            args.get(idx + 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("Flag {arg} requires a value"))
+        };
+        match arg {
+            "--url" => {
+                url = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--allocation-id" => {
+                allocation_id = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--generation" => {
+                generation = Some(
+                    next(i)?
+                        .parse()
+                        .map_err(|_| "Invalid --generation".to_owned())?,
+                );
+                i += 2;
+            }
+            "--token-file" => {
+                token_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--ca-file" => {
+                ca_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            other => return Err(format!("Unknown bridge flag: {other}")),
+        }
+    }
+
+    let config = BridgeConfig {
+        url: url.ok_or_else(|| "Missing --url / AGENT_WSS_URL".to_owned())?,
+        allocation_id: allocation_id
+            .ok_or_else(|| "Missing --allocation-id / AGENT_ALLOCATION_ID".to_owned())?,
+        generation: generation
+            .filter(|&g| g > 0)
+            .ok_or_else(|| "Missing or invalid --generation / AGENT_GENERATION".to_owned())?,
+        token_file: token_file
+            .ok_or_else(|| "Missing --token-file / AGENT_TOKEN_FILE".to_owned())?,
+        ca_file: ca_file.ok_or_else(|| "Missing --ca-file / AGENT_CA_FILE".to_owned())?,
+    };
+    Ok(Command::Bridge {
+        config: Some(config),
+    })
+}
+
+async fn stream_events_to_terminal(
+    mut ev_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    format: OutputFormat,
+) {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    while let Some(ev) = ev_rx.recv().await {
+        match format {
+            OutputFormat::Jsonl => {
+                let _ = writeln!(stdout, "{}", serde_json::to_string(&ev).unwrap());
+                let _ = stdout.flush();
+            }
+            OutputFormat::Text => match &ev {
+                AgentEvent::MessageUpdate {
+                    assistant_message_event,
+                    ..
+                } => {
+                    if assistant_message_event["type"] == "text_delta"
+                        && let Some(delta) = assistant_message_event["delta"].as_str()
+                    {
+                        let _ = write!(stdout, "{delta}");
+                        let _ = stdout.flush();
+                    }
+                }
+                AgentEvent::ToolExecutionStart { tool_name, .. } => {
+                    let _ = writeln!(stderr, "[tool:start] {tool_name}");
+                }
+                AgentEvent::ToolExecutionEnd {
+                    tool_name,
+                    is_error,
+                    ..
+                } => {
+                    let status = if *is_error { "error" } else { "ok" };
+                    let _ = writeln!(stderr, "[tool:{status}] {tool_name}");
+                }
+                AgentEvent::MessageEnd { message } => {
+                    if let Message::Assistant { content, .. } = message
+                        && content.iter().any(|b| matches!(b, Block::Text { .. }))
+                    {
+                        let _ = writeln!(stdout);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn execute_skills(harness: HarnessConfig, action: SkillsAction, json_out: bool) -> ExitCode {
+    let h = match Harness::new(harness) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("skills init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let info = h.inspect();
+    match action {
+        SkillsAction::List => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "skills": info.skills,
+                        "diagnostics": info.diagnostics,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("skills ({}):", info.skills.len());
+                for s in &info.skills {
+                    println!(
+                        "  - {} [{}] ({}): {}",
+                        s.name,
+                        s.source,
+                        s.file_path.display(),
+                        s.description
+                    );
+                }
+                if !info.diagnostics.is_empty() {
+                    println!("diagnostics ({}):", info.diagnostics.len());
+                    for d in &info.diagnostics {
+                        println!("  - [{:?}] {}: {}", d.kind, d.path.display(), d.message);
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        SkillsAction::Validate => {
+            let valid = info.diagnostics.is_empty();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": valid,
+                        "skillCount": info.skills.len(),
+                        "diagnostics": info.diagnostics,
+                    }))
+                    .unwrap()
+                );
+            } else if valid {
+                println!("ok: {} skill(s) valid, 0 diagnostics", info.skills.len());
+            } else {
+                for d in &info.diagnostics {
+                    eprintln!("[{:?}] {}: {}", d.kind, d.path.display(), d.message);
+                }
+            }
+            if valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        SkillsAction::Show { name } => {
+            let cmd = format!("/skill:{name}");
+            match expand_skill_command(&cmd, &info.skills) {
+                Ok(Some(expanded)) => {
+                    println!("{expanded}");
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    eprintln!("skill not found: {name}");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("failed to read skill {name}: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+fn execute_trust(harness: HarnessConfig, action: TrustAction, json_out: bool) -> ExitCode {
+    let cwd = std::fs::canonicalize(&harness.cwd).unwrap_or_else(|_| harness.cwd.clone());
+    let store = ProjectTrustStore::default_store(harness.agent_dir.as_deref());
+    match action {
+        TrustAction::Allow | TrustAction::Deny | TrustAction::Reset => {
+            let Some(ref st) = store else {
+                eprintln!("trust failed: cannot locate agent directory or HOME for trust.json");
+                return ExitCode::FAILURE;
+            };
+            let val = match action {
+                TrustAction::Allow => Some(true),
+                TrustAction::Deny => Some(false),
+                TrustAction::Reset | TrustAction::Status => None,
+            };
+            if let Err(err) = st.set(&cwd, val) {
+                eprintln!("trust update failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        TrustAction::Status => {}
+    }
+
+    let (decision, diagnostics) = resolve_project_trust(
+        &cwd,
+        harness.agent_dir.as_deref(),
+        harness.trust_override,
+        harness.default_project_trust,
+    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "cwd": cwd,
+                "decision": decision,
+                "diagnostics": diagnostics,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "cwd: {}\ntrusted: {} (source: {}, hasProjectResources: {})",
+            cwd.display(),
+            decision.trusted,
+            decision.source,
+            decision.has_project_resources
+        );
+        if let Some(ref sp) = decision.store_path {
+            println!("store: {}", sp.display());
+        }
+        for r in &decision.gated_resources {
+            println!("  - resource: {r}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn execute_chat(
+    harness_cfg: HarnessConfig,
+    provider_cfg: OpenAiCompatibleConfig,
+    cancel: CancellationToken,
+) -> ExitCode {
+    let mut h = match Harness::new(harness_cfg) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("chat init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut p = OpenAiCompatibleProvider::new(provider_cfg);
+
+    eprintln!(
+        "Pi coding-agent REPL (cwd: {}, tools: {}, skills: {}). Type /exit to quit.",
+        h.workspace().root().display(),
+        h.registry().selected_names().join(","),
+        h.skills().len()
+    );
+
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(8);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(text) => {
+                    if line_tx.blocking_send(text).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    loop {
+        eprint!("> ");
+        let _ = io::stderr().flush();
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = line_rx.recv() => res,
+        };
+        let Some(raw) = next else {
+            break;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "/exit" | "/quit" => break,
+            "/skills" => {
+                for s in h.skills() {
+                    println!("- {}: {}", s.name, s.description);
+                }
+                continue;
+            }
+            "/commands" => {
+                for c in h.commands() {
+                    println!("- /{} ({}): {}", c.name, c.source, c.description);
+                }
+                continue;
+            }
+            "/state" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&h.state_snapshot()).unwrap()
+                );
+                continue;
+            }
+            "/context" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "context": h.context_breakdown(),
+                        "cacheStats": h.cache_stats(),
+                        "projectTrust": h.project_trust(),
+                        "toolExecutionMode": h.config().tool_execution_mode,
+                    }))
+                    .unwrap()
+                );
+                continue;
+            }
+            "/plan" => {
+                println!("{}", render_plan_markdown(&h.plan()));
+                continue;
+            }
+            "/compact" => {
+                let res = h.compact_with_provider(&mut p, None, cancel.clone()).await;
+                println!(
+                    "compacted={} mode={} removed={} tokens={}->{}",
+                    res.compacted,
+                    res.mode,
+                    res.removed_messages,
+                    res.before_tokens,
+                    res.after_tokens
+                );
+                continue;
+            }
+            "/reset" => {
+                h.reset();
+                println!("conversation reset");
+                continue;
+            }
+            s if s.starts_with("/model ") => {
+                let target = s.strip_prefix("/model ").unwrap().trim();
+                let spec = p
+                    .available_models()
+                    .into_iter()
+                    .find(|m| m.id == target)
+                    .unwrap_or_else(|| ModelSpec {
+                        id: target.to_owned(),
+                        name: target.to_owned(),
+                        provider: h.state_snapshot().model.provider,
+                        base_url: None,
+                        api_key_env: None,
+                        api_protocol: p.config().api_protocol,
+                        context_window: h.config().context_window,
+                        max_tokens: p.config().max_tokens,
+                        reasoning: false,
+                        cost_input_per_m: p.config().cost_input_per_m,
+                        cost_output_per_m: p.config().cost_output_per_m,
+                        cost_cache_read_per_m: p.config().cost_cache_read_per_m,
+                        cost_cache_write_per_m: p.config().cost_cache_write_per_m,
+                        cache_retention: Some(p.config().cache_retention),
+                    });
+                match h.set_model(&mut p, spec) {
+                    Ok(()) => println!("switched model to {}", h.state_snapshot().model.id),
+                    Err(err) => eprintln!("model switch failed: {err}"),
+                }
+                continue;
+            }
+            s if s.starts_with("/thinking ") => {
+                let lvl = s.strip_prefix("/thinking ").unwrap().trim();
+                match h.set_thinking_level(lvl) {
+                    Ok(()) => println!("thinking={}", h.state_snapshot().thinking_level),
+                    Err(err) => eprintln!("thinking error: {err}"),
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let printer = tokio::spawn(stream_events_to_terminal(ev_rx, OutputFormat::Text));
+        let turn_res = h.prompt(trimmed, &mut p, Some(ev_tx), cancel.clone()).await;
+        let _ = printer.await;
+        if let Err(err) = turn_res {
+            eprintln!("error: {err}");
+        }
+    }
+
+    ExitCode::SUCCESS
+}

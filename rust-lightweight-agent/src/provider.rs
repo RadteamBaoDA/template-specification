@@ -1,0 +1,1882 @@
+//! Streaming LLM provider abstraction, OpenAI Chat Completions & Anthropic Messages SSE clients.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::ServerName};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_util::sync::CancellationToken;
+
+use crate::pi::events::{EventStream, event_stream};
+use crate::pi::types::{Block, Fields, Message, StopReason, ToolCall, UserContent};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheRetention {
+    None,
+    #[default]
+    Short,
+    Long,
+}
+
+impl CacheRetention {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "false" => Ok(Self::None),
+            "short" | "ephemeral" | "5m" => Ok(Self::Short),
+            "long" | "1h" => Ok(Self::Long),
+            other => Err(format!(
+                "Unsupported cache retention {other:?} (expected none, short, or long)"
+            )),
+        }
+    }
+}
+
+fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+    match retention {
+        CacheRetention::None => None,
+        CacheRetention::Short => Some(json!({ "type": "ephemeral" })),
+        CacheRetention::Long => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CostRates {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiProtocol {
+    #[default]
+    OpenaiCompletions,
+    AnthropicMessages,
+}
+
+impl ApiProtocol {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-completions" | "chat-completions" => Ok(Self::OpenaiCompletions),
+            "anthropic" | "anthropic-messages" | "claude" => Ok(Self::AnthropicMessages),
+            other => Err(format!(
+                "Unsupported API protocol {other:?} (expected openai-completions or anthropic-messages)"
+            )),
+        }
+    }
+}
+
+fn default_context_window() -> u64 {
+    128_000
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSpec {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_protocol: ApiProtocol,
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub cost_input_per_m: f64,
+    #[serde(default)]
+    pub cost_output_per_m: f64,
+    #[serde(default)]
+    pub cost_cache_read_per_m: f64,
+    #[serde(default)]
+    pub cost_cache_write_per_m: f64,
+    #[serde(default)]
+    pub cache_retention: Option<CacheRetention>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+    pub tools: Vec<Value>,
+    pub thinking_level: String,
+}
+
+pub trait ModelProvider: Send {
+    fn stream(
+        &mut self,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> impl std::future::Future<Output = Result<EventStream<Value, Message>, String>> + Send;
+
+    fn set_model(&mut self, _spec: &ModelSpec) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn available_models(&self) -> Vec<ModelSpec> {
+        Vec::new()
+    }
+
+    fn set_auto_retry(&mut self, _enabled: bool) {}
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenAiCompatibleConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub provider_name: String,
+    pub api_protocol: ApiProtocol,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub context_window: u64,
+    pub ca_file: Option<PathBuf>,
+    pub timeout: Duration,
+    pub extra_headers: BTreeMap<String, String>,
+    pub max_retries: usize,
+    pub auto_retry: bool,
+    pub cost_input_per_m: f64,
+    pub cost_output_per_m: f64,
+    pub cost_cache_read_per_m: f64,
+    pub cost_cache_write_per_m: f64,
+    pub cache_retention: CacheRetention,
+    pub available_models: Vec<ModelSpec>,
+}
+
+impl OpenAiCompatibleConfig {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: None,
+            model: model.into(),
+            provider_name: "openai-compatible".into(),
+            api_protocol: ApiProtocol::OpenaiCompletions,
+            temperature: None,
+            max_tokens: None,
+            context_window: default_context_window(),
+            ca_file: None,
+            timeout: Duration::from_secs(120),
+            extra_headers: BTreeMap::new(),
+            max_retries: 3,
+            auto_retry: true,
+            cost_input_per_m: 0.0,
+            cost_output_per_m: 0.0,
+            cost_cache_read_per_m: 0.0,
+            cost_cache_write_per_m: 0.0,
+            cache_retention: CacheRetention::Short,
+            available_models: Vec::new(),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let base_url = std::env::var("OPENAI_BASE_URL")
+            .ok()
+            .or_else(|| std::env::var("AGENT_API_URL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Missing OPENAI_BASE_URL / AGENT_API_URL".to_owned())?;
+        let model = std::env::var("AGENT_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".into());
+        let mut cfg = Self::new(base_url, model);
+
+        let api_key_env = std::env::var("AGENT_API_KEY_ENV")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "OPENAI_API_KEY".into());
+        cfg.api_key = std::env::var(&api_key_env)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        if let Ok(p) = std::env::var("AGENT_PROVIDER")
+            && !p.trim().is_empty()
+        {
+            cfg.provider_name = p.trim().to_owned();
+        }
+        if let Ok(proto) = std::env::var("AGENT_API_PROTOCOL")
+            && !proto.trim().is_empty()
+        {
+            cfg.api_protocol = ApiProtocol::parse_str(&proto)?;
+        }
+        if let Ok(temp) = std::env::var("AGENT_TEMPERATURE")
+            && !temp.trim().is_empty()
+        {
+            cfg.temperature = Some(
+                temp.trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid AGENT_TEMPERATURE {temp:?}"))?,
+            );
+        }
+        if let Ok(mt) = std::env::var("AGENT_MAX_TOKENS")
+            && !mt.trim().is_empty()
+        {
+            cfg.max_tokens = Some(
+                mt.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid AGENT_MAX_TOKENS {mt:?}"))?,
+            );
+        }
+        if let Ok(cw) = std::env::var("AGENT_CONTEXT_WINDOW")
+            && !cw.trim().is_empty()
+        {
+            cfg.context_window = cw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid AGENT_CONTEXT_WINDOW {cw:?}"))?;
+        }
+        if let Ok(secs) = std::env::var("AGENT_TIMEOUT_SECS")
+            && !secs.trim().is_empty()
+        {
+            let parsed = secs
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid AGENT_TIMEOUT_SECS {secs:?}"))?;
+            cfg.timeout = Duration::from_secs(parsed.max(1));
+        }
+        if let Ok(retries) = std::env::var("AGENT_MAX_RETRIES")
+            && !retries.trim().is_empty()
+        {
+            cfg.max_retries = retries
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid AGENT_MAX_RETRIES {retries:?}"))?;
+        }
+        if let Ok(ar) = std::env::var("AGENT_AUTO_RETRY")
+            && !ar.trim().is_empty()
+        {
+            cfg.auto_retry = !matches!(
+                ar.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            );
+        }
+        if let Ok(raw_headers) = std::env::var("AGENT_EXTRA_HEADERS")
+            && !raw_headers.trim().is_empty()
+        {
+            let parsed: BTreeMap<String, String> = serde_json::from_str(&raw_headers)
+                .map_err(|err| format!("Invalid AGENT_EXTRA_HEADERS JSON: {err}"))?;
+            cfg.extra_headers = parsed;
+        }
+        if let Ok(raw_models) = std::env::var("AGENT_MODELS_JSON")
+            && !raw_models.trim().is_empty()
+        {
+            cfg.available_models = parse_models_json_or_file(&raw_models)?;
+        }
+        if let Ok(cr) = std::env::var("AGENT_CACHE_RETENTION")
+            && !cr.trim().is_empty()
+        {
+            cfg.cache_retention = CacheRetention::parse_str(&cr)?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn active_model_spec(&self) -> ModelSpec {
+        ModelSpec {
+            id: self.model.clone(),
+            name: self.model.clone(),
+            provider: self.provider_name.clone(),
+            base_url: Some(self.base_url.clone()),
+            api_key_env: None,
+            api_protocol: self.api_protocol,
+            context_window: self.context_window,
+            max_tokens: self.max_tokens,
+            reasoning: false,
+            cost_input_per_m: self.cost_input_per_m,
+            cost_output_per_m: self.cost_output_per_m,
+            cost_cache_read_per_m: self.cost_cache_read_per_m,
+            cost_cache_write_per_m: self.cost_cache_write_per_m,
+            cache_retention: Some(self.cache_retention),
+        }
+    }
+}
+
+pub fn parse_models_json_or_file(raw: &str) -> Result<Vec<ModelSpec>, String> {
+    let trimmed = raw.trim();
+    let content = if trimmed.starts_with('[') {
+        trimmed.to_owned()
+    } else {
+        std::fs::read_to_string(trimmed)
+            .map_err(|err| format!("Failed to read models JSON {trimmed:?}: {err}"))?
+    };
+    serde_json::from_str::<Vec<ModelSpec>>(&content)
+        .map_err(|err| format!("Invalid models JSON array: {err}"))
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenAiCompatibleProvider {
+    config: OpenAiCompatibleConfig,
+}
+
+impl OpenAiCompatibleProvider {
+    pub fn new(config: OpenAiCompatibleConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &OpenAiCompatibleConfig {
+        &self.config
+    }
+}
+
+impl ModelProvider for OpenAiCompatibleProvider {
+    async fn stream(
+        &mut self,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> Result<EventStream<Value, Message>, String> {
+        let model = if request.model.is_empty() {
+            self.config.model.clone()
+        } else {
+            request.model.clone()
+        };
+
+        let protocol = self.config.api_protocol;
+        let (endpoint, body) = match protocol {
+            ApiProtocol::OpenaiCompletions => {
+                let endpoint = resolve_chat_endpoint(&self.config.base_url)?;
+                let payload = build_openai_payload(
+                    &model,
+                    &request.messages,
+                    &request.tools,
+                    self.config.temperature,
+                    self.config.max_tokens,
+                    &request.thinking_level,
+                );
+                let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+                (endpoint, body)
+            }
+            ApiProtocol::AnthropicMessages => {
+                let endpoint = resolve_anthropic_endpoint(&self.config.base_url)?;
+                let payload = build_anthropic_payload(
+                    &model,
+                    &request.messages,
+                    &request.tools,
+                    self.config.temperature,
+                    self.config.max_tokens,
+                    &request.thinking_level,
+                    self.config.cache_retention,
+                );
+                let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+                (endpoint, body)
+            }
+        };
+
+        let (chunked, mut reader) =
+            open_sse_stream_with_retry(&endpoint, &self.config, protocol, &body, &cancel).await?;
+
+        let cost_rates = CostRates {
+            input: self.config.cost_input_per_m,
+            output: self.config.cost_output_per_m,
+            cache_read: self.config.cost_cache_read_per_m,
+            cache_write: self.config.cost_cache_write_per_m,
+        };
+        let provider_name = self.config.provider_name.clone();
+        let (mut tx, rx) = event_stream(NonZeroUsize::new(64).unwrap(), terminal_from_event);
+        tokio::spawn(async move {
+            if let Err(err) = pump_sse_body(
+                &mut reader,
+                chunked,
+                protocol,
+                cost_rates,
+                &provider_name,
+                &mut tx,
+                &cancel,
+                &model,
+            )
+            .await
+            {
+                let stop = if cancel.is_cancelled() {
+                    StopReason::Aborted
+                } else {
+                    StopReason::Error
+                };
+                let mut metadata = Fields::new();
+                metadata.insert("model".into(), Value::String(model));
+                metadata.insert("errorMessage".into(), Value::String(err));
+                let msg = Message::Assistant {
+                    content: Vec::new(),
+                    stop_reason: stop,
+                    metadata,
+                };
+                let event = json!({
+                    "type": "error",
+                    "reason": if stop == StopReason::Aborted { "aborted" } else { "error" },
+                    "error": msg,
+                });
+                let _ = tx.push(event).await;
+            }
+        });
+
+        Ok(rx)
+    }
+
+    fn set_model(&mut self, spec: &ModelSpec) -> Result<(), String> {
+        if spec.id.trim().is_empty() {
+            return Err("Model ID must not be empty".into());
+        }
+        self.config.model = spec.id.clone();
+        if !spec.provider.trim().is_empty() {
+            self.config.provider_name = spec.provider.clone();
+        }
+        self.config.api_protocol = spec.api_protocol;
+        self.config.context_window = spec.context_window.max(1024);
+        if spec.max_tokens.is_some() {
+            self.config.max_tokens = spec.max_tokens;
+        }
+        self.config.cost_input_per_m = spec.cost_input_per_m;
+        self.config.cost_output_per_m = spec.cost_output_per_m;
+        self.config.cost_cache_read_per_m = spec.cost_cache_read_per_m;
+        self.config.cost_cache_write_per_m = spec.cost_cache_write_per_m;
+        if let Some(retention) = spec.cache_retention {
+            self.config.cache_retention = retention;
+        }
+        if let Some(ref base_url) = spec.base_url
+            && !base_url.trim().is_empty()
+        {
+            self.config.base_url = base_url.clone();
+        }
+        if let Some(ref key_env) = spec.api_key_env
+            && !key_env.trim().is_empty()
+        {
+            self.config.api_key = std::env::var(key_env).ok().filter(|v| !v.trim().is_empty());
+        }
+        Ok(())
+    }
+
+    fn available_models(&self) -> Vec<ModelSpec> {
+        if self.config.available_models.is_empty() {
+            vec![self.config.active_model_spec()]
+        } else {
+            self.config.available_models.clone()
+        }
+    }
+
+    fn set_auto_retry(&mut self, enabled: bool) {
+        self.config.auto_retry = enabled;
+    }
+}
+
+fn terminal_from_event(event: &Value) -> Option<Message> {
+    match event["type"].as_str()? {
+        "done" => serde_json::from_value(event["message"].clone()).ok(),
+        "error" => serde_json::from_value(event["error"].clone()).ok(),
+        _ => None,
+    }
+}
+
+struct ParsedEndpoint {
+    is_tls: bool,
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+fn resolve_chat_endpoint(base_url: &str) -> Result<ParsedEndpoint, String> {
+    resolve_endpoint_with_suffix(base_url, "/chat/completions", "/v1/chat/completions")
+}
+
+fn resolve_anthropic_endpoint(base_url: &str) -> Result<ParsedEndpoint, String> {
+    resolve_endpoint_with_suffix(base_url, "/messages", "/v1/messages")
+}
+
+fn resolve_endpoint_with_suffix(
+    base_url: &str,
+    v1_suffix: &str,
+    root_suffix: &str,
+) -> Result<ParsedEndpoint, String> {
+    let uri: Uri = base_url
+        .trim()
+        .parse()
+        .map_err(|err| format!("Invalid provider base_url {base_url:?}: {err}"))?;
+    let is_tls = match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => false,
+        other => return Err(format!("Unsupported provider URL scheme: {other:?}")),
+    };
+    let host = uri
+        .host()
+        .ok_or_else(|| "Provider URL missing host".to_owned())?
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+    let raw_path = uri.path().trim_end_matches('/');
+    let path = if raw_path.ends_with(v1_suffix) {
+        raw_path.to_owned()
+    } else if raw_path.ends_with("/v1") {
+        format!("{raw_path}{v1_suffix}")
+    } else if raw_path.is_empty() {
+        root_suffix.to_owned()
+    } else {
+        format!("{raw_path}{root_suffix}")
+    };
+    let path_and_query = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
+    };
+    Ok(ParsedEndpoint {
+        is_tls,
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+async fn open_sse_stream_with_retry(
+    endpoint: &ParsedEndpoint,
+    config: &OpenAiCompatibleConfig,
+    protocol: ApiProtocol,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<(bool, BufReader<Box<dyn AsyncReadWrite>>), String> {
+    let attempts = if config.auto_retry {
+        config.max_retries.saturating_add(1)
+    } else {
+        1
+    };
+
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+
+        let attempt_res = try_open_once(endpoint, config, protocol, body, cancel).await;
+        match attempt_res {
+            Ok((status_code, chunked, mut reader)) => {
+                if (200..300).contains(&status_code) {
+                    return Ok((chunked, reader));
+                }
+                let mut err_body = String::new();
+                let _ = (&mut reader).take(2048).read_to_string(&mut err_body).await;
+                let err_msg = format!("Provider HTTP {status_code}: {}", err_body.trim());
+                let retryable = matches!(status_code, 429 | 500 | 502 | 503 | 504);
+                if !retryable || attempt + 1 >= attempts {
+                    return Err(err_msg);
+                }
+                last_err = err_msg;
+            }
+            Err((retryable, err_msg)) => {
+                if !retryable || cancel.is_cancelled() || attempt + 1 >= attempts {
+                    return Err(err_msg);
+                }
+                last_err = err_msg;
+            }
+        }
+
+        let shift = u32::try_from(attempt).unwrap_or(3).min(3);
+        let delay = Duration::from_millis(400 * (1u64 << shift));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Operation aborted".into()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "Provider request failed".into()
+    } else {
+        last_err
+    })
+}
+
+async fn try_open_once(
+    endpoint: &ParsedEndpoint,
+    config: &OpenAiCompatibleConfig,
+    protocol: ApiProtocol,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<(u16, bool, BufReader<Box<dyn AsyncReadWrite>>), (bool, String)> {
+    let stream = connect_and_send(endpoint, config, protocol, body, cancel).await?;
+    let mut reader = BufReader::new(stream);
+
+    let mut status_line = String::new();
+    let n = read_line_cancellable(&mut reader, &mut status_line, cancel)
+        .await
+        .map_err(|e| (!cancel.is_cancelled(), e))?;
+    if n == 0 {
+        return Err((true, "Empty HTTP response from provider".into()));
+    }
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            (
+                false,
+                format!("Malformed HTTP status line: {}", status_line.trim()),
+            )
+        })?;
+
+    let mut chunked = false;
+    loop {
+        let mut header_line = String::new();
+        let read = read_line_cancellable(&mut reader, &mut header_line, cancel)
+            .await
+            .map_err(|e| (!cancel.is_cancelled(), e))?;
+        if read == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = header_line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+
+    Ok((status_code, chunked, reader))
+}
+
+#[allow(deprecated)]
+async fn connect_and_send(
+    endpoint: &ParsedEndpoint,
+    config: &OpenAiCompatibleConfig,
+    protocol: ApiProtocol,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<Box<dyn AsyncReadWrite>, (bool, String)> {
+    let connect_fut = TcpStream::connect((endpoint.host.as_str(), endpoint.port));
+    let tcp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
+        res = tokio::time::timeout(config.timeout, connect_fut) => {
+            res.map_err(|_| (true, "Provider connect timed out".to_owned()))?
+                .map_err(|err| (true, format!("Provider connect error: {err}")))?
+        }
+    };
+
+    let mut stream: Box<dyn AsyncReadWrite> = if endpoint.is_tls {
+        let mut roots = RootCertStore::empty();
+        if let Some(ca_path) = config.ca_file.as_ref() {
+            let raw_ca = std::fs::read(ca_path).map_err(|err| {
+                (
+                    false,
+                    format!("Failed to read CA file {}: {err}", ca_path.display()),
+                )
+            })?;
+            roots
+                .add(CertificateDer::from(raw_ca))
+                .map_err(|err| (false, format!("Invalid CA certificate: {err}")))?;
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| (false, e.to_string()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let server_name = ServerName::try_from(endpoint.host.clone())
+            .map_err(|_| (false, format!("Invalid TLS server name {}", endpoint.host)))?;
+        let tls = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
+            res = tokio::time::timeout(config.timeout, connector.connect(server_name, tcp)) => {
+                res.map_err(|_| (true, "Provider TLS handshake timed out".to_owned()))?
+                    .map_err(|err| (true, format!("Provider TLS error: {err}")))?
+            }
+        };
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
+    };
+
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
+        endpoint.path_and_query,
+        endpoint.host,
+        endpoint.port,
+        body.len()
+    );
+    match protocol {
+        ApiProtocol::OpenaiCompletions => {
+            if let Some(key) = config.api_key.as_deref()
+                && !key.trim().is_empty()
+            {
+                req.push_str(&format!("Authorization: Bearer {}\r\n", key.trim()));
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            req.push_str("anthropic-version: 2023-06-01\r\n");
+            let has_beta = config
+                .extra_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("anthropic-beta"));
+            if config.cache_retention != CacheRetention::None && !has_beta {
+                req.push_str("anthropic-beta: prompt-caching-2024-07-31\r\n");
+            }
+            if let Some(key) = config.api_key.as_deref()
+                && !key.trim().is_empty()
+            {
+                req.push_str(&format!("x-api-key: {}\r\n", key.trim()));
+            }
+        }
+    }
+    for (k, v) in &config.extra_headers {
+        let clean_k: String = k.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let clean_v: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if !clean_k.trim().is_empty() {
+            req.push_str(&format!("{}: {}\r\n", clean_k.trim(), clean_v.trim()));
+        }
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
+        res = tokio::time::timeout(config.timeout, stream.write_all(req.as_bytes())) => {
+            res.map_err(|_| (true, "Provider write timed out".to_owned()))?
+                .map_err(|err| (true, format!("Provider write error: {err}")))?;
+        }
+    }
+
+    Ok(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_sse_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    chunked: bool,
+    protocol: ApiProtocol,
+    cost_rates: CostRates,
+    provider_name: &str,
+    tx: &mut crate::pi::events::EventSink<Value, Message>,
+    cancel: &CancellationToken,
+    model: &str,
+) -> Result<(), String> {
+    let mut state = StreamAccumulator::new(model, provider_name, protocol, cost_rates);
+    let mut sse_buf = String::new();
+
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            let read = read_line_cancellable(reader, &mut size_line, cancel).await?;
+            if read == 0 {
+                break;
+            }
+            let hex_part = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(hex_part, 16)
+                .map_err(|err| format!("Invalid HTTP chunk size {hex_part:?}: {err}"))?;
+            if chunk_size == 0 {
+                let mut trailer = String::new();
+                let _ = read_line_cancellable(reader, &mut trailer, cancel).await;
+                break;
+            }
+            let mut buf = vec![0u8; chunk_size];
+            read_exact_cancellable(reader, &mut buf, cancel).await?;
+            let mut crlf = [0u8; 2];
+            let _ = read_exact_cancellable(reader, &mut crlf, cancel).await;
+            let text = String::from_utf8_lossy(&buf);
+            sse_buf.push_str(&text);
+            drain_sse_lines(&mut sse_buf, &mut state, tx, cancel).await?;
+            if state.finished {
+                return Ok(());
+            }
+        }
+    } else {
+        loop {
+            let mut line = String::new();
+            let read = read_line_cancellable(reader, &mut line, cancel).await?;
+            if read == 0 {
+                break;
+            }
+            sse_buf.push_str(&line);
+            drain_sse_lines(&mut sse_buf, &mut state, tx, cancel).await?;
+            if state.finished {
+                return Ok(());
+            }
+        }
+    }
+
+    if !state.finished {
+        let reason = state.stop_reason.unwrap_or(StopReason::Stop);
+        state.finish_and_emit(tx, reason).await;
+    }
+    Ok(())
+}
+
+async fn read_line_cancellable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    cancel: &CancellationToken,
+) -> Result<usize, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("Operation aborted".into()),
+        res = reader.read_line(out) => res.map_err(|err| format!("Provider read error: {err}")),
+    }
+}
+
+async fn read_exact_cancellable<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("Operation aborted".into()),
+        res = reader.read_exact(buf) => res.map(|_| ()).map_err(|err| format!("Provider read error: {err}")),
+    }
+}
+
+async fn drain_sse_lines(
+    buf: &mut String,
+    state: &mut StreamAccumulator,
+    tx: &mut crate::pi::events::EventSink<Value, Message>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    while let Some(pos) = buf.find('\n') {
+        let raw_line = buf[..pos].trim_end_matches('\r').to_owned();
+        buf.drain(..=pos);
+        if raw_line.is_empty() {
+            state.current_sse_event = None;
+            continue;
+        }
+        if raw_line.starts_with(':') {
+            continue;
+        }
+        if let Some(ev_name) = raw_line.strip_prefix("event:") {
+            state.current_sse_event = Some(ev_name.trim().to_owned());
+            continue;
+        }
+        let Some(data) = raw_line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload == "[DONE]" {
+            let reason = state.stop_reason.unwrap_or(StopReason::Stop);
+            state.finish_and_emit(tx, reason).await;
+            return Ok(());
+        }
+        let chunk: Value = serde_json::from_str(payload)
+            .map_err(|err| format!("Invalid SSE JSON chunk: {err}"))?;
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        match state.protocol {
+            ApiProtocol::OpenaiCompletions => state.apply_openai_chunk(&chunk, tx).await?,
+            ApiProtocol::AnthropicMessages => state.apply_anthropic_event(&chunk, tx).await?,
+        }
+        if state.finished {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments_json: String,
+    started: bool,
+    ended: bool,
+}
+
+#[derive(Clone, Copy)]
+enum AnthropicBlockKind {
+    Text,
+    Thinking,
+    ToolUse,
+}
+
+struct StreamAccumulator {
+    model: String,
+    provider_name: String,
+    protocol: ApiProtocol,
+    cost_rates: CostRates,
+    current_sse_event: Option<String>,
+    anthropic_blocks: BTreeMap<usize, AnthropicBlockKind>,
+    anthropic_input_tokens: u64,
+    anthropic_cache_read_tokens: u64,
+    anthropic_cache_write_tokens: u64,
+    started: bool,
+    text_started: bool,
+    text_ended: bool,
+    text_buf: String,
+    thinking_started: bool,
+    thinking_ended: bool,
+    thinking_buf: String,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    usage: Option<Value>,
+    stop_reason: Option<StopReason>,
+    finished: bool,
+}
+
+impl StreamAccumulator {
+    fn new(model: &str, provider_name: &str, protocol: ApiProtocol, cost_rates: CostRates) -> Self {
+        Self {
+            model: model.to_owned(),
+            provider_name: provider_name.to_owned(),
+            protocol,
+            cost_rates,
+            current_sse_event: None,
+            anthropic_blocks: BTreeMap::new(),
+            anthropic_input_tokens: 0,
+            anthropic_cache_read_tokens: 0,
+            anthropic_cache_write_tokens: 0,
+            started: false,
+            text_started: false,
+            text_ended: false,
+            text_buf: String::new(),
+            thinking_started: false,
+            thinking_ended: false,
+            thinking_buf: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: None,
+            stop_reason: None,
+            finished: false,
+        }
+    }
+
+    async fn ensure_started(&mut self, tx: &mut crate::pi::events::EventSink<Value, Message>) {
+        if !self.started {
+            self.started = true;
+            let partial = self.partial_message(StopReason::Pending);
+            let _ = tx.push(json!({"type": "start", "partial": partial})).await;
+        }
+    }
+
+    async fn apply_openai_chunk(
+        &mut self,
+        chunk: &Value,
+        tx: &mut crate::pi::events::EventSink<Value, Message>,
+    ) -> Result<(), String> {
+        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
+            self.usage = Some(normalize_openai_usage(usage, self.cost_rates));
+        }
+        let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let Some(choice) = choices.first() else {
+            return Ok(());
+        };
+        let delta = &choice["delta"];
+
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            && !reasoning.is_empty()
+        {
+            self.ensure_started(tx).await;
+            if !self.thinking_started {
+                self.thinking_started = true;
+                let partial = self.partial_message(StopReason::Pending);
+                let _ = tx
+                    .push(json!({"type": "thinking_start", "contentIndex": 0, "partial": partial}))
+                    .await;
+            }
+            self.thinking_buf.push_str(reasoning);
+            let partial = self.partial_message(StopReason::Pending);
+            let _ = tx
+                .push(json!({
+                    "type": "thinking_delta",
+                    "contentIndex": 0,
+                    "delta": reasoning,
+                    "partial": partial,
+                }))
+                .await;
+        }
+
+        if let Some(content) = delta.get("content").and_then(Value::as_str)
+            && !content.is_empty()
+        {
+            self.ensure_started(tx).await;
+            if self.thinking_started && !self.thinking_ended {
+                self.thinking_ended = true;
+                let partial = self.partial_message(StopReason::Pending);
+                let _ = tx
+                    .push(json!({
+                        "type": "thinking_end",
+                        "contentIndex": 0,
+                        "content": self.thinking_buf,
+                        "partial": partial,
+                    }))
+                    .await;
+            }
+            let idx = usize::from(self.thinking_started);
+            if !self.text_started {
+                self.text_started = true;
+                let partial = self.partial_message(StopReason::Pending);
+                let _ = tx
+                    .push(json!({"type": "text_start", "contentIndex": idx, "partial": partial}))
+                    .await;
+            }
+            self.text_buf.push_str(content);
+            let partial = self.partial_message(StopReason::Pending);
+            let _ = tx
+                .push(json!({
+                    "type": "text_delta",
+                    "contentIndex": idx,
+                    "delta": content,
+                    "partial": partial,
+                }))
+                .await;
+        }
+
+        if let Some(tc_list) = delta.get("tool_calls").and_then(Value::as_array) {
+            self.ensure_started(tx).await;
+            if self.text_started && !self.text_ended {
+                self.text_ended = true;
+                let idx = usize::from(self.thinking_started);
+                let partial = self.partial_message(StopReason::Pending);
+                let _ = tx
+                    .push(json!({
+                        "type": "text_end",
+                        "contentIndex": idx,
+                        "content": self.text_buf,
+                        "partial": partial,
+                    }))
+                    .await;
+            }
+            let base_idx = usize::from(self.thinking_started) + usize::from(self.text_started);
+            for tc in tc_list {
+                let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let entry = self.tool_calls.entry(tc_idx).or_default();
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    entry.id = id.to_owned();
+                }
+                if let Some(name) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    entry.name.push_str(name);
+                }
+                let frag = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !entry.started {
+                    entry.started = true;
+                    let partial = self.partial_message(StopReason::Pending);
+                    let _ = tx
+                        .push(json!({
+                            "type": "toolcall_start",
+                            "contentIndex": base_idx + tc_idx,
+                            "partial": partial,
+                        }))
+                        .await;
+                }
+                if !frag.is_empty() {
+                    if let Some(entry) = self.tool_calls.get_mut(&tc_idx) {
+                        entry.arguments_json.push_str(frag);
+                    }
+                    let partial = self.partial_message(StopReason::Pending);
+                    let _ = tx
+                        .push(json!({
+                            "type": "toolcall_delta",
+                            "contentIndex": base_idx + tc_idx,
+                            "delta": frag,
+                            "partial": partial,
+                        }))
+                        .await;
+                }
+            }
+        }
+
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.stop_reason = Some(match reason {
+                "stop" => StopReason::Stop,
+                "length" => StopReason::Length,
+                "tool_calls" => StopReason::ToolUse,
+                _ => StopReason::Stop,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn apply_anthropic_event(
+        &mut self,
+        chunk: &Value,
+        tx: &mut crate::pi::events::EventSink<Value, Message>,
+    ) -> Result<(), String> {
+        let ev_type = chunk
+            .get("type")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| self.current_sse_event.clone())
+            .unwrap_or_default();
+
+        match ev_type.as_str() {
+            "message_start" => {
+                if let Some(u) = chunk.pointer("/message/usage") {
+                    self.anthropic_input_tokens =
+                        u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.anthropic_cache_read_tokens = u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.anthropic_cache_write_tokens = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.usage = Some(build_usage_value(
+                        self.anthropic_input_tokens,
+                        0,
+                        self.anthropic_cache_read_tokens,
+                        self.anthropic_cache_write_tokens,
+                        self.cost_rates,
+                    ));
+                }
+                self.ensure_started(tx).await;
+            }
+            "content_block_start" => {
+                self.ensure_started(tx).await;
+                let idx = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let cb = &chunk["content_block"];
+                match cb.get("type").and_then(Value::as_str).unwrap_or("text") {
+                    "thinking" => {
+                        self.anthropic_blocks
+                            .insert(idx, AnthropicBlockKind::Thinking);
+                        self.thinking_started = true;
+                        let partial = self.partial_message(StopReason::Pending);
+                        let _ = tx
+                            .push(json!({
+                                "type": "thinking_start",
+                                "contentIndex": idx,
+                                "partial": partial,
+                            }))
+                            .await;
+                    }
+                    "tool_use" => {
+                        self.anthropic_blocks
+                            .insert(idx, AnthropicBlockKind::ToolUse);
+                        let id = cb
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = cb
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.tool_calls.insert(
+                            idx,
+                            PartialToolCall {
+                                id,
+                                name,
+                                arguments_json: String::new(),
+                                started: true,
+                                ended: false,
+                            },
+                        );
+                        let partial = self.partial_message(StopReason::Pending);
+                        let _ = tx
+                            .push(json!({
+                                "type": "toolcall_start",
+                                "contentIndex": idx,
+                                "partial": partial,
+                            }))
+                            .await;
+                    }
+                    _ => {
+                        self.anthropic_blocks.insert(idx, AnthropicBlockKind::Text);
+                        self.text_started = true;
+                        let partial = self.partial_message(StopReason::Pending);
+                        let _ = tx
+                            .push(json!({
+                                "type": "text_start",
+                                "contentIndex": idx,
+                                "partial": partial,
+                            }))
+                            .await;
+                    }
+                }
+            }
+            "content_block_delta" => {
+                self.ensure_started(tx).await;
+                let idx = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let delta = &chunk["delta"];
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "thinking_delta" => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.thinking_buf.push_str(text);
+                            let partial = self.partial_message(StopReason::Pending);
+                            let _ = tx
+                                .push(json!({
+                                    "type": "thinking_delta",
+                                    "contentIndex": idx,
+                                    "delta": text,
+                                    "partial": partial,
+                                }))
+                                .await;
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(frag) = delta.get("partial_json").and_then(Value::as_str)
+                            && !frag.is_empty()
+                        {
+                            if let Some(entry) = self.tool_calls.get_mut(&idx) {
+                                entry.arguments_json.push_str(frag);
+                            }
+                            let partial = self.partial_message(StopReason::Pending);
+                            let _ = tx
+                                .push(json!({
+                                    "type": "toolcall_delta",
+                                    "contentIndex": idx,
+                                    "delta": frag,
+                                    "partial": partial,
+                                }))
+                                .await;
+                        }
+                    }
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.text_buf.push_str(text);
+                            let partial = self.partial_message(StopReason::Pending);
+                            let _ = tx
+                                .push(json!({
+                                    "type": "text_delta",
+                                    "contentIndex": idx,
+                                    "delta": text,
+                                    "partial": partial,
+                                }))
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let idx = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(kind) = self.anthropic_blocks.get(&idx).copied() {
+                    match kind {
+                        AnthropicBlockKind::Thinking if !self.thinking_ended => {
+                            self.thinking_ended = true;
+                            let partial = self.partial_message(StopReason::Pending);
+                            let _ = tx
+                                .push(json!({
+                                    "type": "thinking_end",
+                                    "contentIndex": idx,
+                                    "content": self.thinking_buf,
+                                    "partial": partial,
+                                }))
+                                .await;
+                        }
+                        AnthropicBlockKind::Text if !self.text_ended => {
+                            self.text_ended = true;
+                            let partial = self.partial_message(StopReason::Pending);
+                            let _ = tx
+                                .push(json!({
+                                    "type": "text_end",
+                                    "contentIndex": idx,
+                                    "content": self.text_buf,
+                                    "partial": partial,
+                                }))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = chunk.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(match reason {
+                        "tool_use" => StopReason::ToolUse,
+                        "max_tokens" => StopReason::Length,
+                        _ => StopReason::Stop,
+                    });
+                }
+                if let Some(u) = chunk.get("usage") {
+                    if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+                        self.anthropic_input_tokens = v;
+                    }
+                    if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        self.anthropic_cache_read_tokens = v;
+                    }
+                    if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        self.anthropic_cache_write_tokens = v;
+                    }
+                    if let Some(out_tokens) = u.get("output_tokens").and_then(Value::as_u64) {
+                        self.usage = Some(build_usage_value(
+                            self.anthropic_input_tokens,
+                            out_tokens,
+                            self.anthropic_cache_read_tokens,
+                            self.anthropic_cache_write_tokens,
+                            self.cost_rates,
+                        ));
+                    }
+                }
+            }
+            "message_stop" => {
+                let reason = self.stop_reason.unwrap_or(StopReason::Stop);
+                self.finish_and_emit(tx, reason).await;
+            }
+            "error" => {
+                let msg = chunk
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Anthropic stream error");
+                return Err(msg.to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn finish_and_emit(
+        &mut self,
+        tx: &mut crate::pi::events::EventSink<Value, Message>,
+        reason: StopReason,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.ensure_started(tx).await;
+
+        if self.thinking_started && !self.thinking_ended {
+            self.thinking_ended = true;
+            let partial = self.partial_message(reason);
+            let _ = tx
+                .push(json!({
+                    "type": "thinking_end",
+                    "contentIndex": 0,
+                    "content": self.thinking_buf,
+                    "partial": partial,
+                }))
+                .await;
+        }
+        if self.text_started && !self.text_ended {
+            self.text_ended = true;
+            let idx = usize::from(self.thinking_started);
+            let partial = self.partial_message(reason);
+            let _ = tx
+                .push(json!({
+                    "type": "text_end",
+                    "contentIndex": idx,
+                    "content": self.text_buf,
+                    "partial": partial,
+                }))
+                .await;
+        }
+
+        let base_idx = usize::from(self.thinking_started) + usize::from(self.text_started);
+        let keys: Vec<usize> = self.tool_calls.keys().copied().collect();
+        for key in keys {
+            let final_msg = self.partial_message(reason);
+            if let Some(entry) = self.tool_calls.get_mut(&key)
+                && !entry.ended
+            {
+                entry.ended = true;
+                let tc = build_tool_call(key, entry);
+                let idx = if self.protocol == ApiProtocol::AnthropicMessages {
+                    key
+                } else {
+                    base_idx + key
+                };
+                let _ = tx
+                    .push(json!({
+                        "type": "toolcall_end",
+                        "contentIndex": idx,
+                        "toolCall": tc,
+                        "partial": final_msg,
+                    }))
+                    .await;
+            }
+        }
+
+        let final_msg = self.partial_message(reason);
+        let reason_str = match reason {
+            StopReason::Length => "length",
+            StopReason::ToolUse => "toolUse",
+            _ => "stop",
+        };
+        let _ = tx
+            .push(json!({
+                "type": "done",
+                "reason": reason_str,
+                "message": final_msg,
+            }))
+            .await;
+    }
+
+    fn partial_message(&self, stop_reason: StopReason) -> Message {
+        let mut content = Vec::new();
+        if self.thinking_started {
+            content.push(Block::Thinking {
+                thinking: self.thinking_buf.clone(),
+                metadata: Fields::new(),
+            });
+        }
+        if self.text_started {
+            content.push(Block::Text {
+                text: self.text_buf.clone(),
+                metadata: Fields::new(),
+            });
+        }
+        for (&idx, entry) in &self.tool_calls {
+            content.push(Block::ToolCall(build_tool_call(idx, entry)));
+        }
+        let mut metadata = Fields::new();
+        metadata.insert("model".into(), Value::String(self.model.clone()));
+        metadata.insert("provider".into(), Value::String(self.provider_name.clone()));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        metadata.insert("timestamp".into(), Value::from(now_ms));
+        if let Some(usage) = &self.usage {
+            metadata.insert("usage".into(), usage.clone());
+        }
+        Message::Assistant {
+            content,
+            stop_reason,
+            metadata,
+        }
+    }
+}
+
+fn build_tool_call(idx: usize, entry: &PartialToolCall) -> ToolCall {
+    let arguments = serde_json::from_str::<Fields>(&entry.arguments_json).unwrap_or_default();
+    let id = if entry.id.is_empty() {
+        format!("call_{idx}")
+    } else {
+        entry.id.clone()
+    };
+    ToolCall {
+        id,
+        name: entry.name.clone(),
+        arguments,
+        metadata: Fields::new(),
+    }
+}
+
+fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
+    let input = raw
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = raw
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = raw
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    build_usage_value(input, output, cache_read, 0, cost_rates)
+}
+
+fn build_usage_value(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost_rates: CostRates,
+) -> Value {
+    let cost_in = (input as f64) * cost_rates.input / 1_000_000.0;
+    let cost_out = (output as f64) * cost_rates.output / 1_000_000.0;
+    let cost_cr = (cache_read as f64) * cost_rates.cache_read / 1_000_000.0;
+    let cost_cw = (cache_write as f64) * cost_rates.cache_write / 1_000_000.0;
+    let total_tokens = input + output + cache_read + cache_write;
+    json!({
+        "input": input,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "totalTokens": total_tokens,
+        "cost": {
+            "input": cost_in,
+            "output": cost_out,
+            "cacheRead": cost_cr,
+            "cacheWrite": cost_cw,
+            "total": cost_in + cost_out + cost_cr + cost_cw
+        }
+    })
+}
+
+pub fn render_system_message_text(content: &UserContent, metadata: &Fields) -> String {
+    if let Some(sections) = metadata.get("sections").and_then(Value::as_object) {
+        let mut ordered = Vec::new();
+        for val in sections.values() {
+            if let Some(text) = val.as_str()
+                && !text.is_empty()
+            {
+                ordered.push(text.to_owned());
+            }
+        }
+        if !ordered.is_empty() {
+            return ordered.join("\n\n");
+        }
+    }
+    match content {
+        UserContent::Text(text) => text.clone(),
+        UserContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn build_openai_payload(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    thinking_level: &str,
+) -> Value {
+    let mut out_msgs = Vec::new();
+    let mut pending_tool_images: Vec<Value> = Vec::new();
+    let flush_tool_images = |out: &mut Vec<Value>, imgs: &mut Vec<Value>| {
+        if !imgs.is_empty() {
+            let mut parts =
+                vec![json!({"type": "text", "text": "Attached image(s) from tool result:"})];
+            parts.append(imgs);
+            out.push(json!({"role": "user", "content": parts}));
+        }
+    };
+    for msg in messages {
+        if !matches!(msg, Message::ToolResult { .. }) {
+            flush_tool_images(&mut out_msgs, &mut pending_tool_images);
+        }
+        match msg {
+            Message::System { content, metadata } => {
+                let text = render_system_message_text(content, metadata);
+                if !text.is_empty() {
+                    out_msgs.push(json!({"role": "system", "content": text}));
+                }
+            }
+            Message::User { content, .. } => match content {
+                UserContent::Text(text) => {
+                    out_msgs.push(json!({"role": "user", "content": text}));
+                }
+                UserContent::Blocks(blocks) => {
+                    let parts: Vec<Value> = blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text, .. } => Some(json!({"type": "text", "text": text})),
+                            Block::Image { data, mime_type } => Some(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{mime_type};base64,{data}") }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    out_msgs.push(json!({"role": "user", "content": parts}));
+                }
+            },
+            Message::Assistant { content, .. } => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                for block in content {
+                    match block {
+                        Block::Text { text, .. } => text_parts.push(text.as_str()),
+                        Block::ToolCall(tc) => tool_calls.push(json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": Value::Object(tc.arguments.clone()).to_string(),
+                            }
+                        })),
+                        Block::Thinking { .. } | Block::Image { .. } => {}
+                    }
+                }
+                let mut obj = Map::new();
+                obj.insert("role".into(), json!("assistant"));
+                obj.insert("content".into(), json!(text_parts.join("")));
+                if !tool_calls.is_empty() {
+                    obj.insert("tool_calls".into(), Value::Array(tool_calls));
+                }
+                out_msgs.push(Value::Object(obj));
+            }
+            Message::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                let mut text_parts = Vec::new();
+                for b in content {
+                    match b {
+                        Block::Text { text, .. } => text_parts.push(text.as_str()),
+                        Block::Image { data, mime_type } => {
+                            pending_tool_images.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{mime_type};base64,{data}") }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                let text = if text_parts.is_empty() && !pending_tool_images.is_empty() {
+                    "(see attached image)".to_owned()
+                } else {
+                    text_parts.join("\n")
+                };
+                out_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": text,
+                }));
+            }
+        }
+    }
+    flush_tool_images(&mut out_msgs, &mut pending_tool_images);
+
+    let mut body = json!({
+        "model": model,
+        "messages": out_msgs,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(temp) = temperature {
+        body["temperature"] = json!(temp);
+    }
+    if let Some(mt) = max_tokens {
+        body["max_tokens"] = json!(mt);
+    }
+    match thinking_level {
+        "minimal" | "low" => body["reasoning_effort"] = json!("low"),
+        "medium" => body["reasoning_effort"] = json!("medium"),
+        "high" | "xhigh" => body["reasoning_effort"] = json!("high"),
+        _ => {}
+    }
+    if !tools.is_empty() {
+        let fn_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t["parameters"],
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(fn_tools);
+    }
+    body
+}
+
+fn build_anthropic_payload(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    thinking_level: &str,
+    cache_retention: CacheRetention,
+) -> Value {
+    let mut system_parts = Vec::new();
+    let mut out_msgs = Vec::new();
+    let cc = cache_control_value(cache_retention);
+
+    for msg in messages {
+        match msg {
+            Message::System { content, metadata } => {
+                let text = render_system_message_text(content, metadata);
+                if !text.is_empty() {
+                    system_parts.push(text);
+                }
+            }
+            Message::User { content, .. } => {
+                let blocks = match content {
+                    UserContent::Text(t) => vec![json!({"type": "text", "text": t})],
+                    UserContent::Blocks(bs) => bs
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text, .. } => Some(json!({"type": "text", "text": text})),
+                            Block::Image { data, mime_type } => Some(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime_type,
+                                    "data": data,
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                out_msgs.push(json!({"role": "user", "content": blocks}));
+            }
+            Message::Assistant { content, .. } => {
+                let mut blocks = Vec::new();
+                for block in content {
+                    match block {
+                        Block::Text { text, .. } if !text.is_empty() => {
+                            blocks.push(json!({"type": "text", "text": text}));
+                        }
+                        Block::ToolCall(tc) => {
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": Value::Object(tc.arguments.clone()),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !blocks.is_empty() {
+                    out_msgs.push(json!({"role": "assistant", "content": blocks}));
+                }
+            }
+            Message::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let has_images = content.iter().any(|b| matches!(b, Block::Image { .. }));
+                let tr_content: Value = if !has_images {
+                    let text = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Value::String(text)
+                } else {
+                    let mut blocks: Vec<Value> = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text, .. } => Some(json!({"type": "text", "text": text})),
+                            Block::Image { data, mime_type } => Some(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime_type,
+                                    "data": data,
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !blocks.iter().any(|b| b["type"] == "text") {
+                        blocks.insert(0, json!({"type": "text", "text": "(see attached image)"}));
+                    }
+                    Value::Array(blocks)
+                };
+                let tr = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": tr_content,
+                    "is_error": *is_error,
+                });
+                // Coalesce consecutive tool results into the same Anthropic user message.
+                let mut pushed = false;
+                if let Some(last) = out_msgs.last_mut()
+                    && last["role"] == "user"
+                    && last["content"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().all(|b| b["type"] == "tool_result"))
+                    && let Some(arr) = last["content"].as_array_mut()
+                {
+                    arr.push(tr.clone());
+                    pushed = true;
+                }
+                if !pushed {
+                    out_msgs.push(json!({"role": "user", "content": [tr]}));
+                }
+            }
+        }
+    }
+
+    if let Some(ref cc_val) = cc
+        && let Some(last_user_msg) = out_msgs.iter_mut().rev().find(|m| m["role"] == "user")
+        && let Some(blocks) = last_user_msg["content"].as_array_mut()
+        && let Some(last_block) = blocks.last_mut()
+        && let Some(obj) = last_block.as_object_mut()
+    {
+        obj.insert("cache_control".into(), cc_val.clone());
+    }
+
+    let resolved_max = max_tokens.unwrap_or(4096);
+    let mut body = json!({
+        "model": model,
+        "max_tokens": resolved_max,
+        "stream": true,
+        "messages": out_msgs,
+    });
+    if !system_parts.is_empty() {
+        let joined = system_parts.join("\n\n");
+        if let Some(ref cc_val) = cc {
+            body["system"] = json!([{
+                "type": "text",
+                "text": joined,
+                "cache_control": cc_val,
+            }]);
+        } else {
+            body["system"] = json!(joined);
+        }
+    }
+    if let Some(temp) = temperature {
+        body["temperature"] = json!(temp);
+    }
+    let budget = match thinking_level {
+        "minimal" => Some(1024),
+        "low" => Some(2048),
+        "medium" => Some(4096),
+        "high" | "xhigh" => Some(8192),
+        _ => None,
+    };
+    if let Some(budget_tokens) = budget
+        && resolved_max > 1024
+    {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget_tokens.min(resolved_max - 256),
+        });
+    }
+    if !tools.is_empty() {
+        let mut an_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t["name"],
+                    "description": t["description"],
+                    "input_schema": t["parameters"],
+                })
+            })
+            .collect();
+        if let Some(ref cc_val) = cc
+            && let Some(last_tool) = an_tools.last_mut()
+            && let Some(obj) = last_tool.as_object_mut()
+        {
+            obj.insert("cache_control".into(), cc_val.clone());
+        }
+        body["tools"] = Value::Array(an_tools);
+    }
+    body
+}

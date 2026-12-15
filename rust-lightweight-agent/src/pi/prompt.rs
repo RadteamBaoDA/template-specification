@@ -1,0 +1,499 @@
+//! Port of Pi packages/coding-agent/src/core/prompt-templates.ts and system-prompt.ts
+//! (MIT, see third_party/pi/LICENSE).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde::Serialize;
+
+use crate::pi::agents::{CustomAgent, format_custom_agents_for_prompt};
+use crate::pi::frontmatter::parse_frontmatter;
+use crate::pi::instructions::ContextFile;
+use crate::pi::skills::{Skill, SkillReadTool, format_skills_for_prompt};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptTemplate {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub content: String,
+    pub file_path: PathBuf,
+}
+
+pub fn parse_command_args(args_str: &str) -> Vec<String> {
+    let chars: Vec<char> = args_str.chars().collect();
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_quote: Option<char> = None;
+    let mut quote_start = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == q {
+                current.push(q);
+                i += 1;
+            } else if ch == q {
+                in_quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if (ch == '"' || ch == '\'') && !has_token {
+            in_quote = Some(ch);
+            quote_start = i;
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                args.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+
+        if in_quote.is_some() && i + 1 == chars.len() {
+            in_quote = None;
+            current.clear();
+            current.push(chars[quote_start]);
+            i = quote_start;
+        }
+        i += 1;
+    }
+
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+pub fn substitute_args(content: &str, args: &[String]) -> String {
+    let all_args = args.join(" ");
+    let re = Regex::new(
+        r"\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)",
+    )
+    .expect("valid template placeholder regex");
+
+    re.replace_all(content, |caps: &regex::Captures<'_>| {
+        if let (Some(target), Some(default_val)) = (caps.get(1), caps.get(2)) {
+            let value = match target.as_str() {
+                "@" | "ARGUMENTS" => Some(all_args.as_str()),
+                num => num
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| args.get(idx).map(String::as_str)),
+            };
+            return value
+                .filter(|v| !v.is_empty())
+                .unwrap_or(default_val.as_str())
+                .to_owned();
+        }
+        if let Some(slice_start) = caps.get(3) {
+            let start = slice_start
+                .as_str()
+                .parse::<usize>()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            if start >= args.len() {
+                return String::new();
+            }
+            if let Some(len_match) = caps.get(4) {
+                let len = len_match.as_str().parse::<usize>().unwrap_or(0);
+                let end = start.saturating_add(len).min(args.len());
+                return args[start..end].join(" ");
+            }
+            return args[start..].join(" ");
+        }
+        if let Some(simple) = caps.get(5) {
+            return match simple.as_str() {
+                "ARGUMENTS" | "@" => all_args.clone(),
+                num => num
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| args.get(idx))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+        }
+        String::new()
+    })
+    .into_owned()
+}
+
+pub fn load_prompt_templates(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    prompt_paths: &[PathBuf],
+    include_defaults: bool,
+) -> Vec<PromptTemplate> {
+    let mut by_name: BTreeMap<String, PromptTemplate> = BTreeMap::new();
+    let mut dirs = Vec::new();
+    if include_defaults {
+        if let Some(agent_dir) = agent_dir {
+            dirs.push(agent_dir.join("prompts"));
+        }
+        dirs.push(cwd.join(".pi").join("prompts"));
+    }
+    for p in prompt_paths {
+        dirs.push(if p.is_absolute() {
+            p.clone()
+        } else {
+            cwd.join(p)
+        });
+    }
+    for path in dirs {
+        if path.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                let mut files: Vec<PathBuf> =
+                    entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                files.sort();
+                for file in files {
+                    if file.is_file()
+                        && file.extension().and_then(|e| e.to_str()) == Some("md")
+                        && let Some(tpl) = load_template_file(&file)
+                    {
+                        by_name.entry(tpl.name.clone()).or_insert(tpl);
+                    }
+                }
+            }
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("md")
+            && let Some(tpl) = load_template_file(&path)
+        {
+            by_name.entry(tpl.name.clone()).or_insert(tpl);
+        }
+    }
+    by_name.into_values().collect()
+}
+
+fn load_template_file(file_path: &Path) -> Option<PromptTemplate> {
+    let raw = fs::read_to_string(file_path).ok()?;
+    let parsed = parse_frontmatter(&raw).ok()?;
+    let name = file_path.file_stem()?.to_str()?.to_owned();
+    let mut description = parsed
+        .fields
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    if description.is_empty()
+        && let Some(first_line) = parsed.body.lines().find(|l| !l.trim().is_empty())
+    {
+        description = if first_line.chars().count() > 60 {
+            let cut: String = first_line.chars().take(60).collect();
+            format!("{cut}...")
+        } else {
+            first_line.to_owned()
+        };
+    }
+    let argument_hint = parsed
+        .fields
+        .get("argument-hint")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    Some(PromptTemplate {
+        name,
+        description,
+        argument_hint,
+        content: parsed.body,
+        file_path: file_path.to_path_buf(),
+    })
+}
+
+pub fn expand_prompt_template(text: &str, templates: &[PromptTemplate]) -> Option<String> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.starts_with("skill:") {
+        return None;
+    }
+    let (name, args_str) = match rest.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, a),
+        None => (rest, ""),
+    };
+    let template = templates.iter().find(|t| t.name == name)?;
+    let args = parse_command_args(args_str);
+    Some(substitute_args(&template.content, &args))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemPromptModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BuildSystemPromptOptions {
+    pub custom_prompt: Option<String>,
+    pub force_system_prompt: Option<String>,
+    pub selected_tools: Vec<String>,
+    pub hidden_tools: Vec<String>,
+    pub tool_snippets: BTreeMap<String, String>,
+    pub tool_guidelines: BTreeMap<String, Vec<String>>,
+    pub prompt_guidelines: Vec<String>,
+    pub append_system_prompt: Option<String>,
+    pub sections: Vec<(String, String)>,
+    pub model: Option<SystemPromptModel>,
+    pub cwd: PathBuf,
+    pub context_files: Vec<ContextFile>,
+    pub skills: Vec<Skill>,
+    pub custom_agents: Vec<CustomAgent>,
+    pub mcp_instructions: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemPromptState {
+    pub content: String,
+    pub sections: Option<Vec<(String, String)>>,
+}
+
+pub fn build_system_prompt_sections(
+    opts: &BuildSystemPromptOptions,
+) -> Result<Vec<(String, String)>, String> {
+    for (name, _) in &opts.sections {
+        if !is_valid_section_name(name) || name == "preamble" {
+            return Err(format!("Invalid system prompt section name: {name}"));
+        }
+    }
+
+    let declared_tools: Vec<String> = opts
+        .selected_tools
+        .iter()
+        .filter(|name| !opts.hidden_tools.contains(name))
+        .cloned()
+        .collect();
+
+    let mut raw_sections: Vec<(String, String)> = Vec::new();
+    if let Some(custom) = &opts.custom_prompt {
+        raw_sections.push(("preamble".into(), custom.clone()));
+    } else {
+        raw_sections.push((
+            "preamble".into(),
+            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.".into(),
+        ));
+        let visible_tools: Vec<String> = declared_tools
+            .iter()
+            .filter_map(|name| {
+                opts.tool_snippets
+                    .get(name)
+                    .map(|snippet| format!("- {name}: {snippet}"))
+            })
+            .collect();
+        let tools_text = if visible_tools.is_empty() {
+            "(none)".to_owned()
+        } else {
+            visible_tools.join("\n")
+        };
+        raw_sections.push((
+            "tools".into(),
+            format!("{tools_text}\n\nAdditional tools may be available."),
+        ));
+        raw_sections.push((
+            "rules".into(),
+            build_rules(
+                &declared_tools,
+                &opts.tool_guidelines,
+                &opts.prompt_guidelines,
+            ),
+        ));
+    }
+
+    if let Some(append) = &opts.append_system_prompt
+        && !append.is_empty()
+    {
+        raw_sections.push(("addendum".into(), append.clone()));
+    }
+
+    if !opts.context_files.is_empty() {
+        raw_sections.push((
+            "project_context".into(),
+            render_project_context(&opts.context_files),
+        ));
+    }
+
+    let read_tool = if declared_tools.iter().any(|t| t == "read") {
+        Some(SkillReadTool::Read)
+    } else if declared_tools.iter().any(|t| t == "bash") {
+        Some(SkillReadTool::Bash)
+    } else if opts
+        .selected_tools
+        .iter()
+        .any(|t| t == "read" || t == "bash")
+    {
+        Some(SkillReadTool::Indirect)
+    } else {
+        None
+    };
+
+    if let Some(tool) = read_tool
+        && !opts.skills.is_empty()
+    {
+        let rendered = format_skills_for_prompt(&opts.skills, tool)
+            .trim()
+            .to_owned();
+        if !rendered.is_empty() {
+            raw_sections.push(("skills".into(), rendered));
+        }
+    }
+
+    if !opts.mcp_instructions.is_empty() {
+        let rendered = opts
+            .mcp_instructions
+            .iter()
+            .map(|(srv, instr)| format!("<mcp_server name=\"{srv}\">\n{instr}\n</mcp_server>"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        raw_sections.push(("mcp_instructions".into(), rendered));
+    }
+
+    if !opts.custom_agents.is_empty() {
+        let rendered = format_custom_agents_for_prompt(&opts.custom_agents);
+        if !rendered.is_empty() {
+            raw_sections.push(("custom_agents".into(), rendered));
+        }
+    }
+
+    if let Some(model) = &opts.model {
+        raw_sections.push(("model".into(), render_model(model)));
+    }
+
+    let cwd_posix = opts.cwd.to_string_lossy().replace('\\', "/");
+    raw_sections.push(("cwd".into(), cwd_posix));
+
+    for (name, content) in &opts.sections {
+        if !content.is_empty() {
+            if let Some((_, existing)) = raw_sections.iter_mut().find(|(n, _)| n == name) {
+                *existing = content.clone();
+            } else {
+                raw_sections.push((name.clone(), content.clone()));
+            }
+        }
+    }
+
+    let wrapped = raw_sections
+        .into_iter()
+        .map(|(name, content)| {
+            if name == "preamble" {
+                (name, content)
+            } else {
+                let tag = format!("<{name}>\n{content}\n</{name}>");
+                (name, tag)
+            }
+        })
+        .collect();
+    Ok(wrapped)
+}
+
+pub fn build_system_prompt_state(
+    opts: &BuildSystemPromptOptions,
+) -> Result<SystemPromptState, String> {
+    if let Some(forced) = &opts.force_system_prompt {
+        return Ok(SystemPromptState {
+            content: forced.clone(),
+            sections: None,
+        });
+    }
+    let sections = build_system_prompt_sections(opts)?;
+    Ok(SystemPromptState {
+        content: String::new(),
+        sections: Some(sections),
+    })
+}
+
+pub fn build_system_prompt(opts: &BuildSystemPromptOptions) -> Result<String, String> {
+    let state = build_system_prompt_state(opts)?;
+    if let Some(sections) = state.sections {
+        Ok(sections
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    } else {
+        Ok(state.content)
+    }
+}
+
+pub fn diff_system_prompt_sections(
+    previous: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, Option<String>>> {
+    let mut patch = BTreeMap::new();
+    for (name, text) in current {
+        if previous.get(name) != Some(text) {
+            patch.insert(name.clone(), Some(text.clone()));
+        }
+    }
+    for name in previous.keys() {
+        if !current.contains_key(name) {
+            patch.insert(name.clone(), None);
+        }
+    }
+    (!patch.is_empty()).then_some(patch)
+}
+
+fn is_valid_section_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn render_project_context(context_files: &[ContextFile]) -> String {
+    let mut parts = vec!["Project-specific instructions and guidelines:".to_owned()];
+    for file in context_files {
+        let p = file.path.to_string_lossy().replace('\\', "/");
+        parts.push(format!(
+            "<project_instructions path=\"{p}\">\n{}\n</project_instructions>",
+            file.content
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn render_model(model: &SystemPromptModel) -> String {
+    let details = if model.name == model.id {
+        format!("provider: {}", model.provider)
+    } else {
+        format!("id: {}, provider: {}", model.id, model.provider)
+    };
+    format!("You are powered by the model {} ({details}).", model.name)
+}
+
+fn build_rules(
+    declared_tools: &[String],
+    tool_guidelines: &BTreeMap<String, Vec<String>>,
+    prompt_guidelines: &[String],
+) -> String {
+    let mut rules = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add_rule = |rule: &str| {
+        let normalized = rule.trim();
+        if !normalized.is_empty() && seen.insert(normalized.to_owned()) {
+            rules.push(format!("- {normalized}"));
+        }
+    };
+
+    for name in declared_tools {
+        if let Some(list) = tool_guidelines.get(name) {
+            for rule in list {
+                add_rule(rule);
+            }
+        }
+    }
+    for rule in prompt_guidelines {
+        add_rule(rule);
+    }
+    add_rule("Be concise in your responses");
+    add_rule("Show file paths clearly when working with files");
+    rules.join("\n")
+}

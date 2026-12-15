@@ -1,0 +1,2 @@
+*.jsonl text eol=lf
+tests/fixtures/pi/SHA256SUMS text eol=lf

@@ -1,0 +1,1896 @@
+//! Stateful Pi coding-agent harness (port of packages/agent/src/agent.ts + coding-agent loader).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::future::join_all;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::mcp_client::{
+    McpManager, McpPromptInfo, McpResourceInfo, McpResourceTemplateInfo, McpServerConfig,
+    McpServerNotification, discover_mcp_configs,
+};
+use crate::pi::agents::{CustomAgent, load_custom_agents};
+use crate::pi::cache_stats::{CacheStatsSummary, compute_cache_stats};
+use crate::pi::events::EventStream;
+use crate::pi::instructions::{ContextFile, load_project_context_files};
+use crate::pi::prompt::{
+    BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
+    build_system_prompt_state, expand_prompt_template, load_prompt_templates,
+};
+use crate::pi::skills::{ResourceDiagnostic, Skill, expand_skill_command, load_skills};
+use crate::pi::tools::{ToolExecutionMode, Tools};
+use crate::pi::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
+use crate::pi::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
+use crate::pi::types::{
+    AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall, UserContent,
+};
+use crate::pi::usage::{Usage, UsageTotals, add_usage_to_totals, create_usage_totals};
+use crate::provider::{ModelProvider, ModelSpec, ProviderRequest};
+use crate::session::{
+    CompactionResult, ContextBreakdown, ContextCategoryBreakdown, ContextItemDetail, SessionHeader,
+    apply_compaction_summary, compact_messages, estimate_json_tokens, estimate_messages_tokens,
+    estimate_text_tokens, format_messages_for_summarizer, load_session, save_session,
+    select_compaction_split,
+};
+use crate::tools::path::{WorkspaceRoot, clean_path};
+use crate::tools::plan::CodingPlanState;
+use crate::tools::shell::ShellSessionEnv;
+use crate::tools::{DelegateAgentInput, ToolOrigin, ToolRegistry};
+
+static SHELL_OUT_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    OneAtATime,
+    All,
+}
+
+#[derive(Clone, Debug)]
+pub struct HarnessConfig {
+    pub cwd: PathBuf,
+    pub agent_dir: Option<PathBuf>,
+    pub skill_paths: Vec<PathBuf>,
+    pub prompt_paths: Vec<PathBuf>,
+    pub include_default_skills: bool,
+    pub load_instructions: bool,
+    pub custom_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
+    pub selected_tools: Vec<String>,
+    pub read_only: bool,
+    pub allow_outside_cwd: bool,
+    pub model: SystemPromptModel,
+    pub thinking_level: String,
+    pub context_window: u64,
+    pub auto_compaction: bool,
+    pub auto_compact_threshold: Option<u64>,
+    pub autocompact_buffer: Option<u64>,
+    pub custom_agent_paths: Vec<PathBuf>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub auto_discover_mcp: bool,
+    pub deferred_tools: Vec<String>,
+    pub session_path: Option<PathBuf>,
+    pub max_turns: Option<usize>,
+    pub steering_mode: QueueMode,
+    pub follow_up_mode: QueueMode,
+    pub tool_execution_mode: ToolExecutionMode,
+    pub default_project_trust: DefaultProjectTrust,
+    pub trust_override: Option<bool>,
+    pub cost_cache_read_per_m: f64,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::from("."),
+            agent_dir: None,
+            skill_paths: Vec::new(),
+            prompt_paths: Vec::new(),
+            include_default_skills: true,
+            load_instructions: true,
+            custom_prompt: None,
+            append_system_prompt: None,
+            selected_tools: Vec::new(),
+            read_only: false,
+            allow_outside_cwd: false,
+            model: SystemPromptModel {
+                id: "default".into(),
+                name: "default".into(),
+                provider: "openai-compatible".into(),
+            },
+            thinking_level: "off".into(),
+            context_window: 128_000,
+            auto_compaction: true,
+            auto_compact_threshold: None,
+            autocompact_buffer: None,
+            custom_agent_paths: Vec::new(),
+            mcp_servers: Vec::new(),
+            auto_discover_mcp: true,
+            deferred_tools: Vec::new(),
+            session_path: None,
+            max_turns: None,
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::OneAtATime,
+            tool_execution_mode: ToolExecutionMode::Parallel,
+            default_project_trust: DefaultProjectTrust::Always,
+            trust_override: None,
+            cost_cache_read_per_m: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommandInfo {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub file_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsageSummary {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessStateSnapshot {
+    pub model: SystemPromptModel,
+    pub thinking_level: String,
+    pub is_streaming: bool,
+    pub auto_compaction: bool,
+    pub message_count: usize,
+    pub estimated_tokens: u64,
+    pub context_window: u64,
+    pub pending_tool_calls: Vec<String>,
+    pub pending_steering: usize,
+    pub pending_follow_up: usize,
+    pub turns: usize,
+    pub error_message: Option<String>,
+    pub usage: HarnessUsageSummary,
+    pub cache_stats: CacheStatsSummary,
+    pub tool_execution_mode: ToolExecutionMode,
+    pub project_trust: ProjectTrustDecisionInfo,
+    pub mcp_resources_count: usize,
+    pub mcp_prompts_count: usize,
+    pub plan: CodingPlanState,
+    pub context: ContextBreakdown,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessInspection {
+    pub cwd: PathBuf,
+    pub read_only: bool,
+    pub instructions: Vec<PathBuf>,
+    pub skills: Vec<Skill>,
+    pub custom_agents: Vec<CustomAgent>,
+    pub mcp_instructions: Vec<(String, String)>,
+    pub mcp_resources: Vec<McpResourceInfo>,
+    pub mcp_resource_templates: Vec<McpResourceTemplateInfo>,
+    pub mcp_prompts: Vec<McpPromptInfo>,
+    pub diagnostics: Vec<ResourceDiagnostic>,
+    pub mcp_diagnostics: Vec<String>,
+    pub prompt_templates: Vec<PromptTemplate>,
+    pub tools: Vec<String>,
+    pub deferred_tools: Vec<String>,
+    pub tool_execution_mode: ToolExecutionMode,
+    pub project_trust: ProjectTrustDecisionInfo,
+    pub system_prompt: String,
+    pub system_sections: Vec<(String, String)>,
+    pub context: ContextBreakdown,
+}
+
+#[derive(Clone, Default)]
+pub struct QueueHandle {
+    inner: Arc<Mutex<(VecDeque<String>, VecDeque<String>)>>,
+}
+
+impl QueueHandle {
+    pub fn steer(&self, text: impl Into<String>) {
+        self.inner.lock().unwrap().0.push_back(text.into());
+    }
+
+    pub fn follow_up(&self, text: impl Into<String>) {
+        self.inner.lock().unwrap().1.push_back(text.into());
+    }
+
+    pub fn clear(&self) -> (Vec<String>, Vec<String>) {
+        let mut guard = self.inner.lock().unwrap();
+        (guard.0.drain(..).collect(), guard.1.drain(..).collect())
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let guard = self.inner.lock().unwrap();
+        (guard.0.len(), guard.1.len())
+    }
+
+    fn drain_steering(&self, mode: QueueMode) -> Vec<Message> {
+        let mut guard = self.inner.lock().unwrap();
+        drain_queue(&mut guard.0, mode)
+    }
+
+    fn drain_follow_up(&self, mode: QueueMode) -> Vec<Message> {
+        let mut guard = self.inner.lock().unwrap();
+        drain_queue(&mut guard.1, mode)
+    }
+}
+
+pub struct Harness {
+    config: HarnessConfig,
+    workspace: WorkspaceRoot,
+    shell_output_dir: PathBuf,
+    shell_env: ShellSessionEnv,
+    registry: ToolRegistry,
+    context_files: Vec<ContextFile>,
+    skills: Vec<Skill>,
+    custom_agents: Vec<CustomAgent>,
+    mcp_manager: Option<Arc<McpManager>>,
+    mcp_instructions: Vec<(String, String)>,
+    mcp_diagnostics: Vec<String>,
+    diagnostics: Vec<ResourceDiagnostic>,
+    templates: Vec<PromptTemplate>,
+    system_prompt: String,
+    system_sections: Vec<(String, String)>,
+    baseline_system: Message,
+    messages: Vec<Message>,
+    queues: QueueHandle,
+    usage: UsageTotals,
+    turns: usize,
+    is_streaming: bool,
+    pending_tool_calls: BTreeSet<String>,
+    error_message: Option<String>,
+    last_reported_input_tokens: Option<u64>,
+    last_estimated_at_report: u64,
+    project_trust: ProjectTrustDecisionInfo,
+    compaction_indices: BTreeSet<usize>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.shell_output_dir);
+    }
+}
+
+impl Harness {
+    pub fn new(config: HarnessConfig) -> Result<Self, String> {
+        let base_workspace = WorkspaceRoot::new(&config.cwd, !config.allow_outside_cwd)?;
+
+        let (project_trust, trust_diags) = resolve_project_trust(
+            base_workspace.root(),
+            config.agent_dir.as_deref(),
+            config.trust_override,
+            config.default_project_trust,
+        );
+
+        let context_files = if config.load_instructions {
+            load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
+        } else {
+            Vec::new()
+        };
+
+        let mut skill_res = if config.include_default_skills || !config.skill_paths.is_empty() {
+            load_skills(
+                base_workspace.root(),
+                config.agent_dir.as_deref(),
+                &config.skill_paths,
+                config.include_default_skills,
+            )
+        } else {
+            Default::default()
+        };
+        if !project_trust.trusted {
+            skill_res.skills.retain(|s| s.source != "project");
+        }
+
+        let shell_output_dir = clean_path(std::env::temp_dir().join(format!(
+            "pi-agent-out-{}-{}",
+            std::process::id(),
+            SHELL_OUT_SERIAL.fetch_add(1, Ordering::Relaxed)
+        )));
+        let _ = std::fs::create_dir_all(&shell_output_dir);
+
+        let mut read_roots: Vec<PathBuf> = skill_res
+            .skills
+            .iter()
+            .map(|s| s.base_dir.clone())
+            .collect();
+        read_roots.push(shell_output_dir.clone());
+        let workspace = base_workspace.with_read_roots(read_roots);
+
+        let shell_env = ShellSessionEnv {
+            provider: Some(config.model.provider.clone()),
+            model: Some(config.model.id.clone()),
+            reasoning_level: Some(config.thinking_level.clone()),
+            output_dir: Some(shell_output_dir.clone()),
+        };
+        let mut registry =
+            ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
+                .with_shell_env(shell_env.clone());
+
+        let mut custom_agents = load_custom_agents(
+            workspace.root(),
+            config.agent_dir.as_deref(),
+            &config.custom_agent_paths,
+            config.include_default_skills,
+        );
+        if !project_trust.trusted {
+            custom_agents.retain(|a| a.source != "project");
+        }
+        if !custom_agents.is_empty() {
+            registry.enable_delegate_agent();
+        }
+
+        let (mcp_configs, mut init_mcp_diags) = if config.auto_discover_mcp && project_trust.trusted
+        {
+            discover_mcp_configs(workspace.root(), &config.mcp_servers)
+        } else {
+            (config.mcp_servers.clone(), Vec::new())
+        };
+        init_mcp_diags.extend(trust_diags);
+        if !project_trust.trusted && project_trust.has_project_resources {
+            init_mcp_diags.push(format!(
+                "Untrusted workspace ({}): skipped project-local MCP servers, skills, custom agents, and prompts.",
+                project_trust.source
+            ));
+        }
+        let (mcp_manager, mcp_instructions, mcp_diagnostics) =
+            if !mcp_configs.is_empty() || !init_mcp_diags.is_empty() {
+                let mgr = Arc::new(McpManager::connect_sync(
+                    workspace.root(),
+                    &mcp_configs,
+                    init_mcp_diags,
+                ));
+                let instrs = mgr.instructions().to_vec();
+                let diags = mgr.diagnostics().to_vec();
+                registry.attach_mcp(mgr.clone());
+                (Some(mgr), instrs, diags)
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
+
+        if !config.deferred_tools.is_empty() {
+            registry = registry.with_deferred_tools(config.deferred_tools.clone());
+        }
+
+        let mut templates = load_prompt_templates(
+            workspace.root(),
+            config.agent_dir.as_deref(),
+            &config.prompt_paths,
+            config.include_default_skills,
+        );
+        if !project_trust.trusted {
+            let gated_prompts_dir = clean_path(workspace.root().join(".pi").join("prompts"));
+            templates.retain(|t| !clean_path(t.file_path.clone()).starts_with(&gated_prompts_dir));
+        }
+
+        let prompt_opts = BuildSystemPromptOptions {
+            custom_prompt: config.custom_prompt.clone(),
+            force_system_prompt: None,
+            selected_tools: registry.selected_names(),
+            hidden_tools: Vec::new(),
+            tool_snippets: registry.snippets(),
+            tool_guidelines: registry.guidelines(),
+            prompt_guidelines: Vec::new(),
+            append_system_prompt: config.append_system_prompt.clone(),
+            sections: Vec::new(),
+            model: Some(config.model.clone()),
+            cwd: workspace.root().to_path_buf(),
+            context_files: context_files.clone(),
+            skills: skill_res.skills.clone(),
+            custom_agents: custom_agents.clone(),
+            mcp_instructions: mcp_instructions.clone(),
+        };
+
+        let prompt_state = build_system_prompt_state(&prompt_opts)?;
+        let system_prompt = build_system_prompt(&prompt_opts)?;
+        let system_sections = prompt_state.sections.clone().unwrap_or_default();
+
+        let mut sys_meta = Fields::new();
+        if let Some(ref sections) = prompt_state.sections {
+            let mut section_map = Map::new();
+            for (k, v) in sections {
+                section_map.insert(k.clone(), Value::String(v.clone()));
+            }
+            sys_meta.insert("sections".into(), Value::Object(section_map));
+        }
+        sys_meta.insert("timestamp".into(), now_unix_ms().into());
+        let baseline_system = Message::System {
+            content: UserContent::Text(prompt_state.content),
+            metadata: sys_meta,
+        };
+
+        let mut h = Self {
+            config,
+            workspace,
+            shell_output_dir,
+            shell_env,
+            registry,
+            context_files,
+            skills: skill_res.skills,
+            custom_agents,
+            mcp_manager,
+            mcp_instructions,
+            mcp_diagnostics,
+            diagnostics: skill_res.diagnostics,
+            templates,
+            system_prompt,
+            system_sections,
+            baseline_system: baseline_system.clone(),
+            messages: vec![baseline_system],
+            queues: QueueHandle::default(),
+            usage: create_usage_totals(),
+            turns: 0,
+            is_streaming: false,
+            pending_tool_calls: BTreeSet::new(),
+            error_message: None,
+            last_reported_input_tokens: None,
+            last_estimated_at_report: 0,
+            project_trust,
+            compaction_indices: BTreeSet::new(),
+        };
+        if let Some(ref session_file) = h.config.session_path.clone()
+            && session_file.is_file()
+        {
+            h.load_session_from(session_file)?;
+        }
+        Ok(h)
+    }
+
+    pub fn config(&self) -> &HarnessConfig {
+        &self.config
+    }
+
+    pub fn workspace(&self) -> &WorkspaceRoot {
+        &self.workspace
+    }
+
+    pub fn registry(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
+    }
+
+    pub fn instructions(&self) -> &[ContextFile] {
+        &self.context_files
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    pub fn usage(&self) -> &UsageTotals {
+        &self.usage
+    }
+
+    pub fn custom_agents(&self) -> &[CustomAgent] {
+        &self.custom_agents
+    }
+
+    pub fn mcp_manager(&self) -> Option<&Arc<McpManager>> {
+        self.mcp_manager.as_ref()
+    }
+
+    pub fn project_trust(&self) -> &ProjectTrustDecisionInfo {
+        &self.project_trust
+    }
+
+    pub fn cache_stats(&self) -> CacheStatsSummary {
+        compute_cache_stats(
+            &self.messages,
+            &self.compaction_indices,
+            self.config.cost_cache_read_per_m,
+        )
+    }
+
+    pub fn drain_mcp_notifications(&self) -> Vec<McpServerNotification> {
+        self.mcp_manager
+            .as_ref()
+            .map(|m| m.drain_notifications())
+            .unwrap_or_default()
+    }
+
+    pub fn inspect(&self) -> HarnessInspection {
+        HarnessInspection {
+            cwd: self.workspace.root().to_path_buf(),
+            read_only: self.config.read_only,
+            instructions: self.context_files.iter().map(|c| c.path.clone()).collect(),
+            skills: self.skills.clone(),
+            custom_agents: self.custom_agents.clone(),
+            mcp_instructions: self.mcp_instructions.clone(),
+            mcp_resources: self
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.resources().to_vec())
+                .unwrap_or_default(),
+            mcp_resource_templates: self
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.resource_templates().to_vec())
+                .unwrap_or_default(),
+            mcp_prompts: self
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.prompts().to_vec())
+                .unwrap_or_default(),
+            diagnostics: self.diagnostics.clone(),
+            mcp_diagnostics: self.mcp_diagnostics.clone(),
+            prompt_templates: self.templates.clone(),
+            tools: self.registry.selected_names(),
+            deferred_tools: self.registry.deferred_names(),
+            tool_execution_mode: self.config.tool_execution_mode,
+            project_trust: self.project_trust.clone(),
+            system_prompt: self.system_prompt.clone(),
+            system_sections: self.system_sections.clone(),
+            context: self.context_breakdown(),
+        }
+    }
+
+    pub fn plan(&self) -> CodingPlanState {
+        self.registry.plan_snapshot()
+    }
+
+    pub fn set_model<P: ModelProvider>(
+        &mut self,
+        provider: &mut P,
+        spec: ModelSpec,
+    ) -> Result<(), String> {
+        provider.set_model(&spec)?;
+        let provider_name = if spec.provider.trim().is_empty() {
+            self.config.model.provider.clone()
+        } else {
+            spec.provider.clone()
+        };
+        let display_name = if spec.name.trim().is_empty() {
+            spec.id.clone()
+        } else {
+            spec.name.clone()
+        };
+        self.config.model = SystemPromptModel {
+            id: spec.id,
+            name: display_name,
+            provider: provider_name,
+        };
+        self.config.context_window = spec.context_window.max(1024);
+        self.config.cost_cache_read_per_m = spec.cost_cache_read_per_m;
+        self.registry.set_shell_model(
+            &self.config.model.provider,
+            &self.config.model.id,
+            &self.config.thinking_level,
+        );
+        self.rebuild_system_message()
+    }
+
+    pub fn set_thinking_level(&mut self, level: &str) -> Result<(), String> {
+        let normalized = level.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        ) {
+            return Err(format!(
+                "Invalid thinking level {level:?} (expected off|minimal|low|medium|high|xhigh)"
+            ));
+        }
+        self.config.thinking_level = normalized;
+        self.registry.set_shell_model(
+            &self.config.model.provider,
+            &self.config.model.id,
+            &self.config.thinking_level,
+        );
+        Ok(())
+    }
+
+    pub fn set_auto_compaction(&mut self, enabled: bool) {
+        self.config.auto_compaction = enabled;
+    }
+
+    pub fn set_auto_compact_threshold(&mut self, threshold: Option<u64>) -> Result<u64, String> {
+        if let Some(t) = threshold
+            && t == 0
+        {
+            return Err("auto-compact threshold must be positive".into());
+        }
+        self.config.auto_compact_threshold = threshold;
+        self.config.auto_compaction = true;
+        Ok(self.effective_auto_compact_at())
+    }
+
+    pub fn effective_autocompact_buffer(&self) -> u64 {
+        if !self.config.auto_compaction {
+            return 0;
+        }
+        self.config
+            .autocompact_buffer
+            .unwrap_or_else(|| 33_000.min(self.config.context_window / 5))
+    }
+
+    pub fn effective_auto_compact_at(&self) -> u64 {
+        let cw = self.config.context_window.max(1);
+        let buf = self.effective_autocompact_buffer();
+        self.config
+            .auto_compact_threshold
+            .unwrap_or_else(|| cw.saturating_sub(buf))
+            .min(cw)
+    }
+
+    pub fn set_auto_retry<P: ModelProvider>(&self, provider: &mut P, enabled: bool) {
+        provider.set_auto_retry(enabled);
+    }
+
+    fn compaction_keep_recent_tokens(&self) -> u64 {
+        if self.config.context_window <= 4096 {
+            (self.config.context_window / 3).max(1)
+        } else {
+            16_000.min(self.config.context_window / 2)
+        }
+    }
+
+    pub fn compact(&mut self, custom_instructions: Option<&str>) -> CompactionResult {
+        let plan = self.plan();
+        let keep_recent = self.compaction_keep_recent_tokens();
+        let res = compact_messages(&mut self.messages, &plan, keep_recent, custom_instructions);
+        if res.compacted {
+            let sys_offset = usize::from(matches!(
+                self.messages.first(),
+                Some(Message::System { .. })
+            ));
+            self.compaction_indices.insert(sys_offset);
+            self.last_reported_input_tokens = None;
+            self.last_estimated_at_report = 0;
+        }
+        res
+    }
+
+    pub async fn compact_with_provider<P: ModelProvider>(
+        &mut self,
+        provider: &mut P,
+        custom_instructions: Option<&str>,
+        cancel: CancellationToken,
+    ) -> CompactionResult {
+        let keep_recent = self.compaction_keep_recent_tokens();
+        let before_tokens = estimate_messages_tokens(&self.messages);
+        let Some((start_idx, cut_idx)) = select_compaction_split(&self.messages, keep_recent)
+        else {
+            return CompactionResult {
+                compacted: false,
+                mode: "none".into(),
+                removed_messages: 0,
+                before_tokens,
+                after_tokens: before_tokens,
+                summary: None,
+            };
+        };
+
+        let plan = self.plan();
+        let prompt_text = format_messages_for_summarizer(
+            &self.messages[start_idx..cut_idx],
+            &plan,
+            custom_instructions,
+        );
+        let req = ProviderRequest {
+            model: self.config.model.id.clone(),
+            messages: vec![make_user_message(&prompt_text)],
+            tools: Vec::new(),
+            thinking_level: "off".into(),
+        };
+
+        if let Ok(mut stream) = provider.stream(req, cancel).await {
+            while stream.recv().await.is_some() {}
+            if let Ok(Message::Assistant { content, .. }) = stream.result().await {
+                let text = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_owned();
+                if text.len() >= 20 {
+                    let wrapped =
+                        format!("<compaction_summary mode=\"llm\">\n{text}\n</compaction_summary>");
+                    let res = apply_compaction_summary(
+                        &mut self.messages,
+                        start_idx,
+                        cut_idx,
+                        wrapped,
+                        "llm",
+                    );
+                    if res.compacted {
+                        self.compaction_indices.insert(start_idx);
+                        self.last_reported_input_tokens = None;
+                        self.last_estimated_at_report = 0;
+                    }
+                    return res;
+                }
+            }
+        }
+
+        self.compact(custom_instructions)
+    }
+
+    pub fn context_breakdown(&self) -> ContextBreakdown {
+        compute_context_breakdown(
+            self.config.context_window,
+            self.config.auto_compaction,
+            self.effective_autocompact_buffer(),
+            self.effective_auto_compact_at(),
+            self.config.auto_compact_threshold,
+            &self.system_sections,
+            &self.registry,
+            &self.context_files,
+            &self.skills,
+            &self.custom_agents,
+            &self.mcp_instructions,
+            &self.messages,
+            self.last_reported_input_tokens,
+            self.last_estimated_at_report,
+        )
+    }
+
+    pub fn save_session(&self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let target = path
+            .map(Path::to_path_buf)
+            .or_else(|| self.config.session_path.clone())
+            .ok_or_else(|| "No session path configured".to_owned())?;
+        let header = SessionHeader {
+            version: 1,
+            cwd: self.workspace.root().to_path_buf(),
+            model_id: self.config.model.id.clone(),
+            provider: self.config.model.provider.clone(),
+            thinking_level: self.config.thinking_level.clone(),
+        };
+        save_session(&target, &header, &self.messages, &self.plan())?;
+        Ok(target)
+    }
+
+    pub fn load_session_from(&mut self, path: &Path) -> Result<(), String> {
+        let loaded = load_session(path)?;
+        let non_sys: Vec<Message> = loaded
+            .messages
+            .into_iter()
+            .filter(|m| !matches!(m, Message::System { .. }))
+            .collect();
+        self.messages = vec![self.baseline_system.clone()];
+        self.messages.extend(non_sys);
+        self.registry.set_plan_state(loaded.plan);
+        Ok(())
+    }
+
+    fn rebuild_system_message(&mut self) -> Result<(), String> {
+        let prompt_opts = BuildSystemPromptOptions {
+            custom_prompt: self.config.custom_prompt.clone(),
+            force_system_prompt: None,
+            selected_tools: self.registry.selected_names(),
+            hidden_tools: Vec::new(),
+            tool_snippets: self.registry.snippets(),
+            tool_guidelines: self.registry.guidelines(),
+            prompt_guidelines: Vec::new(),
+            append_system_prompt: self.config.append_system_prompt.clone(),
+            sections: Vec::new(),
+            model: Some(self.config.model.clone()),
+            cwd: self.workspace.root().to_path_buf(),
+            context_files: self.context_files.clone(),
+            skills: self.skills.clone(),
+            custom_agents: self.custom_agents.clone(),
+            mcp_instructions: self.mcp_instructions.clone(),
+        };
+        let prompt_state = build_system_prompt_state(&prompt_opts)?;
+        self.system_prompt = build_system_prompt(&prompt_opts)?;
+        self.system_sections = prompt_state.sections.clone().unwrap_or_default();
+        let mut sys_meta = Fields::new();
+        if let Some(ref sections) = prompt_state.sections {
+            let mut section_map = Map::new();
+            for (k, v) in sections {
+                section_map.insert(k.clone(), Value::String(v.clone()));
+            }
+            sys_meta.insert("sections".into(), Value::Object(section_map));
+        }
+        sys_meta.insert("timestamp".into(), now_unix_ms().into());
+        let sys_msg = Message::System {
+            content: UserContent::Text(prompt_state.content),
+            metadata: sys_meta,
+        };
+        self.baseline_system = sys_msg.clone();
+        if let Some(first) = self.messages.first_mut()
+            && matches!(first, Message::System { .. })
+        {
+            *first = sys_msg;
+        }
+        Ok(())
+    }
+
+    pub fn state_snapshot(&self) -> HarnessStateSnapshot {
+        let (pending_steering, pending_follow_up) = self.queues.counts();
+        let breakdown = self.context_breakdown();
+        HarnessStateSnapshot {
+            model: self.config.model.clone(),
+            thinking_level: self.config.thinking_level.clone(),
+            is_streaming: self.is_streaming,
+            auto_compaction: self.config.auto_compaction,
+            message_count: self.messages.len(),
+            estimated_tokens: breakdown.used_tokens,
+            context_window: self.config.context_window,
+            pending_tool_calls: self.pending_tool_calls.iter().cloned().collect(),
+            pending_steering,
+            pending_follow_up,
+            turns: self.turns,
+            error_message: self.error_message.clone(),
+            usage: HarnessUsageSummary {
+                input: self.usage.input,
+                output: self.usage.output,
+                cache_read: self.usage.cache_read,
+                cache_write: self.usage.cache_write,
+                cost: self.usage.cost,
+            },
+            cache_stats: self.cache_stats(),
+            tool_execution_mode: self.config.tool_execution_mode,
+            project_trust: self.project_trust.clone(),
+            mcp_resources_count: self
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.resources().len())
+                .unwrap_or(0),
+            mcp_prompts_count: self
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.prompts().len())
+                .unwrap_or(0),
+            plan: self.plan(),
+            context: breakdown,
+        }
+    }
+
+    pub fn queue_handle(&self) -> QueueHandle {
+        self.queues.clone()
+    }
+
+    pub fn commands(&self) -> Vec<SlashCommandInfo> {
+        let mut list = Vec::new();
+        for skill in &self.skills {
+            list.push(SlashCommandInfo {
+                name: format!("skill:{}", skill.name),
+                description: skill.description.clone(),
+                source: "skill".into(),
+                file_path: skill.file_path.clone(),
+            });
+        }
+        for tpl in &self.templates {
+            list.push(SlashCommandInfo {
+                name: tpl.name.clone(),
+                description: tpl.description.clone(),
+                source: "prompt".into(),
+                file_path: tpl.file_path.clone(),
+            });
+        }
+        if let Some(ref mcp) = self.mcp_manager {
+            for p in mcp.prompts() {
+                list.push(SlashCommandInfo {
+                    name: format!("mcp:{}:{}", p.server, p.name),
+                    description: p.description.clone().unwrap_or_else(|| "MCP prompt".into()),
+                    source: "mcp".into(),
+                    file_path: self.workspace.root().to_path_buf(),
+                });
+            }
+        }
+        list
+    }
+
+    pub fn steer(&mut self, text: impl Into<String>) {
+        self.queues.steer(text);
+    }
+
+    pub fn follow_up(&mut self, text: impl Into<String>) {
+        self.queues.follow_up(text);
+    }
+
+    pub fn clear_queues(&mut self) -> (Vec<String>, Vec<String>) {
+        self.queues.clear()
+    }
+
+    pub fn reset(&mut self) {
+        self.messages = vec![self.baseline_system.clone()];
+        self.queues.clear();
+        self.registry.set_plan_state(CodingPlanState::default());
+        self.usage = create_usage_totals();
+        self.turns = 0;
+        self.is_streaming = false;
+        self.pending_tool_calls.clear();
+        self.error_message = None;
+        self.last_reported_input_tokens = None;
+        self.last_estimated_at_report = 0;
+        self.compaction_indices.clear();
+    }
+
+    pub fn expand_user_input(&self, input: &str) -> Result<String, String> {
+        if let Some(expanded) = expand_skill_command(input, &self.skills)? {
+            return Ok(expanded);
+        }
+        if let Some(expanded) = expand_prompt_template(input, &self.templates) {
+            return Ok(expanded);
+        }
+        Ok(input.to_owned())
+    }
+
+    async fn expand_mcp_prompt_command(&self, input: &str) -> Result<Option<String>, String> {
+        let trimmed = input.trim();
+        let Some(rest) = trimmed.strip_prefix("/mcp:") else {
+            return Ok(None);
+        };
+        let (head, arg_str) = match rest.split_once(char::is_whitespace) {
+            Some((h, a)) => (h, a.trim()),
+            None => (rest, ""),
+        };
+        let Some((server, prompt_name)) = head.split_once(':') else {
+            return Ok(None);
+        };
+        let Some(ref mcp) = self.mcp_manager else {
+            return Err("No MCP servers connected for /mcp prompt".into());
+        };
+        let mut args = BTreeMap::new();
+        if !arg_str.is_empty() {
+            for tok in crate::pi::prompt::parse_command_args(arg_str) {
+                if let Some((k, v)) = tok.split_once('=') {
+                    args.insert(k.to_owned(), v.to_owned());
+                } else {
+                    args.insert("input".to_owned(), tok);
+                }
+            }
+        }
+        let (desc, text) = mcp.get_prompt(server, prompt_name, args).await?;
+        Ok(Some(match desc {
+            Some(d) if !d.is_empty() => {
+                format!("# MCP Prompt {server}:{prompt_name}\n{d}\n\n{text}")
+            }
+            _ => text,
+        }))
+    }
+
+    pub async fn prompt<P: ModelProvider>(
+        &mut self,
+        input: &str,
+        provider: &mut P,
+        events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Message>, String> {
+        let expanded = if let Some(mcp_text) = self.expand_mcp_prompt_command(input).await? {
+            mcp_text
+        } else {
+            self.expand_user_input(input)?
+        };
+        let prompt_msg = make_user_message(&expanded);
+        self.run_with_loop(
+            LoopEntry::Prompt(vec![prompt_msg]),
+            provider,
+            events_tx,
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn continue_run<P: ModelProvider>(
+        &mut self,
+        provider: &mut P,
+        events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Message>, String> {
+        if let Some(Message::Assistant { .. }) = self.messages.last() {
+            let steering = self.queues.drain_steering(self.config.steering_mode);
+            if !steering.is_empty() {
+                return self
+                    .run_with_loop(LoopEntry::Prompt(steering), provider, events_tx, cancel)
+                    .await;
+            }
+            let follow_ups = self.queues.drain_follow_up(self.config.follow_up_mode);
+            if !follow_ups.is_empty() {
+                return self
+                    .run_with_loop(LoopEntry::Prompt(follow_ups), provider, events_tx, cancel)
+                    .await;
+            }
+        }
+        self.run_with_loop(LoopEntry::Continue, provider, events_tx, cancel)
+            .await
+    }
+
+    async fn run_with_loop<P: ModelProvider>(
+        &mut self,
+        entry: LoopEntry,
+        provider: &mut P,
+        events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Message>, String> {
+        if self.config.auto_compaction {
+            let threshold = self.effective_auto_compact_at();
+            let used = self.context_breakdown().used_tokens;
+            if used >= threshold {
+                let _ = self
+                    .compact_with_provider(provider, None, cancel.clone())
+                    .await;
+            }
+        }
+        self.is_streaming = true;
+        self.error_message = None;
+        let sse_cancel = cancel.child_token();
+        if let Some(ref mcp) = self.mcp_manager {
+            mcp.start_sse_listeners(sse_cancel.clone());
+        }
+        let declarations = self.registry.declarations();
+        let context = AgentContext {
+            messages: self.messages.clone(),
+        };
+        let baseline_raw_tokens =
+            raw_active_token_estimate(&self.system_sections, &self.registry, &self.messages);
+        let mut host = HarnessLoopHost {
+            config: &self.config,
+            shell_env: &self.shell_env,
+            registry: &self.registry,
+            custom_agents: &self.custom_agents,
+            mcp_manager: self.mcp_manager.as_ref(),
+            declarations,
+            provider,
+            events_tx,
+            cancel,
+            started_at: Instant::now(),
+            queues: self.queues.clone(),
+            usage: &mut self.usage,
+            turns: &mut self.turns,
+            turn_count_this_run: 0,
+            pending_tool_calls: &mut self.pending_tool_calls,
+            error_message: &mut self.error_message,
+            last_reported_input_tokens: &mut self.last_reported_input_tokens,
+            last_estimated_at_report: &mut self.last_estimated_at_report,
+            baseline_raw_tokens,
+            messages_out: Vec::new(),
+            new_messages: Vec::new(),
+        };
+
+        let result = match entry {
+            LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
+            LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
+        };
+        sse_cancel.cancel();
+        self.is_streaming = false;
+        self.pending_tool_calls.clear();
+        match result {
+            Ok(new_msgs) => {
+                self.messages.extend(new_msgs.clone());
+                if let Some(ref session_file) = self.config.session_path {
+                    let _ = self.save_session(Some(session_file));
+                }
+                Ok(new_msgs)
+            }
+            Err(err) => {
+                self.error_message = Some(err.clone());
+                if let Some(ref session_file) = self.config.session_path {
+                    let _ = self.save_session(Some(session_file));
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+enum LoopEntry {
+    Prompt(Vec<Message>),
+    Continue,
+}
+
+struct HarnessLoopHost<'a, P: ModelProvider> {
+    config: &'a HarnessConfig,
+    shell_env: &'a ShellSessionEnv,
+    registry: &'a ToolRegistry,
+    custom_agents: &'a [CustomAgent],
+    mcp_manager: Option<&'a Arc<McpManager>>,
+    declarations: Vec<Value>,
+    provider: &'a mut P,
+    events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    cancel: CancellationToken,
+    started_at: Instant,
+    queues: QueueHandle,
+    usage: &'a mut UsageTotals,
+    turns: &'a mut usize,
+    turn_count_this_run: usize,
+    pending_tool_calls: &'a mut BTreeSet<String>,
+    error_message: &'a mut Option<String>,
+    last_reported_input_tokens: &'a mut Option<u64>,
+    last_estimated_at_report: &'a mut u64,
+    baseline_raw_tokens: u64,
+    messages_out: Vec<Message>,
+    new_messages: Vec<Message>,
+}
+
+impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
+    fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
+        match &event {
+            AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+                self.pending_tool_calls.insert(tool_call_id.clone());
+            }
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                self.pending_tool_calls.remove(tool_call_id);
+            }
+            AgentEvent::MessageEnd { message } => {
+                self.messages_out.push(message.clone());
+            }
+            AgentEvent::TurnEnd { message, .. } => {
+                *self.turns += 1;
+                self.turn_count_this_run += 1;
+                if let Message::Assistant { metadata, .. } = message {
+                    if let Some(err) = metadata.get("errorMessage").and_then(Value::as_str) {
+                        *self.error_message = Some(err.to_owned());
+                    }
+                    if let Some(raw_usage) = metadata.get("usage")
+                        && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
+                    {
+                        let _ = add_usage_to_totals(self.usage, &parsed);
+                        let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
+                        if total_prompt > 0 {
+                            *self.last_reported_input_tokens = Some(total_prompt);
+                            let delta_msgs = estimate_messages_tokens(&self.messages_out);
+                            *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
+                        }
+                    }
+                }
+            }
+            AgentEvent::AgentEnd { messages } => {
+                self.new_messages = messages.clone();
+            }
+            _ => {}
+        }
+        if let Some(tx) = &self.events_tx {
+            let _ = tx.send(event);
+        }
+        Ok(())
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.registry.has_tool(name)
+    }
+
+    fn monotonic_ms(&mut self) -> f64 {
+        self.started_at.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn timestamp_ms(&mut self) -> u64 {
+        now_unix_ms()
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn tool_execution_mode(&self) -> ToolExecutionMode {
+        self.config.tool_execution_mode
+    }
+
+    fn is_tool_sequential(&self, name: &str) -> bool {
+        self.registry.tool_is_sequential(name)
+    }
+
+    async fn execute_batch_parallel(
+        &mut self,
+        prepared: Vec<(ToolCall, Fields)>,
+    ) -> Result<Vec<(ToolCall, Fields, Result<AgentToolResult, String>, u64)>, String> {
+        let futs = prepared.into_iter().map(|(call, args)| {
+            let registry = self.registry.clone();
+            let cancel = self.cancel.clone();
+            let events_tx = self.events_tx.clone();
+            let started = Instant::now();
+            async move {
+                let res = if call.name == "delegate_agent" {
+                    Err("delegate_agent must run sequentially".to_owned())
+                } else {
+                    let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
+                    let mut fut = std::pin::pin!(registry.execute_with_progress(
+                        &call,
+                        &args,
+                        &cancel,
+                        Some(ptx),
+                    ));
+                    let mut channel_open = true;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            val = prx.recv(), if channel_open => match val {
+                                Some(partial_result) => {
+                                    if let Some(ref tx) = events_tx {
+                                        let _ = tx.send(AgentEvent::ToolExecutionUpdate {
+                                            tool_call_id: call.id.clone(),
+                                            tool_name: call.name.clone(),
+                                            args: call.arguments.clone(),
+                                            partial_result,
+                                        });
+                                    }
+                                }
+                                None => channel_open = false,
+                            },
+                            res = &mut fut => {
+                                while let Ok(partial_result) = prx.try_recv() {
+                                    if let Some(ref tx) = events_tx {
+                                        let _ = tx.send(AgentEvent::ToolExecutionUpdate {
+                                            tool_call_id: call.id.clone(),
+                                            tool_name: call.name.clone(),
+                                            args: call.arguments.clone(),
+                                            partial_result,
+                                        });
+                                    }
+                                }
+                                break res;
+                            }
+                        }
+                    }
+                };
+                let duration_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
+                (call, args, res, duration_ms)
+            }
+        });
+        let out = join_all(futs).await;
+        self.declarations = self.registry.declarations();
+        Ok(out)
+    }
+
+    fn prepare_arguments(&mut self, tool_call: &ToolCall) -> Result<Fields, String> {
+        self.registry.prepare_arguments(tool_call)
+    }
+
+    fn validate_arguments(&mut self, prepared: &ToolCall) -> Result<Fields, String> {
+        self.registry.validate_arguments(prepared)
+    }
+
+    async fn execute(
+        &mut self,
+        tool_call: &ToolCall,
+        args: &Fields,
+        on_progress: &mut dyn FnMut(&mut Self, Value),
+    ) -> Result<AgentToolResult, String> {
+        if tool_call.name == "delegate_agent" {
+            let input: DelegateAgentInput = serde_json::from_value(Value::Object(args.clone()))
+                .map_err(|e| format!("Invalid delegate_agent args: {e}"))?;
+            let Some(agent) = self
+                .custom_agents
+                .iter()
+                .find(|a| a.name == input.agent)
+                .cloned()
+            else {
+                return Err(format!("Custom agent {:?} not found", input.agent));
+            };
+            return run_delegated_subagent(
+                &agent,
+                &input.task,
+                self.config,
+                self.shell_env,
+                self.registry,
+                self.mcp_manager,
+                self.provider,
+                &self.cancel,
+            )
+            .await;
+        }
+
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
+        let mut fut =
+            std::pin::pin!(registry.execute_with_progress(tool_call, args, &cancel, Some(ptx)));
+        let mut channel_open = true;
+        let res = loop {
+            tokio::select! {
+                biased;
+                val = prx.recv(), if channel_open => match val {
+                    Some(v) => on_progress(self, v),
+                    None => channel_open = false,
+                },
+                res = &mut fut => {
+                    while let Ok(v) = prx.try_recv() {
+                        on_progress(self, v);
+                    }
+                    break res;
+                }
+            }
+        };
+        // Refresh declared tool schemas in case `tool_search` (or direct call) activated deferred tools.
+        self.declarations = self.registry.declarations();
+        res
+    }
+}
+
+struct SubagentHost<'a, P: ModelProvider> {
+    model: String,
+    thinking_level: String,
+    registry: ToolRegistry,
+    declarations: Vec<Value>,
+    provider: &'a mut P,
+    cancel: CancellationToken,
+    started: Instant,
+    turns: usize,
+}
+
+impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
+    fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
+        if let AgentEvent::TurnEnd { .. } = event {
+            self.turns += 1;
+        }
+        Ok(())
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.registry.has_tool(name)
+    }
+
+    fn monotonic_ms(&mut self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn timestamp_ms(&mut self) -> u64 {
+        now_unix_ms()
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn prepare_arguments(&mut self, tool_call: &ToolCall) -> Result<Fields, String> {
+        self.registry.prepare_arguments(tool_call)
+    }
+
+    fn validate_arguments(&mut self, prepared: &ToolCall) -> Result<Fields, String> {
+        self.registry.validate_arguments(prepared)
+    }
+
+    async fn execute(
+        &mut self,
+        tool_call: &ToolCall,
+        args: &Fields,
+        _on_progress: &mut dyn FnMut(&mut Self, Value),
+    ) -> Result<AgentToolResult, String> {
+        self.registry.execute(tool_call, args, &self.cancel).await
+    }
+}
+
+impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
+    fn thinking_level(&self) -> &str {
+        &self.thinking_level
+    }
+
+    fn declarations(&self) -> &[Value] {
+        &self.declarations
+    }
+
+    async fn steering(&mut self) -> Result<Vec<Message>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn stream(
+        &mut self,
+        messages: Vec<Message>,
+    ) -> Result<EventStream<Value, Message>, String> {
+        let req = ProviderRequest {
+            model: self.model.clone(),
+            messages,
+            tools: self.declarations.clone(),
+            thinking_level: self.thinking_level.clone(),
+        };
+        self.provider.stream(req, self.cancel.clone()).await
+    }
+
+    async fn finish_turn(
+        &mut self,
+        _context: &AgentContext,
+        _assistant: &Message,
+        _tools: &[Message],
+    ) -> Result<Decision, String> {
+        if self.cancel.is_cancelled() || self.turns + 1 >= 4 {
+            return Ok(Decision::End);
+        }
+        Ok(Decision::Default)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delegated_subagent<P: ModelProvider>(
+    agent: &CustomAgent,
+    task: &str,
+    config: &HarnessConfig,
+    shell_env: &ShellSessionEnv,
+    parent_registry: &ToolRegistry,
+    mcp_manager: Option<&Arc<McpManager>>,
+    provider: &mut P,
+    cancel: &CancellationToken,
+) -> Result<AgentToolResult, String> {
+    let sub_tools: Vec<String> = if !agent.tools.is_empty() {
+        agent
+            .tools
+            .iter()
+            .filter(|t| t.as_str() != "delegate_agent")
+            .cloned()
+            .collect()
+    } else if agent.read_only {
+        vec!["read".into(), "grep".into(), "find".into(), "ls".into()]
+    } else {
+        vec![
+            "read".into(),
+            "grep".into(),
+            "find".into(),
+            "ls".into(),
+            "bash".into(),
+            "edit".into(),
+            "write".into(),
+        ]
+    };
+    let mut sub_reg = ToolRegistry::coding(
+        parent_registry.workspace().clone(),
+        &sub_tools,
+        agent.read_only || config.read_only,
+    )?
+    .with_shell_env(shell_env.clone());
+    if let Some(mgr) = mcp_manager {
+        sub_reg.attach_mcp(mgr.clone());
+    }
+
+    let model = agent
+        .model
+        .clone()
+        .unwrap_or_else(|| config.model.id.clone());
+    let sys = Message::System {
+        content: UserContent::Text(format!(
+            "You are subagent '{}': {}\n\n{}",
+            agent.name, agent.description, agent.instructions
+        )),
+        metadata: Fields::new(),
+    };
+    let mut host = SubagentHost {
+        model: model.clone(),
+        thinking_level: config.thinking_level.clone(),
+        declarations: sub_reg.declarations(),
+        registry: sub_reg,
+        provider,
+        cancel: cancel.clone(),
+        started: Instant::now(),
+        turns: 0,
+    };
+    let ctx = AgentContext {
+        messages: vec![sys],
+    };
+    let out = run_agent_loop(&mut host, ctx, vec![make_user_message(task)]).await?;
+    let reply = out
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Assistant { content, .. } => Some(
+                content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .unwrap_or_else(|| "(subagent returned no text)".to_owned());
+
+    Ok(AgentToolResult {
+        content: vec![Block::Text {
+            text: reply,
+            metadata: Fields::new(),
+        }],
+        details: serde_json::json!({"agent": agent.name, "model": model, "turns": host.turns}),
+        terminate: None,
+        metadata: Fields::new(),
+    })
+}
+
+fn raw_active_token_estimate(
+    system_sections: &[(String, String)],
+    registry: &ToolRegistry,
+    messages: &[Message],
+) -> u64 {
+    let sys_sec_toks: u64 = system_sections
+        .iter()
+        .map(|(_, text)| estimate_text_tokens(text))
+        .sum();
+    let tool_toks: u64 = registry
+        .active_tool_schemas()
+        .iter()
+        .map(|(_, _, schema)| estimate_json_tokens(schema))
+        .sum();
+    let msg_toks = if messages.len() > 1 {
+        estimate_messages_tokens(&messages[1..])
+    } else {
+        0
+    };
+    sys_sec_toks + tool_toks + msg_toks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_context_breakdown(
+    context_window: u64,
+    auto_compaction: bool,
+    autocompact_buffer: u64,
+    auto_compact_at: u64,
+    custom_threshold: Option<u64>,
+    system_sections: &[(String, String)],
+    registry: &ToolRegistry,
+    context_files: &[ContextFile],
+    skills: &[Skill],
+    custom_agents: &[CustomAgent],
+    mcp_instructions: &[(String, String)],
+    messages: &[Message],
+    last_reported_input_tokens: Option<u64>,
+    last_estimated_at_report: u64,
+) -> ContextBreakdown {
+    let cw = context_window.max(1);
+    let pct = |tok: u64| -> f64 { ((tok as f64 / cw as f64) * 1000.0).round() / 10.0 };
+
+    // System prompt vs dedicated prompt buckets
+    let mut sys_prompt_raw = 0u64;
+    let mut sys_prompt_items = Vec::new();
+    for (name, text) in system_sections {
+        if matches!(
+            name.as_str(),
+            "project_context" | "skills" | "mcp_instructions" | "custom_agents"
+        ) {
+            continue;
+        }
+        let t = estimate_text_tokens(text);
+        sys_prompt_raw += t;
+        sys_prompt_items.push(ContextItemDetail {
+            name: name.clone(),
+            tokens: t,
+            detail: None,
+        });
+    }
+
+    let mut mem_items = Vec::new();
+    let mut mem_raw = 0u64;
+    for cf in context_files {
+        let t = estimate_text_tokens(&cf.content);
+        mem_raw += t;
+        mem_items.push(ContextItemDetail {
+            name: cf.path.to_string_lossy().replace('\\', "/"),
+            tokens: t,
+            detail: None,
+        });
+    }
+
+    let mut skill_active_items = Vec::new();
+    let mut skill_active_raw = 0u64;
+    let mut skill_def_items = Vec::new();
+    let mut skill_def_raw = 0u64;
+    for sk in skills {
+        let summary_t = if sk.disable_model_invocation {
+            0
+        } else {
+            estimate_text_tokens(&format!(
+                "{} {} {}",
+                sk.name,
+                sk.description,
+                sk.file_path.display()
+            )) + 10
+        };
+        skill_active_raw += summary_t;
+        skill_active_items.push(ContextItemDetail {
+            name: sk.name.clone(),
+            tokens: summary_t,
+            detail: Some(sk.source.clone()),
+        });
+        let full_t = std::fs::metadata(&sk.file_path)
+            .map(|m| m.len().div_ceil(4))
+            .unwrap_or(summary_t);
+        skill_def_raw += full_t;
+        skill_def_items.push(ContextItemDetail {
+            name: sk.name.clone(),
+            tokens: full_t,
+            detail: Some(sk.file_path.to_string_lossy().replace('\\', "/")),
+        });
+    }
+
+    let mut mcp_instr_items = Vec::new();
+    let mut mcp_instr_raw = 0u64;
+    for (srv, instr) in mcp_instructions {
+        let t = estimate_text_tokens(instr);
+        mcp_instr_raw += t;
+        mcp_instr_items.push(ContextItemDetail {
+            name: srv.clone(),
+            tokens: t,
+            detail: None,
+        });
+    }
+
+    let mut agent_items = Vec::new();
+    let mut agent_raw = 0u64;
+    for ag in custom_agents {
+        let t = estimate_text_tokens(&format!("{} {}", ag.name, ag.description)) + 8;
+        agent_raw += t;
+        agent_items.push(ContextItemDetail {
+            name: ag.name.clone(),
+            tokens: t,
+            detail: Some(ag.source.clone()),
+        });
+    }
+
+    let mut sys_tools_items = Vec::new();
+    let mut sys_tools_raw = 0u64;
+    let mut mcp_tools_items = Vec::new();
+    let mut mcp_tools_raw = 0u64;
+    for (origin, name, schema) in registry.active_tool_schemas() {
+        let t = estimate_json_tokens(&schema);
+        match origin {
+            ToolOrigin::System => {
+                sys_tools_raw += t;
+                sys_tools_items.push(ContextItemDetail {
+                    name,
+                    tokens: t,
+                    detail: None,
+                });
+            }
+            ToolOrigin::Mcp { server } => {
+                mcp_tools_raw += t;
+                mcp_tools_items.push(ContextItemDetail {
+                    name,
+                    tokens: t,
+                    detail: Some(server),
+                });
+            }
+        }
+    }
+
+    let mut sys_def_items = Vec::new();
+    let mut sys_def_raw = 0u64;
+    let mut mcp_def_items = Vec::new();
+    let mut mcp_def_raw = 0u64;
+    for (origin, name, schema) in registry.deferred_tool_schemas() {
+        let t = estimate_json_tokens(&schema);
+        match origin {
+            ToolOrigin::System => {
+                sys_def_raw += t;
+                sys_def_items.push(ContextItemDetail {
+                    name,
+                    tokens: t,
+                    detail: None,
+                });
+            }
+            ToolOrigin::Mcp { server } => {
+                mcp_def_raw += t;
+                mcp_def_items.push(ContextItemDetail {
+                    name,
+                    tokens: t,
+                    detail: Some(server),
+                });
+            }
+        }
+    }
+
+    let msgs_slice = if messages.len() > 1 {
+        &messages[1..]
+    } else {
+        &[]
+    };
+    let messages_raw = estimate_messages_tokens(msgs_slice);
+
+    let (calibrated, scale, raw_delta) = match last_reported_input_tokens {
+        Some(reported) if last_estimated_at_report > 0 && reported >= 50 => {
+            let ratio = (reported as f64 / last_estimated_at_report as f64).clamp(0.5, 2.5);
+            let raw_total_now = raw_active_token_estimate(system_sections, registry, messages);
+            let delta = raw_total_now.saturating_sub(last_estimated_at_report);
+            (true, ratio, delta)
+        }
+        _ => (false, 1.0, 0),
+    };
+
+    let scale_val = |raw: u64| -> u64 { ((raw as f64) * scale).round() as u64 };
+    let added_since_update = scale_val(raw_delta);
+    let sys_prompt_tok = scale_val(sys_prompt_raw);
+    let sys_tools_tok = scale_val(sys_tools_raw);
+    let mcp_tools_tok = scale_val(mcp_tools_raw);
+    let mem_tok = scale_val(mem_raw);
+    let skill_tok = scale_val(skill_active_raw);
+    let mcp_instr_tok = scale_val(mcp_instr_raw);
+    let agent_tok = scale_val(agent_raw);
+    let total_msgs_scaled = scale_val(messages_raw);
+    let msgs_tok = total_msgs_scaled.saturating_sub(added_since_update);
+
+    let used_tokens = sys_prompt_tok
+        + sys_tools_tok
+        + mcp_tools_tok
+        + mem_tok
+        + skill_tok
+        + mcp_instr_tok
+        + agent_tok
+        + msgs_tok
+        + added_since_update;
+    let free_tokens = cw
+        .saturating_sub(used_tokens)
+        .saturating_sub(autocompact_buffer);
+
+    let auto_compact_mode = if !auto_compaction {
+        "off".to_owned()
+    } else if custom_threshold.is_some() {
+        "custom".to_owned()
+    } else {
+        "auto".to_owned()
+    };
+
+    ContextBreakdown {
+        context_window: cw,
+        used_tokens,
+        used_percent: pct(used_tokens),
+        free_tokens,
+        free_percent: pct(free_tokens),
+        autocompact_buffer,
+        autocompact_buffer_percent: pct(autocompact_buffer),
+        auto_compaction,
+        auto_compact_at,
+        auto_compact_mode,
+        calibrated,
+        added_since_update,
+        system_prompt: ContextCategoryBreakdown {
+            tokens: sys_prompt_tok,
+            percent: pct(sys_prompt_tok),
+            count: sys_prompt_items.len(),
+            items: sys_prompt_items,
+        },
+        system_tools: ContextCategoryBreakdown {
+            tokens: sys_tools_tok,
+            percent: pct(sys_tools_tok),
+            count: sys_tools_items.len(),
+            items: sys_tools_items,
+        },
+        mcp_tools: ContextCategoryBreakdown {
+            tokens: mcp_tools_tok,
+            percent: pct(mcp_tools_tok),
+            count: mcp_tools_items.len(),
+            items: mcp_tools_items,
+        },
+        memory_files: ContextCategoryBreakdown {
+            tokens: mem_tok,
+            percent: pct(mem_tok),
+            count: mem_items.len(),
+            items: mem_items,
+        },
+        skills: ContextCategoryBreakdown {
+            tokens: skill_tok,
+            percent: pct(skill_tok),
+            count: skill_active_items.len(),
+            items: skill_active_items,
+        },
+        mcp_instructions: ContextCategoryBreakdown {
+            tokens: mcp_instr_tok,
+            percent: pct(mcp_instr_tok),
+            count: mcp_instr_items.len(),
+            items: mcp_instr_items,
+        },
+        custom_agents: ContextCategoryBreakdown {
+            tokens: agent_tok,
+            percent: pct(agent_tok),
+            count: agent_items.len(),
+            items: agent_items,
+        },
+        messages: ContextCategoryBreakdown {
+            tokens: msgs_tok,
+            percent: pct(msgs_tok),
+            count: msgs_slice.len(),
+            items: Vec::new(),
+        },
+        mcp_tools_deferred: ContextCategoryBreakdown {
+            tokens: mcp_def_raw,
+            percent: pct(mcp_def_raw),
+            count: mcp_def_items.len(),
+            items: mcp_def_items,
+        },
+        system_tools_deferred: ContextCategoryBreakdown {
+            tokens: sys_def_raw,
+            percent: pct(sys_def_raw),
+            count: sys_def_items.len(),
+            items: sys_def_items,
+        },
+        skills_deferred: ContextCategoryBreakdown {
+            tokens: skill_def_raw,
+            percent: pct(skill_def_raw),
+            count: skill_def_items.len(),
+            items: skill_def_items,
+        },
+    }
+}
+
+impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
+    fn thinking_level(&self) -> &str {
+        &self.config.thinking_level
+    }
+
+    fn declarations(&self) -> &[Value] {
+        &self.declarations
+    }
+
+    async fn steering(&mut self) -> Result<Vec<Message>, String> {
+        Ok(self.queues.drain_steering(self.config.steering_mode))
+    }
+
+    async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
+        Ok(self.queues.drain_follow_up(self.config.follow_up_mode))
+    }
+
+    async fn stream(
+        &mut self,
+        messages: Vec<Message>,
+    ) -> Result<EventStream<Value, Message>, String> {
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let req = ProviderRequest {
+            model: self.config.model.id.clone(),
+            messages,
+            tools: self.declarations.clone(),
+            thinking_level: self.config.thinking_level.clone(),
+        };
+        self.provider.stream(req, self.cancel.clone()).await
+    }
+
+    async fn finish_turn(
+        &mut self,
+        _context: &AgentContext,
+        _assistant: &Message,
+        _tools: &[Message],
+    ) -> Result<Decision, String> {
+        if self.cancel.is_cancelled() {
+            return Ok(Decision::End);
+        }
+        if let Some(limit) = self.config.max_turns
+            && self.turn_count_this_run + 1 >= limit
+        {
+            return Ok(Decision::End);
+        }
+        Ok(Decision::Default)
+    }
+}
+
+fn drain_queue(queue: &mut VecDeque<String>, mode: QueueMode) -> Vec<Message> {
+    match mode {
+        QueueMode::All => queue.drain(..).map(|t| make_user_message(&t)).collect(),
+        QueueMode::OneAtATime => queue
+            .pop_front()
+            .map(|t| make_user_message(&t))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn make_user_message(text: &str) -> Message {
+    let mut metadata = Fields::new();
+    metadata.insert("timestamp".into(), now_unix_ms().into());
+    Message::User {
+        content: UserContent::Text(text.to_owned()),
+        metadata,
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

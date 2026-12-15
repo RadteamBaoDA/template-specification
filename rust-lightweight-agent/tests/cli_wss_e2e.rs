@@ -1,0 +1,1042 @@
+use std::fs;
+use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rust_lightweight_agent::harness::HarnessConfig;
+use rust_lightweight_agent::pi::prompt::SystemPromptModel;
+use rust_lightweight_agent::provider::{
+    ApiProtocol, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+    ProviderRequest,
+};
+use rust_lightweight_agent::wss_stream::{AGENT_WSS_SUBPROTOCOL, WssServerConfig, serve_wss};
+use rustls::{ClientConfig, RootCertStore};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_util::sync::CancellationToken;
+
+const BIN: &str = env!("CARGO_BIN_EXE_rust-lightweight-agent");
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pi-e2e-{prefix}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self { path: dir }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn setup_workspace(root: &std::path::Path) {
+    fs::create_dir_all(root.join(".pi").join("skills").join("code-review")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("AGENTS.md"), "Keep CRLF endings in src/lib.rs.").unwrap();
+    fs::write(
+        root.join(".pi")
+            .join("skills")
+            .join("code-review")
+            .join("SKILL.md"),
+        "---\nname: code-review\ndescription: Review Rust code\n---\nAlways read before editing.",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src").join("lib.rs"),
+        "pub fn status() -> &'static str {\r\n    \"old\"\r\n}\r\n",
+    )
+    .unwrap();
+}
+
+async fn spawn_mock_sse_server(turns: Vec<(Duration, Vec<Value>)>) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for (delay, chunks) in turns {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body).await;
+
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                continue;
+            }
+            for chunk in chunks {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let data = format!("data: {chunk}\n\n");
+                let frame = format!("{:x}\r\n{}\r\n", data.len(), data);
+                if socket.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let done = "data: [DONE]\n\n";
+            let done_frame = format!("{:x}\r\n{}\r\n0\r\n\r\n", done.len(), done);
+            let _ = socket.write_all(done_frame.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn cli_inspect_loads_agents_md_skills_and_tools() {
+    let tmp = TempDir::new("inspect");
+    let ws = tmp.path.join("ws");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    setup_workspace(&ws);
+
+    let out = Command::new(BIN)
+        .args(["inspect", "--cwd"])
+        .arg(&ws)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["instructions"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["skills"][0]["name"], "code-review");
+    let sys = parsed["systemPrompt"].as_str().unwrap();
+    assert!(sys.contains("<project_instructions"));
+    assert!(sys.contains("<available_skills>"));
+    assert!(!sys.contains(r"\\?\"));
+    assert!(!sys.contains("//?/"));
+}
+
+#[tokio::test]
+async fn cli_run_streams_jsonl_and_edits_workspace_e2e() {
+    let tmp = TempDir::new("cli-run");
+    setup_workspace(&tmp.path);
+
+    let base_url = spawn_mock_sse_server(vec![
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":10,"total_tokens":60}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"\\\"old\\\"\",\"newText\":\"\\\"new\\\"\"}]}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":70,"completion_tokens":15,"total_tokens":85}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"Done "}}]}),
+                json!({"choices":[{"delta":{"content":"editing."},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":5,"total_tokens":95}}),
+            ],
+        ),
+    ])
+    .await;
+
+    let cwd = tmp.path.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(["run", "--cwd"])
+            .arg(&cwd)
+            .args([
+                "--format",
+                "jsonl",
+                "--api-url",
+                &base_url,
+                "--model",
+                "mock-coder",
+                "Inspect and update src/lib.rs",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| e["type"] == "agent_start"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool_execution_start" && e["toolName"] == "read")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool_execution_start" && e["toolName"] == "edit")
+    );
+    assert!(events.iter().any(|e| e["type"] == "message_update"));
+    assert!(events.iter().any(|e| e["type"] == "agent_end"));
+
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("src").join("lib.rs")).unwrap(),
+        "pub fn status() -> &'static str {\r\n    \"new\"\r\n}\r\n"
+    );
+}
+
+#[tokio::test]
+async fn cli_rpc_mode_commands_and_streaming() {
+    let tmp = TempDir::new("cli-rpc");
+    let ws = tmp.path.join("ws");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    setup_workspace(&ws);
+
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"RPC ok."},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}),
+        ],
+    )])
+    .await;
+
+    let lines = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(BIN)
+            .args(["run", "--cwd"])
+            .arg(&ws)
+            .args(["--agent-dir"])
+            .arg(&agent_dir)
+            .args(["--rpc", "--api-url", &base_url, "--model", "mock-coder"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = StdBufReader::new(stdout);
+
+        writeln!(stdin, r#"{{"id":"1","type":"get_commands"}}"#).unwrap();
+        stdin.flush().unwrap();
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).unwrap();
+        let resp1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(resp1["command"], "get_commands");
+        assert_eq!(resp1["data"]["commands"][0]["name"], "skill:code-review");
+
+        writeln!(
+            stdin,
+            r#"{{"id":"2","type":"prompt","message":"/skill:code-review say hi"}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let mut collected = vec![resp1];
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for agent_end");
+            let val: Value = serde_json::from_str(&line).unwrap();
+            let done = val["type"] == "event" && val["event"]["type"] == "agent_end";
+            collected.push(val);
+            if done {
+                break;
+            }
+        }
+
+        writeln!(stdin, r#"{{"id":"3","type":"get_state"}}"#).unwrap();
+        writeln!(stdin, r#"{{"id":"4","type":"shutdown"}}"#).unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+
+        for line in reader.lines() {
+            let text = line.unwrap();
+            if !text.trim().is_empty() {
+                collected.push(serde_json::from_str(&text).unwrap());
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        collected
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["command"] == "get_state" && v["data"]["usage"]["input"] == 30)
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["command"] == "shutdown" && v["success"] == true)
+    );
+}
+
+#[allow(deprecated)]
+fn build_ephemeral_tls() -> (Vec<u8>, Vec<u8>, Arc<ClientConfig>) {
+    let mut ca_params = CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let client_cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+    (
+        leaf.der().to_vec(),
+        leaf_key.serialize_der(),
+        Arc::new(client_cfg),
+    )
+}
+
+#[tokio::test]
+async fn wss_stream_e2e_skills_tools_and_live_deltas() {
+    let tmp = TempDir::new("wss-e2e");
+    setup_workspace(&tmp.path);
+
+    let base_url = spawn_mock_sse_server(vec![
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"\\\"old\\\"\",\"newText\":\"\\\"wss\\\"\"}]}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":12,"total_tokens":52}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"WSS "}}]}),
+                json!({"choices":[{"delta":{"content":"complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":8,"total_tokens":68}}),
+            ],
+        ),
+    ])
+    .await;
+
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let mut h_cfg = HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    };
+    h_cfg.model = SystemPromptModel {
+        id: "mock-wss".into(),
+        name: "mock-wss".into(),
+        provider: "openai-compatible".into(),
+    };
+
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(base_url, "mock-wss");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "secret-wss-token".into(),
+            harness: h_cfg,
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+
+    let addr = addr_rx.await.unwrap();
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer secret-wss-token"),
+    );
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (mut ws, resp) = timeout(
+        TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(client_tls))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        resp.headers()["sec-websocket-protocol"],
+        AGENT_WSS_SUBPROTOCOL
+    );
+
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"/skill:code-review update lib.rs"}).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let mut deltas = String::new();
+    let mut saw_edit = false;
+    loop {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val["type"] == "event" {
+            let ev = &val["event"];
+            if ev["type"] == "message_update" && ev["assistantMessageEvent"]["type"] == "text_delta"
+            {
+                deltas.push_str(ev["assistantMessageEvent"]["delta"].as_str().unwrap());
+            }
+            if ev["type"] == "tool_execution_start" && ev["toolName"] == "edit" {
+                saw_edit = true;
+            }
+            if ev["type"] == "agent_end" {
+                break;
+            }
+        }
+    }
+    assert!(saw_edit);
+    assert_eq!(deltas, "WSS complete.");
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("src").join("lib.rs")).unwrap(),
+        "pub fn status() -> &'static str {\r\n    \"wss\"\r\n}\r\n"
+    );
+
+    ws.send(WsMessage::text(
+        json!({"id":"s1","type":"get_state"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let state_msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+    let WsMessage::Text(state_txt) = state_msg else {
+        panic!("expected text")
+    };
+    let state_val: Value = serde_json::from_str(&state_txt).unwrap();
+    assert_eq!(state_val["data"]["usage"]["input"], 100);
+    assert_eq!(state_val["data"]["usage"]["output"], 20);
+
+    ws.send(WsMessage::text(
+        json!({"id":"x","type":"shutdown"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert!(timeout(TIMEOUT, srv).await.unwrap().unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn wss_stream_abort_cancels_active_turn() {
+    let tmp = TempDir::new("wss-abort");
+    setup_workspace(&tmp.path);
+
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::from_millis(80),
+        vec![
+            json!({"choices":[{"delta":{"content":"chunk1 "}}]}),
+            json!({"choices":[{"delta":{"content":"chunk2 "}}]}),
+            json!({"choices":[{"delta":{"content":"chunk3 "}}]}),
+            json!({"choices":[{"delta":{"content":"chunk4 "}}]}),
+            json!({"choices":[{"delta":{"content":"chunk5"},"finish_reason":"stop"}]}),
+        ],
+    )])
+    .await;
+
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let h_cfg = HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    };
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(base_url, "mock-abort");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "abort-token".into(),
+            harness: h_cfg,
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+
+    let addr = addr_rx.await.unwrap();
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer abort-token"),
+    );
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (mut ws, _) = timeout(
+        TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(client_tls))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"write slow"}).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait for first delta, then abort mid-stream
+    loop {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val["type"] == "event" && val["event"]["type"] == "message_update" {
+            break;
+        }
+    }
+
+    ws.send(WsMessage::text(
+        json!({"id":"a1","type":"abort"}).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_abort_resp = false;
+    let mut saw_agent_end = false;
+    for _ in 0..20 {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val["command"] == "abort" && val["success"] == true {
+            saw_abort_resp = true;
+        }
+        if val["type"] == "event"
+            && (val["event"]["type"] == "agent_end" || val["event"]["type"] == "turn_error")
+        {
+            saw_agent_end = true;
+            break;
+        }
+    }
+    assert!(saw_abort_resp);
+    assert!(saw_agent_end);
+
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+}
+
+#[test]
+fn cli_skills_list_validate_and_show() {
+    let tmp = TempDir::new("cli-skills");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    setup_workspace(&tmp.path);
+
+    let list_out = Command::new(BIN)
+        .args(["skills", "list", "--cwd"])
+        .arg(&tmp.path)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["skills"][0]["name"], "code-review");
+    assert!(
+        !list_json["skills"][0]["filePath"]
+            .as_str()
+            .unwrap()
+            .contains(r"\\?\")
+    );
+
+    let val_out = Command::new(BIN)
+        .args(["skills", "validate", "--cwd"])
+        .arg(&tmp.path)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(val_out.status.success());
+    let val_json: Value = serde_json::from_slice(&val_out.stdout).unwrap();
+    assert_eq!(val_json["valid"], true);
+
+    let show_out = Command::new(BIN)
+        .args(["skills", "show", "code-review", "--cwd"])
+        .arg(&tmp.path)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_txt = String::from_utf8(show_out.stdout).unwrap();
+    assert!(show_txt.contains("<skill name=\"code-review\""));
+    assert!(show_txt.contains("Always read before editing."));
+}
+
+#[tokio::test]
+async fn cli_run_accepts_piped_stdin_prompt() {
+    let tmp = TempDir::new("cli-pipe");
+    setup_workspace(&tmp.path);
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"Piped ok."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
+        ],
+    )])
+    .await;
+
+    let cwd = tmp.path.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(BIN)
+            .args(["run", "--cwd"])
+            .arg(&cwd)
+            .args([
+                "--format",
+                "jsonl",
+                "--api-url",
+                &base_url,
+                "--model",
+                "mock",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "Check src/lib.rs").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"type\":\"agent_end\""));
+}
+
+#[tokio::test]
+async fn cli_run_executes_bash_and_inspect_no_shell_disables_shell() {
+    let tmp = TempDir::new("cli-bash");
+    let ws = tmp.path.join("ws");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    setup_workspace(&ws);
+
+    let default_inspect = Command::new(BIN)
+        .args(["inspect", "--cwd"])
+        .arg(&ws)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(default_inspect.status.success());
+    let default_json: Value = serde_json::from_slice(&default_inspect.stdout).unwrap();
+    let default_tools: Vec<&str> = default_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(default_tools.contains(&"bash"));
+
+    let no_shell_inspect = Command::new(BIN)
+        .args(["inspect", "--cwd"])
+        .arg(&ws)
+        .args(["--agent-dir"])
+        .arg(&agent_dir)
+        .args(["--no-shell", "--json"])
+        .output()
+        .unwrap();
+    assert!(no_shell_inspect.status.success());
+    let no_shell_json: Value = serde_json::from_slice(&no_shell_inspect.stdout).unwrap();
+    let no_shell_tools: Vec<&str> = no_shell_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!no_shell_tools.contains(&"bash"));
+    assert!(!no_shell_tools.contains(&"powershell"));
+    assert!(no_shell_tools.contains(&"read"));
+    assert!(no_shell_tools.contains(&"edit"));
+
+    let base_url = spawn_mock_sse_server(vec![
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo run-e2e-ok\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"Bash output verified."},"finish_reason":"stop"}],"usage":{"prompt_tokens":35,"completion_tokens":6,"total_tokens":41}}),
+            ],
+        ),
+    ])
+    .await;
+
+    let cwd = ws.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(["run", "--cwd"])
+            .arg(&cwd)
+            .args(["--agent-dir"])
+            .arg(&agent_dir)
+            .args([
+                "--format",
+                "jsonl",
+                "--api-url",
+                &base_url,
+                "--model",
+                "mock-bash",
+                "Run echo command",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"toolName\":\"bash\""));
+    assert!(stdout.contains("run-e2e-ok"));
+    assert!(stdout.contains("Bash output verified."));
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap() {
+    // 1. Auto-retry 503 -> 200 on OpenAI completions + temperature/reasoning_effort/max_tokens
+    let retry_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let retry_addr = retry_listener.local_addr().unwrap();
+    let (body_tx, body_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut captured_req = String::new();
+        for attempt in 0..2 {
+            let Ok((mut sock, _)) = retry_listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(&mut sock);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body).await;
+            captured_req = String::from_utf8_lossy(&body).into_owned();
+
+            if attempt == 0 {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                    .await;
+            } else {
+                let sse = concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered ok.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let _ = sock.write_all(sse.as_bytes()).await;
+            }
+            let _ = sock.shutdown().await;
+        }
+        let _ = body_tx.send(captured_req);
+    });
+
+    let mut cfg = OpenAiCompatibleConfig::new(format!("http://{retry_addr}/v1"), "gpt-test");
+    cfg.temperature = Some(0.25);
+    cfg.max_tokens = Some(512);
+    cfg.cost_input_per_m = 2.0;
+    cfg.cost_output_per_m = 6.0;
+    let mut prov = OpenAiCompatibleProvider::new(cfg);
+    let mut stream = prov
+        .stream(
+            ProviderRequest {
+                model: "gpt-test".into(),
+                messages: vec![],
+                tools: vec![],
+                thinking_level: "high".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while stream.recv().await.is_some() {}
+    let msg = stream.result().await.unwrap();
+    let sent_body: Value = serde_json::from_str(&body_rx.await.unwrap()).unwrap();
+    assert_eq!(sent_body["max_tokens"], 512);
+    assert_eq!(sent_body["reasoning_effort"], "high");
+    assert!(matches!(
+        msg,
+        rust_lightweight_agent::pi::types::Message::Assistant { .. }
+    ));
+
+    // 2. Native Anthropic Messages SSE + hot-swap via WSS RPC
+    let an_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let an_addr = an_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = an_listener.accept().await else {
+            return;
+        };
+        let mut reader = BufReader::new(&mut sock);
+        let mut path_line = String::new();
+        let _ = reader.read_line(&mut path_line).await;
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        let _ = reader.read_exact(&mut body).await;
+        assert!(path_line.contains("/v1/messages"), "got path: {path_line}");
+
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":15}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ponder\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic reply.\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let _ = sock.write_all(sse.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let tmp = TempDir::new("wss-swap");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    setup_workspace(&tmp.path);
+
+    let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_kp = KeyPair::generate().unwrap();
+    let ca_cert = params.self_signed(&ca_kp).unwrap();
+    let issuer = Issuer::new(params, ca_kp);
+    let leaf_kp = KeyPair::generate().unwrap();
+    let leaf_cert = CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .signed_by(&leaf_kp, &issuer)
+        .unwrap();
+
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let wss_cfg = WssServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        cert_der: leaf_cert.der().to_vec(),
+        key_der: leaf_kp.serialize_der(),
+        token: "tok-swap".into(),
+        harness: HarnessConfig {
+            cwd: tmp.path.clone(),
+            agent_dir: Some(agent_dir),
+            model: SystemPromptModel {
+                id: "initial-model".into(),
+                name: "initial-model".into(),
+                provider: "openai".into(),
+            },
+            ..Default::default()
+        },
+    };
+
+    let an_url = format!("http://{an_addr}/v1");
+    let mut base_prov_cfg = OpenAiCompatibleConfig::new(an_url.clone(), "initial-model");
+    base_prov_cfg.available_models = vec![ModelSpec {
+        id: "claude-sonnet".into(),
+        name: "Claude Sonnet".into(),
+        provider: "anthropic".into(),
+        base_url: Some(an_url),
+        api_key_env: None,
+        api_protocol: ApiProtocol::AnthropicMessages,
+        context_window: 200_000,
+        max_tokens: Some(4096),
+        reasoning: true,
+        cost_input_per_m: 3.0,
+        cost_output_per_m: 15.0,
+        cost_cache_read_per_m: 0.0,
+        cost_cache_write_per_m: 0.0,
+        cache_retention: None,
+    }];
+
+    let srv = tokio::spawn(serve_wss(
+        wss_cfg,
+        move || Ok(OpenAiCompatibleProvider::new(base_prov_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    let wss_addr = timeout(TIMEOUT, addr_rx).await.unwrap().unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let tls_cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+    let mut req = format!("wss://localhost:{}/", wss_addr.port())
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", HeaderValue::from_static("Bearer tok-swap"));
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (ws, _) = timeout(
+        TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(Arc::new(tls_cfg)))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut ws_write, mut ws_read) = ws.split();
+
+    ws_write
+        .send(WsMessage::text(
+            json!({"id": "m1", "type": "set_model", "modelId": "claude-sonnet"}).to_string(),
+        ))
+        .await
+        .unwrap();
+    let m1 = loop {
+        let Some(Ok(WsMessage::Text(t))) = timeout(TIMEOUT, ws_read.next()).await.unwrap() else {
+            panic!("missing set_model resp");
+        };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["id"] == "m1" {
+            break v;
+        }
+    };
+    assert_eq!(m1["success"], true);
+    assert_eq!(m1["data"]["model"]["id"], "claude-sonnet");
+
+    ws_write
+        .send(WsMessage::text(
+            json!({"id": "p1", "type": "prompt", "message": "Hi Anthropic"}).to_string(),
+        ))
+        .await
+        .unwrap();
+
+    let mut text = String::new();
+    loop {
+        let Some(Ok(WsMessage::Text(t))) = timeout(TIMEOUT, ws_read.next()).await.unwrap() else {
+            break;
+        };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["type"] == "event"
+            && v["event"]["type"] == "message_update"
+            && v["event"]["assistantMessageEvent"]["type"] == "text_delta"
+        {
+            text.push_str(
+                v["event"]["assistantMessageEvent"]["delta"]
+                    .as_str()
+                    .unwrap(),
+            );
+        }
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    assert_eq!(text, "Anthropic reply.");
+
+    ws_write
+        .send(WsMessage::text(
+            json!({"id": "bye", "type": "shutdown"}).to_string(),
+        ))
+        .await
+        .unwrap();
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+}

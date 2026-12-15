@@ -1,0 +1,620 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+use rust_lightweight_agent::pi::agents::load_custom_agents;
+use rust_lightweight_agent::pi::cache_stats::compute_cache_stats;
+use rust_lightweight_agent::pi::diff::{EditOp, apply_edits_to_original_content};
+use rust_lightweight_agent::pi::frontmatter::{parse_frontmatter, strip_frontmatter};
+use rust_lightweight_agent::pi::instructions::load_project_context_files;
+use rust_lightweight_agent::pi::prompt::{
+    BuildSystemPromptOptions, SystemPromptModel, build_system_prompt, diff_system_prompt_sections,
+    expand_prompt_template, load_prompt_templates, parse_command_args, substitute_args,
+};
+use rust_lightweight_agent::pi::skills::{
+    DiagnosticKind, SkillReadTool, expand_skill_command, format_skills_for_prompt, load_skills,
+    validate_skill_name,
+};
+use rust_lightweight_agent::pi::trust::{
+    DefaultProjectTrust, ProjectTrustStore, has_trust_requiring_project_resources,
+    resolve_project_trust,
+};
+use rust_lightweight_agent::pi::types::{Block, Fields, Message, StopReason};
+use serde_json::json;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pi-rust-{prefix}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self { path: dir }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn frontmatter_and_context_instructions_ancestor_order() {
+    let tmp = TempDir::new("ctx");
+    let agent_dir = tmp.path.join("agent");
+    let workspace = tmp.path.join("repo").join("packages").join("app");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    fs::write(agent_dir.join("AGENTS.md"), "\u{feff}Global agent rule").unwrap();
+    fs::write(tmp.path.join("repo").join("CLAUDE.md"), "Repo rule").unwrap();
+    fs::write(
+        tmp.path
+            .join("repo")
+            .join("packages")
+            .join("AGENTS.override.md"),
+        "Override rule",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path.join("repo").join("packages").join("AGENTS.md"),
+        "Shadowed by override",
+    )
+    .unwrap();
+    fs::write(workspace.join("AGENTS.md"), "Leaf app rule").unwrap();
+
+    let files = load_project_context_files(&workspace, Some(&agent_dir));
+    let contents: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec![
+            "Global agent rule",
+            "Repo rule",
+            "Override rule",
+            "Leaf app rule",
+        ]
+    );
+
+    let parsed = parse_frontmatter(
+        "\u{feff}---\r\nname: my-skill\r\ndescription: \"Line 1\"\r\ndisable-model-invocation: true\r\n---\r\nBody text\r\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.fields["name"], "my-skill");
+    assert_eq!(parsed.fields["description"], "Line 1");
+    assert_eq!(parsed.fields["disable-model-invocation"], true);
+    assert_eq!(parsed.body, "Body text");
+    assert_eq!(
+        strip_frontmatter("---\ndescription: x\n---\nHello"),
+        "Hello"
+    );
+}
+
+#[test]
+fn skills_discovery_validation_prompt_xml_and_expansion() {
+    let tmp = TempDir::new("skills");
+    let cwd = tmp.path.join("proj");
+    let skills_root = cwd.join(".pi").join("skills");
+    let review_dir = skills_root.join("code-review");
+    let nested_ignored = review_dir.join("ignored-sub");
+    let hidden_dir = skills_root.join("secret-skill");
+    let bad_dir = skills_root.join("Bad_Name");
+    fs::create_dir_all(&nested_ignored).unwrap();
+    fs::create_dir_all(&hidden_dir).unwrap();
+    fs::create_dir_all(&bad_dir).unwrap();
+
+    fs::write(skills_root.join(".gitignore"), "ignored-root.md\n").unwrap();
+    fs::write(
+        skills_root.join("ignored-root.md"),
+        "---\ndescription: should be ignored\n---\nIgnored",
+    )
+    .unwrap();
+    fs::write(
+        skills_root.join("quick-note.md"),
+        "---\nname: quick-note\ndescription: Direct root skill\n---\nUse quick note.",
+    )
+    .unwrap();
+    fs::write(
+        review_dir.join("SKILL.md"),
+        "---\nname: code-review\ndescription: Review diffs & <security> risks\n---\nStep 1: check tests.",
+    )
+    .unwrap();
+    // Should not recurse into nested dir under SKILL.md root:
+    fs::write(
+        nested_ignored.join("SKILL.md"),
+        "---\nname: nested\ndescription: Should not load\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        hidden_dir.join("SKILL.md"),
+        "---\nname: secret-skill\ndescription: Hidden from prompt\ndisable-model-invocation: true\n---\nSecret steps",
+    )
+    .unwrap();
+    fs::write(
+        bad_dir.join("SKILL.md"),
+        "---\nname: Bad_Name\ndescription: Invalid name test\n---\nBody",
+    )
+    .unwrap();
+
+    let extra_dup = tmp.path.join("extra-review");
+    fs::create_dir_all(&extra_dup).unwrap();
+    fs::write(
+        extra_dup.join("SKILL.md"),
+        "---\nname: code-review\ndescription: Duplicate skill\n---\nDup",
+    )
+    .unwrap();
+
+    let loaded = load_skills(&cwd, None, std::slice::from_ref(&extra_dup), true);
+    let names: Vec<&str> = loaded.skills.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"code-review"));
+    assert!(names.contains(&"quick-note"));
+    assert!(names.contains(&"secret-skill"));
+    assert!(!names.contains(&"nested"));
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Collision && d.message.contains("code-review"))
+    );
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Warning && d.message.contains("lowercase"))
+    );
+    assert!(!validate_skill_name("-bad--").is_empty());
+
+    let xml = format_skills_for_prompt(&loaded.skills, SkillReadTool::Read);
+    assert!(xml.contains("<available_skills>"));
+    assert!(xml.contains("Review diffs &amp; &lt;security&gt; risks"));
+    assert!(!xml.contains("secret-skill"));
+
+    let expanded = expand_skill_command("/skill:secret-skill focus auth", &loaded.skills)
+        .unwrap()
+        .unwrap();
+    assert!(expanded.contains("<skill name=\"secret-skill\""));
+    assert!(expanded.contains("Secret steps"));
+    assert!(expanded.ends_with("focus auth"));
+}
+
+#[test]
+fn prompt_templates_and_system_prompt_sections() {
+    let tmp = TempDir::new("prompt");
+    let prompts_dir = tmp.path.join(".pi").join("prompts");
+    fs::create_dir_all(&prompts_dir).unwrap();
+    fs::write(
+        prompts_dir.join("review.md"),
+        "---\ndescription: Review a file\n---\nInspect $1 with ${2:-strict} and rest ${@:2:1}. All=$ARGUMENTS",
+    )
+    .unwrap();
+
+    assert_eq!(
+        parse_command_args(r#"src/main.rs "hello \"world\"" 'single'"#),
+        vec!["src/main.rs", "hello \"world\"", "single"]
+    );
+    assert_eq!(
+        substitute_args("$1 ${2:-def} $@", &["$2".into()]),
+        "$2 def $2"
+    );
+
+    let templates = load_prompt_templates(&tmp.path, None, &[], true);
+    assert_eq!(templates.len(), 1);
+    let expanded = expand_prompt_template("/review \"src/a.rs\" fast extra", &templates).unwrap();
+    assert_eq!(
+        expanded,
+        "Inspect src/a.rs with fast and rest fast. All=src/a.rs fast extra"
+    );
+
+    let opts = BuildSystemPromptOptions {
+        selected_tools: vec!["read".into(), "edit".into()],
+        tool_snippets: BTreeMap::from([
+            ("read".into(), "Read file contents".into()),
+            ("edit".into(), "Edit file".into()),
+        ]),
+        tool_guidelines: BTreeMap::from([(
+            "read".into(),
+            vec!["Use read to examine files instead of cat or sed.".into()],
+        )]),
+        model: Some(SystemPromptModel {
+            id: "test-1".into(),
+            name: "Test Model".into(),
+            provider: "mock".into(),
+        }),
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    };
+    let rendered = build_system_prompt(&opts).unwrap();
+    assert!(rendered.contains("<tools>\n- read: Read file contents"));
+    assert!(rendered.contains("<rules>\n- Use read to examine files instead of cat or sed."));
+    assert!(rendered.contains("<model>\nYou are powered by the model Test Model"));
+    assert!(rendered.contains("<cwd>"));
+
+    let prev = BTreeMap::from([("preamble".into(), "a".into()), ("old".into(), "x".into())]);
+    let curr = BTreeMap::from([("preamble".into(), "b".into()), ("new".into(), "y".into())]);
+    let diff = diff_system_prompt_sections(&prev, &curr).unwrap();
+    assert_eq!(diff.get("preamble"), Some(&Some("b".into())));
+    assert_eq!(diff.get("old"), Some(&None));
+    assert_eq!(diff.get("new"), Some(&Some("y".into())));
+}
+
+#[test]
+fn edit_diff_preserves_mixed_endings_and_supports_fuzzy_fallback() {
+    let mixed = "\u{feff}line1\r\nline2\nline3\r\n";
+    let applied = apply_edits_to_original_content(
+        mixed,
+        &[EditOp {
+            old_text: "line2\n".into(),
+            new_text: "LINE2\nEXTRA\n".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(applied.updated, "\u{feff}line1\r\nLINE2\nEXTRA\nline3\r\n");
+    assert_eq!(applied.first_changed_line, Some(2));
+    assert!(applied.unified_diff.contains("-line2"));
+    assert!(applied.unified_diff.contains("+LINE2"));
+
+    // Fuzzy smart-quote + trailing whitespace fallback
+    let curly = "let msg = \u{201C}hello\u{201D};   \nreturn msg;\n";
+    let fuzzy = apply_edits_to_original_content(
+        curly,
+        &[EditOp {
+            old_text: "let msg = \"hello\";".into(),
+            new_text: "let msg = \"world\";".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(fuzzy.updated, "let msg = \"world\";\nreturn msg;\n");
+
+    // Overlapping edits rejected
+    let err = apply_edits_to_original_content(
+        "abcdef",
+        &[
+            EditOp {
+                old_text: "abcd".into(),
+                new_text: "x".into(),
+            },
+            EditOp {
+                old_text: "cdef".into(),
+                new_text: "y".into(),
+            },
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("overlap"));
+}
+
+#[test]
+fn agent_skills_spec_fields_mismatch_warning_and_clean_paths() {
+    let tmp = TempDir::new("spec-fields");
+    let skill_dir = tmp.path.join("pdf-tools");
+    let mismatch_dir = tmp.path.join("wrong-folder");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::create_dir_all(&mismatch_dir).unwrap();
+
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: pdf-tools\ndescription: Process PDFs\nlicense: MIT\ncompatibility: Requires poppler\nallowed-tools: read grep\nmetadata:\n  author: team-a\n  version: \"1.2\"\n---\nUse pdftotext.",
+    )
+    .unwrap();
+    fs::write(
+        mismatch_dir.join("SKILL.md"),
+        "---\nname: mismatched-name\ndescription: Should warn about parent folder\n---\nBody",
+    )
+    .unwrap();
+
+    let res = load_skills(
+        &tmp.path,
+        Some(&tmp.path),
+        &[skill_dir, mismatch_dir],
+        false,
+    );
+    assert_eq!(res.skills.len(), 2);
+    let pdf = res.skills.iter().find(|s| s.name == "pdf-tools").unwrap();
+    assert_eq!(pdf.license.as_deref(), Some("MIT"));
+    assert_eq!(pdf.compatibility.as_deref(), Some("Requires poppler"));
+    assert_eq!(pdf.allowed_tools, vec!["read", "grep"]);
+    assert_eq!(
+        pdf.metadata.get("author").map(String::as_str),
+        Some("team-a")
+    );
+    assert_eq!(pdf.metadata.get("version").map(String::as_str), Some("1.2"));
+    assert!(!pdf.file_path.to_string_lossy().starts_with(r"\\?\"));
+
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Warning
+                && d.message.contains("does not match parent directory"))
+    );
+}
+
+#[test]
+fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
+    let tmp = TempDir::new("pi-skill-folders");
+    let outside = tmp.path.join("outside");
+    let repo = outside.join("repo");
+    let app = repo.join("packages").join("app");
+    let agent_dir = tmp.path.join("agent-home");
+
+    fs::create_dir_all(outside.join(".agents").join("skills").join("outside-skill")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".agents").join("skills").join("shared-skill")).unwrap();
+    fs::create_dir_all(repo.join(".agents").join("skills").join("nested")).unwrap();
+    fs::create_dir_all(app.join(".agents").join("skills").join("app-skill")).unwrap();
+    fs::create_dir_all(app.join(".pi").join("skills").join("shared-skill")).unwrap();
+    fs::create_dir_all(agent_dir.join("skills").join("shared-skill")).unwrap();
+
+    // Above .git root: must NOT be walked into
+    fs::write(
+        outside
+            .join(".agents")
+            .join("skills")
+            .join("outside-skill")
+            .join("SKILL.md"),
+        "---\nname: outside-skill\ndescription: Above git root\n---\nOutside",
+    )
+    .unwrap();
+
+    // .agents/skills root loose .md must NOT load in Agents discovery mode
+    fs::write(
+        repo.join(".agents").join("skills").join("loose-root.md"),
+        "---\nname: loose-root\ndescription: Loose root markdown\n---\nShould not load",
+    )
+    .unwrap();
+    // Nested .md under .agents/skills/<dir> DOES load in Agents mode when description exists
+    fs::write(
+        repo.join(".agents")
+            .join("skills")
+            .join("nested")
+            .join("sub-note.md"),
+        "---\nname: sub-note\ndescription: Nested agents note\n---\nSub note",
+    )
+    .unwrap();
+
+    // Colliding skill defined at 3 levels: app/.pi/skills > repo/.agents/skills > agent_dir/skills
+    fs::write(
+        repo.join(".agents")
+            .join("skills")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "---\nname: shared-skill\ndescription: Repo agents copy\n---\nRepo copy",
+    )
+    .unwrap();
+    fs::write(
+        app.join(".pi")
+            .join("skills")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "---\nname: shared-skill\ndescription: App pi copy\n---\nApp pi copy",
+    )
+    .unwrap();
+    fs::write(
+        agent_dir
+            .join("skills")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "---\nname: shared-skill\ndescription: User copy\n---\nUser copy",
+    )
+    .unwrap();
+    // Root .md in agent_dir/skills (Pi mode) DOES load
+    fs::write(
+        agent_dir.join("skills").join("user-only.md"),
+        "---\nname: user-only\ndescription: User pi root markdown\n---\nUser root",
+    )
+    .unwrap();
+    fs::write(
+        app.join(".agents")
+            .join("skills")
+            .join("app-skill")
+            .join("SKILL.md"),
+        "---\nname: app-skill\ndescription: App agents skill\n---\nApp skill",
+    )
+    .unwrap();
+
+    let res = load_skills(&app, Some(&agent_dir), &[], true);
+    let names: Vec<&str> = res.skills.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"shared-skill"));
+    assert!(names.contains(&"app-skill"));
+    assert!(names.contains(&"sub-note"));
+    assert!(names.contains(&"user-only"));
+    assert!(!names.contains(&"loose-root"));
+    assert!(!names.contains(&"outside-skill"));
+
+    let winner = res
+        .skills
+        .iter()
+        .find(|s| s.name == "shared-skill")
+        .unwrap();
+    assert_eq!(winner.source, "project");
+    assert_eq!(winner.description, "App pi copy");
+
+    let shared_collisions = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::Collision && d.message.contains("shared-skill"))
+        .count();
+    assert_eq!(shared_collisions, 2);
+
+    let user_skill = res.skills.iter().find(|s| s.name == "user-only").unwrap();
+    assert_eq!(user_skill.source, "user");
+}
+
+#[test]
+fn custom_agents_discovery_precedence_and_system_prompt() {
+    let tmp = TempDir::new("custom-agents");
+    let repo = tmp.path.join("repo");
+    let app = repo.join("app");
+    let agent_dir = tmp.path.join("agent-home");
+
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".agents").join("agents")).unwrap();
+    fs::create_dir_all(app.join(".pi").join("agents")).unwrap();
+    fs::create_dir_all(agent_dir.join("agents")).unwrap();
+
+    fs::write(
+        repo.join(".agents").join("agents").join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Repo reviewer\n---\nRepo instructions",
+    )
+    .unwrap();
+    fs::write(
+        app.join(".pi").join("agents").join("reviewer.md"),
+        "---\nname: reviewer\ndescription: App overrides repo\ntools: read grep\nread-only: true\n---\nApp instructions",
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("agents").join("helper.md"),
+        "---\ndescription: Global user helper\n---\nHelp",
+    )
+    .unwrap();
+
+    let agents = load_custom_agents(&app, Some(&agent_dir), &[], true);
+    assert_eq!(agents.len(), 2);
+    let rev = agents.iter().find(|a| a.name == "reviewer").unwrap();
+    assert_eq!(rev.description, "App overrides repo");
+    assert_eq!(rev.tools, vec!["read", "grep"]);
+    assert!(rev.read_only);
+
+    let helper = agents.iter().find(|a| a.name == "helper").unwrap();
+    assert_eq!(helper.source, "user");
+
+    let rendered = build_system_prompt(&BuildSystemPromptOptions {
+        cwd: app,
+        custom_agents: agents,
+        mcp_instructions: vec![("srv".into(), "Use srv carefully.".into())],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(rendered.contains("<custom_agents>"));
+    assert!(rendered.contains("App overrides repo"));
+    assert!(rendered.contains("<mcp_instructions>"));
+    assert!(rendered.contains("Use srv carefully."));
+}
+
+#[test]
+fn project_trust_gates_untrusted_project_resources_and_persists_decisions() {
+    let tmp = TempDir::new("project-trust");
+    let proj = tmp.path.join("untrusted-repo");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(proj.join(".pi").join("skills").join("local-sk")).unwrap();
+    fs::create_dir_all(proj.join(".pi").join("prompts")).unwrap();
+    fs::create_dir_all(proj.join(".agents").join("agents")).unwrap();
+    fs::create_dir_all(agent_dir.join("skills").join("global-sk")).unwrap();
+
+    fs::write(
+        proj.join(".pi")
+            .join("skills")
+            .join("local-sk")
+            .join("SKILL.md"),
+        "---\nname: local-sk\ndescription: Project skill\n---\nLocal body",
+    )
+    .unwrap();
+    fs::write(
+        proj.join(".pi").join("prompts").join("local-p.md"),
+        "Project prompt",
+    )
+    .unwrap();
+    fs::write(
+        proj.join(".agents").join("agents").join("local-ag.md"),
+        "---\nname: local-ag\ndescription: Local agent\n---\nHi",
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("skills").join("global-sk").join("SKILL.md"),
+        "---\nname: global-sk\ndescription: User skill\n---\nGlobal body",
+    )
+    .unwrap();
+
+    assert!(has_trust_requiring_project_resources(&proj));
+    // Under Ask policy in headless mode, untrusted project skips project resources but keeps global user skills
+    let (dec, _) = resolve_project_trust(&proj, Some(&agent_dir), None, DefaultProjectTrust::Ask);
+    assert!(!dec.trusted);
+    assert_eq!(dec.source, "default-ask-headless");
+
+    let h_untrusted = Harness::new(HarnessConfig {
+        cwd: proj.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!h_untrusted.project_trust().trusted);
+    assert!(h_untrusted.skills().iter().any(|s| s.name == "global-sk"));
+    assert!(!h_untrusted.skills().iter().any(|s| s.name == "local-sk"));
+    assert!(h_untrusted.custom_agents().is_empty());
+
+    // Persist approval into trust.json and re-open
+    let store = ProjectTrustStore::default_store(Some(&agent_dir)).unwrap();
+    store.set(&proj, Some(true)).unwrap();
+    let h_trusted = Harness::new(HarnessConfig {
+        cwd: proj,
+        agent_dir: Some(agent_dir),
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(h_trusted.project_trust().trusted);
+    assert_eq!(h_trusted.project_trust().source, "trust-store");
+    assert!(h_trusted.skills().iter().any(|s| s.name == "local-sk"));
+    assert_eq!(h_trusted.custom_agents().len(), 1);
+}
+
+#[test]
+fn cache_stats_detects_misses_resets_on_compaction_and_computes_hit_rate() {
+    let make_assistant = |model: &str, ts: u64, input: u64, cr: u64, cw: u64| {
+        let mut meta = Fields::new();
+        meta.insert("provider".into(), json!("anthropic"));
+        meta.insert("model".into(), json!(model));
+        meta.insert("timestamp".into(), json!(ts));
+        meta.insert(
+            "usage".into(),
+            json!({
+                "input": input,
+                "output": 50,
+                "cacheRead": cr,
+                "cacheWrite": cw,
+                "totalTokens": input + 50 + cr + cw,
+                "cost": {
+                    "input": (input as f64) * 3.0 / 1_000_000.0,
+                    "output": 0.0,
+                    "cacheRead": (cr as f64) * 0.3 / 1_000_000.0,
+                    "cacheWrite": (cw as f64) * 3.75 / 1_000_000.0,
+                    "total": 0.0
+                }
+            }),
+        );
+        Message::Assistant {
+            content: vec![Block::Text {
+                text: "ok".into(),
+                metadata: Fields::new(),
+            }],
+            stop_reason: StopReason::Stop,
+            metadata: meta,
+        }
+    };
+
+    let msgs = vec![
+        make_assistant("claude-a", 1_000, 100, 0, 4000), // turn 1: prompt=4100, write=4000
+        make_assistant("claude-a", 10_000, 200, 4000, 0), // turn 2: full cache hit (4000 >= prev 4100 within noise)
+        make_assistant("claude-b", 400_000, 4100, 0, 0), // turn 3: model change + TTL miss -> missed ~4100
+        make_assistant("claude-b", 410_000, 300, 3800, 0), // after compaction index 3 won't count against turn 3; here tested at idx 3 before assistant? Wait below:
+    ];
+    let stats = compute_cache_stats(&msgs, &BTreeSet::new(), 0.3);
+    assert_eq!(stats.totals.miss_count, 1);
+    assert_eq!(stats.totals.missed_tokens, 4100);
+    assert!(stats.totals.missed_cost > 0.0);
+    assert!(stats.last_miss.as_ref().unwrap().model_changed);
+    assert_eq!(stats.total_cache_read, 7800);
+    assert!(stats.cache_hit_rate > 40.0);
+
+    // Compaction at index 2 resets prev so turn 3 isn't counted as a miss
+    let stats_after_compact = compute_cache_stats(&msgs, &BTreeSet::from([2]), 0.3);
+    assert_eq!(stats_after_compact.totals.miss_count, 0);
+}

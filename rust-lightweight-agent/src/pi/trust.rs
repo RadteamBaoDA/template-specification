@@ -1,0 +1,291 @@
+//! Port of Pi packages/coding-agent/src/core/project-trust.ts + trust-manager.ts (MIT, see third_party/pi/LICENSE).
+//! Controls whether workspace-local project resources (`.pi/*`, `.mcp.json`, ancestor `.agents/*`) are loaded.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::pi::frontmatter::strip_bom;
+use crate::pi::skills::{find_git_repo_root, paths_equal, user_home_dir};
+use crate::tools::path::clean_path;
+
+const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: &[&str] = &[
+    "settings.json",
+    "mcp.json",
+    "extensions",
+    "skills",
+    "prompts",
+    "themes",
+    "agents",
+    "SYSTEM.md",
+    "APPEND_SYSTEM.md",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultProjectTrust {
+    #[default]
+    Always,
+    Ask,
+    Never,
+}
+
+impl DefaultProjectTrust {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(Self::Always),
+            "ask" => Ok(Self::Ask),
+            "never" => Ok(Self::Never),
+            other => Err(format!(
+                "Invalid project trust policy {other:?} (expected always, ask, or never)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTrustDecisionInfo {
+    pub trusted: bool,
+    pub source: String,
+    pub has_project_resources: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gated_resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<PathBuf>,
+}
+
+fn normalize_dir(cwd: &Path) -> PathBuf {
+    clean_path(fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+}
+
+pub fn collect_trust_gated_project_resources(cwd: &Path) -> Vec<String> {
+    let home = user_home_dir().map(|h| clean_path(fs::canonicalize(&h).unwrap_or(h)));
+    let user_agents_dir = home.as_ref().map(|h| h.join(".agents"));
+    let start = normalize_dir(cwd);
+    let mut found = Vec::new();
+
+    if start.join(".mcp.json").is_file() {
+        found.push(start.join(".mcp.json").to_string_lossy().replace('\\', "/"));
+    }
+
+    let pi_dir = start.join(".pi");
+    for entry in TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES {
+        let p = pi_dir.join(entry);
+        if p.exists() {
+            found.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+
+    let git_root = find_git_repo_root(&start);
+    let mut dir = start;
+    loop {
+        let agents_dir = dir.join(".agents");
+        let is_user_home_agents = user_agents_dir
+            .as_ref()
+            .is_some_and(|ua| paths_equal(&agents_dir, ua));
+        if !is_user_home_agents {
+            for sub in ["skills", "agents"] {
+                let candidate = agents_dir.join(sub);
+                if candidate.exists() {
+                    found.push(candidate.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        if git_root
+            .as_ref()
+            .is_some_and(|root| paths_equal(root, &dir))
+        {
+            break;
+        }
+        let Some(parent) = dir.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        if parent == dir {
+            break;
+        }
+        dir = parent;
+    }
+
+    found
+}
+
+pub fn has_trust_requiring_project_resources(cwd: &Path) -> bool {
+    !collect_trust_gated_project_resources(cwd).is_empty()
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectTrustStore {
+    path: PathBuf,
+}
+
+impl ProjectTrustStore {
+    pub fn default_store(agent_dir: Option<&Path>) -> Option<Self> {
+        let base = agent_dir
+            .map(Path::to_path_buf)
+            .or_else(|| user_home_dir().map(|h| h.join(".pi").join("agent")))?;
+        Some(Self {
+            path: clean_path(base.join("trust.json")),
+        })
+    }
+
+    pub fn from_path(path: PathBuf) -> Self {
+        Self {
+            path: clean_path(path),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_map(&self) -> Result<BTreeMap<String, Option<bool>>, String> {
+        if !self.path.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let raw = fs::read_to_string(&self.path)
+            .map_err(|e| format!("Failed to read trust store {}: {e}", self.path.display()))?;
+        let cleaned = strip_bom(&raw);
+        let parsed: BTreeMap<String, Option<bool>> = serde_json::from_str(cleaned)
+            .map_err(|e| format!("Invalid trust store {}: {e}", self.path.display()))?;
+        Ok(parsed)
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, Option<bool>>) -> Result<(), String> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create trust dir {}: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(map)
+            .map_err(|e| format!("Failed to serialize trust store: {e}"))?;
+        fs::write(&self.path, format!("{json}\n"))
+            .map_err(|e| format!("Failed to write trust store {}: {e}", self.path.display()))
+    }
+
+    pub fn get(&self, cwd: &Path) -> Result<Option<bool>, String> {
+        let map = self.read_map()?;
+        if map.is_empty() {
+            return Ok(None);
+        }
+        let mut current = normalize_dir(cwd);
+        loop {
+            for (k, v) in &map {
+                if paths_equal(Path::new(k), &current)
+                    && let Some(dec) = *v
+                {
+                    return Ok(Some(dec));
+                }
+            }
+            let Some(parent) = current.parent().map(Path::to_path_buf) else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = parent;
+        }
+        Ok(None)
+    }
+
+    pub fn set(&self, cwd: &Path, decision: Option<bool>) -> Result<(), String> {
+        let mut map = self.read_map()?;
+        let normalized = normalize_dir(cwd);
+        let matching: Vec<String> = map
+            .keys()
+            .filter(|k| paths_equal(Path::new(k), &normalized))
+            .cloned()
+            .collect();
+        for k in matching {
+            map.remove(&k);
+        }
+        if let Some(dec) = decision {
+            map.insert(normalized.to_string_lossy().replace('\\', "/"), Some(dec));
+        }
+        self.write_map(&map)
+    }
+}
+
+pub fn resolve_project_trust(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    trust_override: Option<bool>,
+    default_trust: DefaultProjectTrust,
+) -> (ProjectTrustDecisionInfo, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    let gated_resources = collect_trust_gated_project_resources(cwd);
+    let has_project_resources = !gated_resources.is_empty();
+    let store = ProjectTrustStore::default_store(agent_dir);
+    let store_path = store.as_ref().map(|s| s.path().to_path_buf());
+
+    if let Some(ov) = trust_override {
+        return (
+            ProjectTrustDecisionInfo {
+                trusted: ov,
+                source: "override".into(),
+                has_project_resources,
+                gated_resources,
+                store_path,
+            },
+            diagnostics,
+        );
+    }
+
+    let store_decision = if let Some(ref st) = store {
+        match st.get(cwd) {
+            Ok(d) => d,
+            Err(err) => {
+                diagnostics.push(err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if !has_project_resources {
+        return (
+            ProjectTrustDecisionInfo {
+                trusted: store_decision.unwrap_or(true),
+                source: "no-project-resources".into(),
+                has_project_resources: false,
+                gated_resources,
+                store_path,
+            },
+            diagnostics,
+        );
+    }
+
+    if let Some(dec) = store_decision {
+        return (
+            ProjectTrustDecisionInfo {
+                trusted: dec,
+                source: "trust-store".into(),
+                has_project_resources: true,
+                gated_resources,
+                store_path,
+            },
+            diagnostics,
+        );
+    }
+
+    let (trusted, source) = match default_trust {
+        DefaultProjectTrust::Always => (true, "default-always"),
+        DefaultProjectTrust::Never => (false, "default-never"),
+        DefaultProjectTrust::Ask => (false, "default-ask-headless"),
+    };
+
+    (
+        ProjectTrustDecisionInfo {
+            trusted,
+            source: source.into(),
+            has_project_resources: true,
+            gated_resources,
+            store_path,
+        },
+        diagnostics,
+    )
+}

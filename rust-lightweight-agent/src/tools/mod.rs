@@ -1,0 +1,923 @@
+//! Code inspection and editing tools ported from Pi packages/coding-agent/src/core/tools.
+
+pub mod edit;
+pub mod file_mutation_queue;
+pub mod find;
+pub mod grep;
+pub mod ls;
+pub mod path;
+pub mod plan;
+pub mod read;
+pub mod shell;
+pub mod write;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::mcp_client::McpManager;
+use crate::pi::types::{AgentToolResult, Block, Fields, ToolCall};
+use crate::tools::path::WorkspaceRoot;
+
+pub const DEFAULT_CODING_TOOLS: &[&str] = &[
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "update_plan",
+];
+pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
+pub const ALL_TOOL_NAMES: &[&str] = &[
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "update_plan",
+    "tool_search",
+    "delegate_agent",
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolOrigin {
+    System,
+    Mcp { server: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolMetadata {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub prompt_snippet: String,
+    pub prompt_guidelines: Vec<String>,
+    pub read_only: bool,
+    pub origin: ToolOrigin,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolRegistry {
+    workspace: WorkspaceRoot,
+    tools: BTreeMap<String, ToolMetadata>,
+    order: Vec<String>,
+    read_only_mode: bool,
+    session_env: shell::ShellSessionEnv,
+    plan: plan::SharedPlan,
+    deferred: Arc<Mutex<BTreeSet<String>>>,
+    mcp: Option<Arc<McpManager>>,
+    mcp_remote: BTreeMap<String, (String, String)>,
+    mutation_queue: file_mutation_queue::FileMutationQueue,
+}
+
+impl ToolRegistry {
+    pub fn coding(
+        workspace: WorkspaceRoot,
+        selected: &[String],
+        read_only_mode: bool,
+    ) -> Result<Self, String> {
+        let mut tools = BTreeMap::new();
+        let mut order = Vec::new();
+        let requested: Vec<String> = if selected.is_empty() {
+            let defaults = if read_only_mode {
+                READ_ONLY_TOOLS
+            } else {
+                DEFAULT_CODING_TOOLS
+            };
+            defaults.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            selected.to_vec()
+        };
+
+        for name in requested {
+            let meta = builtin_metadata(&name)?;
+            if read_only_mode && !meta.read_only {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = tools.entry(name.clone()) {
+                order.push(name);
+                slot.insert(meta);
+            }
+        }
+
+        Ok(Self {
+            workspace,
+            tools,
+            order,
+            read_only_mode,
+            session_env: shell::ShellSessionEnv::default(),
+            plan: Arc::new(Mutex::new(plan::CodingPlanState::default())),
+            deferred: Arc::new(Mutex::new(BTreeSet::new())),
+            mcp: None,
+            mcp_remote: BTreeMap::new(),
+            mutation_queue: file_mutation_queue::FileMutationQueue::new(),
+        })
+    }
+
+    pub fn with_shell_env(mut self, session_env: shell::ShellSessionEnv) -> Self {
+        self.session_env = session_env;
+        self
+    }
+
+    pub fn with_deferred_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        let mut added_any = false;
+        {
+            let mut guard = self.deferred.lock().unwrap();
+            for name in names {
+                let trimmed = name.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "tool_search"
+                    && self.tools.contains_key(trimmed)
+                {
+                    guard.insert(trimmed.to_owned());
+                    added_any = true;
+                }
+            }
+        }
+        if added_any {
+            self.ensure_tool_search();
+        }
+        self
+    }
+
+    pub fn attach_mcp(&mut self, manager: Arc<McpManager>) {
+        if !manager.resources().is_empty() || !manager.resource_templates().is_empty() {
+            for rtool in [
+                "list_mcp_resources",
+                "list_mcp_resource_templates",
+                "read_mcp_resource",
+            ] {
+                if !self.tools.contains_key(rtool)
+                    && let Ok(meta) = builtin_metadata(rtool)
+                {
+                    self.order.push(rtool.into());
+                    self.tools.insert(rtool.into(), meta);
+                }
+            }
+        }
+        if self.read_only_mode {
+            self.mcp = Some(manager);
+            return;
+        }
+        let mut any_deferred = false;
+        for info in manager.tools() {
+            if self.tools.contains_key(&info.qualified_name) {
+                continue;
+            }
+            let meta = ToolMetadata {
+                name: info.qualified_name.clone(),
+                description: info.description.clone(),
+                parameters: info.input_schema.clone(),
+                prompt_snippet: format!("MCP tool ({}): {}", info.server, info.description),
+                prompt_guidelines: Vec::new(),
+                read_only: false,
+                origin: ToolOrigin::Mcp {
+                    server: info.server.clone(),
+                },
+            };
+            self.order.push(info.qualified_name.clone());
+            self.tools.insert(info.qualified_name.clone(), meta);
+            self.mcp_remote.insert(
+                info.qualified_name.clone(),
+                (info.server.clone(), info.remote_name.clone()),
+            );
+            if info.initially_deferred {
+                self.deferred
+                    .lock()
+                    .unwrap()
+                    .insert(info.qualified_name.clone());
+                any_deferred = true;
+            }
+        }
+        self.mcp = Some(manager);
+        if any_deferred {
+            self.ensure_tool_search();
+        }
+    }
+
+    pub fn enable_delegate_agent(&mut self) {
+        if self.read_only_mode || self.tools.contains_key("delegate_agent") {
+            return;
+        }
+        if let Ok(meta) = builtin_metadata("delegate_agent") {
+            self.order.push("delegate_agent".into());
+            self.tools.insert("delegate_agent".into(), meta);
+        }
+    }
+
+    fn ensure_tool_search(&mut self) {
+        if self.tools.contains_key("tool_search") {
+            return;
+        }
+        if let Ok(meta) = builtin_metadata("tool_search") {
+            self.order.push("tool_search".into());
+            self.tools.insert("tool_search".into(), meta);
+        }
+    }
+
+    pub fn set_shell_model(&mut self, provider: &str, model: &str, reasoning_level: &str) {
+        self.session_env.provider = Some(provider.to_owned());
+        self.session_env.model = Some(model.to_owned());
+        self.session_env.reasoning_level = Some(reasoning_level.to_owned());
+    }
+
+    pub fn plan_handle(&self) -> plan::SharedPlan {
+        self.plan.clone()
+    }
+
+    pub fn plan_snapshot(&self) -> plan::CodingPlanState {
+        self.plan.lock().unwrap().clone()
+    }
+
+    pub fn set_plan_state(&self, state: plan::CodingPlanState) {
+        *self.plan.lock().unwrap() = state;
+    }
+
+    pub fn workspace(&self) -> &WorkspaceRoot {
+        &self.workspace
+    }
+
+    pub fn selected_names(&self) -> Vec<String> {
+        let def = self.deferred.lock().unwrap();
+        self.order
+            .iter()
+            .filter(|name| !def.contains(name.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    pub fn deferred_names(&self) -> Vec<String> {
+        self.deferred.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn activate_tools(&self, names: &[String]) -> Vec<String> {
+        let mut def = self.deferred.lock().unwrap();
+        let mut activated = Vec::new();
+        for name in names {
+            if def.remove(name.as_str()) {
+                activated.push(name.clone());
+            }
+        }
+        activated
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn tool_is_sequential(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "bash" | "powershell" | "update_plan" | "tool_search" | "delegate_agent"
+        )
+    }
+
+    pub fn declarations(&self) -> Vec<Value> {
+        let def = self.deferred.lock().unwrap();
+        self.order
+            .iter()
+            .filter(|name| !def.contains(name.as_str()))
+            .filter_map(|name| self.tools.get(name))
+            .map(tool_declaration_json)
+            .collect()
+    }
+
+    pub fn active_tool_schemas(&self) -> Vec<(ToolOrigin, String, Value)> {
+        let def = self.deferred.lock().unwrap();
+        self.order
+            .iter()
+            .filter(|name| !def.contains(name.as_str()))
+            .filter_map(|name| self.tools.get(name))
+            .map(|m| (m.origin.clone(), m.name.clone(), tool_declaration_json(m)))
+            .collect()
+    }
+
+    pub fn deferred_tool_schemas(&self) -> Vec<(ToolOrigin, String, Value)> {
+        let def = self.deferred.lock().unwrap();
+        self.order
+            .iter()
+            .filter(|name| def.contains(name.as_str()))
+            .filter_map(|name| self.tools.get(name))
+            .map(|m| (m.origin.clone(), m.name.clone(), tool_declaration_json(m)))
+            .collect()
+    }
+
+    pub fn snippets(&self) -> BTreeMap<String, String> {
+        self.tools
+            .iter()
+            .map(|(k, v)| (k.clone(), v.prompt_snippet.clone()))
+            .collect()
+    }
+
+    pub fn guidelines(&self) -> BTreeMap<String, Vec<String>> {
+        self.tools
+            .iter()
+            .map(|(k, v)| (k.clone(), v.prompt_guidelines.clone()))
+            .collect()
+    }
+
+    pub fn metadata_list(&self) -> Vec<ToolMetadata> {
+        self.order
+            .iter()
+            .filter_map(|name| self.tools.get(name).cloned())
+            .collect()
+    }
+
+    pub fn prepare_arguments(&self, call: &ToolCall) -> Result<Fields, String> {
+        match call.name.as_str() {
+            "edit" => Ok(edit::prepare_arguments(&call.arguments)),
+            _ => Ok(call.arguments.clone()),
+        }
+    }
+
+    pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
+        let Some(meta) = self.tools.get(&prepared.name) else {
+            return Err(format!("Tool {} not found", prepared.name));
+        };
+        if self.read_only_mode && !meta.read_only {
+            return Err(format!(
+                "Tool {} is disabled in read-only mode",
+                prepared.name
+            ));
+        }
+        let val = Value::Object(prepared.arguments.clone());
+        match prepared.name.as_str() {
+            "read" => {
+                let _: read::ReadInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid read args: {e}"))?;
+            }
+            "edit" => {
+                let input: edit::EditInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid edit args: {e}"))?;
+                if input.edits.is_empty() {
+                    return Err("edit requires at least one replacement".into());
+                }
+            }
+            "write" => {
+                let _: write::WriteInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid write args: {e}"))?;
+            }
+            "grep" => {
+                let input: grep::GrepInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid grep args: {e}"))?;
+                if input.pattern.is_empty() {
+                    return Err("grep pattern must not be empty".into());
+                }
+            }
+            "find" => {
+                let input: find::FindInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid find args: {e}"))?;
+                if input.pattern.trim().is_empty() {
+                    return Err("find pattern must not be empty".into());
+                }
+            }
+            "ls" => {
+                let _: ls::LsInput =
+                    serde_json::from_value(val).map_err(|e| format!("Invalid ls args: {e}"))?;
+            }
+            "bash" | "powershell" => {
+                let _ = shell::validate_input(&prepared.arguments)?;
+            }
+            "update_plan" => {
+                let _ = plan::validate_input(&prepared.arguments)?;
+            }
+            "tool_search" => {
+                let _: ToolSearchInput = serde_json::from_value(val)
+                    .map_err(|e| format!("Invalid tool_search args: {e}"))?;
+            }
+            "delegate_agent" => {
+                let input: DelegateAgentInput = serde_json::from_value(val)
+                    .map_err(|e| format!("Invalid delegate_agent args: {e}"))?;
+                if input.agent.trim().is_empty() || input.task.trim().is_empty() {
+                    return Err("delegate_agent requires non-empty agent and task".into());
+                }
+            }
+            "list_mcp_resources" | "list_mcp_resource_templates" => {
+                let _: McpListServerInput = serde_json::from_value(val)
+                    .map_err(|e| format!("Invalid MCP list args: {e}"))?;
+            }
+            "read_mcp_resource" => {
+                let input: McpReadResourceInput = serde_json::from_value(val)
+                    .map_err(|e| format!("Invalid read_mcp_resource args: {e}"))?;
+                if input.uri.trim().is_empty() {
+                    return Err("read_mcp_resource requires non-empty uri".into());
+                }
+            }
+            other if self.mcp_remote.contains_key(other) => {}
+            other => return Err(format!("Unknown tool {other}")),
+        }
+        Ok(prepared.arguments.clone())
+    }
+
+    pub async fn execute(
+        &self,
+        call: &ToolCall,
+        args: &Fields,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, String> {
+        self.execute_with_progress(call, args, cancel, None).await
+    }
+
+    pub async fn execute_with_progress(
+        &self,
+        call: &ToolCall,
+        args: &Fields,
+        cancel: &CancellationToken,
+        progress_tx: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<AgentToolResult, String> {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let Some(meta) = self.tools.get(&call.name) else {
+            return Err(format!("Tool {} not found", call.name));
+        };
+        if self.read_only_mode && !meta.read_only {
+            return Err(format!("Tool {} is disabled in read-only mode", call.name));
+        }
+        match call.name.as_str() {
+            "read" => read::execute(&self.workspace, args),
+            "edit" => {
+                if let Some(raw_path) = args.get("path").and_then(Value::as_str)
+                    && let Ok(resolved) = self.workspace.resolve_existing_for_write(raw_path)
+                {
+                    let ws = &self.workspace;
+                    self.mutation_queue
+                        .with_file_mutation_queue(&resolved, || async { edit::execute(ws, args) })
+                        .await
+                } else {
+                    edit::execute(&self.workspace, args)
+                }
+            }
+            "write" => {
+                if let Some(raw_path) = args.get("path").and_then(Value::as_str)
+                    && let Ok(resolved) = self.workspace.resolve_for_write(raw_path)
+                {
+                    let ws = &self.workspace;
+                    self.mutation_queue
+                        .with_file_mutation_queue(&resolved, || async { write::execute(ws, args) })
+                        .await
+                } else {
+                    write::execute(&self.workspace, args)
+                }
+            }
+            "grep" => grep::execute(&self.workspace, args),
+            "find" => find::execute(&self.workspace, args),
+            "ls" => ls::execute(&self.workspace, args),
+            "bash" => {
+                shell::execute_with_progress(
+                    shell::ShellKind::Bash,
+                    &self.workspace,
+                    &self.session_env,
+                    args,
+                    cancel,
+                    progress_tx,
+                )
+                .await
+            }
+            "powershell" => {
+                shell::execute_with_progress(
+                    shell::ShellKind::PowerShell,
+                    &self.workspace,
+                    &self.session_env,
+                    args,
+                    cancel,
+                    progress_tx,
+                )
+                .await
+            }
+            "update_plan" => plan::execute(&self.plan, args),
+            "tool_search" => self.execute_tool_search(args),
+            "list_mcp_resources" => self.execute_list_mcp_resources(args),
+            "list_mcp_resource_templates" => self.execute_list_mcp_resource_templates(args),
+            "read_mcp_resource" => self.execute_read_mcp_resource(args).await,
+            other if self.mcp_remote.contains_key(other) => {
+                let _ = self.activate_tools(&[other.to_owned()]);
+                let (server, remote_name) = self.mcp_remote[other].clone();
+                let Some(ref mcp) = self.mcp else {
+                    return Err("MCP manager unavailable".into());
+                };
+                let (text, is_error) = mcp
+                    .call_tool(&server, &remote_name, Value::Object(args.clone()))
+                    .await?;
+                if is_error {
+                    Err(text)
+                } else {
+                    Ok(AgentToolResult {
+                        content: vec![Block::Text {
+                            text,
+                            metadata: Fields::new(),
+                        }],
+                        details: json!({"server": server, "tool": remote_name}),
+                        terminate: None,
+                        metadata: Fields::new(),
+                    })
+                }
+            }
+            other => Err(format!("Tool {other} not found")),
+        }
+    }
+
+    fn execute_tool_search(&self, args: &Fields) -> Result<AgentToolResult, String> {
+        let input: ToolSearchInput = serde_json::from_value(Value::Object(args.clone()))
+            .map_err(|e| format!("Invalid tool_search args: {e}"))?;
+        let deferred_list = self.deferred_names();
+        let query = input.query.unwrap_or_default().trim().to_ascii_lowercase();
+
+        let matched: Vec<String> = deferred_list
+            .iter()
+            .filter(|name| {
+                if query.is_empty() || query == "*" {
+                    return true;
+                }
+                let desc = self
+                    .tools
+                    .get(name.as_str())
+                    .map(|m| m.description.to_ascii_lowercase())
+                    .unwrap_or_default();
+                name.to_ascii_lowercase().contains(&query) || desc.contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let to_activate: Vec<String> = if !input.activate.is_empty() {
+            input.activate
+        } else {
+            matched.iter().take(10).cloned().collect()
+        };
+        let activated = self.activate_tools(&to_activate);
+        let remaining = self.deferred_names();
+
+        let mut lines = Vec::new();
+        if activated.is_empty() {
+            lines.push("No deferred tools matched or activated.".to_owned());
+        } else {
+            lines.push(format!(
+                "Activated {} deferred tool(s) for subsequent turns:",
+                activated.len()
+            ));
+            for name in &activated {
+                if let Some(meta) = self.tools.get(name) {
+                    lines.push(format!("- {}: {}", meta.name, meta.description));
+                }
+            }
+        }
+        if !remaining.is_empty() {
+            lines.push(format!("Remaining deferred tools: {}", remaining.len()));
+        }
+
+        Ok(AgentToolResult {
+            content: vec![Block::Text {
+                text: lines.join("\n"),
+                metadata: Fields::new(),
+            }],
+            details: json!({
+                "activated": activated,
+                "matched": matched,
+                "remainingDeferred": remaining.len(),
+            }),
+            terminate: None,
+            metadata: Fields::new(),
+        })
+    }
+
+    fn execute_list_mcp_resources(&self, args: &Fields) -> Result<AgentToolResult, String> {
+        let input: McpListServerInput = serde_json::from_value(Value::Object(args.clone()))
+            .map_err(|e| format!("Invalid list_mcp_resources args: {e}"))?;
+        let Some(ref mcp) = self.mcp else {
+            return Err("No MCP servers connected".into());
+        };
+        let filtered: Vec<_> = mcp
+            .resources()
+            .iter()
+            .filter(|r| input.server.as_deref().is_none_or(|s| s == r.server))
+            .cloned()
+            .collect();
+        let text = serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "[]".into());
+        Ok(AgentToolResult {
+            content: vec![Block::Text {
+                text,
+                metadata: Fields::new(),
+            }],
+            details: json!({ "count": filtered.len(), "resources": filtered }),
+            terminate: None,
+            metadata: Fields::new(),
+        })
+    }
+
+    fn execute_list_mcp_resource_templates(
+        &self,
+        args: &Fields,
+    ) -> Result<AgentToolResult, String> {
+        let input: McpListServerInput = serde_json::from_value(Value::Object(args.clone()))
+            .map_err(|e| format!("Invalid list_mcp_resource_templates args: {e}"))?;
+        let Some(ref mcp) = self.mcp else {
+            return Err("No MCP servers connected".into());
+        };
+        let filtered: Vec<_> = mcp
+            .resource_templates()
+            .iter()
+            .filter(|r| input.server.as_deref().is_none_or(|s| s == r.server))
+            .cloned()
+            .collect();
+        let text = serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "[]".into());
+        Ok(AgentToolResult {
+            content: vec![Block::Text {
+                text,
+                metadata: Fields::new(),
+            }],
+            details: json!({ "count": filtered.len(), "resourceTemplates": filtered }),
+            terminate: None,
+            metadata: Fields::new(),
+        })
+    }
+
+    async fn execute_read_mcp_resource(&self, args: &Fields) -> Result<AgentToolResult, String> {
+        let input: McpReadResourceInput = serde_json::from_value(Value::Object(args.clone()))
+            .map_err(|e| format!("Invalid read_mcp_resource args: {e}"))?;
+        let Some(ref mcp) = self.mcp else {
+            return Err("No MCP servers connected".into());
+        };
+        let server = match input.server {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => mcp
+                .resources()
+                .iter()
+                .find(|r| r.uri == input.uri)
+                .map(|r| r.server.clone())
+                .or_else(|| mcp.resources().first().map(|r| r.server.clone()))
+                .or_else(|| mcp.resource_templates().first().map(|r| r.server.clone()))
+                .ok_or_else(|| {
+                    "read_mcp_resource requires `server` when no resources match".to_owned()
+                })?,
+        };
+        let contents = mcp.read_resource(&server, &input.uri).await?;
+        let mut blocks = Vec::new();
+        for item in &contents {
+            if let Some(ref txt) = item.text {
+                blocks.push(Block::Text {
+                    text: txt.clone(),
+                    metadata: Fields::new(),
+                });
+            } else if let Some(ref blob) = item.blob {
+                let mime = item
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                if mime.starts_with("image/") {
+                    blocks.push(Block::Text {
+                        text: format!("Read MCP image resource {} [{mime}]", input.uri),
+                        metadata: Fields::new(),
+                    });
+                    blocks.push(Block::Image {
+                        data: blob.clone(),
+                        mime_type: mime,
+                    });
+                } else {
+                    blocks.push(Block::Text {
+                        text: format!(
+                            "[Binary MCP resource {} ({mime}, {} base64 chars)]",
+                            input.uri,
+                            blob.len()
+                        ),
+                        metadata: Fields::new(),
+                    });
+                }
+            }
+        }
+        if blocks.is_empty() {
+            blocks.push(Block::Text {
+                text: "(empty MCP resource)".into(),
+                metadata: Fields::new(),
+            });
+        }
+        Ok(AgentToolResult {
+            content: blocks,
+            details: json!({ "server": server, "uri": input.uri, "count": contents.len() }),
+            terminate: None,
+            metadata: Fields::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpListServerInput {
+    #[serde(default)]
+    server: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpReadResourceInput {
+    #[serde(default)]
+    server: Option<String>,
+    uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolSearchInput {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    activate: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateAgentInput {
+    pub agent: String,
+    pub task: String,
+}
+
+fn tool_declaration_json(meta: &ToolMetadata) -> Value {
+    json!({
+        "name": meta.name,
+        "description": meta.description,
+        "parameters": meta.parameters,
+    })
+}
+
+fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
+    match name {
+        "read" => Ok(ToolMetadata {
+            name: "read".into(),
+            description: read::description(),
+            parameters: read::schema(),
+            prompt_snippet: read::snippet().into(),
+            prompt_guidelines: read::guidelines(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "edit" => Ok(ToolMetadata {
+            name: "edit".into(),
+            description: edit::description().into(),
+            parameters: edit::schema(),
+            prompt_snippet: edit::snippet().into(),
+            prompt_guidelines: edit::guidelines(),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "write" => Ok(ToolMetadata {
+            name: "write".into(),
+            description: write::description().into(),
+            parameters: write::schema(),
+            prompt_snippet: write::snippet().into(),
+            prompt_guidelines: write::guidelines(),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "grep" => Ok(ToolMetadata {
+            name: "grep".into(),
+            description: grep::description(),
+            parameters: grep::schema(),
+            prompt_snippet: grep::snippet().into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "find" => Ok(ToolMetadata {
+            name: "find".into(),
+            description: find::description(),
+            parameters: find::schema(),
+            prompt_snippet: find::snippet().into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "ls" => Ok(ToolMetadata {
+            name: "ls".into(),
+            description: ls::description(),
+            parameters: ls::schema(),
+            prompt_snippet: ls::snippet().into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "bash" => Ok(ToolMetadata {
+            name: "bash".into(),
+            description: shell::description(shell::ShellKind::Bash),
+            parameters: shell::schema(shell::ShellKind::Bash),
+            prompt_snippet: shell::snippet(shell::ShellKind::Bash).into(),
+            prompt_guidelines: shell::guidelines(shell::ShellKind::Bash),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "powershell" => Ok(ToolMetadata {
+            name: "powershell".into(),
+            description: shell::description(shell::ShellKind::PowerShell),
+            parameters: shell::schema(shell::ShellKind::PowerShell),
+            prompt_snippet: shell::snippet(shell::ShellKind::PowerShell).into(),
+            prompt_guidelines: shell::guidelines(shell::ShellKind::PowerShell),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "update_plan" => Ok(ToolMetadata {
+            name: "update_plan".into(),
+            description: plan::description().into(),
+            parameters: plan::schema(),
+            prompt_snippet: plan::snippet().into(),
+            prompt_guidelines: plan::guidelines(),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "tool_search" => Ok(ToolMetadata {
+            name: "tool_search".into(),
+            description: "Search and activate deferred system or MCP tools so their full JSON schemas become available on the next turn.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Substring query to match deferred tool names or descriptions (* for all)" },
+                    "activate": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit list of deferred tool names to activate" }
+                },
+                "additionalProperties": false
+            }),
+            prompt_snippet: "Search and load deferred tools before calling them".into(),
+            prompt_guidelines: vec![
+                "If a needed specialized or MCP tool is deferred, call tool_search first to load its schema."
+                    .into(),
+            ],
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "delegate_agent" => Ok(ToolMetadata {
+            name: "delegate_agent".into(),
+            description: "Delegate a focused sub-task to one of the discovered custom agents listed in <available_agents>.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Exact custom agent name from <available_agents>" },
+                    "task": { "type": "string", "description": "Clear self-contained task brief for the subagent" }
+                },
+                "required": ["agent", "task"],
+                "additionalProperties": false
+            }),
+            prompt_snippet: "Delegate focused tasks to specialized custom agents".into(),
+            prompt_guidelines: Vec::new(),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "list_mcp_resources" => Ok(ToolMetadata {
+            name: "list_mcp_resources".into(),
+            description: "List available resources exposed by connected MCP servers.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional MCP server name filter" }
+                },
+                "additionalProperties": false
+            }),
+            prompt_snippet: "List MCP server resources".into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "list_mcp_resource_templates" => Ok(ToolMetadata {
+            name: "list_mcp_resource_templates".into(),
+            description: "List URI templates for parameterized resources exposed by connected MCP servers.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional MCP server name filter" }
+                },
+                "additionalProperties": false
+            }),
+            prompt_snippet: "List MCP resource URI templates".into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "read_mcp_resource" => Ok(ToolMetadata {
+            name: "read_mcp_resource".into(),
+            description: "Read the contents of an MCP resource by URI.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "MCP server name (optional if URI matches a listed resource)" },
+                    "uri": { "type": "string", "description": "Resource URI to read" }
+                },
+                "required": ["uri"],
+                "additionalProperties": false
+            }),
+            prompt_snippet: "Read an MCP resource URI".into(),
+            prompt_guidelines: Vec::new(),
+            read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        other => Err(format!("Unknown built-in tool: {other}")),
+    }
+}

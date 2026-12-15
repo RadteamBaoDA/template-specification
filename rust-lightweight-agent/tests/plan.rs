@@ -1,0 +1,130 @@
+use rust_lightweight_agent::plan::{Item, Plan, State, validate};
+use rust_lightweight_agent::wire::Fault;
+
+fn item(id: &str, deps: &[&str], state: State, result: Option<&str>) -> Item {
+    Item {
+        id: id.into(),
+        title: format!("Inspect {id}"),
+        dependencies: deps.iter().map(|dep| (*dep).into()).collect(),
+        state,
+        result_id: result.map(str::to_owned),
+    }
+}
+
+fn chain(len: usize) -> Vec<Item> {
+    (0..len)
+        .map(|i| {
+            let dependencies = i.checked_sub(1).map(|prior| prior.to_string());
+            let mut entry = item(&i.to_string(), &[], State::Pending, None);
+            entry.dependencies.extend(dependencies);
+            entry
+        })
+        .collect()
+}
+
+fn cycle() -> Vec<Item> {
+    vec![
+        item("a", &["b"], State::Pending, None),
+        item("b", &["a"], State::Pending, None),
+    ]
+}
+
+#[test]
+fn plan_boundaries() {
+    assert!(validate(&chain(20)).is_ok());
+    assert!(validate(&chain(21)).is_err());
+    assert!(validate(&cycle()).is_err());
+}
+
+#[test]
+fn dependencies_must_be_distinct_and_known() {
+    let a = item("a", &[], State::Pending, None);
+    assert!(validate(&[a.clone(), a.clone()]).is_err());
+    for deps in [&["b"][..], &["a"], &["b", "b"]] {
+        let b = item("b", &[], State::Pending, None);
+        let nodes = if deps == ["b"] {
+            vec![item("a", deps, State::Pending, None)]
+        } else {
+            vec![item("a", deps, State::Pending, None), b]
+        };
+        assert!(validate(&nodes).is_err(), "{deps:?}");
+    }
+}
+
+#[test]
+fn activation_and_completion_require_done_dependencies() {
+    for state in [State::Active, State::Done] {
+        let result = (state == State::Done).then_some("checked-b");
+        assert!(
+            validate(&[
+                item("b", &["a"], state, result),
+                item("a", &[], State::Pending, None),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate(&[
+                item("b", &["a"], state, result),
+                item("a", &[], State::Done, Some("checked-a")),
+            ])
+            .is_ok()
+        );
+    }
+    assert!(
+        validate(&[
+            item("a", &[], State::Active, None),
+            item("b", &[], State::Active, None),
+        ])
+        .is_err()
+    );
+    assert!(validate(&[item("a", &[], State::Done, None)]).is_err());
+    assert!(validate(&[item("a", &[], State::Done, Some(" "))]).is_err());
+}
+
+#[test]
+fn accepted_revision_checks_unit_receipt_and_preserves_completed_items() {
+    let mut plan = Plan::new("wiki/orders".into()).unwrap();
+    let checked_a = vec!["checked-a".to_owned()];
+    let done_a = item("a", &[], State::Done, Some("checked-a"));
+    let active_b = item("b", &["a"], State::Active, None);
+    let entries = [done_a.clone(), active_b.clone()];
+    assert_eq!(
+        plan.accept("wiki/other", 0, 1, entries.to_vec(), &checked_a),
+        Err(Fault::Stale)
+    );
+    assert_eq!(
+        plan.accept("wiki/orders", 0, 1, entries.to_vec(), &[]),
+        Err(Fault::Denied)
+    );
+    assert_eq!(plan.revision(), 0);
+    assert!(plan.items().is_empty());
+
+    plan.accept("wiki/orders", 0, 1, entries.to_vec(), &checked_a)
+        .unwrap();
+    assert_eq!(plan.items(), &entries);
+    assert_eq!(
+        plan.accept("wiki/orders", 0, 2, entries.to_vec(), &checked_a),
+        Err(Fault::Stale)
+    );
+    assert_eq!(
+        plan.accept("wiki/orders", 1, 1, entries.to_vec(), &checked_a),
+        Err(Fault::Stale)
+    );
+    let replacement = item("a", &[], State::Done, Some("other-result"));
+    let both = vec!["checked-a".to_owned(), "other-result".to_owned()];
+    assert_eq!(
+        plan.accept("wiki/orders", 1, 2, vec![replacement], &both),
+        Err(Fault::Denied)
+    );
+    assert_eq!(
+        plan.accept("wiki/orders", 1, 2, vec![], &both),
+        Err(Fault::Denied)
+    );
+    assert_eq!(plan.revision(), 1);
+    assert_eq!(plan.items(), &entries);
+
+    let pending_b = item("b", &["a"], State::Pending, None);
+    plan.accept("wiki/orders", 1, 2, vec![done_a, pending_b], &[])
+        .unwrap();
+    assert_eq!(plan.revision(), 2);
+}
