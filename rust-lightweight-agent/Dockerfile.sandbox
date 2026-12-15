@@ -5,7 +5,7 @@ FROM docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec09
 WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY third_party/pi/LICENSE ./third_party/pi/LICENSE
+COPY third_party/earendil/LICENSE ./third_party/earendil/LICENSE
 RUN cargo build --release --locked --bin rust-lightweight-agent
 
 FROM debian:bookworm-slim
@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R agent:agent /workspace
 
 COPY --from=builder /work/target/release/rust-lightweight-agent /usr/local/bin/rust-lightweight-agent
-COPY --from=builder /work/third_party/pi/LICENSE /usr/share/licenses/pi/LICENSE
+COPY --from=builder /work/third_party/earendil/LICENSE /usr/share/licenses/earendil/LICENSE
 
 USER agent
 WORKDIR /workspace

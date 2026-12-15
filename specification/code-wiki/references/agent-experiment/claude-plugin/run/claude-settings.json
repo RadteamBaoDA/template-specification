@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "Read(src/**)",
+      "Read(out/**)",
+      "Read(.cw/**)",
+      "Edit(out/wiki/**)",
+      "Task(cw-wiki:wiki-page-writer)",
+      "mcp__codegraph"
+    ],
+    "deny": [
+      "Bash",
+      "WebFetch",
+      "WebSearch",
+      "Edit(src/**)",
+      "Edit(.cw/**)",
+      "Task(Explore)",
+      "Task(general-purpose)",
+      "Task(Plan)"
+    ]
+  },
+  "disableAllHooks": true,
+  "skipWebFetchPreflight": true
+}

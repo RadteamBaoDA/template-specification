@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
+use rust_lightweight_agent::agent::text::{
+    TextReplacement, TruncationLimit, TruncationOptions, apply_replacements_to_original,
+    normalize_to_lf, slice_head, slice_tail, truncate_head, truncate_line, truncate_tail,
+};
 use rust_lightweight_agent::artifact::{
     Candidate, Edit, EntryKind, LineRange, Section, SourceEntry, check_path, propose_document,
     propose_patch,
-};
-use rust_lightweight_agent::pi::text::{
-    TextReplacement, TruncationLimit, TruncationOptions, apply_replacements_to_original,
-    normalize_to_lf, slice_head, slice_tail, truncate_head, truncate_line, truncate_tail,
 };
 use rust_lightweight_agent::wire::Fault;
 use sha2::{Digest, Sha256};

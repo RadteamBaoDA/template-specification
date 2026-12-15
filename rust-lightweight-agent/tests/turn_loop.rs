@@ -30,7 +30,7 @@ async fn single_continuation() {
 }
 #[tokio::test]
 async fn refuse_invalid_continuation() {
-    use rust_lightweight_agent::pi::{turn::run_agent_loop_continue, types::*};
+    use rust_lightweight_agent::agent::{turn::run_agent_loop_continue, types::*};
     let mut host = Fixture::default();
     for messages in [
         vec![],
@@ -50,7 +50,7 @@ async fn refuse_invalid_continuation() {
 }
 #[tokio::test]
 async fn stream_states() {
-    use rust_lightweight_agent::pi::{turn::run_agent_loop, types::*};
+    use rust_lightweight_agent::agent::{turn::run_agent_loop, types::*};
     use serde_json::json;
     for reason in ["pending", "deferred"] {
         let partial = json!({"role":"assistant","content":[],"stopReason":"pending"});
@@ -65,7 +65,7 @@ async fn stream_states() {
 
 #[tokio::test]
 async fn system_deltas() {
-    use rust_lightweight_agent::pi::{turn::run_agent_loop, types::*};
+    use rust_lightweight_agent::agent::{turn::run_agent_loop, types::*};
     use serde_json::{from_value, json};
     let mut host = Fixture::with_input(
         json!({"responses":[{"events":[{"type":"done","message":{"role":"assistant","content":[],"stopReason":"stop"}}]}]}),

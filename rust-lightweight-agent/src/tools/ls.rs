@@ -1,12 +1,12 @@
-//! Port of Pi packages/coding-agent/src/core/tools/ls.ts (MIT, see third_party/pi/LICENSE).
+//! Directory listing tool (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pi::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::WorkspaceRoot;
 
 const DEFAULT_LIMIT: usize = 500;

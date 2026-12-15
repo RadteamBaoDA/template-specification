@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/tools/read.ts (MIT, see third_party/pi/LICENSE).
+//! File & image read tool (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
 
@@ -7,10 +7,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pi::text::{
+use crate::agent::text::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationLimit, TruncationOptions, truncate_head,
 };
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::WorkspaceRoot;
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +52,7 @@ pub fn description() -> String {
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Sniff supported image MIME types matching Pi packages/coding-agent/src/utils/mime.ts.
+/// Sniff supported image MIME types from magic header bytes.
 pub fn detect_supported_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && bytes.len() >= 4 {
         return if bytes[3] == 0xF7 {

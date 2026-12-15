@@ -1,10 +1,10 @@
-//! Port of Pi packages/coding-agent/src/utils/frontmatter.ts & text.ts BOM helpers (MIT, see third_party/pi/LICENSE).
+//! YAML frontmatter parser and UTF-8 BOM helpers (MIT, see third_party/earendil/LICENSE).
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::pi::text::normalize_to_lf;
+use crate::agent::text::normalize_to_lf;
 
 pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)

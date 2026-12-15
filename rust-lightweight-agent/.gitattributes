@@ -1,2 +1,2 @@
 *.jsonl text eol=lf
-tests/fixtures/pi/SHA256SUMS text eol=lf
+tests/fixtures/loop_traces/SHA256SUMS text eol=lf

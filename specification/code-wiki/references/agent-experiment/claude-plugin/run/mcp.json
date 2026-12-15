@@ -1,0 +1,1 @@
+{ "mcpServers": { "codegraph": { "type": "stdio", "command": "gitnexus", "args": ["mcp"] } } }

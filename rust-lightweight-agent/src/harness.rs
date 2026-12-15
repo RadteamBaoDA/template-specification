@@ -1,4 +1,4 @@
-//! Stateful Pi coding-agent harness (port of packages/agent/src/agent.ts + coding-agent loader).
+//! Stateful coding-agent harness (turn loop, tools, skills, MCP, and session management).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,26 +12,26 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
+use crate::agent::events::EventStream;
+use crate::agent::instructions::{ContextFile, load_project_context_files};
+use crate::agent::prompt::{
+    BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
+    build_system_prompt_state, expand_prompt_template, load_prompt_templates,
+};
+use crate::agent::skills::{ResourceDiagnostic, Skill, expand_skill_command, load_skills};
+use crate::agent::subagents::{CustomAgent, load_custom_agents};
+use crate::agent::tools::{ToolExecutionMode, Tools};
+use crate::agent::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
+use crate::agent::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
+use crate::agent::types::{
+    AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall, UserContent,
+};
+use crate::agent::usage::{Usage, UsageTotals, add_usage_to_totals, create_usage_totals};
 use crate::mcp_client::{
     McpManager, McpPromptInfo, McpResourceInfo, McpResourceTemplateInfo, McpServerConfig,
     McpServerNotification, discover_mcp_configs,
 };
-use crate::pi::agents::{CustomAgent, load_custom_agents};
-use crate::pi::cache_stats::{CacheStatsSummary, compute_cache_stats};
-use crate::pi::events::EventStream;
-use crate::pi::instructions::{ContextFile, load_project_context_files};
-use crate::pi::prompt::{
-    BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
-    build_system_prompt_state, expand_prompt_template, load_prompt_templates,
-};
-use crate::pi::skills::{ResourceDiagnostic, Skill, expand_skill_command, load_skills};
-use crate::pi::tools::{ToolExecutionMode, Tools};
-use crate::pi::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
-use crate::pi::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
-use crate::pi::types::{
-    AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall, UserContent,
-};
-use crate::pi::usage::{Usage, UsageTotals, add_usage_to_totals, create_usage_totals};
 use crate::provider::{ModelProvider, ModelSpec, ProviderRequest};
 use crate::session::{
     CompactionResult, ContextBreakdown, ContextCategoryBreakdown, ContextItemDetail, SessionHeader,
@@ -297,7 +297,7 @@ impl Harness {
         }
 
         let shell_output_dir = clean_path(std::env::temp_dir().join(format!(
-            "pi-agent-out-{}-{}",
+            "agent-out-{}-{}",
             std::process::id(),
             SHELL_OUT_SERIAL.fetch_add(1, Ordering::Relaxed)
         )));
@@ -373,7 +373,7 @@ impl Harness {
             config.include_default_skills,
         );
         if !project_trust.trusted {
-            let gated_prompts_dir = clean_path(workspace.root().join(".pi").join("prompts"));
+            let gated_prompts_dir = clean_path(workspace.root().join(".agent").join("prompts"));
             templates.retain(|t| !clean_path(t.file_path.clone()).starts_with(&gated_prompts_dir));
         }
 
@@ -949,7 +949,7 @@ impl Harness {
         };
         let mut args = BTreeMap::new();
         if !arg_str.is_empty() {
-            for tok in crate::pi::prompt::parse_command_args(arg_str) {
+            for tok in crate::agent::prompt::parse_command_args(arg_str) {
                 if let Some((k, v)) = tok.split_once('=') {
                     args.insert(k.to_owned(), v.to_owned());
                 } else {

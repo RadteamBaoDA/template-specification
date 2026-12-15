@@ -1,5 +1,5 @@
-use rust_lightweight_agent::pi::tools::{ToolBlock, ToolResultPatch, Tools, execute_sequential};
-use rust_lightweight_agent::pi::types::{
+use rust_lightweight_agent::agent::tools::{ToolBlock, ToolResultPatch, Tools, execute_sequential};
+use rust_lightweight_agent::agent::types::{
     AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, StopReason, ToolCall,
 };
 use serde_json::{Value, json};

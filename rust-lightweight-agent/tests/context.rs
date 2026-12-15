@@ -1,7 +1,7 @@
-use rust_lightweight_agent::context::{Budget, FrozenRole, PackedContext, RoleKind, input_cap};
-use rust_lightweight_agent::pi::usage::{
+use rust_lightweight_agent::agent::usage::{
     Usage, UsageCost, add_usage_to_totals, combine_usage, create_usage_totals,
 };
+use rust_lightweight_agent::context::{Budget, FrozenRole, PackedContext, RoleKind, input_cap};
 use rust_lightweight_agent::wire::Fault;
 
 fn frozen_role() -> FrozenRole {
@@ -85,7 +85,7 @@ fn usage(total: f64, total_from_provider: Option<bool>) -> Usage {
 
 #[test]
 fn usage_cost_is_provider_reported_only_when_both_parts_are() {
-    // Pi packages/coding-agent/test/usage-totals.test.ts.
+    // Usage totals accumulation checks.
     for (left, right, expected) in [
         (Some(true), Some(true), true),
         (Some(true), None, false),
@@ -101,7 +101,7 @@ fn usage_cost_is_provider_reported_only_when_both_parts_are() {
 
 #[test]
 fn optional_usage_splits_preserve_missing_versus_explicit_zero() {
-    // Pi packages/coding-agent/test/usage-totals.test.ts checks image output.
+    // Image output token field preservation check.
     let unreported = usage(1.0, None);
     let mut first = Usage {
         image_output: Some(3),

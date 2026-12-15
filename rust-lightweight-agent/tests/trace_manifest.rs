@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn all_pinned_traces() {
-    let root = std::path::Path::new("tests/fixtures/pi");
+    let root = std::path::Path::new("tests/fixtures/loop_traces");
     let hashes = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     let entries: BTreeMap<_, _> = hashes
         .lines()
@@ -34,8 +34,8 @@ async fn all_pinned_traces() {
         let file = format!("{name}.jsonl");
         let bytes = std::fs::read(root.join(&file)).unwrap();
         assert_eq!(support::digest(&bytes), entries[file.as_str()], "{file}");
-        let (pi, rust) = support::assert_trace(name).await;
-        println!("PAIR {name} {pi} {rust}");
-        assert_eq!(pi, rust);
+        let (expected_hash, actual_hash) = support::assert_trace(name).await;
+        println!("PAIR {name} {expected_hash} {actual_hash}");
+        assert_eq!(expected_hash, actual_hash);
     }
 }

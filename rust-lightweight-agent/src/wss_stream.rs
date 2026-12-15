@@ -1,4 +1,4 @@
-//! Live WSS streaming server & Pi headless JSONL RPC session runner.
+//! Live WSS streaming server & headless JSONL RPC session runner.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -18,8 +18,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, Response, StatusCode};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::types::AgentEvent;
 use crate::harness::{Harness, HarnessConfig};
-use crate::pi::types::AgentEvent;
 use crate::provider::{ApiProtocol, ModelProvider, ModelSpec};
 use crate::wire::Fault;
 
@@ -713,7 +713,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 let mut persisted = false;
                 let mut store_err = None;
                 if remember
-                    && let Some(store) = crate::pi::trust::ProjectTrustStore::default_store(
+                    && let Some(store) = crate::agent::trust::ProjectTrustStore::default_store(
                         harness.config().agent_dir.as_deref(),
                     )
                 {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::pi::types::{Block, Fields, Message, UserContent};
+use crate::agent::types::{Block, Fields, Message, UserContent};
 use crate::tools::plan::{CodingPlanState, render_plan_markdown};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

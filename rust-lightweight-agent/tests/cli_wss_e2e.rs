@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::harness::HarnessConfig;
-use rust_lightweight_agent::pi::prompt::SystemPromptModel;
 use rust_lightweight_agent::provider::{
     ApiProtocol, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     ProviderRequest,
@@ -38,7 +38,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pi-e2e-{prefix}-{}-{}",
+            "agent-e2e-{prefix}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
@@ -54,11 +54,11 @@ impl Drop for TempDir {
 }
 
 fn setup_workspace(root: &std::path::Path) {
-    fs::create_dir_all(root.join(".pi").join("skills").join("code-review")).unwrap();
+    fs::create_dir_all(root.join(".agent").join("skills").join("code-review")).unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("AGENTS.md"), "Keep CRLF endings in src/lib.rs.").unwrap();
     fs::write(
-        root.join(".pi")
+        root.join(".agent")
             .join("skills")
             .join("code-review")
             .join("SKILL.md"),
@@ -850,7 +850,7 @@ async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap(
     assert_eq!(sent_body["reasoning_effort"], "high");
     assert!(matches!(
         msg,
-        rust_lightweight_agent::pi::types::Message::Assistant { .. }
+        rust_lightweight_agent::agent::types::Message::Assistant { .. }
     ));
 
     // 2. Native Anthropic Messages SSE + hot-swap via WSS RPC

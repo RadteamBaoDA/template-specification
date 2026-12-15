@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/cache-stats.ts (MIT, see third_party/pi/LICENSE).
+//! Prompt cache statistics and waste tracking (MIT, see third_party/earendil/LICENSE).
 //! Tracks prompt cache hit rate, missed tokens, idle TTL gaps, and cache waste cost.
 
 use std::collections::BTreeSet;
@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::pi::types::{Message, UserContent};
-use crate::pi::usage::Usage;
+use crate::agent::types::{Message, UserContent};
+use crate::agent::usage::Usage;
 
 pub const CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 const NOISE_FLOOR_TOKENS: u64 = 1024;
@@ -49,7 +49,7 @@ struct PreviousRequest {
     reported_cache: bool,
 }
 
-fn assistant_model_key(metadata: &crate::pi::types::Fields) -> String {
+fn assistant_model_key(metadata: &crate::agent::types::Fields) -> String {
     let provider = metadata
         .get("provider")
         .and_then(Value::as_str)

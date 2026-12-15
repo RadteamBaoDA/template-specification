@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rust_lightweight_agent::agent::prompt::SystemPromptModel;
+use rust_lightweight_agent::agent::tools::ToolExecutionMode;
+use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message};
 use rust_lightweight_agent::harness::{Harness, HarnessConfig, QueueMode};
-use rust_lightweight_agent::pi::prompt::SystemPromptModel;
-use rust_lightweight_agent::pi::tools::ToolExecutionMode;
-use rust_lightweight_agent::pi::types::{AgentEvent, Block, Message};
 use rust_lightweight_agent::provider::{
     ApiProtocol, CacheRetention, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
 };
@@ -25,7 +25,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pi-harness-{prefix}-{}-{}",
+            "agent-harness-{prefix}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
@@ -94,12 +94,12 @@ async fn start_mock_openai_server(
 async fn harness_loads_instructions_skills_and_executes_multi_turn_code_edits() {
     let tmp = TempDir::new("e2e");
     let ws = tmp.path.join("workspace");
-    fs::create_dir_all(ws.join(".pi").join("skills").join("code-review")).unwrap();
+    fs::create_dir_all(ws.join(".agent").join("skills").join("code-review")).unwrap();
     fs::create_dir_all(ws.join("src")).unwrap();
 
     fs::write(ws.join("AGENTS.md"), "Always run checks on src/lib.rs.").unwrap();
     fs::write(
-        ws.join(".pi").join("skills").join("code-review").join("SKILL.md"),
+        ws.join(".agent").join("skills").join("code-review").join("SKILL.md"),
         "---\nname: code-review\ndescription: Inspect Rust code for issues\n---\nFollow workspace rules strictly.",
     )
     .unwrap();

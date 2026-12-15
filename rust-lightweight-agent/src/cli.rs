@@ -9,14 +9,14 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::prompt::SystemPromptModel;
+use crate::agent::skills::expand_skill_command;
+use crate::agent::tools::ToolExecutionMode;
+use crate::agent::trust::{DefaultProjectTrust, ProjectTrustStore, resolve_project_trust};
+use crate::agent::types::{AgentEvent, Block, Message};
 use crate::bridge::{self, Config as BridgeConfig};
 use crate::harness::{Harness, HarnessConfig};
 use crate::mcp_client::parse_mcp_servers_json_or_file;
-use crate::pi::prompt::SystemPromptModel;
-use crate::pi::skills::expand_skill_command;
-use crate::pi::tools::ToolExecutionMode;
-use crate::pi::trust::{DefaultProjectTrust, ProjectTrustStore, resolve_project_trust};
-use crate::pi::types::{AgentEvent, Block, Message};
 use crate::provider::{
     ApiProtocol, CacheRetention, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig,
     OpenAiCompatibleProvider, parse_models_json_or_file,
@@ -93,7 +93,7 @@ pub enum Command {
 
 pub fn help_text() -> &'static str {
     "\
-rust-lightweight-agent - Pi-ported coding agent harness, WSS server & batch sandbox worker
+rust-lightweight-agent - Lightweight coding agent harness, WSS server & batch sandbox worker
 
 USAGE:
   rust-lightweight-agent [SUBCOMMAND] [OPTIONS]
@@ -119,10 +119,10 @@ COMMON HARNESS OPTIONS:
   --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
   --agent-path <PATH>          Additional custom subagent markdown dir/file (repeatable)
   --mcp-config <JSON|PATH>     MCP servers JSON config or file path (or AGENT_MCP_SERVERS_JSON)
-  --no-mcp                     Disable automatic discovery of .mcp.json / .pi/mcp.json
+  --no-mcp                     Disable automatic discovery of .mcp.json / .agent/mcp.json
   --tool-execution <MODE>      parallel | sequential (default: parallel, or AGENT_TOOL_EXECUTION)
-  --trust                      Explicitly trust workspace project resources (.pi/*, .mcp.json)
-  --untrusted                  Do not load workspace project-local .pi/*, .mcp.json, .agents/*
+  --trust                      Explicitly trust workspace project resources (.agent/*, .mcp.json)
+  --untrusted                  Do not load workspace project-local .agent/*, .mcp.json, .agents/*
   --project-trust <POLICY>     always | ask | never (default: always, or AGENT_PROJECT_TRUST)
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls
@@ -1396,7 +1396,7 @@ async fn execute_chat(
     let mut p = OpenAiCompatibleProvider::new(provider_cfg);
 
     eprintln!(
-        "Pi coding-agent REPL (cwd: {}, tools: {}, skills: {}). Type /exit to quit.",
+        "Lightweight coding-agent REPL (cwd: {}, tools: {}, skills: {}). Type /exit to quit.",
         h.workspace().root().display(),
         h.registry().selected_names().join(","),
         h.skills().len()

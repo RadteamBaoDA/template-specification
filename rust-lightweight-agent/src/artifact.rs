@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    pi::text::{TextReplacement, apply_replacements_to_original, normalize_to_lf},
+    agent::text::{TextReplacement, apply_replacements_to_original, normalize_to_lf},
     wire::Fault,
 };
 

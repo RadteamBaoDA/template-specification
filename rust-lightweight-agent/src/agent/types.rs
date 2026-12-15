@@ -1,4 +1,4 @@
-//! Port of Pi packages/agent/src/types.ts (MIT, see third_party/pi/LICENSE).
+//! Core domain message, content block, tool call, and event types (MIT, see third_party/earendil/LICENSE).
 //! Domain messages only. The authenticated bridge has a separate, stricter schema.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

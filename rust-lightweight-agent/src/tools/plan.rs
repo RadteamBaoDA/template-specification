@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::plan::{Item as WirePlanItem, State as PlanItemState, validate as validate_plan_items};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

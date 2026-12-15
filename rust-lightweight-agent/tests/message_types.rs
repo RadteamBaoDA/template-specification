@@ -1,4 +1,4 @@
-use rust_lightweight_agent::pi::types::*;
+use rust_lightweight_agent::agent::types::*;
 use serde_json::{from_value, json, to_value};
 
 #[test]

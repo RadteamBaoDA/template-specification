@@ -1,4 +1,4 @@
-//! Sequential Pi runAgentLoop / runAgentLoopContinue / runLoop, agent-loop.ts:111–383.
+//! Agent turn loop (`run_agent_loop`, `run_agent_loop_continue`, `run_loop`), MIT see third_party/earendil/LICENSE.
 //! Product adapters must disable steering and freeze the model per job.
 use super::{
     events::EventStream,
@@ -163,7 +163,7 @@ async fn run_loop(
     Ok(new)
 }
 
-// Pi declares only the tool delta on the final pending system message.
+// Declare only changed tools delta on the final pending system message.
 // Replay prior declarations in insertion order, as in ai/src/utils/transcript.ts.
 fn declare_tool_changes(
     host: &mut impl Agent,

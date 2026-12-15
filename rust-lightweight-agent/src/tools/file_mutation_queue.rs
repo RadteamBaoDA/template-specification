@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/tools/file-mutation-queue.ts (MIT, see third_party/pi/LICENSE).
+//! Per-path async file mutation queue (MIT, see third_party/earendil/LICENSE).
 //! Serializes mutating operations targeting the same file while allowing distinct files to run concurrently.
 
 use std::collections::{BTreeSet, HashMap};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::pi::skills::canonical_key;
+use crate::agent::skills::canonical_key;
 use crate::tools::path::clean_path;
 
 #[derive(Clone, Debug, Default)]

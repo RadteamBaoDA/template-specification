@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/tools/find.ts (MIT, see third_party/pi/LICENSE).
+//! Glob file search tool (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pi::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{GitIgnore, WorkspaceRoot, glob_matches};
 
 const DEFAULT_LIMIT: usize = 1000;

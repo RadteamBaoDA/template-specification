@@ -1,8 +1,8 @@
-//! Port of Pi packages/coding-agent/src/core/tools/edit-diff.ts fuzzy matching,
-//! edit application, and unified diff generation (MIT, see third_party/pi/LICENSE).
+//! Fuzzy text matching, edit replacement application, and unified diff generation
+//! edit application, and unified diff generation (MIT, see third_party/earendil/LICENSE).
 
-use crate::pi::frontmatter::split_bom;
-use crate::pi::text::{TextReplacement, apply_replacements_to_original, normalize_to_lf};
+use crate::agent::frontmatter::split_bom;
+use crate::agent::text::{TextReplacement, apply_replacements_to_original, normalize_to_lf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditOp {

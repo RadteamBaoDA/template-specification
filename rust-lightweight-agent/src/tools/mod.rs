@@ -1,4 +1,4 @@
-//! Code inspection and editing tools ported from Pi packages/coding-agent/src/core/tools.
+//! Code inspection, editing, planning, MCP resource, and shell execution tools.
 
 pub mod edit;
 pub mod file_mutation_queue;
@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::types::{AgentToolResult, Block, Fields, ToolCall};
 use crate::mcp_client::McpManager;
-use crate::pi::types::{AgentToolResult, Block, Fields, ToolCall};
 use crate::tools::path::WorkspaceRoot;
 
 pub const DEFAULT_CODING_TOOLS: &[&str] = &[

@@ -26,9 +26,9 @@ pub struct EventStream<T, R> {
     result: Option<Result<R, MissingTerminalResult>>,
 }
 
-/// Port of Pi's EventStream at 87b058778aeab63f9a21e2419f2758cb829127d2.
+/// Bounded async event stream preserving partial deltas and terminal result.
 /// Tokio's bounded FIFO provides async wakeup and backpressure.
-/// The callback combines Pi's terminal-event check and result extraction.
+/// The callback combines terminal-event detection and result extraction.
 ///
 /// Panics when capacity exceeds Tokio's semaphore limit.
 pub fn event_stream<T, R>(

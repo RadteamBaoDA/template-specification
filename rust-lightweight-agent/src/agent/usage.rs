@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/usage-totals.ts (MIT, see third_party/pi/LICENSE).
+//! Token usage and cost accumulation helpers (MIT, see third_party/earendil/LICENSE).
 //! Add only distinct, host-accepted receipts. Provider billing remains with the host.
 use crate::wire::Fault;
 use serde::{Deserialize, Serialize};

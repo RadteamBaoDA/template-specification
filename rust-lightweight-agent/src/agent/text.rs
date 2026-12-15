@@ -1,4 +1,4 @@
-//! Text utilities translated from Pi at 87b058778aeab63f9a21e2419f2758cb829127d2.
+//! Bounded line/byte text truncation and LF normalization utilities (MIT, see third_party/earendil/LICENSE).
 
 use std::{borrow::Cow, iter::Peekable, str::CharIndices};
 

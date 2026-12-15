@@ -522,7 +522,7 @@ function decideMockTurn(state) {
           name: "bash",
           args: {
             command:
-              "echo \"running_with_model=$PI_MODEL thinking=$PI_REASONING_LEVEL\" && python3 -m unittest -v test_app.py",
+              "echo \"running_with_model=$AGENT_MODEL thinking=$AGENT_REASONING_LEVEL\" && python3 -m unittest -v test_app.py",
           },
         },
       ],

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::future::join_all;
+use rust_lightweight_agent::agent::types::{Block, Fields, ToolCall};
 use rust_lightweight_agent::mcp_client::{McpManager, McpServerConfig, McpTransportConfig};
-use rust_lightweight_agent::pi::types::{Block, Fields, ToolCall};
 use rust_lightweight_agent::tools::ToolRegistry;
 use rust_lightweight_agent::tools::file_mutation_queue::{FileMutationQueue, mutation_queue_key};
 use rust_lightweight_agent::tools::path::WorkspaceRoot;
@@ -26,7 +26,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pi-tools-{prefix}-{}-{}",
+            "agent-tools-{prefix}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
@@ -48,7 +48,7 @@ fn fields(val: Value) -> Fields {
     }
 }
 
-fn text_of(res: &rust_lightweight_agent::pi::types::AgentToolResult) -> String {
+fn text_of(res: &rust_lightweight_agent::agent::types::AgentToolResult) -> String {
     res.content
         .iter()
         .filter_map(|b| match b {
@@ -337,7 +337,7 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
         .is_err()
     );
 
-    // Bash tool executes multiline commands in workspace root and exposes PI_* vars
+    // Bash tool executes multiline commands in workspace root and exposes AGENT_* vars
     let bash_res = reg
         .execute(
             &ToolCall {
@@ -346,7 +346,7 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
                 arguments: Fields::new(),
                 metadata: Fields::new(),
             },
-            &fields(json!({"command": "echo hello-bash\necho \"model=$PI_MODEL\""})),
+            &fields(json!({"command": "echo hello-bash\necho \"model=$AGENT_MODEL\""})),
             &cancel,
         )
         .await

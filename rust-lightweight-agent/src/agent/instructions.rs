@@ -1,11 +1,11 @@
-//! Port of Pi packages/coding-agent/src/core/resource-loader.ts context file discovery
-//! (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`) (MIT, see third_party/pi/LICENSE).
+//! Workspace instruction file discovery
+//! (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`) (MIT, see third_party/earendil/LICENSE).
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::pi::frontmatter::strip_bom;
+use crate::agent::frontmatter::strip_bom;
 use crate::tools::path::clean_path;
 
 pub const CONTEXT_FILENAMES: &[&str] = &[

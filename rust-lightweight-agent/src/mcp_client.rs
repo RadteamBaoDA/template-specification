@@ -202,7 +202,7 @@ pub fn discover_mcp_configs(
     let mut by_name: BTreeMap<String, McpServerConfig> = BTreeMap::new();
     let mut diagnostics = Vec::new();
 
-    for candidate in [cwd.join(".mcp.json"), cwd.join(".pi").join("mcp.json")] {
+    for candidate in [cwd.join(".mcp.json"), cwd.join(".agent").join("mcp.json")] {
         if !candidate.is_file() {
             continue;
         }

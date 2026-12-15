@@ -2,7 +2,7 @@
   "mcpServers": {
     "demo-mcp": {
       "command": "python3",
-      "args": [".pi/demo-mcp-server.py"],
+      "args": [".agent/demo-mcp-server.py"],
       "deferTools": true,
       "activeTools": ["repo_metrics"]
     }

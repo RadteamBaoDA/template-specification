@@ -1,11 +1,11 @@
-//! Port of Pi packages/coding-agent/src/core/tools/write.ts (MIT, see third_party/pi/LICENSE).
+//! File write tool (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::WorkspaceRoot;
 
 #[derive(Debug, Deserialize)]

@@ -1,0 +1,5 @@
+{
+  "name": "cw-wiki",
+  "version": "0.1.0",
+  "description": "Code Wiki batch generation: grounded-writing, code-graph and coverage skills plus the wiki-page-writer subagent (SPEC-CWIKI-001-CA Appendix H)."
+}

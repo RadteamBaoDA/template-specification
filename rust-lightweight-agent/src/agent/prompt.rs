@@ -1,5 +1,5 @@
-//! Port of Pi packages/coding-agent/src/core/prompt-templates.ts and system-prompt.ts
-//! (MIT, see third_party/pi/LICENSE).
+//! Prompt template expansion and structured system prompt builder
+//! (MIT, see third_party/earendil/LICENSE).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde::Serialize;
 
-use crate::pi::agents::{CustomAgent, format_custom_agents_for_prompt};
-use crate::pi::frontmatter::parse_frontmatter;
-use crate::pi::instructions::ContextFile;
-use crate::pi::skills::{Skill, SkillReadTool, format_skills_for_prompt};
+use crate::agent::frontmatter::parse_frontmatter;
+use crate::agent::instructions::ContextFile;
+use crate::agent::skills::{Skill, SkillReadTool, format_skills_for_prompt};
+use crate::agent::subagents::{CustomAgent, format_custom_agents_for_prompt};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,7 +139,7 @@ pub fn load_prompt_templates(
         if let Some(agent_dir) = agent_dir {
             dirs.push(agent_dir.join("prompts"));
         }
-        dirs.push(cwd.join(".pi").join("prompts"));
+        dirs.push(cwd.join(".agent").join("prompts"));
     }
     for p in prompt_paths {
         dirs.push(if p.is_absolute() {
@@ -277,7 +277,7 @@ pub fn build_system_prompt_sections(
     } else {
         raw_sections.push((
             "preamble".into(),
-            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.".into(),
+            "You are a coding assistant running inside a lightweight coding agent harness. Help users inspect files, run commands, and modify code.".into(),
         ));
         let visible_tools: Vec<String> = declared_tools
             .iter()

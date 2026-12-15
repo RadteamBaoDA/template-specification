@@ -1,4 +1,4 @@
-use rust_lightweight_agent::pi::{events::*, tools::*, turn::*, types::*};
+use rust_lightweight_agent::agent::{events::*, tools::*, turn::*, types::*};
 use serde_json::{Value, from_value, json};
 use std::num::NonZeroUsize;
 #[derive(Default)]
@@ -222,7 +222,7 @@ pub fn digest(input: &[u8]) -> String {
     s
 }
 pub async fn assert_trace(name: &str) -> (String, String) {
-    let data = std::fs::read_to_string(format!("tests/fixtures/pi/{name}.jsonl")).unwrap();
+    let data = std::fs::read_to_string(format!("tests/fixtures/loop_traces/{name}.jsonl")).unwrap();
     let mut lines = data
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap());

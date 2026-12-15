@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use rust_lightweight_agent::pi::events::{MissingTerminalResult, event_stream};
+use rust_lightweight_agent::agent::events::{MissingTerminalResult, event_stream};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {

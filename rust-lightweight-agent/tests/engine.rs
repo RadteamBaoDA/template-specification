@@ -87,12 +87,12 @@ mod runtime_tests {
     use std::num::NonZeroUsize;
 
     use rust_lightweight_agent::{
-        context::{FrozenRole, PackedContext, RoleKind},
-        engine::{Engine, State},
-        pi::{
+        agent::{
             events::{EventStream, event_stream},
             types::{AgentContext, AgentEvent, Block, Message, StopReason},
         },
+        context::{FrozenRole, PackedContext, RoleKind},
+        engine::{Engine, State},
         policy::Grant,
         runtime::{CheckedActionResult, ModelRequest, ProductHost, run_unit},
         wire::{Action, ActionKind, Binding, Fault, Task},
@@ -243,7 +243,7 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn pi_runtime_drives_wiki_explore_and_submit() {
+    async fn runtime_drives_wiki_explore_and_submit() {
         let cancel = CancellationToken::new();
         let mut engine = runtime_engine();
         let mut host = FakeHost::new(
@@ -290,7 +290,7 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn pi_runtime_skips_truncated_tool_call_and_denies_undeclared_tool() {
+    async fn runtime_skips_truncated_tool_call_and_denies_undeclared_tool() {
         let cancel = CancellationToken::new();
         let mut engine = runtime_engine();
         let mut host = FakeHost::new(
@@ -363,7 +363,7 @@ mod runtime_tests {
     }
 
     #[tokio::test]
-    async fn pi_runtime_cancels_and_never_reissues_uncertain_call() {
+    async fn runtime_cancels_and_never_reissues_uncertain_call() {
         let cancel = CancellationToken::new();
         let mut engine = runtime_engine();
         let mut host = FakeHost::new(vec![Err(Fault::Transport)], cancel.clone());

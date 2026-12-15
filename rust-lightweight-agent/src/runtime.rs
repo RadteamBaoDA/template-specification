@@ -1,4 +1,4 @@
-//! Product adapter binding the pure `Engine` guard to the translated Pi turn/tool loop.
+//! Product adapter binding the pure `Engine` guard to the turn/tool execution loop.
 
 use std::collections::BTreeSet;
 
@@ -7,14 +7,14 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    context::{Budget, PackedContext},
-    engine::{Engine, Input, State},
-    pi::{
+    agent::{
         events::EventStream,
         tools::{ToolBlock, Tools},
         turn::{Agent, Decision, run_agent_loop},
         types::{AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall},
     },
+    context::{Budget, PackedContext},
+    engine::{Engine, Input, State},
     plan::{Item as PlanItem, Plan},
     wire::{Action, Fault, Task},
 };

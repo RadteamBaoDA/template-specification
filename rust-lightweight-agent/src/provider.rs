@@ -17,8 +17,8 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
-use crate::pi::events::{EventStream, event_stream};
-use crate::pi::types::{Block, Fields, Message, StopReason, ToolCall, UserContent};
+use crate::agent::events::{EventStream, event_stream};
+use crate::agent::types::{Block, Fields, Message, StopReason, ToolCall, UserContent};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -760,7 +760,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     protocol: ApiProtocol,
     cost_rates: CostRates,
     provider_name: &str,
-    tx: &mut crate::pi::events::EventSink<Value, Message>,
+    tx: &mut crate::agent::events::EventSink<Value, Message>,
     cancel: &CancellationToken,
     model: &str,
 ) -> Result<(), String> {
@@ -842,7 +842,7 @@ async fn read_exact_cancellable<R: AsyncRead + Unpin>(
 async fn drain_sse_lines(
     buf: &mut String,
     state: &mut StreamAccumulator,
-    tx: &mut crate::pi::events::EventSink<Value, Message>,
+    tx: &mut crate::agent::events::EventSink<Value, Message>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     while let Some(pos) = buf.find('\n') {
@@ -949,7 +949,7 @@ impl StreamAccumulator {
         }
     }
 
-    async fn ensure_started(&mut self, tx: &mut crate::pi::events::EventSink<Value, Message>) {
+    async fn ensure_started(&mut self, tx: &mut crate::agent::events::EventSink<Value, Message>) {
         if !self.started {
             self.started = true;
             let partial = self.partial_message(StopReason::Pending);
@@ -960,7 +960,7 @@ impl StreamAccumulator {
     async fn apply_openai_chunk(
         &mut self,
         chunk: &Value,
-        tx: &mut crate::pi::events::EventSink<Value, Message>,
+        tx: &mut crate::agent::events::EventSink<Value, Message>,
     ) -> Result<(), String> {
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(normalize_openai_usage(usage, self.cost_rates));
@@ -1112,7 +1112,7 @@ impl StreamAccumulator {
     async fn apply_anthropic_event(
         &mut self,
         chunk: &Value,
-        tx: &mut crate::pi::events::EventSink<Value, Message>,
+        tx: &mut crate::agent::events::EventSink<Value, Message>,
     ) -> Result<(), String> {
         let ev_type = chunk
             .get("type")
@@ -1345,7 +1345,7 @@ impl StreamAccumulator {
 
     async fn finish_and_emit(
         &mut self,
-        tx: &mut crate::pi::events::EventSink<Value, Message>,
+        tx: &mut crate::agent::events::EventSink<Value, Message>,
         reason: StopReason,
     ) {
         if self.finished {

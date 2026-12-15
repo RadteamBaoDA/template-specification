@@ -1,4 +1,4 @@
-//! Sequential & parallel tool batch execution from Pi packages/agent/src/agent-loop.ts (MIT, see third_party/pi/LICENSE).
+//! Sequential and parallel tool batch execution helpers (MIT, see third_party/earendil/LICENSE).
 
 use super::types::{AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall};
 use serde::{Deserialize, Serialize};

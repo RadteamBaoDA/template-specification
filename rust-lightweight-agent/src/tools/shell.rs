@@ -1,5 +1,5 @@
-//! Port of Pi packages/coding-agent/src/core/tools/{bash,powershell}.ts and utils/shell.ts
-//! (MIT, see third_party/pi/LICENSE).
+//! Sandboxed bash and PowerShell command execution tools
+//! (MIT, see third_party/earendil/LICENSE).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -15,15 +15,15 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::pi::text::{
+use crate::agent::text::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationLimit, TruncationOptions, truncate_tail,
 };
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{WorkspaceRoot, clean_path};
 
 const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.647;
-const SHELL_COMMAND_ENV_VAR: &str = "PI_BASH_COMMAND";
-const WINDOWS_ENV_COMMAND_RUNNER: &str = ": \"${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}\"; eval -- \"unset PI_BASH_COMMAND; $PI_BASH_COMMAND\"";
+const SHELL_COMMAND_ENV_VAR: &str = "AGENT_BASH_COMMAND";
+const WINDOWS_ENV_COMMAND_RUNNER: &str = ": \"${AGENT_BASH_COMMAND?agent: the command was not passed in AGENT_BASH_COMMAND}\"; eval -- \"unset AGENT_BASH_COMMAND; $AGENT_BASH_COMMAND\"";
 const UTF8_OUTPUT_PREFIX: &str =
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const WINDOWS_POWERSHELL_EXIT_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nexit 1";
@@ -106,7 +106,10 @@ pub fn snippet(kind: ShellKind) -> &'static str {
 }
 
 pub fn guidelines(_kind: ShellKind) -> Vec<String> {
-    vec!["You can inspect PI_* environment variables for current model and session details.".into()]
+    vec![
+        "You can inspect AGENT_* environment variables for current model and session details."
+            .into(),
+    ]
 }
 
 pub fn description(kind: ShellKind) -> String {
@@ -181,20 +184,20 @@ pub async fn execute_with_progress(
                 cmd.process_group(0);
             }
 
-            // Clean PI_* vars then expose current Pi session metadata
-            cmd.env_remove("PI_SESSION_ID")
-                .env_remove("PI_SESSION_FILE")
-                .env_remove("PI_PROVIDER")
-                .env_remove("PI_MODEL")
-                .env_remove("PI_REASONING_LEVEL");
+            // Clean AGENT_* vars then expose active session metadata
+            cmd.env_remove("AGENT_SESSION_ID")
+                .env_remove("AGENT_SESSION_FILE")
+                .env_remove("AGENT_PROVIDER")
+                .env_remove("AGENT_MODEL")
+                .env_remove("AGENT_REASONING_LEVEL");
             if let Some(ref provider) = session_env_clone.provider {
-                cmd.env("PI_PROVIDER", provider);
+                cmd.env("AGENT_PROVIDER", provider);
             }
             if let Some(ref model) = session_env_clone.model {
-                cmd.env("PI_MODEL", model);
+                cmd.env("AGENT_MODEL", model);
             }
             if let Some(ref level) = session_env_clone.reasoning_level {
-                cmd.env("PI_REASONING_LEVEL", level);
+                cmd.env("AGENT_REASONING_LEVEL", level);
             }
 
             let effective_command = match kind {
@@ -490,8 +493,8 @@ fn save_full_output(
         return Ok(None);
     }
     let prefix = match kind {
-        ShellKind::Bash => "pi-bash",
-        ShellKind::PowerShell => "pi-powershell",
+        ShellKind::Bash => "agent-bash",
+        ShellKind::PowerShell => "agent-powershell",
     };
     let seq = OUTPUT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = clean_path(dir.join(format!("{prefix}-{}-{seq}.log", std::process::id())));
@@ -578,7 +581,7 @@ fn is_windows_bash_path(path: &Path) -> bool {
 }
 
 fn resolve_bash_config() -> Result<ResolvedShell, String> {
-    if let Some(custom) = std::env::var_os("PI_SHELL_PATH").filter(|v| !v.is_empty()) {
+    if let Some(custom) = std::env::var_os("AGENT_SHELL_PATH").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(&custom);
         if p.exists() {
             return Ok(bash_config_for_path(p));

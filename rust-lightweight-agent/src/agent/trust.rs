@@ -1,5 +1,5 @@
-//! Port of Pi packages/coding-agent/src/core/project-trust.ts + trust-manager.ts (MIT, see third_party/pi/LICENSE).
-//! Controls whether workspace-local project resources (`.pi/*`, `.mcp.json`, ancestor `.agents/*`) are loaded.
+//! Workspace project trust policy and persistent trust store (MIT, see third_party/earendil/LICENSE).
+//! Controls whether workspace-local project resources (`.agent/*`, `.mcp.json`, ancestor `.agents/*`) are loaded.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::pi::frontmatter::strip_bom;
-use crate::pi::skills::{find_git_repo_root, paths_equal, user_home_dir};
+use crate::agent::frontmatter::strip_bom;
+use crate::agent::skills::{find_git_repo_root, paths_equal, user_home_dir};
 use crate::tools::path::clean_path;
 
 const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: &[&str] = &[
@@ -71,9 +71,9 @@ pub fn collect_trust_gated_project_resources(cwd: &Path) -> Vec<String> {
         found.push(start.join(".mcp.json").to_string_lossy().replace('\\', "/"));
     }
 
-    let pi_dir = start.join(".pi");
+    let config_dir = start.join(".agent");
     for entry in TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES {
-        let p = pi_dir.join(entry);
+        let p = config_dir.join(entry);
         if p.exists() {
             found.push(p.to_string_lossy().replace('\\', "/"));
         }
@@ -125,7 +125,7 @@ impl ProjectTrustStore {
     pub fn default_store(agent_dir: Option<&Path>) -> Option<Self> {
         let base = agent_dir
             .map(Path::to_path_buf)
-            .or_else(|| user_home_dir().map(|h| h.join(".pi").join("agent")))?;
+            .or_else(|| user_home_dir().map(|h| h.join(".agent")))?;
         Some(Self {
             path: clean_path(base.join("trust.json")),
         })

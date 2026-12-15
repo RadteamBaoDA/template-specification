@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod allocation;
 pub mod artifact;
 pub mod bridge;
@@ -6,7 +7,6 @@ pub mod context;
 pub mod engine;
 pub mod harness;
 pub mod mcp_client;
-pub mod pi;
 pub mod plan;
 pub mod policy;
 pub mod provider;

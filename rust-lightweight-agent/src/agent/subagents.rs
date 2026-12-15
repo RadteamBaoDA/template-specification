@@ -1,4 +1,4 @@
-//! Custom subagent definitions discovery (`.pi/agents`, `.agents/agents`, `~/.pi/agent/agents`, `~/.agents/agents`).
+//! Custom subagent definitions discovery (`.agent/agents`, `.agents/agents`, `~/.agent/agents`, `~/.agents/agents`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::pi::frontmatter::parse_frontmatter;
-use crate::pi::skills::{
+use crate::agent::frontmatter::parse_frontmatter;
+use crate::agent::skills::{
     canonical_key, escape_xml, find_git_repo_root, paths_equal, user_home_dir,
 };
 use crate::tools::path::clean_path;
@@ -63,7 +63,7 @@ pub fn load_custom_agents(
     if include_defaults {
         let user_agents_dir = user_home_dir().map(|h| h.join(".agents").join("agents"));
 
-        candidates.push((cwd.join(".pi").join("agents"), "project".into()));
+        candidates.push((cwd.join(".agent").join("agents"), "project".into()));
         for dir in collect_ancestor_agents_dirs(cwd) {
             if user_agents_dir
                 .as_ref()
@@ -77,7 +77,7 @@ pub fn load_custom_agents(
         if let Some(adir) = agent_dir {
             candidates.push((adir.join("agents"), "user".into()));
         } else if let Some(home) = user_home_dir() {
-            candidates.push((home.join(".pi").join("agent").join("agents"), "user".into()));
+            candidates.push((home.join(".agent").join("agents"), "user".into()));
             if let Some(ref u) = user_agents_dir {
                 candidates.push((u.clone(), "user".into()));
             }

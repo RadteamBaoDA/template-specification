@@ -1,5 +1,5 @@
-//! Port of Pi packages/coding-agent/src/core/tools/grep.ts using pure-Rust regex
-//! (MIT, see third_party/pi/LICENSE).
+//! Content search tool using pure-Rust regex
+//! (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,8 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pi::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head, truncate_line};
-use crate::pi::types::{AgentToolResult, Block, Fields};
+use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head, truncate_line};
+use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{GitIgnore, WorkspaceRoot, glob_matches};
 
 const DEFAULT_LIMIT: usize = 100;

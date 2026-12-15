@@ -1,0 +1,34 @@
+{
+  "repo": "RadteamBaoDA/Umwelt-OS",
+  "commit": "31d120c",
+  "profile": "developer",
+  "language": "English",
+  "depth_target": "500-900",
+  "citation_base": "https://github.com/RadteamBaoDA/Umwelt-OS/blob/31d120c",
+  "scope": [
+    ["Authentication, sessions, account deletion (server)", "core/auth/"],
+    ["Goals (server)", "modules/goals/"],
+    ["Tasks (server)", "modules/tasks/"],
+    ["Web UI", "apps/web/src/modules/account/, apps/web/src/modules/goals/, apps/web/src/modules/tasks/"],
+    ["UI strings", "apps/web/locales/en-us/"]
+  ],
+  "component_sections": "Purpose and Scope; Responsibilities; Key Files and Symbols; Interfaces and Dependencies; Data and State; Error Handling",
+  "pages": [
+    {"key": "component--core-auth", "title": "Core Authentication and Session Layer", "paths": "core/auth/"},
+    {"key": "component--modules-goals", "title": "Goals Server Module", "paths": "modules/goals/"},
+    {"key": "component--modules-tasks", "title": "Tasks Server Module", "paths": "modules/tasks/"},
+    {"key": "component--apps-web-modules-account", "title": "Web Account Feature", "paths": "apps/web/src/modules/account/"},
+    {"key": "component--apps-web-modules-goals", "title": "Web Goals Feature", "paths": "apps/web/src/modules/goals/"},
+    {"key": "component--apps-web-modules-tasks", "title": "Web Tasks Feature", "paths": "apps/web/src/modules/tasks/"},
+    {"key": "architecture", "title": "Architecture", "paths": "whole scope",
+     "sections": "Purpose and Scope; Components; Dependencies; Endpoints (H3 per endpoint group, each with a route table: method, path, handler); Data and Persistence; Cross-cutting Concerns"},
+    {"key": "key_flows", "title": "Key Flows", "paths": "whole scope",
+     "sections": "Purpose and Scope; Entry Points; Main Flows (H3 per flow); Error Handling; State Changes"},
+    {"key": "configuration", "title": "Configuration", "paths": "whole scope",
+     "sections": "Purpose and Scope; Configuration Values; Build and Deployment; Environments"},
+    {"key": "overview", "title": "Overview", "paths": "whole scope",
+     "sections": "Purpose and Scope; Repository Layout; Build, Run and Configuration; Main Flows; Technology Stack; Where to Start"}
+  ],
+  "must_cover": {},
+  "guidance_notes": "Code graph repository name: RadteamBaoDA_Umwelt-OS"
+}

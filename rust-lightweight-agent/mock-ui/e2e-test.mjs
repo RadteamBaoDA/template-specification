@@ -312,7 +312,7 @@ async function run() {
     assert.equal(compactResp.payload.data.mode, "llm");
 
     console.log(
-      "[e2e] PASS: Level B + Pi Parity Extras (MCP resources/prompts/stdio/deferred, tool_search, custom agents, parallel tools, cache_control & stats, project trust, calibrated tokens, LLM compaction, skill+plan+bash) verified on Linux Docker!",
+      "[e2e] PASS: Level B + Agent Parity Extras (MCP resources/prompts/stdio/deferred, tool_search, custom agents, parallel tools, cache_control & stats, project trust, calibrated tokens, LLM compaction, skill+plan+bash) verified on Linux Docker!",
     );
   } finally {
     ws.close();

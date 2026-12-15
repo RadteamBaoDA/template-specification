@@ -198,7 +198,7 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), Fault>
                         cwd,
                         ..Default::default()
                     };
-                    h_cfg.model = crate::pi::prompt::SystemPromptModel {
+                    h_cfg.model = crate::agent::prompt::SystemPromptModel {
                         id: model_id.clone(),
                         name: model_id.clone(),
                         provider: "openai-compatible".into(),

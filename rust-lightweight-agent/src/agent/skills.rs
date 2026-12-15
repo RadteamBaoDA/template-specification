@@ -1,4 +1,4 @@
-//! Port of Pi packages/coding-agent/src/core/skills.ts (MIT, see third_party/pi/LICENSE).
+//! Agent Skills discovery, validation, and prompt formatting (MIT, see third_party/earendil/LICENSE).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::pi::frontmatter::{parse_frontmatter, strip_frontmatter};
+use crate::agent::frontmatter::{parse_frontmatter, strip_frontmatter};
 use crate::tools::path::clean_path;
 
 pub const MAX_SKILL_NAME_LEN: usize = 64;
@@ -118,12 +118,12 @@ pub fn validate_compatibility(compatibility: Option<&str>) -> Vec<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkillDiscoveryMode {
-    Pi,
+    Workspace,
     Agents,
 }
 
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsResult {
-    load_skills_from_dir_with_mode(dir, source, SkillDiscoveryMode::Pi)
+    load_skills_from_dir_with_mode(dir, source, SkillDiscoveryMode::Workspace)
 }
 
 pub fn load_skills_from_dir_with_mode(
@@ -189,11 +189,11 @@ pub fn load_skills(
     if include_defaults {
         let user_agents_skills_dir = user_home_dir().map(|h| h.join(".agents").join("skills"));
 
-        // 1. Project .pi/skills (highest precedence among auto-discovered skills)
+        // 1. Project .agent/skills (highest precedence among auto-discovered skills)
         results.push(load_skills_from_dir_with_mode(
-            &cwd.join(".pi").join("skills"),
+            &cwd.join(".agent").join("skills"),
             "project",
-            SkillDiscoveryMode::Pi,
+            SkillDiscoveryMode::Workspace,
         ));
 
         // 2. Project .agents/skills walking ancestors from cwd up to git repo root
@@ -211,18 +211,18 @@ pub fn load_skills(
             ));
         }
 
-        // 3 & 4. User skills (~/.pi/agent/skills + ~/.agents/skills, or isolated --agent-dir/skills)
+        // 3 & 4. User skills (~/.agent/skills + ~/.agents/skills, or isolated --agent-dir/skills)
         if let Some(agent_dir) = agent_dir {
             results.push(load_skills_from_dir_with_mode(
                 &agent_dir.join("skills"),
                 "user",
-                SkillDiscoveryMode::Pi,
+                SkillDiscoveryMode::Workspace,
             ));
         } else if let Some(home) = user_home_dir() {
             results.push(load_skills_from_dir_with_mode(
-                &home.join(".pi").join("agent").join("skills"),
+                &home.join(".agent").join("skills"),
                 "user",
-                SkillDiscoveryMode::Pi,
+                SkillDiscoveryMode::Workspace,
             ));
             if let Some(ref user_agents_dir) = user_agents_skills_dir {
                 results.push(load_skills_from_dir_with_mode(
@@ -252,7 +252,7 @@ pub fn load_skills(
             results.push(load_skills_from_dir_with_mode(
                 &resolved,
                 "path",
-                SkillDiscoveryMode::Pi,
+                SkillDiscoveryMode::Workspace,
             ));
         } else if resolved.is_file() && resolved.extension().and_then(|e| e.to_str()) == Some("md")
         {
@@ -432,7 +432,7 @@ fn load_skills_from_dir_internal(
             diagnostics.extend(sub.diagnostics);
         } else if meta.is_file()
             && name.ends_with(".md")
-            && ((mode == SkillDiscoveryMode::Pi && is_root)
+            && ((mode == SkillDiscoveryMode::Workspace && is_root)
                 || (mode == SkillDiscoveryMode::Agents && !is_root))
         {
             let (skill, diags) = load_skill_from_file(&entry, source);

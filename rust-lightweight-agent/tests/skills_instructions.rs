@@ -3,25 +3,25 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rust_lightweight_agent::harness::{Harness, HarnessConfig};
-use rust_lightweight_agent::pi::agents::load_custom_agents;
-use rust_lightweight_agent::pi::cache_stats::compute_cache_stats;
-use rust_lightweight_agent::pi::diff::{EditOp, apply_edits_to_original_content};
-use rust_lightweight_agent::pi::frontmatter::{parse_frontmatter, strip_frontmatter};
-use rust_lightweight_agent::pi::instructions::load_project_context_files;
-use rust_lightweight_agent::pi::prompt::{
+use rust_lightweight_agent::agent::cache_stats::compute_cache_stats;
+use rust_lightweight_agent::agent::diff::{EditOp, apply_edits_to_original_content};
+use rust_lightweight_agent::agent::frontmatter::{parse_frontmatter, strip_frontmatter};
+use rust_lightweight_agent::agent::instructions::load_project_context_files;
+use rust_lightweight_agent::agent::prompt::{
     BuildSystemPromptOptions, SystemPromptModel, build_system_prompt, diff_system_prompt_sections,
     expand_prompt_template, load_prompt_templates, parse_command_args, substitute_args,
 };
-use rust_lightweight_agent::pi::skills::{
+use rust_lightweight_agent::agent::skills::{
     DiagnosticKind, SkillReadTool, expand_skill_command, format_skills_for_prompt, load_skills,
     validate_skill_name,
 };
-use rust_lightweight_agent::pi::trust::{
+use rust_lightweight_agent::agent::subagents::load_custom_agents;
+use rust_lightweight_agent::agent::trust::{
     DefaultProjectTrust, ProjectTrustStore, has_trust_requiring_project_resources,
     resolve_project_trust,
 };
-use rust_lightweight_agent::pi::types::{Block, Fields, Message, StopReason};
+use rust_lightweight_agent::agent::types::{Block, Fields, Message, StopReason};
+use rust_lightweight_agent::harness::{Harness, HarnessConfig};
 use serde_json::json;
 
 struct TempDir {
@@ -32,7 +32,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pi-rust-{prefix}-{}-{}",
+            "agent-skills-{prefix}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
@@ -102,7 +102,7 @@ fn frontmatter_and_context_instructions_ancestor_order() {
 fn skills_discovery_validation_prompt_xml_and_expansion() {
     let tmp = TempDir::new("skills");
     let cwd = tmp.path.join("proj");
-    let skills_root = cwd.join(".pi").join("skills");
+    let skills_root = cwd.join(".agent").join("skills");
     let review_dir = skills_root.join("code-review");
     let nested_ignored = review_dir.join("ignored-sub");
     let hidden_dir = skills_root.join("secret-skill");
@@ -188,7 +188,7 @@ fn skills_discovery_validation_prompt_xml_and_expansion() {
 #[test]
 fn prompt_templates_and_system_prompt_sections() {
     let tmp = TempDir::new("prompt");
-    let prompts_dir = tmp.path.join(".pi").join("prompts");
+    let prompts_dir = tmp.path.join(".agent").join("prompts");
     fs::create_dir_all(&prompts_dir).unwrap();
     fs::write(
         prompts_dir.join("review.md"),
@@ -337,8 +337,8 @@ fn agent_skills_spec_fields_mismatch_warning_and_clean_paths() {
 }
 
 #[test]
-fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
-    let tmp = TempDir::new("pi-skill-folders");
+fn skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
+    let tmp = TempDir::new("agent-skill-folders");
     let outside = tmp.path.join("outside");
     let repo = outside.join("repo");
     let app = repo.join("packages").join("app");
@@ -349,7 +349,7 @@ fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
     fs::create_dir_all(repo.join(".agents").join("skills").join("shared-skill")).unwrap();
     fs::create_dir_all(repo.join(".agents").join("skills").join("nested")).unwrap();
     fs::create_dir_all(app.join(".agents").join("skills").join("app-skill")).unwrap();
-    fs::create_dir_all(app.join(".pi").join("skills").join("shared-skill")).unwrap();
+    fs::create_dir_all(app.join(".agent").join("skills").join("shared-skill")).unwrap();
     fs::create_dir_all(agent_dir.join("skills").join("shared-skill")).unwrap();
 
     // Above .git root: must NOT be walked into
@@ -379,7 +379,7 @@ fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
     )
     .unwrap();
 
-    // Colliding skill defined at 3 levels: app/.pi/skills > repo/.agents/skills > agent_dir/skills
+    // Colliding skill defined at 3 levels: app/.agent/skills > repo/.agents/skills > agent_dir/skills
     fs::write(
         repo.join(".agents")
             .join("skills")
@@ -389,11 +389,11 @@ fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
     )
     .unwrap();
     fs::write(
-        app.join(".pi")
+        app.join(".agent")
             .join("skills")
             .join("shared-skill")
             .join("SKILL.md"),
-        "---\nname: shared-skill\ndescription: App pi copy\n---\nApp pi copy",
+        "---\nname: shared-skill\ndescription: App workspace copy\n---\nApp workspace copy",
     )
     .unwrap();
     fs::write(
@@ -404,10 +404,10 @@ fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
         "---\nname: shared-skill\ndescription: User copy\n---\nUser copy",
     )
     .unwrap();
-    // Root .md in agent_dir/skills (Pi mode) DOES load
+    // Root .md in agent_dir/skills (root markdown mode) DOES load
     fs::write(
         agent_dir.join("skills").join("user-only.md"),
-        "---\nname: user-only\ndescription: User pi root markdown\n---\nUser root",
+        "---\nname: user-only\ndescription: User root markdown\n---\nUser root",
     )
     .unwrap();
     fs::write(
@@ -434,7 +434,7 @@ fn pi_skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
         .find(|s| s.name == "shared-skill")
         .unwrap();
     assert_eq!(winner.source, "project");
-    assert_eq!(winner.description, "App pi copy");
+    assert_eq!(winner.description, "App workspace copy");
 
     let shared_collisions = res
         .diagnostics
@@ -456,7 +456,7 @@ fn custom_agents_discovery_precedence_and_system_prompt() {
 
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(repo.join(".agents").join("agents")).unwrap();
-    fs::create_dir_all(app.join(".pi").join("agents")).unwrap();
+    fs::create_dir_all(app.join(".agent").join("agents")).unwrap();
     fs::create_dir_all(agent_dir.join("agents")).unwrap();
 
     fs::write(
@@ -465,7 +465,7 @@ fn custom_agents_discovery_precedence_and_system_prompt() {
     )
     .unwrap();
     fs::write(
-        app.join(".pi").join("agents").join("reviewer.md"),
+        app.join(".agent").join("agents").join("reviewer.md"),
         "---\nname: reviewer\ndescription: App overrides repo\ntools: read grep\nread-only: true\n---\nApp instructions",
     )
     .unwrap();
@@ -503,13 +503,13 @@ fn project_trust_gates_untrusted_project_resources_and_persists_decisions() {
     let tmp = TempDir::new("project-trust");
     let proj = tmp.path.join("untrusted-repo");
     let agent_dir = tmp.path.join("agent-home");
-    fs::create_dir_all(proj.join(".pi").join("skills").join("local-sk")).unwrap();
-    fs::create_dir_all(proj.join(".pi").join("prompts")).unwrap();
+    fs::create_dir_all(proj.join(".agent").join("skills").join("local-sk")).unwrap();
+    fs::create_dir_all(proj.join(".agent").join("prompts")).unwrap();
     fs::create_dir_all(proj.join(".agents").join("agents")).unwrap();
     fs::create_dir_all(agent_dir.join("skills").join("global-sk")).unwrap();
 
     fs::write(
-        proj.join(".pi")
+        proj.join(".agent")
             .join("skills")
             .join("local-sk")
             .join("SKILL.md"),
@@ -517,7 +517,7 @@ fn project_trust_gates_untrusted_project_resources_and_persists_decisions() {
     )
     .unwrap();
     fs::write(
-        proj.join(".pi").join("prompts").join("local-p.md"),
+        proj.join(".agent").join("prompts").join("local-p.md"),
         "Project prompt",
     )
     .unwrap();
