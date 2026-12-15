@@ -128,7 +128,7 @@ Measured on Windows 11 (`win32 10.0.26300`, Intel Core Ultra 5 245K, 14 cores, 6
 | Peak Memory (Working Set / Private) | `11.05 MiB` / `4.41 MiB` | `209.27 MiB` / `289.68 MiB` | **~18.9x / ~65.7x lower** |
 | Binary / Package Footprint | `9.9 MiB` single binary (`0` `node_modules`) | `87.15 MiB` Node + `626.76 MiB` `node_modules` (`43,522` files) | **~72x smaller** |
 | W1 Stream 20 chunks (median, n=10) | `1.52 ms` | `4.12 ms` | **~2.71x faster** |
-| W2 Multi-turn Code Loop (median, n=5) | `19.83 ms` | `17.72 ms` | ~1.12x slower (spawned shell parity) |
+| W2 Multi-turn Code Loop (median, n=5) | `19.83 ms` | `17.72 ms` | ~1.12x slower (`Connection: close` per turn vs Node HTTP keep-alive) |
 | W3 Parallel Batch 6x `read` (median, n=5) | `6.57 ms` | `10.09 ms` | **~1.54x faster** |
 | W4 Search 200 files offline (`grep`+`find`, median, n=5) | `20.66 ms` (`PASS`) | `11.71 ms` (`FAIL`: external `rg`/`fd` missing offline) | **Offline-ready in-process** |
 
