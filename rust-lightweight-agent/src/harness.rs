@@ -15,13 +15,17 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
 use crate::agent::events::EventStream;
 use crate::agent::instructions::{ContextFile, load_project_context_files};
+use crate::agent::interactions::{
+    InteractionBroker, PermissionDecision, PermissionMode, PermissionStateSnapshot,
+    build_permission_request,
+};
 use crate::agent::prompt::{
     BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
     build_system_prompt_state, expand_prompt_template, load_prompt_templates,
 };
 use crate::agent::skills::{ResourceDiagnostic, Skill, expand_skill_command, load_skills};
 use crate::agent::subagents::{CustomAgent, load_custom_agents};
-use crate::agent::tools::{ToolExecutionMode, Tools};
+use crate::agent::tools::{ToolBlock, ToolExecutionMode, Tools};
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
 use crate::agent::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
 use crate::agent::types::{
@@ -30,7 +34,7 @@ use crate::agent::types::{
 use crate::agent::usage::{Usage, UsageTotals, add_usage_to_totals, create_usage_totals};
 use crate::mcp_client::{
     McpManager, McpPromptInfo, McpResourceInfo, McpResourceTemplateInfo, McpServerConfig,
-    McpServerNotification, discover_mcp_configs,
+    McpServerNotification, McpServerStatus, discover_mcp_configs,
 };
 use crate::provider::{ModelProvider, ModelSpec, ProviderRequest};
 use crate::session::{
@@ -39,6 +43,7 @@ use crate::session::{
     estimate_text_tokens, format_messages_for_summarizer, load_session, save_session,
     select_compaction_split,
 };
+use crate::tools::ask_user;
 use crate::tools::path::{WorkspaceRoot, clean_path};
 use crate::tools::plan::CodingPlanState;
 use crate::tools::shell::ShellSessionEnv;
@@ -83,6 +88,8 @@ pub struct HarnessConfig {
     pub tool_execution_mode: ToolExecutionMode,
     pub default_project_trust: DefaultProjectTrust,
     pub trust_override: Option<bool>,
+    pub permission_mode: PermissionMode,
+    pub non_interactive: bool,
     pub cost_cache_read_per_m: f64,
 }
 
@@ -121,6 +128,8 @@ impl Default for HarnessConfig {
             tool_execution_mode: ToolExecutionMode::Parallel,
             default_project_trust: DefaultProjectTrust::Always,
             trust_override: None,
+            permission_mode: PermissionMode::Bypass,
+            non_interactive: false,
             cost_cache_read_per_m: 0.0,
         }
     }
@@ -164,8 +173,14 @@ pub struct HarnessStateSnapshot {
     pub cache_stats: CacheStatsSummary,
     pub tool_execution_mode: ToolExecutionMode,
     pub project_trust: ProjectTrustDecisionInfo,
+    pub permission_mode: PermissionMode,
+    pub bypass_permissions: bool,
+    pub allowed_tools: Vec<String>,
+    pub pending_interactions: usize,
     pub mcp_resources_count: usize,
     pub mcp_prompts_count: usize,
+    pub mcp_servers: Vec<McpServerStatus>,
+    pub mcp_diagnostics: Vec<String>,
     pub plan: CodingPlanState,
     pub context: ContextBreakdown,
 }
@@ -184,11 +199,14 @@ pub struct HarnessInspection {
     pub mcp_prompts: Vec<McpPromptInfo>,
     pub diagnostics: Vec<ResourceDiagnostic>,
     pub mcp_diagnostics: Vec<String>,
+    pub mcp_servers: Vec<McpServerStatus>,
     pub prompt_templates: Vec<PromptTemplate>,
     pub tools: Vec<String>,
     pub deferred_tools: Vec<String>,
     pub tool_execution_mode: ToolExecutionMode,
     pub project_trust: ProjectTrustDecisionInfo,
+    pub permission_mode: PermissionMode,
+    pub bypass_permissions: bool,
     pub system_prompt: String,
     pub system_sections: Vec<(String, String)>,
     pub context: ContextBreakdown,
@@ -256,6 +274,7 @@ pub struct Harness {
     last_reported_input_tokens: Option<u64>,
     last_estimated_at_report: u64,
     project_trust: ProjectTrustDecisionInfo,
+    interactions: InteractionBroker,
     compaction_indices: BTreeSet<usize>,
 }
 
@@ -275,6 +294,7 @@ impl Harness {
             config.trust_override,
             config.default_project_trust,
         );
+        let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
 
         let context_files = if config.load_instructions {
             load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
@@ -440,6 +460,7 @@ impl Harness {
             last_reported_input_tokens: None,
             last_estimated_at_report: 0,
             project_trust,
+            interactions,
             compaction_indices: BTreeSet::new(),
         };
         if let Some(ref session_file) = h.config.session_path.clone()
@@ -456,6 +477,26 @@ impl Harness {
 
     pub fn workspace(&self) -> &WorkspaceRoot {
         &self.workspace
+    }
+
+    pub fn interaction_broker(&self) -> InteractionBroker {
+        self.interactions.clone()
+    }
+
+    pub fn with_interaction_broker(mut self, broker: InteractionBroker) -> Self {
+        self.config.permission_mode = broker.permission_mode();
+        self.config.non_interactive = broker.is_non_interactive();
+        self.interactions = broker;
+        self
+    }
+
+    pub fn permission_state(&self) -> PermissionStateSnapshot {
+        self.interactions.snapshot()
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Vec<String> {
+        self.config.permission_mode = mode;
+        self.interactions.set_permission_mode(mode)
     }
 
     pub fn registry(&self) -> &ToolRegistry {
@@ -488,6 +529,17 @@ impl Harness {
 
     pub fn mcp_manager(&self) -> Option<&Arc<McpManager>> {
         self.mcp_manager.as_ref()
+    }
+
+    pub fn mcp_diagnostics(&self) -> &[String] {
+        &self.mcp_diagnostics
+    }
+
+    pub fn mcp_servers(&self) -> Vec<McpServerStatus> {
+        self.mcp_manager
+            .as_ref()
+            .map(|m| m.server_statuses().to_vec())
+            .unwrap_or_default()
     }
 
     pub fn project_trust(&self) -> &ProjectTrustDecisionInfo {
@@ -534,11 +586,14 @@ impl Harness {
                 .unwrap_or_default(),
             diagnostics: self.diagnostics.clone(),
             mcp_diagnostics: self.mcp_diagnostics.clone(),
+            mcp_servers: self.mcp_servers(),
             prompt_templates: self.templates.clone(),
             tools: self.registry.selected_names(),
             deferred_tools: self.registry.deferred_names(),
             tool_execution_mode: self.config.tool_execution_mode,
             project_trust: self.project_trust.clone(),
+            permission_mode: self.config.permission_mode,
+            bypass_permissions: self.config.permission_mode.is_bypass(),
             system_prompt: self.system_prompt.clone(),
             system_sections: self.system_sections.clone(),
             context: self.context_breakdown(),
@@ -823,6 +878,7 @@ impl Harness {
     pub fn state_snapshot(&self) -> HarnessStateSnapshot {
         let (pending_steering, pending_follow_up) = self.queues.counts();
         let breakdown = self.context_breakdown();
+        let perm = self.interactions.snapshot();
         HarnessStateSnapshot {
             model: self.config.model.clone(),
             thinking_level: self.config.thinking_level.clone(),
@@ -846,6 +902,10 @@ impl Harness {
             cache_stats: self.cache_stats(),
             tool_execution_mode: self.config.tool_execution_mode,
             project_trust: self.project_trust.clone(),
+            permission_mode: perm.mode,
+            bypass_permissions: perm.bypass_permissions,
+            allowed_tools: perm.allowed_tools,
+            pending_interactions: perm.pending_count,
             mcp_resources_count: self
                 .mcp_manager
                 .as_ref()
@@ -856,6 +916,8 @@ impl Harness {
                 .as_ref()
                 .map(|m| m.prompts().len())
                 .unwrap_or(0),
+            mcp_servers: self.mcp_servers(),
+            mcp_diagnostics: self.mcp_diagnostics.clone(),
             plan: self.plan(),
             context: breakdown,
         }
@@ -1046,6 +1108,7 @@ impl Harness {
             registry: &self.registry,
             custom_agents: &self.custom_agents,
             mcp_manager: self.mcp_manager.as_ref(),
+            interactions: self.interactions.clone(),
             declarations,
             provider,
             events_tx,
@@ -1101,6 +1164,7 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     registry: &'a ToolRegistry,
     custom_agents: &'a [CustomAgent],
     mcp_manager: Option<&'a Arc<McpManager>>,
+    interactions: InteractionBroker,
     declarations: Vec<Value>,
     provider: &'a mut P,
     events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -1256,12 +1320,32 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         self.registry.validate_arguments(prepared)
     }
 
+    async fn before_tool_call(
+        &mut self,
+        _assistant: &Message,
+        _context: &AgentContext,
+        tool_call: &ToolCall,
+        args: &Fields,
+    ) -> Result<Option<ToolBlock>, String> {
+        authorize_tool_call(
+            &self.interactions,
+            self.registry,
+            tool_call,
+            args,
+            &self.cancel,
+        )
+        .await
+    }
+
     async fn execute(
         &mut self,
         tool_call: &ToolCall,
         args: &Fields,
         on_progress: &mut dyn FnMut(&mut Self, Value),
     ) -> Result<AgentToolResult, String> {
+        if tool_call.name == "ask_user" {
+            return execute_ask_user_tool(&self.interactions, tool_call, args, &self.cancel).await;
+        }
         if tool_call.name == "delegate_agent" {
             let input: DelegateAgentInput = serde_json::from_value(Value::Object(args.clone()))
                 .map_err(|e| format!("Invalid delegate_agent args: {e}"))?;
@@ -1280,6 +1364,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 self.shell_env,
                 self.registry,
                 self.mcp_manager,
+                &self.interactions,
                 self.provider,
                 &self.cancel,
             )
@@ -1317,6 +1402,7 @@ struct SubagentHost<'a, P: ModelProvider> {
     model: String,
     thinking_level: String,
     registry: ToolRegistry,
+    interactions: InteractionBroker,
     declarations: Vec<Value>,
     provider: &'a mut P,
     cancel: CancellationToken,
@@ -1356,12 +1442,32 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
         self.registry.validate_arguments(prepared)
     }
 
+    async fn before_tool_call(
+        &mut self,
+        _assistant: &Message,
+        _context: &AgentContext,
+        tool_call: &ToolCall,
+        args: &Fields,
+    ) -> Result<Option<ToolBlock>, String> {
+        authorize_tool_call(
+            &self.interactions,
+            &self.registry,
+            tool_call,
+            args,
+            &self.cancel,
+        )
+        .await
+    }
+
     async fn execute(
         &mut self,
         tool_call: &ToolCall,
         args: &Fields,
         _on_progress: &mut dyn FnMut(&mut Self, Value),
     ) -> Result<AgentToolResult, String> {
+        if tool_call.name == "ask_user" {
+            return execute_ask_user_tool(&self.interactions, tool_call, args, &self.cancel).await;
+        }
         self.registry.execute(tool_call, args, &self.cancel).await
     }
 }
@@ -1417,6 +1523,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
     shell_env: &ShellSessionEnv,
     parent_registry: &ToolRegistry,
     mcp_manager: Option<&Arc<McpManager>>,
+    interactions: &InteractionBroker,
     provider: &mut P,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
@@ -1466,6 +1573,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
         thinking_level: config.thinking_level.clone(),
         declarations: sub_reg.declarations(),
         registry: sub_reg,
+        interactions: interactions.clone(),
         provider,
         cancel: cancel.clone(),
         started: Instant::now(),
@@ -1502,6 +1610,92 @@ async fn run_delegated_subagent<P: ModelProvider>(
         terminate: None,
         metadata: Fields::new(),
     })
+}
+
+async fn authorize_tool_call(
+    interactions: &InteractionBroker,
+    registry: &ToolRegistry,
+    tool_call: &ToolCall,
+    args: &Fields,
+    cancel: &CancellationToken,
+) -> Result<Option<ToolBlock>, String> {
+    let is_ro = registry.is_tool_read_only(&tool_call.name);
+    match interactions.evaluate_tool(&tool_call.name, is_ro) {
+        PermissionDecision::Allow => Ok(None),
+        PermissionDecision::Deny(reason) => Ok(Some(ToolBlock {
+            reason: Some(reason),
+            terminate: false,
+        })),
+        PermissionDecision::Ask => {
+            if interactions.is_non_interactive() || !interactions.has_responder() {
+                return Ok(Some(ToolBlock {
+                    reason: Some(format!(
+                        "Permission required for tool '{}' (run with --bypass-permissions / --permission-mode bypass, or connect via --rpc / wss-serve to approve interactively)",
+                        tool_call.name
+                    )),
+                    terminate: false,
+                }));
+            }
+            let req = build_permission_request(tool_call, args);
+            match interactions.request(req, cancel).await {
+                Err(err) => Ok(Some(ToolBlock {
+                    reason: Some(err),
+                    terminate: false,
+                })),
+                Ok(resp) => match resp.decision.as_str() {
+                    "allow_once" | "allow_session" | "allow_all" | "bypass" | "allow" => Ok(None),
+                    _ => {
+                        let note = resp
+                            .text
+                            .filter(|t| !t.trim().is_empty())
+                            .map(|t| format!(" ({t})"))
+                            .unwrap_or_default();
+                        Ok(Some(ToolBlock {
+                            reason: Some(format!(
+                                "Permission denied by user for tool '{}'{note}",
+                                tool_call.name
+                            )),
+                            terminate: false,
+                        }))
+                    }
+                },
+            }
+        }
+    }
+}
+
+async fn execute_ask_user_tool(
+    interactions: &InteractionBroker,
+    tool_call: &ToolCall,
+    args: &Fields,
+    cancel: &CancellationToken,
+) -> Result<AgentToolResult, String> {
+    let input = ask_user::validate_input(args)?;
+    if interactions.is_non_interactive() || !interactions.has_responder() {
+        let mut details = serde_json::json!({
+            "answered": input.default_value.is_some(),
+            "fallback": true,
+        });
+        let text = if let Some(ref val) = input.default_value {
+            details["text"] = Value::String(val.clone());
+            val.clone()
+        } else {
+            "No interactive frontend connected (non-interactive mode); proceed using reasonable defaults."
+                .to_owned()
+        };
+        return Ok(AgentToolResult {
+            content: vec![Block::Text {
+                text,
+                metadata: Fields::new(),
+            }],
+            details,
+            terminate: None,
+            metadata: Fields::new(),
+        });
+    }
+    let req = ask_user::to_interaction_request(&tool_call.id, &input);
+    let resp = interactions.request(req, cancel).await?;
+    ask_user::format_response(&input, &resp)
 }
 
 fn raw_active_token_estimate(

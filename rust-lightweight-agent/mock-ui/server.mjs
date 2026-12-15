@@ -4,16 +4,82 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEMO_WORKSPACE_DIR = path.join(__dirname, "demo-workspace");
 const INDEX_HTML_PATH = path.join(__dirname, "index.html");
+const DEFAULT_WORKSPACES_DIR = path.join(__dirname, ".workspaces");
+
+function loadDotEnvFile(filePath, overrideExisting = false) {
+  if (!fs.existsSync(filePath)) return false;
+  const raw = fs.readFileSync(filePath, "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = trimmed.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1).replace(/\\n/g, "\n");
+    }
+    if (overrideExisting || process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+  return true;
+}
+
+const ENV_LOADED_FROM = [];
+if (loadDotEnvFile(path.join(__dirname, ".env"))) {
+  ENV_LOADED_FROM.push("mock-ui/.env");
+}
+if (loadDotEnvFile(path.resolve(__dirname, "..", ".env"))) {
+  ENV_LOADED_FROM.push(".env");
+}
+
+function parseBoolEnv(raw, fallback) {
+  if (raw === undefined || raw === null || `${raw}`.trim() === "") return fallback;
+  return ["1", "true", "yes", "on"].includes(String(raw).trim().toLowerCase());
+}
+
+export function getRuntimeConfig() {
+  const apiKey = process.env.LLM_API_KEY ?? process.env.OPENAI_API_KEY ?? "";
+  return {
+    envFilesLoaded: ENV_LOADED_FROM,
+    sandboxMode: process.env.SANDBOX_MODE ?? "local",
+    sandboxImage: process.env.SANDBOX_IMAGE ?? "rust-lightweight-agent:sandbox",
+    apiProtocol: process.env.LLM_API_PROTOCOL ?? "openai-completions",
+    modelId: process.env.LLM_MODEL ?? "mock-coder-v1",
+    provider: process.env.LLM_PROVIDER ?? "mock-openai",
+    apiUrl: process.env.LLM_API_URL ?? process.env.OPENAI_BASE_URL ?? "",
+    hasApiKey: Boolean(apiKey && apiKey.trim() && apiKey !== "mock-key"),
+    thinkingLevel: process.env.LLM_THINKING_LEVEL ?? "medium",
+    temperature: process.env.LLM_TEMPERATURE ?? "0.2",
+    maxTokens: process.env.LLM_MAX_TOKENS ?? "",
+    contextWindow: process.env.LLM_CONTEXT_WINDOW ?? "128000",
+    modelsJson: process.env.AGENT_MODELS_JSON ?? "",
+    permissionMode: process.env.AGENT_PERMISSION_MODE ?? "bypass",
+    projectTrust: process.env.AGENT_PROJECT_TRUST ?? "always",
+    targetRepoUrl: process.env.TARGET_REPO_URL ?? "https://github.com/ViePACS/front-end",
+    targetRepoBranch: process.env.TARGET_REPO_BRANCH ?? "",
+    workspacesDir: process.env.MOCK_WORKSPACES_DIR || DEFAULT_WORKSPACES_DIR,
+    graphifyEnabled: parseBoolEnv(process.env.GRAPHIFY_ENABLED, true),
+    graphifyUvxCmd: process.env.GRAPHIFY_UVX_CMD || "uvx",
+    graphifyPackage: process.env.GRAPHIFY_PACKAGE || "graphifyy[mcp]",
+    graphifyForceReindex: parseBoolEnv(process.env.GRAPHIFY_FORCE_REINDEX, false),
+  };
+}
 
 const PORT = Number(process.env.PORT ?? 3456);
 const HOST = process.env.BIND_HOST ?? "0.0.0.0";
-const DEFAULT_SANDBOX_MODE = process.env.SANDBOX_MODE ?? "docker";
+const DEFAULT_SANDBOX_MODE = process.env.SANDBOX_MODE ?? "local";
 const DEFAULT_SANDBOX_IMAGE = process.env.SANDBOX_IMAGE ?? "rust-lightweight-agent:sandbox";
 const OPENSANDBOX_URL = (process.env.OPENSANDBOX_URL ?? "http://127.0.0.1:8080/v1").replace(/\/+$/, "");
 const OPENSANDBOX_API_KEY = process.env.OPENSANDBOX_API_KEY ?? "";
@@ -22,15 +88,123 @@ const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function execFileAsync(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { encoding: "utf8", ...opts }, (err, stdout, stderr) => {
-      if (err) {
-        const msg = `${cmd} ${args.join(" ")} failed: ${stderr || err.message}`;
-        reject(new Error(msg));
-        return;
-      }
-      resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
-    });
+    execFile(
+      cmd,
+      args,
+      { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, ...opts },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = `${cmd} ${args.join(" ")} failed: ${stderr || stdout || err.message}`;
+          reject(new Error(msg));
+          return;
+        }
+        resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+      },
+    );
   });
+}
+
+function repoSlugFromUrl(repoUrl) {
+  const cleaned = String(repoUrl || "").trim().replace(/\.git$/i, "").replace(/\/+$/, "");
+  const parts = cleaned.split(/[/:]/).filter(Boolean);
+  const tail = parts.slice(-2).join("-") || "repo";
+  return tail.replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+function readGraphifyStats(graphPath) {
+  if (!fs.existsSync(graphPath)) return null;
+  const raw = fs.readFileSync(graphPath, "utf8");
+  const parsed = JSON.parse(raw);
+  const nodesCount = Array.isArray(parsed.nodes) ? parsed.nodes.length : 0;
+  const edgesCount = Array.isArray(parsed.links)
+    ? parsed.links.length
+    : Array.isArray(parsed.edges)
+      ? parsed.edges.length
+      : 0;
+  return {
+    indexed: true,
+    graphPath,
+    nodesCount,
+    edgesCount,
+    sizeBytes: fs.statSync(graphPath).size,
+  };
+}
+
+export async function prepareRepoWorkspace({
+  repoUrl,
+  branch = "",
+  workspacesDir,
+  indexWithGraphify = true,
+  forceReindex = false,
+  uvxCmd,
+  graphifyPackage,
+} = {}) {
+  const cfg = getRuntimeConfig();
+  const targetUrl = String(repoUrl || cfg.targetRepoUrl || "").trim();
+  if (!targetUrl) {
+    throw new Error("Repository URL is required");
+  }
+  const rootDir = path.resolve(workspacesDir || cfg.workspacesDir);
+  fs.mkdirSync(rootDir, { recursive: true });
+  const slug = repoSlugFromUrl(targetUrl);
+  const repoDir = path.join(rootDir, slug);
+  let reusedClone = false;
+
+  if (fs.existsSync(path.join(repoDir, ".git"))) {
+    reusedClone = true;
+  } else {
+    if (fs.existsSync(repoDir)) {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+    const cloneArgs = ["clone", "--depth", "1"];
+    const b = String(branch || cfg.targetRepoBranch || "").trim();
+    if (b) cloneArgs.push("--branch", b);
+    cloneArgs.push(targetUrl, repoDir);
+    await execFileAsync("git", cloneArgs);
+  }
+
+  let graphify = {
+    indexed: false,
+    graphPath: path.join(repoDir, "graphify-out", "graph.json"),
+    nodesCount: 0,
+    edgesCount: 0,
+    sizeBytes: 0,
+    durationMs: 0,
+  };
+
+  if (indexWithGraphify) {
+    const graphPath = path.join(repoDir, "graphify-out", "graph.json");
+    const t0 = Date.now();
+    if (!fs.existsSync(graphPath) || forceReindex) {
+      const uvx = uvxCmd || cfg.graphifyUvxCmd;
+      const pkg = graphifyPackage || cfg.graphifyPackage;
+      await execFileAsync(uvx, ["--from", pkg, "graphify", "update", repoDir, "--force"], {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          PYTHONUTF8: "1",
+          PYTHONIOENCODING: "utf-8",
+          GRAPHIFY_FORCE: "1",
+        },
+      });
+    }
+    const stats = readGraphifyStats(graphPath);
+    if (!stats || stats.nodesCount === 0) {
+      throw new Error(`Graphify did not produce a valid graph at ${graphPath}`);
+    }
+    graphify = {
+      ...stats,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  return {
+    repoUrl: targetUrl,
+    branch: String(branch || cfg.targetRepoBranch || "").trim(),
+    workspaceDir: repoDir,
+    reusedClone,
+    graphify,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -284,17 +458,22 @@ function extractMockState(body, isAnthropic) {
   let hasToolSearchDepAudit = false;
   let hasMcpDepAuditDone = false;
   let lastUserPrompt = "";
+  let lastHumanUserIdx = -1;
 
-  for (const m of msgs) {
+  for (let i = 0; i < msgs.length; i += 1) {
+    const m = msgs[i];
     if (m.role === "user") {
       if (typeof m.content === "string") {
         if (!m.content.startsWith("<compaction_summary")) {
           lastUserPrompt = m.content;
+          lastHumanUserIdx = i;
         }
       } else if (Array.isArray(m.content)) {
+        let sawHumanText = false;
         for (const blk of m.content) {
           if (blk.type === "text" && blk.text && !blk.text.startsWith("<compaction_summary")) {
             lastUserPrompt = blk.text;
+            sawHumanText = true;
           }
           if (blk.type === "tool_result") {
             const txt = typeof blk.content === "string" ? blk.content : "";
@@ -312,6 +491,7 @@ function extractMockState(body, isAnthropic) {
             if (txt.includes("dep_audit clean:")) hasMcpDepAuditDone = true;
           }
         }
+        if (sawHumanText) lastHumanUserIdx = i;
       }
     }
     if (!isAnthropic && m.role === "tool") {
@@ -329,6 +509,23 @@ function extractMockState(body, isAnthropic) {
     }
   }
 
+  const toolTextsSincePrompt = [];
+  if (lastHumanUserIdx >= 0) {
+    for (let i = lastHumanUserIdx + 1; i < msgs.length; i += 1) {
+      const m = msgs[i];
+      if (!isAnthropic && m.role === "tool") {
+        toolTextsSincePrompt.push(typeof m.content === "string" ? m.content : "");
+      }
+      if (isAnthropic && m.role === "user" && Array.isArray(m.content)) {
+        for (const blk of m.content) {
+          if (blk.type === "tool_result") {
+            toolTextsSincePrompt.push(typeof blk.content === "string" ? blk.content : "");
+          }
+        }
+      }
+    }
+  }
+
   return {
     model: body.model || "mock-coder-v1",
     hasPlanRev1,
@@ -340,17 +537,187 @@ function extractMockState(body, isAnthropic) {
     hasToolSearchDepAudit,
     hasMcpDepAuditDone,
     lastUserPrompt,
+    toolTextsSincePrompt,
   };
 }
 
-function decideMockTurn(state) {
+function pickExistingFiles(wsDir, candidates) {
+  if (!wsDir || !fs.existsSync(wsDir)) return [];
+  const found = [];
+  for (const rel of candidates) {
+    try {
+      const full = path.resolve(wsDir, rel);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        found.push(rel);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return found;
+}
+
+function extractExplicitFilePaths(promptText) {
+  const withoutUrls = String(promptText || "").replace(/https?:\/\/\S+/gi, " ");
+  const matches =
+    withoutUrls.match(
+      /[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.(?:tsx|ts|jsx|js|mjs|cjs|json|markdown|md|py|rs|html|scss|css|yaml|yml|txt|sh)(?![A-Za-z0-9_])/g,
+    ) || [];
+  return [...new Set(matches)].slice(0, 4);
+}
+
+function decideMockTurn(state, runtimeCtx = {}) {
+  const results = state.toolTextsSincePrompt || [];
+  if (results.length >= 8) {
+    return {
+      text: `Stopped after ${results.length} tool outputs (circuit breaker). Latest output:\n${results.slice(-2).join("\n---\n").slice(0, 1500)}`,
+    };
+  }
+
   if (state.lastUserPrompt.includes("Summarize the earlier conversation")) {
     return {
       text: "LLM Compaction Summary: Audited workspace via MCP dep_audit, read code-quality checklist, fixed sum_positive in app.py, and verified python3 -m unittest (3 tests OK).",
     };
   }
 
-  if (state.lastUserPrompt.toLowerCase().includes("audit")) {
+  const wsDir = runtimeCtx.workspaceDir || "";
+  const hasAppPy = Boolean(wsDir && fs.existsSync(path.join(wsDir, "app.py")));
+  const hasDemoMcp = Boolean(
+    wsDir && fs.existsSync(path.join(wsDir, ".agent", "demo-mcp-server.py")),
+  );
+  const lowerPrompt = state.lastUserPrompt.toLowerCase();
+
+  if (lowerPrompt.includes("test abort") || lowerPrompt.includes("slow abort")) {
+    return {
+      slowStream: true,
+      reasoning: "Streaming slow chunks to exercise live abort cancellation.",
+      text: Array.from({ length: 20 }, (_, i) => `chunk_${String(i + 1).padStart(2, "0")}`).join(" "),
+    };
+  }
+
+  if (lowerPrompt.includes("graphify") || lowerPrompt.includes("code graph")) {
+    if (!runtimeCtx.hasGraphify && results.length === 0) {
+      return {
+        text: "Graphify MCP is not attached to the current Demo workspace. Switch Workspace Source to Git Repo + Graphify Code Graph MCP and restart sandbox to query Graphify.",
+      };
+    }
+    if (results.length === 0) {
+      return {
+        reasoning: "Querying connected Graphify MCP server for code graph statistics and top god nodes.",
+        toolCalls: [
+          {
+            id: "tc_graph_stats",
+            name: "mcp__graphify__graph_stats",
+            args: {},
+          },
+          {
+            id: "tc_god_nodes",
+            name: "mcp__graphify__god_nodes",
+            args: { top_n: 5 },
+          },
+        ],
+      };
+    }
+    return {
+      text: `Graphify MCP query completed with model \`${state.model}\`:\n${results.join("\n---\n")}`,
+    };
+  }
+
+  if (lowerPrompt.includes("ask me") || lowerPrompt.includes("question")) {
+    const results = state.toolTextsSincePrompt || [];
+    if (results.length === 0) {
+      return {
+        reasoning: "Asking the user via FE before writing files or running shell commands.",
+        toolCalls: [
+          {
+            id: "tc_ask_strategy",
+            name: "ask_user",
+            args: {
+              title: "Choose fix strategy",
+              question: "How should sum_positive handle zero and negative numbers?",
+              kind: "question",
+              options: [
+                { id: "strict_positive", label: "Strict positive (n > 0)" },
+                { id: "non_negative", label: "Non-negative (n >= 0)" },
+                { id: "custom", label: "Custom rule" },
+              ],
+              allowFreeText: true,
+            },
+          },
+        ],
+      };
+    }
+    if (results.length === 1) {
+      const answer = results[0];
+      return {
+        reasoning: "User answered via FE. Recording strategy and verifying command execution.",
+        toolCalls: [
+          {
+            id: "tc_write_strategy",
+            name: "write",
+            args: {
+              path: "strategy_decision.txt",
+              content: `decision: ${answer}\n`,
+            },
+          },
+          {
+            id: "tc_bash_strategy",
+            name: "bash",
+            args: {
+              command: 'echo "APPLIED_STRATEGY_OK"',
+            },
+          },
+        ],
+      };
+    }
+    const followUps = results.slice(1);
+    const denied = followUps.filter((t) => /Permission denied|Permission required/i.test(t));
+    if (denied.length > 0) {
+      return {
+        text: `Received answer (${results[0]}), but follow-up execution was blocked: ${denied.join(" | ")}`,
+      };
+    }
+    return {
+      text: `Received user answer (${results[0]}), saved strategy_decision.txt, and ran APPLIED_STRATEGY_OK with model ${state.model}.`,
+    };
+  }
+
+  if (lowerPrompt.includes("test permission") || lowerPrompt.includes("permission gate")) {
+    const results = state.toolTextsSincePrompt || [];
+    if (results.length === 0) {
+      return {
+        reasoning: "Testing permission policy with file write and shell command execution.",
+        toolCalls: [
+          {
+            id: "tc_perm_write",
+            name: "write",
+            args: {
+              path: "sandbox_check.txt",
+              content: "sandbox ok\n",
+            },
+          },
+          {
+            id: "tc_perm_bash",
+            name: "bash",
+            args: {
+              command: 'echo "SANDBOX_EXEC_OK model=$AGENT_MODEL"',
+            },
+          },
+        ],
+      };
+    }
+    const denied = results.filter((t) => /Permission denied|Permission required/i.test(t));
+    if (denied.length > 0) {
+      return {
+        text: `Tool execution was denied by user permission policy: ${denied.join(" | ")}`,
+      };
+    }
+    return {
+      text: `Permission approved and sandbox commands executed (SANDBOX_EXEC_OK) with model ${state.model}.`,
+    };
+  }
+
+  if (lowerPrompt.includes("audit") && hasDemoMcp) {
     if (!state.hasToolSearchDepAudit) {
       return {
         reasoning: "dep_audit is a deferred MCP tool; activating via tool_search first.",
@@ -382,7 +749,7 @@ function decideMockTurn(state) {
     }
   }
 
-  if (!state.hasPlanRev1) {
+  if (hasAppPy && !state.hasPlanRev1) {
     return {
       reasoning: "Planning multi-step fix for sum_positive with update_plan.",
       toolCalls: [
@@ -417,7 +784,7 @@ function decideMockTurn(state) {
     };
   }
 
-  if (!state.hasReadChecklist || !state.hasReadAppPy) {
+  if (hasAppPy && (!state.hasReadChecklist || !state.hasReadAppPy)) {
     return {
       reasoning: "Inspecting skill references/checklist.md and workspace app.py.",
       toolCalls: [
@@ -435,7 +802,7 @@ function decideMockTurn(state) {
     };
   }
 
-  if (!state.hasEditedAppPy) {
+  if (hasAppPy && !state.hasEditedAppPy) {
     return {
       reasoning: "Checklist read complete. Marking p1 done, p2 active, and patching app.py.",
       toolCalls: [
@@ -484,7 +851,7 @@ function decideMockTurn(state) {
     };
   }
 
-  if (!state.hasBashPassed) {
+  if (hasAppPy && !state.hasBashPassed) {
     return {
       reasoning: "app.py patched. Advancing plan to p3 and running unittest inside Linux sandbox.",
       toolCalls: [
@@ -522,14 +889,14 @@ function decideMockTurn(state) {
           name: "bash",
           args: {
             command:
-              "echo \"running_with_model=$AGENT_MODEL thinking=$AGENT_REASONING_LEVEL\" && python3 -m unittest -v test_app.py",
+              'echo "running_with_model=$AGENT_MODEL thinking=$AGENT_REASONING_LEVEL" && if command -v python3 >/dev/null 2>&1; then python3 -m unittest -v test_app.py; else python -m unittest -v test_app.py; fi',
           },
         },
       ],
     };
   }
 
-  if (!state.hasPlanDone) {
+  if (hasAppPy && !state.hasPlanDone) {
     return {
       reasoning: "All tests passed. Marking final plan item done.",
       toolCalls: [
@@ -567,20 +934,137 @@ function decideMockTurn(state) {
     };
   }
 
+  if (hasAppPy && !state.hasPlanRev1) {
+    return {
+      reasoning: `Completed with model ${state.model}.`,
+      text: `Fixed \`sum_positive\` in \`app.py\` per \`code-quality\` skill checklist using model \`${state.model}\`, and verified \`python3 -m unittest -v test_app.py\` passed (3 tests OK).`,
+    };
+  }
+
+  // Real-repository Mock LLM behavior (no app.py loop; read actual workspace files & graph)
+  if (results.length > 0) {
+    const joined = results
+      .map((txt, idx) => `Tool #${idx + 1}:\n${txt.slice(0, 1200)}`)
+      .join("\n\n");
+    return {
+      reasoning: "Finished reading workspace code/files via tools.",
+      text: `Built-in Mock LLM (${state.model}) inspected the real workspace files:\n\n${joined}\n\n(Configure LLM_API_URL & LLM_API_KEY in mock-ui/.env for full AI code generation.)`,
+    };
+  }
+
+  const explicitPaths = extractExplicitFilePaths(state.lastUserPrompt);
+  if (explicitPaths.length > 0) {
+    return {
+      reasoning: `Reading requested workspace file(s): ${explicitPaths.join(", ")}`,
+      toolCalls: explicitPaths.slice(0, 3).map((p, idx) => ({
+        id: `tc_read_req_${idx}`,
+        name: "read",
+        args: { path: p, limit: 120 },
+      })),
+    };
+  }
+
+  if (/(find|grep|search|list|tìm|liệt kê)/i.test(lowerPrompt)) {
+    const calls = [
+      {
+        id: "tc_find_files",
+        name: "find",
+        args: {
+          pattern: "*",
+          path: wsDir && fs.existsSync(path.join(wsDir, "src")) ? "src" : ".",
+        },
+      },
+    ];
+    if (runtimeCtx.hasGraphify) {
+      calls.push({
+        id: "tc_graph_search",
+        name: "mcp__graphify__query_graph",
+        args: { question: state.lastUserPrompt, token_budget: 1000 },
+      });
+    }
+    return {
+      reasoning: "Listing workspace files and querying code graph.",
+      toolCalls: calls,
+    };
+  }
+
+  const overviewFiles = pickExistingFiles(wsDir, [
+    "package.json",
+    "AGENTS.md",
+    "README.md",
+    "angular.json",
+    "Cargo.toml",
+  ]).slice(0, 2);
+  const overviewCalls = overviewFiles.map((p, idx) => ({
+    id: `tc_overview_read_${idx}`,
+    name: "read",
+    args: { path: p, limit: 80 },
+  }));
+  if (overviewCalls.length === 0) {
+    overviewCalls.push({
+      id: "tc_overview_ls",
+      name: "ls",
+      args: { path: "." },
+    });
+  }
+  if (runtimeCtx.hasGraphify) {
+    overviewCalls.push({
+      id: "tc_overview_stats",
+      name: "mcp__graphify__graph_stats",
+      args: {},
+    });
+  }
   return {
-    reasoning: `Completed with model ${state.model}.`,
-    text: `Fixed \`sum_positive\` in \`app.py\` per \`code-quality\` skill checklist using model \`${state.model}\`, and verified \`python3 -m unittest -v test_app.py\` passed (3 tests OK).`,
+    reasoning: "Inspecting workspace structure, core manifest files, and code graph.",
+    toolCalls: overviewCalls,
   };
 }
 
-function sendOpenAiMockSse(res, body) {
+function writeSseWordsSlow(res, words, buildChunk, buildEnd) {
+  let i = 0;
+  let aborted = false;
+  res.on("close", () => {
+    aborted = true;
+  });
+  const step = () => {
+    if (aborted || res.writableEnded || res.destroyed) return;
+    if (i < words.length) {
+      const token = (i === 0 ? "" : " ") + words[i];
+      i += 1;
+      res.write(buildChunk(token));
+      const t = setTimeout(step, 200);
+      t.unref?.();
+    } else {
+      res.end(buildEnd());
+    }
+  };
+  step();
+}
+
+function sendOpenAiMockSse(res, body, runtimeCtx) {
   const state = extractMockState(body, false);
-  const turn = decideMockTurn(state);
+  const turn = decideMockTurn(state, runtimeCtx);
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     Connection: "close",
   });
+
+  if (turn.slowStream && turn.text) {
+    const words = turn.text.split(" ");
+    writeSseWordsSlow(
+      res,
+      words,
+      (token) =>
+        `data: ${JSON.stringify({ choices: [{ delta: { content: token } }] })}\n\n`,
+      () =>
+        `data: ${JSON.stringify({
+          choices: [{ delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 80, completion_tokens: words.length, total_tokens: 80 + words.length },
+        })}\n\ndata: [DONE]\n\n`,
+    );
+    return;
+  }
 
   if (turn.reasoning) {
     res.write(
@@ -640,9 +1124,9 @@ function sendOpenAiMockSse(res, body) {
   res.end("data: [DONE]\n\n");
 }
 
-function sendAnthropicMockSse(res, body) {
+function sendAnthropicMockSse(res, body, runtimeCtx) {
   const state = extractMockState(body, true);
-  const turn = decideMockTurn(state);
+  const turn = decideMockTurn(state, runtimeCtx);
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
@@ -712,6 +1196,24 @@ function sendAnthropicMockSse(res, body) {
       index: idx,
       content_block: { type: "text", text: "" },
     });
+    if (turn.slowStream && turn.text) {
+      const words = turn.text.split(" ");
+      writeSseWordsSlow(
+        res,
+        words,
+        (token) =>
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: "content_block_delta",
+            index: idx,
+            delta: { type: "text_delta", text: token },
+          })}\n\n`,
+        () =>
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n` +
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: words.length } })}\n\n` +
+          `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      );
+      return;
+    }
     emit("content_block_delta", {
       type: "content_block_delta",
       index: idx,
@@ -729,8 +1231,85 @@ function sendAnthropicMockSse(res, body) {
 }
 
 // ---------------------------------------------------------------------------
-// Sandbox Manager (Docker Linux & OpenSandbox REST adapter)
+// Sandbox Manager (Local Binary, Docker Linux & OpenSandbox REST adapter)
 // ---------------------------------------------------------------------------
+function resolveLocalAgentBinary() {
+  if (process.env.AGENT_BIN && fs.existsSync(process.env.AGENT_BIN)) {
+    return process.env.AGENT_BIN;
+  }
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const repoRoot = path.resolve(__dirname, "..");
+  const candidates = [
+    path.join(repoRoot, "target", "release", `rust-lightweight-agent${ext}`),
+    path.join(repoRoot, "target", "debug", `rust-lightweight-agent${ext}`),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error(
+    "Local rust-lightweight-agent binary not found. Run: cargo build --release --locked --bin rust-lightweight-agent",
+  );
+}
+
+class LocalRpcBridge {
+  constructor(child) {
+    this.child = child;
+    this.buf = "";
+    this.closed = false;
+    this.killTimer = null;
+    this.onText = () => {};
+    this.onClose = () => {};
+    this.onError = () => {};
+
+    child.stdout.on("data", (chunk) => {
+      this.buf += chunk.toString("utf8");
+      while (true) {
+        const idx = this.buf.indexOf("\n");
+        if (idx === -1) break;
+        const line = this.buf.slice(0, idx).trim();
+        this.buf = this.buf.slice(idx + 1);
+        if (line) this.onText(line);
+      }
+    });
+    child.on("close", () => {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
+      if (!this.closed) {
+        this.closed = true;
+        this.onClose();
+      }
+    });
+    child.on("error", (err) => this.onError(err));
+  }
+
+  sendText(text) {
+    if (this.closed || !this.child.stdin.writable) return;
+    this.child.stdin.write(`${text}\n`);
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.child.stdin.write('{"type":"shutdown"}\n');
+      this.child.stdin.end();
+    } catch {
+      // ignore
+    }
+    this.killTimer = setTimeout(() => {
+      this.killTimer = null;
+      try {
+        this.child.kill();
+      } catch {
+        // ignore
+      }
+    }, 300);
+    this.killTimer.unref?.();
+  }
+}
+
 export function createSandboxServer({
   port = PORT,
   bindHost = HOST,
@@ -738,13 +1317,19 @@ export function createSandboxServer({
   sandboxImage = DEFAULT_SANDBOX_IMAGE,
 } = {}) {
   const browserClients = new Set();
+  const openSockets = new Set();
+  let closePromise = null;
   const state = {
     active: false,
     mode: sandboxMode,
     containerId: null,
     containerName: null,
     opensandboxId: null,
+    childProc: null,
     workspaceDir: null,
+    ownsWorkspaceTemp: false,
+    repoInfo: null,
+    graphify: null,
     hostPort: null,
     token: null,
     agentWs: null,
@@ -758,16 +1343,17 @@ export function createSandboxServer({
     }
   }
 
-  function listWorkspaceFiles(dir, prefix = "") {
+  function listWorkspaceFiles(dir, prefix = "", limit = 300) {
     if (!dir || !fs.existsSync(dir)) return [];
     const results = [];
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (ent.name === ".git" || ent.name === "node_modules") continue;
+      if (results.length >= limit) break;
+      if ([".git", "node_modules", "dist", ".next", "target"].includes(ent.name)) continue;
       const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
-        results.push(...listWorkspaceFiles(full, rel));
+        results.push(...listWorkspaceFiles(full, rel, limit - results.length));
       } else if (ent.isFile()) {
         results.push(rel);
       }
@@ -779,6 +1365,14 @@ export function createSandboxServer({
     if (state.agentWs) {
       state.agentWs.close();
       state.agentWs = null;
+    }
+    if (state.childProc) {
+      try {
+        state.childProc.kill();
+      } catch {
+        // ignore
+      }
+      state.childProc = null;
     }
     if (state.containerName) {
       try {
@@ -798,7 +1392,7 @@ export function createSandboxServer({
         // ignore cleanup failure
       }
     }
-    if (state.workspaceDir) {
+    if (state.workspaceDir && state.ownsWorkspaceTemp) {
       try {
         fs.rmSync(state.workspaceDir, { recursive: true, force: true });
       } catch {
@@ -809,7 +1403,9 @@ export function createSandboxServer({
     state.containerId = null;
     state.containerName = null;
     state.opensandboxId = null;
+    state.childProc = null;
     state.workspaceDir = null;
+    state.ownsWorkspaceTemp = false;
     state.hostPort = null;
     state.token = null;
     state.statusMessage = "Stopped";
@@ -822,6 +1418,9 @@ export function createSandboxServer({
       mode: state.mode,
       containerName: state.containerName,
       opensandboxId: state.opensandboxId,
+      workspaceDir: state.workspaceDir,
+      repoInfo: state.repoInfo,
+      graphify: state.graphify,
       hostPort: state.hostPort,
       statusMessage: state.statusMessage,
     };
@@ -829,36 +1428,105 @@ export function createSandboxServer({
 
   async function startSandbox(opts = {}) {
     await stopSandbox();
+    const cfg = getRuntimeConfig();
     const serverAddr = httpServer.address();
     const actualPort = typeof serverAddr === "object" && serverAddr ? serverAddr.port : port;
-    const mode = opts.mode || sandboxMode;
+    const mode = opts.mode || cfg.sandboxMode || sandboxMode;
     state.mode = mode;
 
-    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rla-sandbox-ws-"));
-    fs.cpSync(DEMO_WORKSPACE_DIR, workDir, { recursive: true });
+    const useRepo =
+      opts.workspaceSource === "repo" ||
+      (opts.workspaceSource !== "demo" && Boolean(opts.repoUrl && opts.repoUrl.trim()));
+
+    let workDir;
+    let extraMcpServers = null;
+    if (useRepo) {
+      state.statusMessage = "Cloning repository & indexing Graphify code graph...";
+      broadcastToUi({ type: "sandbox_status", status: getStatusPayload() });
+      const prepared = await prepareRepoWorkspace({
+        repoUrl: opts.repoUrl || cfg.targetRepoUrl,
+        branch: opts.branch ?? cfg.targetRepoBranch,
+        indexWithGraphify: opts.indexWithGraphify ?? cfg.graphifyEnabled,
+        forceReindex: opts.forceReindex ?? cfg.graphifyForceReindex,
+      });
+      workDir = prepared.workspaceDir;
+      state.ownsWorkspaceTemp = false;
+      state.repoInfo = {
+        repoUrl: prepared.repoUrl,
+        branch: prepared.branch,
+        reusedClone: prepared.reusedClone,
+      };
+      state.graphify = prepared.graphify;
+      if (prepared.graphify?.indexed && !opts.noMcp) {
+        const containerGraphPath =
+          mode === "local" ? prepared.graphify.graphPath : "/workspace/graphify-out/graph.json";
+        extraMcpServers = [
+          {
+            name: "graphify",
+            command: cfg.graphifyUvxCmd,
+            args: [
+              "--from",
+              cfg.graphifyPackage,
+              "python",
+              "-m",
+              "graphify.serve",
+              containerGraphPath,
+            ],
+            env: {
+              PYTHONUTF8: "1",
+              PYTHONIOENCODING: "utf-8",
+            },
+            deferTools: false,
+          },
+        ];
+      }
+    } else {
+      workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rla-sandbox-ws-"));
+      fs.cpSync(DEMO_WORKSPACE_DIR, workDir, { recursive: true });
+      state.ownsWorkspaceTemp = true;
+      state.repoInfo = null;
+      state.graphify = null;
+    }
     state.workspaceDir = workDir;
 
     const token = crypto.randomBytes(24).toString("hex");
     state.token = token;
 
-    const protocol = opts.apiProtocol || "openai-completions";
+    const defaultMockBase =
+      mode === "local"
+        ? `http://127.0.0.1:${actualPort}/mock-llm/v1`
+        : `http://host.docker.internal:${actualPort}/mock-llm/v1`;
+    const protocol = opts.apiProtocol || cfg.apiProtocol || "openai-completions";
     const apiUrl =
       opts.apiUrl && opts.apiUrl.trim()
         ? opts.apiUrl.trim()
-        : `http://host.docker.internal:${actualPort}/mock-llm/v1`;
-    const modelId = (opts.modelId || "mock-coder-v1").trim();
-    const provider = (opts.provider || "mock-openai").trim();
-    const thinkingLevel = opts.thinkingLevel || "medium";
-    const modelsCatalog = opts.modelsJson
-      ? typeof opts.modelsJson === "string"
-        ? opts.modelsJson
-        : JSON.stringify(opts.modelsJson)
+        : cfg.apiUrl && cfg.apiUrl.trim()
+          ? cfg.apiUrl.trim()
+          : defaultMockBase;
+    const modelId = (opts.modelId || cfg.modelId || "mock-coder-v1").trim();
+    const provider = (opts.provider || cfg.provider || "mock-openai").trim();
+    const thinkingLevel = opts.thinkingLevel || cfg.thinkingLevel || "medium";
+    const permissionMode = opts.permissionMode || cfg.permissionMode || "bypass";
+    const projectTrust = opts.projectTrust || cfg.projectTrust || "always";
+    const resolvedTemp =
+      opts.temperature !== undefined && opts.temperature !== null && `${opts.temperature}` !== ""
+        ? opts.temperature
+        : cfg.temperature;
+    const resolvedMaxTokens =
+      opts.maxTokens !== undefined && opts.maxTokens !== null && `${opts.maxTokens}` !== ""
+        ? opts.maxTokens
+        : cfg.maxTokens;
+    const rawModelsInput = opts.modelsJson || cfg.modelsJson;
+    const modelsCatalog = rawModelsInput
+      ? typeof rawModelsInput === "string"
+        ? rawModelsInput
+        : JSON.stringify(rawModelsInput)
       : JSON.stringify([
           {
             id: "mock-coder-v1",
             name: "Mock Coder v1 (OpenAI SSE)",
             provider: "mock-openai",
-            baseUrl: `http://host.docker.internal:${actualPort}/mock-llm/v1`,
+            baseUrl: defaultMockBase,
             apiProtocol: "openai-completions",
             contextWindow: 128000,
             reasoning: true,
@@ -867,7 +1535,7 @@ export function createSandboxServer({
             id: "claude-mock-sonnet",
             name: "Claude Mock Sonnet (Anthropic SSE)",
             provider: "mock-anthropic",
-            baseUrl: `http://host.docker.internal:${actualPort}/mock-llm/v1`,
+            baseUrl: defaultMockBase,
             apiProtocol: "anthropic-messages",
             contextWindow: 200000,
             maxTokens: 4096,
@@ -875,22 +1543,100 @@ export function createSandboxServer({
           },
         ]);
 
+    const rawApiKey =
+      opts.apiKey && opts.apiKey.trim() && opts.apiKey !== "(loaded from .env)"
+        ? opts.apiKey.trim()
+        : process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || "mock-key";
+
     const envMap = {
       SANDBOX_TOKEN: token,
       OPENAI_BASE_URL: apiUrl,
-      OPENAI_API_KEY: opts.apiKey || "mock-key",
+      OPENAI_API_KEY: rawApiKey,
       AGENT_MODEL: modelId,
       AGENT_PROVIDER: provider,
       AGENT_API_PROTOCOL: protocol,
       AGENT_THINKING_LEVEL: thinkingLevel,
       AGENT_DEFER_TOOLS: opts.deferTools || "ls",
+      AGENT_PERMISSION_MODE: permissionMode,
+      AGENT_PROJECT_TRUST: projectTrust,
+      AGENT_CONTEXT_WINDOW: String(opts.contextWindow || cfg.contextWindow || "128000"),
       AGENT_MODELS_JSON: modelsCatalog,
     };
-    if (opts.temperature !== undefined && opts.temperature !== null && `${opts.temperature}` !== "") {
-      envMap.AGENT_TEMPERATURE = `${opts.temperature}`;
+    if (extraMcpServers) {
+      envMap.AGENT_MCP_SERVERS_JSON = JSON.stringify(extraMcpServers);
     }
-    if (opts.maxTokens !== undefined && opts.maxTokens !== null && `${opts.maxTokens}` !== "") {
-      envMap.AGENT_MAX_TOKENS = `${opts.maxTokens}`;
+    if (permissionMode === "bypass") {
+      envMap.AGENT_BYPASS_PERMISSIONS = "1";
+    }
+    if (opts.nonInteractive) {
+      envMap.AGENT_NON_INTERACTIVE = "1";
+    }
+    if (opts.noMcp) {
+      envMap.AGENT_NO_MCP = "1";
+    }
+    if (resolvedTemp !== undefined && resolvedTemp !== null && `${resolvedTemp}` !== "") {
+      envMap.AGENT_TEMPERATURE = `${resolvedTemp}`;
+    }
+    if (resolvedMaxTokens !== undefined && resolvedMaxTokens !== null && `${resolvedMaxTokens}` !== "") {
+      envMap.AGENT_MAX_TOKENS = `${resolvedMaxTokens}`;
+    }
+
+    const maxTurns = String(opts.maxTurns || process.env.AGENT_MAX_TURNS || "20");
+    if (mode === "local") {
+      const bin = resolveLocalAgentBinary();
+      const args = ["run", "--rpc", "--cwd", workDir, "--max-turns", maxTurns];
+      if (opts.noMcp) args.push("--no-mcp");
+      state.statusMessage = `Spawning local binary RPC (${path.basename(bin)})...`;
+      broadcastToUi({ type: "sandbox_status", status: getStatusPayload() });
+
+      const child = spawn(bin, args, {
+        cwd: workDir,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...envMap },
+      });
+      let stderrBuf = "";
+      let exitedEarly = null;
+      child.stderr.on("data", (d) => {
+        stderrBuf += d.toString("utf8");
+      });
+      child.once("exit", (code, sig) => {
+        exitedEarly = { code, sig };
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      if (exitedEarly) {
+        await stopSandbox();
+        throw new Error(
+          `Local agent exited early (${JSON.stringify(exitedEarly)}): ${stderrBuf}`,
+        );
+      }
+
+      const bridge = new LocalRpcBridge(child);
+      state.childProc = child;
+      state.agentWs = bridge;
+      state.hostPort = actualPort;
+      state.active = true;
+      state.statusMessage = `Connected (local RPC, perm=${permissionMode})`;
+
+      bridge.onText = (line) => {
+        try {
+          const parsed = JSON.parse(line);
+          broadcastToUi({ type: "agent_rpc", payload: parsed });
+        } catch {
+          broadcastToUi({ type: "agent_raw", payload: line });
+        }
+      };
+      bridge.onClose = () => {
+        if (state.active) {
+          state.active = false;
+          state.statusMessage = "Local agent RPC disconnected";
+          broadcastToUi({ type: "sandbox_status", status: getStatusPayload() });
+        }
+      };
+      bridge.onError = (err) => {
+        broadcastToUi({ type: "error", error: err.message });
+      };
+      broadcastToUi({ type: "sandbox_status", status: getStatusPayload() });
+      return getStatusPayload();
     }
 
     const startupScript = [
@@ -1086,6 +1832,24 @@ export function createSandboxServer({
         return;
       }
 
+      if (req.method === "GET" && url.pathname === "/api/config") {
+        jsonRes(res, 200, getRuntimeConfig());
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/repo/prepare") {
+        const body = await readJsonBody(req);
+        const prepared = await prepareRepoWorkspace(body);
+        state.repoInfo = {
+          repoUrl: prepared.repoUrl,
+          branch: prepared.branch,
+          reusedClone: prepared.reusedClone,
+        };
+        state.graphify = prepared.graphify;
+        jsonRes(res, 200, prepared);
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/status") {
         jsonRes(res, 200, getStatusPayload());
         return;
@@ -1129,13 +1893,19 @@ export function createSandboxServer({
 
       if (req.method === "POST" && url.pathname === "/mock-llm/v1/chat/completions") {
         const body = await readJsonBody(req);
-        sendOpenAiMockSse(res, body);
+        sendOpenAiMockSse(res, body, {
+          workspaceDir: state.workspaceDir,
+          hasGraphify: Boolean(state.graphify?.indexed),
+        });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/mock-llm/v1/messages") {
         const body = await readJsonBody(req);
-        sendAnthropicMockSse(res, body);
+        sendAnthropicMockSse(res, body, {
+          workspaceDir: state.workspaceDir,
+          hasGraphify: Boolean(state.graphify?.indexed),
+        });
         return;
       }
 
@@ -1143,6 +1913,11 @@ export function createSandboxServer({
     } catch (err) {
       jsonRes(res, 500, { error: err.message });
     }
+  });
+
+  httpServer.on("connection", (sock) => {
+    openSockets.add(sock);
+    sock.once("close", () => openSockets.delete(sock));
   });
 
   httpServer.on("upgrade", (req, socket) => {
@@ -1188,9 +1963,46 @@ export function createSandboxServer({
           resolve({ port: addr.port, host: bindHost });
         });
       }),
-    close: async () => {
-      await stopSandbox();
-      await new Promise((resolve) => httpServer.close(resolve));
+    close: () => {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        for (const client of Array.from(browserClients)) {
+          try {
+            client.close();
+            client.socket.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        browserClients.clear();
+        await stopSandbox();
+        for (const sock of Array.from(openSockets)) {
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        openSockets.clear();
+        if (!httpServer.listening) return;
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            resolve();
+          };
+          const timer = setTimeout(finish, 1000);
+          timer.unref?.();
+          httpServer.close(() => {
+            clearTimeout(timer);
+            finish();
+          });
+          httpServer.closeIdleConnections?.();
+          httpServer.closeAllConnections?.();
+        });
+      })();
+      return closePromise;
     },
   };
 }
@@ -1201,9 +2013,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(`Mock UI + OpenSandbox/Docker BE listening on http://127.0.0.1:${port}`);
     console.log(`Sandbox mode: ${DEFAULT_SANDBOX_MODE}, image: ${DEFAULT_SANDBOX_IMAGE}`);
   });
+  let shuttingDown = false;
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.on(sig, async () => {
-      await srv.close();
+      if (shuttingDown) {
+        process.exit(130);
+      }
+      shuttingDown = true;
+      console.log(`\nReceived ${sig}, shutting down Mock UI server...`);
+      await Promise.race([
+        srv.close(),
+        new Promise((r) => setTimeout(r, 3000).unref?.() ?? setTimeout(r, 3000)),
+      ]);
       process.exit(0);
     });
   }

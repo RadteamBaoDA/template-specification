@@ -46,6 +46,47 @@
       color: var(--muted);
     }
     .badge.ok { border-color: var(--green); color: var(--green); }
+    .badge.warn { border-color: var(--yellow); color: var(--yellow); }
+    .badge.err { border-color: var(--red); color: var(--red); }
+    .mcp-srv {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      margin-top: 6px;
+      font-size: 11px;
+    }
+    .mcp-srv-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; }
+    .mcp-tool-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+    .mcp-tool-pill {
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10px;
+      color: var(--accent);
+    }
+    #interactionsHost {
+      padding: 0 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ix-card {
+      background: #1b2230;
+      border: 1px solid var(--yellow);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+    .ix-card.question { border-color: var(--accent); }
+    .ix-card.trust { border-color: var(--orange); }
+    .ix-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; font-size: 13px; }
+    .ix-desc { font-size: 12px; color: var(--text); white-space: pre-wrap; margin: 4px 0 8px 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: var(--bg); padding: 8px; border-radius: 6px; border: 1px solid var(--border); }
+    .ix-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .ix-check { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-top: 4px; color: var(--text); }
+    .ix-check input { width: auto; margin: 0; }
     .controls { display: flex; gap: 8px; align-items: center; }
     button {
       background: #21262d;
@@ -153,6 +194,7 @@
     </div>
     <div class="controls">
       <select id="sandboxMode" style="width:auto;margin:0">
+        <option value="local" selected>Local Binary (RPC)</option>
         <option value="docker">Docker Linux</option>
         <option value="opensandbox">OpenSandbox Server</option>
       </select>
@@ -166,7 +208,10 @@
   <main>
     <aside class="left">
       <div class="card">
-        <h3>Dynamic Model &amp; Provider</h3>
+        <h3>
+          <span>Dynamic Model &amp; Provider</span>
+          <span id="envBadge" class="badge" style="text-transform:none">env</span>
+        </h3>
         <label>Protocol</label>
         <select id="apiProtocol">
           <option value="openai-completions">openai-completions (Chat Completions)</option>
@@ -202,6 +247,55 @@
       </div>
 
       <div class="card">
+        <h3>
+          <span>Permissions &amp; Trust</span>
+          <span id="permBadge" class="badge">bypass</span>
+        </h3>
+        <label>Permission Mode (Sandbox Bypass vs FE Confirm)</label>
+        <select id="permissionMode">
+          <option value="bypass" selected>bypass (Sandbox — run all without confirm)</option>
+          <option value="auto-edit">auto-edit (Allow edits, ask shell/MCP)</option>
+          <option value="ask">ask (Ask FE before write/edit/bash/MCP)</option>
+          <option value="ask-all">ask-all (Ask FE before every tool)</option>
+        </select>
+        <label>Workspace Project Trust</label>
+        <select id="projectTrust">
+          <option value="always" selected>always (Trust workspace)</option>
+          <option value="ask">ask (Confirm via FE before loading)</option>
+          <option value="never">never (Untrusted)</option>
+        </select>
+        <div class="row">
+          <button id="btnApplyPermMode" disabled>Apply Live Mode</button>
+          <button id="btnClearGrants" disabled>Clear Session Grants</button>
+        </div>
+        <div id="permGrants" style="font-size:11px;color:var(--muted);margin-top:6px">Allowed tools: (all — bypass)</div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Repository &amp; Graphify Graph</span>
+          <span id="graphifyBadge" class="badge" style="text-transform:none">idle</span>
+        </h3>
+        <label>Workspace Source</label>
+        <select id="workspaceSource">
+          <option value="demo">Demo Workspace (app.py + test_app.py)</option>
+          <option value="repo" selected>Git Repo + Graphify Code Graph MCP</option>
+        </select>
+        <label>Git Repository URL</label>
+        <input id="repoUrl" value="https://github.com/ViePACS/front-end" />
+        <label>Branch (optional)</label>
+        <input id="repoBranch" placeholder="default branch" />
+        <label class="ix-check" style="margin-top:8px">
+          <input id="useGraphify" type="checkbox" checked />
+          <span>Index code graph with Graphify &amp; attach MCP</span>
+        </label>
+        <div class="row">
+          <button id="btnPrepareRepo">Clone &amp; Index Graphify</button>
+        </div>
+        <div id="graphifyStatus" style="font-size:11px;color:var(--muted);margin-top:6px;white-space:pre-wrap">Not indexed yet.</div>
+      </div>
+
+      <div class="card">
         <h3>Skills &amp; Commands</h3>
         <div id="commandsList" style="font-size:12px;color:var(--muted)">Start sandbox to load skills...</div>
       </div>
@@ -209,13 +303,17 @@
 
     <section class="chat-col">
       <div id="messages"></div>
+      <div id="interactionsHost"></div>
       <div class="composer">
         <div class="composer-row">
           <textarea id="promptInput" placeholder="Example: /skill:code-quality Fix sum_positive in app.py and run audit"></textarea>
         </div>
         <div class="composer-row" style="justify-content:space-between;align-items:center">
-          <div class="controls">
+          <div class="controls" style="flex-wrap:wrap">
             <button id="btnSend" class="primary" disabled>Send Prompt</button>
+            <button id="btnTestPerm" disabled>Test Permission Gate</button>
+            <button id="btnTestAsk" disabled>Test Ask User</button>
+            <button id="btnTestGraphify" disabled>Test Graphify MCP</button>
             <button id="btnAudit" disabled>Test MCP Deferred</button>
             <button id="btnSteer" disabled>Steer</button>
             <button id="btnFollowUp" disabled>Follow-up</button>
@@ -255,6 +353,17 @@
       </div>
 
       <div class="card">
+        <h3>
+          <span>MCP Servers &amp; Tools</span>
+          <span id="mcpSummaryBadge" class="badge" style="text-transform:none">0 connected</span>
+        </h3>
+        <div class="row" style="margin-top:0;margin-bottom:6px">
+          <button id="btnCheckMcp" disabled>Check MCP Status</button>
+        </div>
+        <div id="mcpServersView" style="font-size:12px;color:var(--muted)">Start sandbox to inspect MCP connections &amp; tools...</div>
+      </div>
+
+      <div class="card">
         <h3>Plan / Task DAG</h3>
         <div id="planView" style="font-size:12px;color:var(--muted)">No active plan yet.</div>
       </div>
@@ -276,6 +385,7 @@
     let activeAssistantEl = null;
     let latestContext = null;
     const toolCards = new Map();
+    const pendingInteractions = new Map();
 
     function connectUiWs() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -301,12 +411,22 @@
     function updateStatus(st) {
       $("statusBadge").textContent = st.active ? `Live (${st.mode}:${st.hostPort})` : st.statusMessage || "Idle";
       $("statusBadge").className = st.active ? "badge ok" : "badge";
-      for (const id of ["btnStop", "btnCompact", "btnReset", "btnSwitchModel", "btnSend", "btnAudit", "btnSteer", "btnFollowUp", "btnAbort", "autoCompactSelect"]) {
+      for (const id of ["btnStop", "btnCompact", "btnReset", "btnSwitchModel", "btnSend", "btnTestPerm", "btnTestAsk", "btnTestGraphify", "btnAudit", "btnSteer", "btnFollowUp", "btnAbort", "btnApplyPermMode", "btnClearGrants", "btnCheckMcp", "autoCompactSelect"]) {
         $(id).disabled = !st.active;
       }
-      if (st.active) {
+      $("btnStart").disabled = Boolean(st.active);
+      if (st.graphify && st.graphify.indexed) {
+        $("graphifyBadge").textContent = `${st.graphify.nodesCount} nodes`;
+        $("graphifyBadge").className = "badge ok";
+        $("graphifyStatus").textContent = `Graph: ${st.graphify.nodesCount} nodes, ${st.graphify.edgesCount} edges\n${st.graphify.graphPath}`;
+      }
+      if (!st.active) {
+        pendingInteractions.clear();
+        renderPendingInteractions();
+      } else {
         sendRpc({ type: "get_commands" });
         sendRpc({ type: "get_state" });
+        sendRpc({ type: "get_mcp_status" });
         refreshFiles();
       }
     }
@@ -330,6 +450,18 @@
     }
 
     function handleAgentRpc(msg) {
+      if (msg.type === "interaction_request" && msg.request) {
+        pendingInteractions.set(msg.request.requestId, msg.request);
+        renderPendingInteractions();
+        return;
+      }
+      if (msg.type === "interaction_resolved") {
+        pendingInteractions.delete(msg.requestId);
+        renderPendingInteractions();
+        appendMessage("tool", `Interaction ${msg.status}`, `${msg.requestId} (${msg.decision || msg.status})`);
+        sendRpc({ type: "get_state" });
+        return;
+      }
       if (msg.type === "response") {
         if (msg.command === "get_commands" && msg.success) {
           renderCommands(msg.data.commands || []);
@@ -338,12 +470,24 @@
           if (msg.command === "set_model") {
             appendMessage("tool", "Model Switched", `${msg.data.model?.id} (${msg.data.model?.provider})`);
           }
+        } else if ((msg.command === "set_permission_mode" || msg.command === "get_permission_state" || msg.command === "clear_permission_grants") && msg.success) {
+          renderPermissionInfo(msg.data);
+        } else if (msg.command === "interaction_response" && msg.success && msg.data?.permission) {
+          renderPermissionInfo(msg.data.permission);
+        } else if (msg.command === "get_mcp_status" && msg.success) {
+          renderMcpStatus(msg.data);
         } else if (msg.command === "get_context_breakdown" && msg.success) {
           renderContext(msg.data);
         } else if (msg.command === "set_auto_compact_threshold" && msg.success) {
           renderContext(msg.data.context);
         } else if (msg.command === "get_plan" && msg.success) {
           renderPlan(msg.data);
+        } else if (msg.command === "abort" && msg.success) {
+          activeAssistantEl = null;
+          pendingInteractions.clear();
+          renderPendingInteractions();
+          appendMessage("tool", "Turn Aborted", "Sent abort signal to agent.");
+          sendRpc({ type: "get_state" });
         } else if (msg.command === "compact" && msg.success) {
           appendMessage("tool", `Compacted (${msg.data.mode})`, JSON.stringify(msg.data));
           sendRpc({ type: "get_state" });
@@ -381,6 +525,10 @@
         card.querySelector(".body").textContent = outTxt;
         if (ev.toolName === "update_plan" && ev.result?.details) renderPlan(ev.result.details);
         if (["edit", "write", "bash", "tool_search"].includes(ev.toolName)) refreshFiles();
+      } else if (ev.type === "turn_error") {
+        activeAssistantEl = null;
+        appendMessage("error", "Turn Stopped / Error", ev.error || "Unknown turn error");
+        sendRpc({ type: "get_state" });
       } else if (ev.type === "turn_end" || ev.type === "agent_end") {
         sendRpc({ type: "get_state" });
         if (ev.type === "agent_end") refreshFiles();
@@ -397,8 +545,160 @@
           `<div>Trust: <b>${escapeHtml(trust)}</b> · Exec: <b>${escapeHtml(st.toolExecutionMode || "parallel")}</b></div>` +
           `<div>Cache: <b>${escapeHtml(cache)}</b> · MCP res/prompts: <b>${st.mcpResourcesCount || 0}/${st.mcpPromptsCount || 0}</b></div>`;
       }
+      renderPermissionInfo({
+        mode: st.permissionMode,
+        bypassPermissions: st.bypassPermissions,
+        allowedTools: st.allowedTools || [],
+      });
+      if (st.mcpServers) {
+        renderMcpStatus({ servers: st.mcpServers, diagnostics: st.mcpDiagnostics || [] });
+      }
       if (st.plan) renderPlan(st.plan);
       if (st.context) renderContext(st.context);
+    }
+
+    function renderMcpStatus(data) {
+      const servers = data?.servers || [];
+      const diags = data?.diagnostics || [];
+      const connectedCount = servers.filter((s) => s.connected).length;
+      const totalTools = servers.reduce((acc, s) => acc + (s.tools?.length || 0), 0);
+      $("mcpSummaryBadge").textContent = `${connectedCount}/${servers.length} connected · ${totalTools} tools`;
+      $("mcpSummaryBadge").className =
+        servers.length === 0 ? "badge" : connectedCount === servers.length ? "badge ok" : "badge err";
+
+      if (!servers.length && !diags.length) {
+        $("mcpServersView").textContent = "No MCP servers configured.";
+        return;
+      }
+
+      const cards = servers
+        .map((s) => {
+          const badge = s.connected
+            ? '<span class="badge ok">CONNECTED</span>'
+            : '<span class="badge err">ERROR</span>';
+          const errHtml = s.error ? `<div style="color:var(--red);margin-top:4px">${escapeHtml(s.error)}</div>` : "";
+          const toolList = (s.tools || []).map((t, idx) => {
+            const remote = s.remoteTools?.[idx] || t;
+            return `<span class="mcp-tool-pill" title="${escapeHtml(t)}">${escapeHtml(remote)}</span>`;
+          });
+          return (
+            `<div class="mcp-srv">` +
+            `<div class="mcp-srv-head"><span>${escapeHtml(s.name)} <span class="ctx-muted">(${escapeHtml(s.transport)})</span></span>${badge}</div>` +
+            `<div class="ctx-muted" style="margin-top:3px;word-break:break-all">${escapeHtml(s.target || "")}</div>` +
+            errHtml +
+            `<div class="mcp-tool-list">${toolList.join("") || '<span class="ctx-muted">(no tools)</span>'}</div>` +
+            `</div>`
+          );
+        })
+        .join("");
+
+      const diagHtml = diags.length
+        ? `<div style="margin-top:6px;font-size:11px;color:var(--yellow)">${diags.map((d) => `<div>• ${escapeHtml(d)}</div>`).join("")}</div>`
+        : "";
+      $("mcpServersView").innerHTML = cards + diagHtml;
+    }
+
+    function renderPermissionInfo(perm) {
+      if (!perm || !perm.mode) return;
+      $("permissionMode").value = perm.mode;
+      $("permBadge").textContent = perm.bypassPermissions ? "BYPASS ALL" : perm.mode.toUpperCase();
+      $("permBadge").className = perm.bypassPermissions ? "badge warn" : "badge ok";
+      const grants = perm.allowedTools || [];
+      $("permGrants").textContent = perm.bypassPermissions
+        ? "Allowed tools: all (sandbox bypass active)"
+        : `Session allowed tools: ${grants.length ? grants.join(", ") : "(none)"}`;
+    }
+
+    function renderPendingInteractions() {
+      const host = $("interactionsHost");
+      host.innerHTML = "";
+      for (const req of pendingInteractions.values()) {
+        const card = document.createElement("div");
+        card.className = `ix-card ${req.kind || "permission"}`;
+        const risk = req.risk ? `<span class="badge warn">${escapeHtml(req.risk)}</span>` : "";
+        card.innerHTML = `<div class="ix-header"><span>${escapeHtml(req.title || req.kind)}</span>${risk}</div><div class="ix-desc">${escapeHtml(req.description || "")}</div>`;
+
+        const textInput = req.allowFreeText ? document.createElement("input") : null;
+        if (textInput) {
+          textInput.placeholder = req.kind === "permission" ? "Optional note / denial reason..." : "Type your answer...";
+          textInput.value = req.defaultValue || "";
+        }
+
+        if (req.multiSelect && Array.isArray(req.options) && req.options.length) {
+          const checks = [];
+          for (const opt of req.options) {
+            const lbl = document.createElement("label");
+            lbl.className = "ix-check";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.value = opt.id;
+            checks.push(cb);
+            lbl.appendChild(cb);
+            lbl.appendChild(document.createTextNode(opt.label));
+            card.appendChild(lbl);
+          }
+          if (textInput) card.appendChild(textInput);
+          const row = document.createElement("div");
+          row.className = "ix-opts";
+          const subBtn = document.createElement("button");
+          subBtn.className = "primary";
+          subBtn.textContent = "Submit Selection";
+          subBtn.onclick = () => {
+            const selected = checks.filter((c) => c.checked).map((c) => c.value);
+            sendRpc({
+              type: "interaction_response",
+              requestId: req.requestId,
+              decision: "submit",
+              selected,
+              text: textInput ? textInput.value.trim() || null : null,
+            });
+          };
+          const cancelBtn = document.createElement("button");
+          cancelBtn.className = "danger";
+          cancelBtn.textContent = "Cancel";
+          cancelBtn.onclick = () => sendRpc({ type: "interaction_response", requestId: req.requestId, decision: "cancel" });
+          row.append(subBtn, cancelBtn);
+          card.appendChild(row);
+        } else {
+          if (textInput) card.appendChild(textInput);
+          const row = document.createElement("div");
+          row.className = "ix-opts";
+          for (const opt of req.options || []) {
+            const b = document.createElement("button");
+            b.textContent = opt.label;
+            if (opt.style === "primary") b.className = "primary";
+            if (opt.style === "danger") b.className = "danger";
+            b.onclick = () => {
+              sendRpc({
+                type: "interaction_response",
+                requestId: req.requestId,
+                decision: req.kind === "question" ? "submit" : opt.id,
+                selected: [opt.id],
+                text: textInput ? textInput.value.trim() || null : null,
+                remember: opt.id === "allow_remember",
+              });
+            };
+            row.appendChild(b);
+          }
+          if (req.allowFreeText && req.kind === "question") {
+            const sendTextBtn = document.createElement("button");
+            sendTextBtn.className = "primary";
+            sendTextBtn.textContent = "Submit Text Answer";
+            sendTextBtn.onclick = () => {
+              sendRpc({
+                type: "interaction_response",
+                requestId: req.requestId,
+                decision: "submit",
+                selected: [],
+                text: textInput ? textInput.value.trim() || null : null,
+              });
+            };
+            row.appendChild(sendTextBtn);
+          }
+          card.appendChild(row);
+        }
+        host.appendChild(card);
+      }
     }
 
     function renderContext(ctx) {
@@ -529,26 +829,80 @@
 
     $("btnStart").onclick = async () => {
       $("btnStart").disabled = true;
-      const resp = await fetch("/api/sandbox/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: $("sandboxMode").value,
-          apiProtocol: $("apiProtocol").value,
-          modelId: $("modelId").value,
-          provider: $("providerName").value,
-          apiUrl: $("apiUrl").value,
-          apiKey: $("apiKey").value,
-          thinkingLevel: $("thinkingLevel").value,
-          temperature: $("temperature").value,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        appendMessage("error", "Start failed", data.error || "Failed");
+      try {
+        const resp = await fetch("/api/sandbox/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: $("sandboxMode").value,
+            apiProtocol: $("apiProtocol").value,
+            modelId: $("modelId").value,
+            provider: $("providerName").value,
+            apiUrl: $("apiUrl").value,
+            apiKey: $("apiKey").value,
+            thinkingLevel: $("thinkingLevel").value,
+            temperature: $("temperature").value,
+            permissionMode: $("permissionMode").value,
+            projectTrust: $("projectTrust").value,
+            workspaceSource: $("workspaceSource").value,
+            repoUrl: $("repoUrl").value,
+            branch: $("repoBranch").value,
+            indexWithGraphify: $("useGraphify").checked,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          appendMessage("error", "Start failed", data.error || "Failed");
+          $("btnStart").disabled = false;
+        }
+      } catch (err) {
+        appendMessage("error", "Start failed", err?.message || String(err));
         $("btnStart").disabled = false;
       }
     };
+    $("btnPrepareRepo").onclick = async () => {
+      $("btnPrepareRepo").disabled = true;
+      $("graphifyBadge").textContent = "indexing...";
+      $("graphifyBadge").className = "badge warn";
+      $("graphifyStatus").textContent = "Cloning repo & indexing Graphify graph...";
+      try {
+        const resp = await fetch("/api/repo/prepare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repoUrl: $("repoUrl").value,
+            branch: $("repoBranch").value,
+            indexWithGraphify: $("useGraphify").checked,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          $("graphifyBadge").textContent = "error";
+          $("graphifyBadge").className = "badge err";
+          $("graphifyStatus").textContent = data.error || "Prepare failed";
+        } else {
+          const g = data.graphify || {};
+          $("graphifyBadge").textContent = g.indexed ? `${g.nodesCount} nodes` : "cloned";
+          $("graphifyBadge").className = "badge ok";
+          $("graphifyStatus").textContent =
+            `Workspace: ${data.workspaceDir}\n` +
+            (g.indexed
+              ? `Graph: ${g.nodesCount} nodes, ${g.edgesCount} edges (${Math.round((g.sizeBytes || 0) / 1024)} KB, ${g.durationMs}ms)`
+              : "Cloned without Graphify index");
+          refreshFiles();
+        }
+      } finally {
+        $("btnPrepareRepo").disabled = false;
+      }
+    };
+    $("btnCheckMcp").onclick = () => sendRpc({ type: "get_mcp_status" });
+    $("btnTestGraphify").onclick = () => {
+      const msg = "Query the Graphify code graph stats and god nodes";
+      appendMessage("user", "User", msg);
+      sendRpc({ type: "prompt", message: msg });
+    };
+    $("btnApplyPermMode").onclick = () => sendRpc({ type: "set_permission_mode", mode: $("permissionMode").value });
+    $("btnClearGrants").onclick = () => sendRpc({ type: "clear_permission_grants" });
     $("btnStop").onclick = () => fetch("/api/sandbox/stop", { method: "POST" });
     $("btnCompact").onclick = () => sendRpc({ type: "compact" });
     $("btnReset").onclick = () => sendRpc({ type: "reset" });
@@ -585,6 +939,16 @@
       appendMessage("user", "User", msg);
       sendRpc({ type: "prompt", message: msg });
     };
+    $("btnTestPerm").onclick = () => {
+      const msg = "Run test permission check";
+      appendMessage("user", "User", msg);
+      sendRpc({ type: "prompt", message: msg });
+    };
+    $("btnTestAsk").onclick = () => {
+      const msg = "Ask me which strategy to use for sum_positive";
+      appendMessage("user", "User", msg);
+      sendRpc({ type: "prompt", message: msg });
+    };
     $("btnAudit").onclick = () => {
       const msg = "Run dependency audit via MCP";
       appendMessage("user", "User", msg);
@@ -604,6 +968,36 @@
     };
     $("btnAbort").onclick = () => sendRpc({ type: "abort" });
 
+    async function loadRuntimeDefaults() {
+      try {
+        const resp = await fetch("/api/config");
+        if (!resp.ok) return;
+        const cfg = await resp.json();
+        if (cfg.sandboxMode) $("sandboxMode").value = cfg.sandboxMode;
+        if (cfg.apiProtocol) $("apiProtocol").value = cfg.apiProtocol;
+        if (cfg.modelId) $("modelId").value = cfg.modelId;
+        if (cfg.provider) $("providerName").value = cfg.provider;
+        if (cfg.apiUrl !== undefined) $("apiUrl").value = cfg.apiUrl;
+        if (cfg.hasApiKey) {
+          $("apiKey").value = "";
+          $("apiKey").placeholder = "(loaded from .env)";
+        }
+        if (cfg.thinkingLevel) $("thinkingLevel").value = cfg.thinkingLevel;
+        if (cfg.temperature !== undefined) $("temperature").value = cfg.temperature;
+        if (cfg.permissionMode) $("permissionMode").value = cfg.permissionMode;
+        if (cfg.projectTrust) $("projectTrust").value = cfg.projectTrust;
+        if (cfg.targetRepoUrl) $("repoUrl").value = cfg.targetRepoUrl;
+        if (cfg.targetRepoBranch !== undefined) $("repoBranch").value = cfg.targetRepoBranch;
+        $("useGraphify").checked = cfg.graphifyEnabled !== false;
+        const loaded = (cfg.envFilesLoaded || []).join(", ");
+        $("envBadge").textContent = loaded ? `env: ${loaded}` : "defaults";
+        if (loaded) $("envBadge").className = "badge ok";
+      } catch {
+        // ignore config fetch errors
+      }
+    }
+
+    loadRuntimeDefaults();
     connectUiWs();
   </script>
 </body>

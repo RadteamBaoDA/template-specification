@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::interactions::PermissionMode;
 use crate::agent::prompt::SystemPromptModel;
 use crate::agent::skills::expand_skill_command;
 use crate::agent::tools::ToolExecutionMode;
@@ -124,6 +125,9 @@ COMMON HARNESS OPTIONS:
   --trust                      Explicitly trust workspace project resources (.agent/*, .mcp.json)
   --untrusted                  Do not load workspace project-local .agent/*, .mcp.json, .agents/*
   --project-trust <POLICY>     always | ask | never (default: always, or AGENT_PROJECT_TRUST)
+  --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass, or AGENT_PERMISSION_MODE)
+  --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
+  --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls
   --no-shell                   Disable bash/powershell tools while keeping file edit tools
@@ -213,6 +217,10 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                 } else {
                     println!("cwd: {}", info.cwd.display());
                     println!("readOnly: {}", info.read_only);
+                    println!(
+                        "permissionMode: {:?} (bypassPermissions: {})",
+                        info.permission_mode, info.bypass_permissions
+                    );
                     println!("tools: {}", info.tools.join(", "));
                     println!("instructions ({}):", info.instructions.len());
                     for p in &info.instructions {
@@ -621,6 +629,29 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
             "0" | "false" | "no" | "off"
         ));
     }
+    if let Ok(pm) = std::env::var("AGENT_PERMISSION_MODE")
+        && !pm.trim().is_empty()
+    {
+        harness.permission_mode = PermissionMode::parse_str(&pm)?;
+    }
+    let mut explicit_bypass = false;
+    if let Ok(bp) = std::env::var("AGENT_BYPASS_PERMISSIONS")
+        && matches!(
+            bp.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    {
+        harness.permission_mode = PermissionMode::Bypass;
+        explicit_bypass = true;
+    }
+    if let Ok(ni) = std::env::var("AGENT_NON_INTERACTIVE")
+        && matches!(
+            ni.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    {
+        harness.non_interactive = true;
+    }
     let mut cache_retention = match std::env::var("AGENT_CACHE_RETENTION") {
         Ok(raw) if !raw.trim().is_empty() => CacheRetention::parse_str(&raw)?,
         _ => CacheRetention::Short,
@@ -844,6 +875,19 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
                 harness.default_project_trust = DefaultProjectTrust::parse_str(next(i)?)?;
                 i += 2;
             }
+            "--permission-mode" => {
+                harness.permission_mode = PermissionMode::parse_str(next(i)?)?;
+                i += 2;
+            }
+            "--bypass-permissions" | "--dangerously-skip-permissions" => {
+                harness.permission_mode = PermissionMode::Bypass;
+                explicit_bypass = true;
+                i += 1;
+            }
+            "--non-interactive" => {
+                harness.non_interactive = true;
+                i += 1;
+            }
             "--cache-retention" => {
                 cache_retention = CacheRetention::parse_str(next(i)?)?;
                 i += 2;
@@ -853,6 +897,10 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
                 i += 1;
             }
         }
+    }
+
+    if explicit_bypass && harness.trust_override.is_none() {
+        harness.trust_override = Some(true);
     }
 
     harness.model = SystemPromptModel {

@@ -1,5 +1,6 @@
 //! Code inspection, editing, planning, MCP resource, and shell execution tools.
 
+pub mod ask_user;
 pub mod edit;
 pub mod file_mutation_queue;
 pub mod find;
@@ -32,8 +33,9 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
     "find",
     "ls",
     "update_plan",
+    "ask_user",
 ];
-pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
+pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "ask_user"];
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "read",
     "bash",
@@ -44,6 +46,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "find",
     "ls",
     "update_plan",
+    "ask_user",
     "tool_search",
     "delegate_agent",
     "list_mcp_resources",
@@ -279,10 +282,14 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
+    pub fn is_tool_read_only(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|m| m.read_only)
+    }
+
     pub fn tool_is_sequential(&self, name: &str) -> bool {
         matches!(
             name,
-            "bash" | "powershell" | "update_plan" | "tool_search" | "delegate_agent"
+            "bash" | "powershell" | "update_plan" | "ask_user" | "tool_search" | "delegate_agent"
         )
     }
 
@@ -395,6 +402,9 @@ impl ToolRegistry {
             "update_plan" => {
                 let _ = plan::validate_input(&prepared.arguments)?;
             }
+            "ask_user" => {
+                let _ = ask_user::validate_input(&prepared.arguments)?;
+            }
             "tool_search" => {
                 let _: ToolSearchInput = serde_json::from_value(val)
                     .map_err(|e| format!("Invalid tool_search args: {e}"))?;
@@ -500,19 +510,30 @@ impl ToolRegistry {
                 .await
             }
             "update_plan" => plan::execute(&self.plan, args),
+            "ask_user" => {
+                Err("ask_user must be executed through Harness interaction broker".into())
+            }
             "tool_search" => self.execute_tool_search(args),
             "list_mcp_resources" => self.execute_list_mcp_resources(args),
             "list_mcp_resource_templates" => self.execute_list_mcp_resource_templates(args),
-            "read_mcp_resource" => self.execute_read_mcp_resource(args).await,
+            "read_mcp_resource" => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err("Operation aborted".into()),
+                    res = self.execute_read_mcp_resource(args) => res,
+                }
+            }
             other if self.mcp_remote.contains_key(other) => {
                 let _ = self.activate_tools(&[other.to_owned()]);
                 let (server, remote_name) = self.mcp_remote[other].clone();
                 let Some(ref mcp) = self.mcp else {
                     return Err("MCP manager unavailable".into());
                 };
-                let (text, is_error) = mcp
-                    .call_tool(&server, &remote_name, Value::Object(args.clone()))
-                    .await?;
+                let (text, is_error) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("Operation aborted".into()),
+                    res = mcp.call_tool(&server, &remote_name, Value::Object(args.clone())) => res?,
+                };
                 if is_error {
                     Err(text)
                 } else {
@@ -833,6 +854,15 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             prompt_snippet: plan::snippet().into(),
             prompt_guidelines: plan::guidelines(),
             read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "ask_user" => Ok(ToolMetadata {
+            name: "ask_user".into(),
+            description: ask_user::description().into(),
+            parameters: ask_user::schema(),
+            prompt_snippet: ask_user::snippet().into(),
+            prompt_guidelines: ask_user::guidelines(),
+            read_only: true,
             origin: ToolOrigin::System,
         }),
         "tool_search" => Ok(ToolMetadata {

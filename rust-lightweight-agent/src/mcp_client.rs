@@ -52,6 +52,23 @@ pub struct McpServerConfig {
     pub enable_sse_push: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerStatus {
+    pub name: String,
+    pub transport: String,
+    pub target: String,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub tools: Vec<String>,
+    pub remote_tools: Vec<String>,
+    pub resources_count: usize,
+    pub prompts_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolInfo {
@@ -256,6 +273,7 @@ enum ServerConn {
 
 pub struct McpManager {
     servers: HashMap<String, Arc<ServerConn>>,
+    server_statuses: Vec<McpServerStatus>,
     tools: Vec<McpToolInfo>,
     resources: Vec<McpResourceInfo>,
     resource_templates: Vec<McpResourceTemplateInfo>,
@@ -272,6 +290,7 @@ impl Default for McpManager {
         let (notif_tx, _) = broadcast::channel(128);
         Self {
             servers: HashMap::new(),
+            server_statuses: Vec::new(),
             tools: Vec::new(),
             resources: Vec::new(),
             resource_templates: Vec::new(),
@@ -308,11 +327,65 @@ impl McpManager {
         };
 
         for cfg in configs {
-            if let Err(err) = mgr.connect_one(cwd, cfg) {
-                mgr.diagnostics.push(format!(
-                    "MCP server {:?} failed to connect: {err}",
-                    cfg.name
-                ));
+            let (transport, target) = match &cfg.transport {
+                McpTransportConfig::Stdio { command, args, .. } => {
+                    let tgt = if args.is_empty() {
+                        command.clone()
+                    } else {
+                        format!("{command} {}", args.join(" "))
+                    };
+                    ("stdio".to_owned(), tgt)
+                }
+                McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
+            };
+            let tool_start = mgr.tools.len();
+            let res_start = mgr.resources.len();
+            let prompt_start = mgr.prompts.len();
+            let instr_start = mgr.instructions.len();
+            match mgr.connect_one(cwd, cfg) {
+                Ok(()) => {
+                    let added_tools: Vec<String> = mgr.tools[tool_start..]
+                        .iter()
+                        .map(|t| t.qualified_name.clone())
+                        .collect();
+                    let added_remote: Vec<String> = mgr.tools[tool_start..]
+                        .iter()
+                        .map(|t| t.remote_name.clone())
+                        .collect();
+                    let instr = mgr.instructions[instr_start..]
+                        .first()
+                        .map(|(_, s)| s.clone());
+                    mgr.server_statuses.push(McpServerStatus {
+                        name: cfg.name.clone(),
+                        transport,
+                        target,
+                        connected: true,
+                        error: None,
+                        tools: added_tools,
+                        remote_tools: added_remote,
+                        resources_count: mgr.resources.len().saturating_sub(res_start),
+                        prompts_count: mgr.prompts.len().saturating_sub(prompt_start),
+                        instructions: instr,
+                    });
+                }
+                Err(err) => {
+                    mgr.diagnostics.push(format!(
+                        "MCP server {:?} failed to connect: {err}",
+                        cfg.name
+                    ));
+                    mgr.server_statuses.push(McpServerStatus {
+                        name: cfg.name.clone(),
+                        transport,
+                        target,
+                        connected: false,
+                        error: Some(err),
+                        tools: Vec::new(),
+                        remote_tools: Vec::new(),
+                        resources_count: 0,
+                        prompts_count: 0,
+                        instructions: None,
+                    });
+                }
             }
         }
 
@@ -606,6 +679,10 @@ impl McpManager {
 
     pub fn tools(&self) -> &[McpToolInfo] {
         &self.tools
+    }
+
+    pub fn server_statuses(&self) -> &[McpServerStatus] {
+        &self.server_statuses
     }
 
     pub fn resources(&self) -> &[McpResourceInfo] {

@@ -3,6 +3,7 @@ pub mod diff;
 pub mod events;
 pub mod frontmatter;
 pub mod instructions;
+pub mod interactions;
 pub mod prompt;
 pub mod skills;
 pub mod stream;

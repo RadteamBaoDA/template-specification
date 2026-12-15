@@ -18,8 +18,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, Response, StatusCode};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::interactions::{
+    InteractionBroker, InteractionRequest, InteractionResponse, PermissionMode, build_trust_request,
+};
+use crate::agent::trust::{DefaultProjectTrust, ProjectTrustStore};
 use crate::agent::types::AgentEvent;
-use crate::harness::{Harness, HarnessConfig};
+use crate::harness::{Harness, HarnessConfig, HarnessStateSnapshot};
 use crate::provider::{ApiProtocol, ModelProvider, ModelSpec};
 use crate::wire::Fault;
 
@@ -95,6 +99,9 @@ pub enum RpcCommand {
     DrainMcpNotifications {
         id: Option<String>,
     },
+    GetMcpStatus {
+        id: Option<String>,
+    },
     SetModel {
         id: Option<String>,
         #[serde(alias = "modelId")]
@@ -136,6 +143,32 @@ pub enum RpcCommand {
     LoadSession {
         id: Option<String>,
         path: String,
+    },
+    ClearPermissionGrants {
+        id: Option<String>,
+    },
+    GetPendingInteractions {
+        id: Option<String>,
+    },
+    GetPermissionState {
+        id: Option<String>,
+    },
+    InteractionResponse {
+        id: Option<String>,
+        #[serde(alias = "requestId")]
+        request_id: String,
+        #[serde(default)]
+        decision: String,
+        #[serde(default)]
+        selected: Vec<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        remember: bool,
+    },
+    SetPermissionMode {
+        id: Option<String>,
+        mode: String,
     },
     Reset {
         id: Option<String>,
@@ -382,24 +415,40 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     out_tx: mpsc::UnboundedSender<String>,
     cancel: CancellationToken,
 ) {
+    let interactions = harness.interaction_broker();
+    let mut interaction_rx = interactions.attach_outbound();
     let queues = harness.queue_handle();
     let plan_handle = harness.registry().plan_handle();
     let available_models = provider.available_models();
     let mut cached_snapshot = harness.state_snapshot();
-    let cached_commands = harness.commands();
+    let mut cached_commands = harness.commands();
+    let mut cached_mcp_tools = harness
+        .mcp_manager()
+        .map(|m| m.tools().to_vec())
+        .unwrap_or_default();
     let mut idle = Some((harness, provider));
     let mut active: Option<ActiveTurn<P>> = None;
+    let mut trust_prompted = false;
+    let mut pending_trust: Option<(InteractionRequest, String)> = None;
 
     loop {
         if let Some(mut turn) = active.take() {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    cancel_all_interactions(&interactions, &out_tx);
                     turn.cancel.cancel();
                     let _ = turn.done_rx.await;
                     break;
                 }
+                Some(req) = interaction_rx.recv() => {
+                    emit_interaction_request(&out_tx, &req);
+                    active = Some(turn);
+                }
                 res = &mut turn.done_rx => {
+                    while let Ok(req) = interaction_rx.try_recv() {
+                        emit_interaction_request(&out_tx, &req);
+                    }
                     if let Ok((h, p, run_res)) = res {
                         cached_snapshot = h.state_snapshot();
                         idle = Some((h, p));
@@ -421,14 +470,16 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
+                        cancel_all_interactions(&interactions, &out_tx);
                         turn.cancel.cancel();
                         let _ = turn.done_rx.await;
                         break;
                     };
                     match cmd {
                         RpcCommand::Abort { id } => {
+                            cancel_all_interactions(&interactions, &out_tx);
                             turn.cancel.cancel();
-                            send_ok(&out_tx, id, "abort", Value::Null);
+                            send_ok(&out_tx, id, "abort", json!({"aborted": true}));
                         }
                         RpcCommand::Steer { id, message } => {
                             queues.steer(message);
@@ -444,6 +495,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                             let (s_cnt, f_cnt) = queues.counts();
                             snap.pending_steering = s_cnt;
                             snap.pending_follow_up = f_cnt;
+                            apply_live_permissions(&mut snap, &interactions);
                             send_ok(&out_tx, id, "get_state", serde_json::to_value(snap).unwrap());
                         }
                         RpcCommand::GetCommands { id } => {
@@ -513,7 +565,111 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         RpcCommand::DrainMcpNotifications { id } => {
                             send_err(&out_tx, id, "drain_mcp_notifications", "Agent is streaming");
                         }
+                        RpcCommand::GetMcpStatus { id } => {
+                            send_ok(
+                                &out_tx,
+                                id,
+                                "get_mcp_status",
+                                json!({
+                                    "servers": cached_snapshot.mcp_servers,
+                                    "tools": cached_mcp_tools,
+                                    "diagnostics": cached_snapshot.mcp_diagnostics,
+                                }),
+                            );
+                        }
+                        RpcCommand::InteractionResponse {
+                            id,
+                            request_id,
+                            decision,
+                            selected,
+                            text,
+                            remember,
+                        } => {
+                            match interactions.respond(InteractionResponse {
+                                request_id,
+                                decision,
+                                selected,
+                                text,
+                                remember,
+                            }) {
+                                Ok((req, eff_decision, extra_ids)) => {
+                                    emit_interaction_resolved(
+                                        &out_tx,
+                                        &req.request_id,
+                                        "answered",
+                                        Some(&eff_decision),
+                                    );
+                                    for eid in &extra_ids {
+                                        emit_interaction_resolved(
+                                            &out_tx,
+                                            eid,
+                                            "answered",
+                                            Some("allow_all"),
+                                        );
+                                    }
+                                    send_ok(
+                                        &out_tx,
+                                        id,
+                                        "interaction_response",
+                                        json!({
+                                            "requestId": req.request_id,
+                                            "decision": eff_decision,
+                                            "permission": interactions.snapshot(),
+                                        }),
+                                    );
+                                }
+                                Err(err) => send_err(&out_tx, id, "interaction_response", &err),
+                            }
+                        }
+                        RpcCommand::GetPendingInteractions { id } => {
+                            send_ok(
+                                &out_tx,
+                                id,
+                                "get_pending_interactions",
+                                json!({ "interactions": interactions.pending_requests() }),
+                            );
+                        }
+                        RpcCommand::GetPermissionState { id } => {
+                            send_ok(
+                                &out_tx,
+                                id,
+                                "get_permission_state",
+                                serde_json::to_value(interactions.snapshot()).unwrap(),
+                            );
+                        }
+                        RpcCommand::SetPermissionMode { id, mode } => {
+                            match PermissionMode::parse_str(&mode) {
+                                Ok(parsed) => {
+                                    let resolved_ids = interactions.set_permission_mode(parsed);
+                                    for rid in &resolved_ids {
+                                        emit_interaction_resolved(
+                                            &out_tx,
+                                            rid,
+                                            "answered",
+                                            Some("allow_all"),
+                                        );
+                                    }
+                                    send_ok(
+                                        &out_tx,
+                                        id,
+                                        "set_permission_mode",
+                                        serde_json::to_value(interactions.snapshot()).unwrap(),
+                                    );
+                                }
+                                Err(err) => send_err(&out_tx, id, "set_permission_mode", &err),
+                            }
+                        }
+                        RpcCommand::ClearPermissionGrants { id } => {
+                            interactions.clear_grants();
+                            send_ok(
+                                &out_tx,
+                                id,
+                                "clear_permission_grants",
+                                serde_json::to_value(interactions.snapshot()).unwrap(),
+                            );
+                        }
                         RpcCommand::Shutdown { id } => {
+                            cancel_all_interactions(&interactions, &out_tx);
                             turn.cancel.cancel();
                             send_ok(&out_tx, id, "shutdown", Value::Null);
                             let _ = turn.done_rx.await;
@@ -559,6 +715,10 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
         let cmd = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            Some(req) = interaction_rx.recv() => {
+                emit_interaction_request(&out_tx, &req);
+                continue;
+            }
             maybe = cmd_rx.recv() => match maybe {
                 Some(c) => c,
                 None => break,
@@ -571,38 +731,44 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
 
         match cmd {
             RpcCommand::Prompt { id, message } => {
-                send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
-                let turn_cancel = cancel.child_token();
-                let (done_tx, done_rx) = oneshot::channel();
-                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-                let out_forward = out_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(ev) = ev_rx.recv().await {
-                        let line = json!({ "type": "event", "event": ev }).to_string();
-                        if out_forward.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                let tc = turn_cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    let res = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt
-                            .block_on(harness.prompt(&message, &mut provider, Some(ev_tx), tc))
-                            .map(|_| ()),
-                        Err(err) => Err(format!("runtime error: {err}")),
-                    };
-                    let _ = done_tx.send((harness, provider, res));
-                });
-
-                active = Some(ActiveTurn {
-                    cancel: turn_cancel,
-                    done_rx,
-                });
+                if pending_trust.is_some() {
+                    idle = Some((harness, provider));
+                    send_err(
+                        &out_tx,
+                        id,
+                        "prompt",
+                        "Awaiting project trust interaction response",
+                    );
+                    continue;
+                }
+                let trust_needs_ask = !interactions.permission_mode().is_bypass()
+                    && harness.config().default_project_trust == DefaultProjectTrust::Ask
+                    && !harness.project_trust().trusted
+                    && harness.project_trust().has_project_resources
+                    && !trust_prompted
+                    && !interactions.is_non_interactive();
+                if trust_needs_ask {
+                    let mut req = build_trust_request(
+                        harness.workspace().root(),
+                        &harness.project_trust().gated_resources,
+                    );
+                    req.request_id = interactions.next_request_id();
+                    let rid = req.request_id.clone();
+                    pending_trust = Some((req.clone(), message));
+                    send_ok(
+                        &out_tx,
+                        id,
+                        "prompt",
+                        json!({"disposition": "awaiting_trust", "requestId": rid}),
+                    );
+                    emit_interaction_request(&out_tx, &req);
+                    idle = Some((harness, provider));
+                } else {
+                    send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
+                    active = Some(start_prompt_turn(
+                        harness, provider, message, &out_tx, &cancel,
+                    ));
+                }
             }
             RpcCommand::Steer { id, message } => {
                 harness.steer(message);
@@ -615,11 +781,15 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 send_ok(&out_tx, id, "follow_up", json!({"disposition": "queued"}));
             }
             RpcCommand::Abort { id } => {
+                if let Some((req, _)) = pending_trust.take() {
+                    emit_interaction_resolved(&out_tx, &req.request_id, "cancelled", None);
+                }
                 idle = Some((harness, provider));
                 send_ok(&out_tx, id, "abort", Value::Null);
             }
             RpcCommand::GetState { id } => {
                 cached_snapshot = harness.state_snapshot();
+                apply_live_permissions(&mut cached_snapshot, &interactions);
                 idle = Some((harness, provider));
                 send_ok(
                     &out_tx,
@@ -730,7 +900,14 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     cfg.trust_override = Some(trusted);
                     match Harness::new(cfg) {
                         Ok(new_harness) => {
+                            let new_harness =
+                                new_harness.with_interaction_broker(interactions.clone());
                             cached_snapshot = new_harness.state_snapshot();
+                            cached_commands = new_harness.commands();
+                            cached_mcp_tools = new_harness
+                                .mcp_manager()
+                                .map(|m| m.tools().to_vec())
+                                .unwrap_or_default();
                             idle = Some((new_harness, provider));
                             send_ok(
                                 &out_tx,
@@ -819,6 +996,25 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     id,
                     "drain_mcp_notifications",
                     json!({ "notifications": notifications }),
+                );
+            }
+            RpcCommand::GetMcpStatus { id } => {
+                let servers = harness.mcp_servers();
+                let tools = harness
+                    .mcp_manager()
+                    .map(|m| m.tools().to_vec())
+                    .unwrap_or_default();
+                let diagnostics = harness.mcp_diagnostics().to_vec();
+                idle = Some((harness, provider));
+                send_ok(
+                    &out_tx,
+                    id,
+                    "get_mcp_status",
+                    json!({
+                        "servers": servers,
+                        "tools": tools,
+                        "diagnostics": diagnostics,
+                    }),
                 );
             }
             RpcCommand::SetModel {
@@ -966,6 +1162,218 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     }
                 }
             }
+            RpcCommand::InteractionResponse {
+                id,
+                request_id,
+                decision,
+                selected,
+                text,
+                remember,
+            } => {
+                if pending_trust
+                    .as_ref()
+                    .is_some_and(|(req, _)| req.request_id == request_id)
+                {
+                    let (req, deferred_msg) = pending_trust.take().unwrap();
+                    trust_prompted = true;
+                    let norm = if decision.trim().is_empty() {
+                        selected
+                            .first()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_else(|| "deny".into())
+                    } else {
+                        decision.trim().to_ascii_lowercase()
+                    };
+                    let trusted = matches!(
+                        norm.as_str(),
+                        "allow_once" | "allow_remember" | "allow" | "trust"
+                    );
+                    let persist = remember || norm == "allow_remember";
+                    let mut persisted = false;
+                    let mut trust_err = None;
+                    if persist
+                        && let Some(store) =
+                            ProjectTrustStore::default_store(harness.config().agent_dir.as_deref())
+                    {
+                        match store.set(harness.workspace().root(), Some(trusted)) {
+                            Ok(()) => persisted = true,
+                            Err(e) => trust_err = Some(e),
+                        }
+                    }
+                    if let Some(err) = trust_err {
+                        idle = Some((harness, provider));
+                        send_err(&out_tx, id, "interaction_response", &err);
+                        continue;
+                    }
+                    if trusted {
+                        let mut cfg = harness.config().clone();
+                        cfg.trust_override = Some(true);
+                        match Harness::new(cfg) {
+                            Ok(rebuilt) => {
+                                cached_snapshot = rebuilt.state_snapshot();
+                                cached_commands = rebuilt.commands();
+                                cached_mcp_tools = rebuilt
+                                    .mcp_manager()
+                                    .map(|m| m.tools().to_vec())
+                                    .unwrap_or_default();
+                                harness = rebuilt.with_interaction_broker(interactions.clone());
+                            }
+                            Err(err) => {
+                                idle = Some((harness, provider));
+                                send_err(&out_tx, id, "interaction_response", &err);
+                                continue;
+                            }
+                        }
+                    }
+                    emit_interaction_resolved(&out_tx, &req.request_id, "answered", Some(&norm));
+                    send_ok(
+                        &out_tx,
+                        id,
+                        "interaction_response",
+                        json!({
+                            "requestId": req.request_id,
+                            "decision": norm,
+                            "trusted": trusted,
+                            "persisted": persisted,
+                            "projectTrust": cached_snapshot.project_trust,
+                            "permission": interactions.snapshot(),
+                        }),
+                    );
+                    active = Some(start_prompt_turn(
+                        harness,
+                        provider,
+                        deferred_msg,
+                        &out_tx,
+                        &cancel,
+                    ));
+                } else {
+                    idle = Some((harness, provider));
+                    match interactions.respond(InteractionResponse {
+                        request_id,
+                        decision,
+                        selected,
+                        text,
+                        remember,
+                    }) {
+                        Ok((req, eff_decision, extra_ids)) => {
+                            emit_interaction_resolved(
+                                &out_tx,
+                                &req.request_id,
+                                "answered",
+                                Some(&eff_decision),
+                            );
+                            for eid in &extra_ids {
+                                emit_interaction_resolved(
+                                    &out_tx,
+                                    eid,
+                                    "answered",
+                                    Some("allow_all"),
+                                );
+                            }
+                            send_ok(
+                                &out_tx,
+                                id,
+                                "interaction_response",
+                                json!({
+                                    "requestId": req.request_id,
+                                    "decision": eff_decision,
+                                    "permission": interactions.snapshot(),
+                                }),
+                            );
+                        }
+                        Err(err) => send_err(&out_tx, id, "interaction_response", &err),
+                    }
+                }
+            }
+            RpcCommand::GetPendingInteractions { id } => {
+                let mut items = interactions.pending_requests();
+                if let Some((ref treq, _)) = pending_trust {
+                    items.insert(0, treq.clone());
+                }
+                idle = Some((harness, provider));
+                send_ok(
+                    &out_tx,
+                    id,
+                    "get_pending_interactions",
+                    json!({ "interactions": items }),
+                );
+            }
+            RpcCommand::GetPermissionState { id } => {
+                idle = Some((harness, provider));
+                send_ok(
+                    &out_tx,
+                    id,
+                    "get_permission_state",
+                    serde_json::to_value(interactions.snapshot()).unwrap(),
+                );
+            }
+            RpcCommand::SetPermissionMode { id, mode } => match PermissionMode::parse_str(&mode) {
+                Ok(parsed) => {
+                    let resolved_ids = harness.set_permission_mode(parsed);
+                    for rid in &resolved_ids {
+                        emit_interaction_resolved(&out_tx, rid, "answered", Some("allow_all"));
+                    }
+                    if parsed.is_bypass()
+                        && let Some((req, deferred_msg)) = pending_trust.take()
+                    {
+                        trust_prompted = true;
+                        let mut cfg = harness.config().clone();
+                        cfg.trust_override = Some(true);
+                        if let Ok(rebuilt) = Harness::new(cfg) {
+                            harness = rebuilt.with_interaction_broker(interactions.clone());
+                        }
+                        emit_interaction_resolved(
+                            &out_tx,
+                            &req.request_id,
+                            "answered",
+                            Some("allow_all"),
+                        );
+                        cached_snapshot = harness.state_snapshot();
+                        cached_commands = harness.commands();
+                        cached_mcp_tools = harness
+                            .mcp_manager()
+                            .map(|m| m.tools().to_vec())
+                            .unwrap_or_default();
+                        send_ok(
+                            &out_tx,
+                            id,
+                            "set_permission_mode",
+                            serde_json::to_value(interactions.snapshot()).unwrap(),
+                        );
+                        active = Some(start_prompt_turn(
+                            harness,
+                            provider,
+                            deferred_msg,
+                            &out_tx,
+                            &cancel,
+                        ));
+                    } else {
+                        cached_snapshot = harness.state_snapshot();
+                        idle = Some((harness, provider));
+                        send_ok(
+                            &out_tx,
+                            id,
+                            "set_permission_mode",
+                            serde_json::to_value(interactions.snapshot()).unwrap(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    idle = Some((harness, provider));
+                    send_err(&out_tx, id, "set_permission_mode", &err);
+                }
+            },
+            RpcCommand::ClearPermissionGrants { id } => {
+                interactions.clear_grants();
+                cached_snapshot = harness.state_snapshot();
+                idle = Some((harness, provider));
+                send_ok(
+                    &out_tx,
+                    id,
+                    "clear_permission_grants",
+                    serde_json::to_value(interactions.snapshot()).unwrap(),
+                );
+            }
             RpcCommand::Reset { id } => {
                 harness.reset();
                 cached_snapshot = harness.state_snapshot();
@@ -977,6 +1385,99 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 break;
             }
         }
+    }
+}
+
+fn start_prompt_turn<P: ModelProvider + 'static>(
+    mut harness: Harness,
+    mut provider: P,
+    message: String,
+    out_tx: &mpsc::UnboundedSender<String>,
+    cancel: &CancellationToken,
+) -> ActiveTurn<P> {
+    let turn_cancel = cancel.child_token();
+    let (done_tx, done_rx) = oneshot::channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let out_forward = out_tx.clone();
+    let ev_cancel = turn_cancel.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if ev_cancel.is_cancelled()
+                && matches!(
+                    ev,
+                    AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
+                )
+            {
+                continue;
+            }
+            let line = json!({ "type": "event", "event": ev }).to_string();
+            if out_forward.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let tc = turn_cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt
+                .block_on(harness.prompt(&message, &mut provider, Some(ev_tx), tc))
+                .map(|_| ()),
+            Err(err) => Err(format!("runtime error: {err}")),
+        };
+        let _ = done_tx.send((harness, provider, res));
+    });
+
+    ActiveTurn {
+        cancel: turn_cancel,
+        done_rx,
+    }
+}
+
+fn apply_live_permissions(snap: &mut HarnessStateSnapshot, interactions: &InteractionBroker) {
+    let perm = interactions.snapshot();
+    snap.permission_mode = perm.mode;
+    snap.bypass_permissions = perm.bypass_permissions;
+    snap.allowed_tools = perm.allowed_tools;
+    snap.pending_interactions = perm.pending_count;
+}
+
+fn emit_interaction_request(out_tx: &mpsc::UnboundedSender<String>, req: &InteractionRequest) {
+    let _ = out_tx.send(
+        json!({
+            "type": "interaction_request",
+            "request": req,
+        })
+        .to_string(),
+    );
+}
+
+fn emit_interaction_resolved(
+    out_tx: &mpsc::UnboundedSender<String>,
+    request_id: &str,
+    status: &str,
+    decision: Option<&str>,
+) {
+    let mut obj = json!({
+        "type": "interaction_resolved",
+        "requestId": request_id,
+        "status": status,
+    });
+    if let Some(d) = decision {
+        obj["decision"] = Value::String(d.to_owned());
+    }
+    let _ = out_tx.send(obj.to_string());
+}
+
+fn cancel_all_interactions(
+    interactions: &InteractionBroker,
+    out_tx: &mpsc::UnboundedSender<String>,
+) {
+    for rid in interactions.cancel_all() {
+        emit_interaction_resolved(out_tx, &rid, "cancelled", None);
     }
 }
 

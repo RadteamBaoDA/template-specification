@@ -1,2 +1,7 @@
 /target
 /.superpowers/
+.env
+.env.local
+mock-ui/.env
+mock-ui/.env.local
+mock-ui/.workspaces/
