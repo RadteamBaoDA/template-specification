@@ -218,3 +218,151 @@ async fn stdio_tools_list_changed_sets_flag() {
     );
     server.await.unwrap();
 }
+
+// ---- lifecycle: concurrent bounded connect, config shapes ----
+
+use rust_lightweight_agent::mcp_client::{
+    McpManager, McpServerConfig, McpTransportConfig, parse_mcp_servers_str,
+};
+use std::collections::BTreeMap;
+use tokio::net::TcpListener;
+
+/// Minimal HTTP MCP server. `delay` before answering `initialize`; `None` = never answer.
+async fn http_mcp(delay: Option<Duration>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "initialize" {
+                    match delay {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }
+                let result = if method == "tools/list" {
+                    json!({"tools": []})
+                } else {
+                    json!({})
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/mcp")
+}
+
+fn http_cfg(name: &str, url: String, timeout: Option<u64>) -> McpServerConfig {
+    McpServerConfig {
+        name: name.into(),
+        transport: McpTransportConfig::Http {
+            url,
+            headers: BTreeMap::new(),
+        },
+        instructions: None,
+        defer_tools: false,
+        active_tools: Vec::new(),
+        sse_url: None,
+        enable_sse_push: false,
+        timeout,
+        enabled: true,
+        cwd: None,
+    }
+}
+
+#[tokio::test]
+async fn connect_is_concurrent_and_bounded() {
+    let slow = Some(Duration::from_millis(1500));
+    let cfgs = vec![
+        http_cfg("a", http_mcp(slow).await, None),
+        http_cfg("b", http_mcp(slow).await, None),
+        http_cfg("hang", http_mcp(None).await, Some(500)),
+    ];
+    let start = Instant::now();
+    let mgr = McpManager::connect(&std::env::temp_dir(), &cfgs, Vec::new(), &[]).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        start.elapsed()
+    );
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].status, "connected");
+    assert_eq!(st[1].status, "connected");
+    assert_eq!(st[2].status, "failed");
+    assert!(!st[2].connected);
+    assert!(st[2].error.as_deref().unwrap().contains("timed out"));
+}
+
+#[tokio::test]
+async fn disabled_server_not_spawned() {
+    let dir = std::env::temp_dir().join(format!("mcp-disabled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("spawned.marker");
+    let mut cfg = http_cfg("off", String::new(), None);
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "bash".into(),
+        args: vec!["-c".into(), "touch spawned.marker; sleep 5".into()],
+        env: BTreeMap::new(),
+    };
+    cfg.enabled = false;
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!marker.exists());
+    assert_eq!(mgr.server_statuses()[0].status, "disabled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opencode_config_shape_parses() {
+    let cfgs = parse_mcp_servers_str(
+        r#"{"mcp": {
+            "loc": {"type":"local","command":["node","srv.js","--x"],"environment":{"K":"V"},"enabled":false,"timeout":1234},
+            "rem": {"type":"remote","url":"https://h/mcp","headers":{"Authorization":"Bearer t"}}
+        }}"#,
+    )
+    .unwrap();
+    let loc = cfgs.iter().find(|c| c.name == "loc").unwrap();
+    assert_eq!(
+        loc.transport,
+        McpTransportConfig::Stdio {
+            command: "node".into(),
+            args: vec!["srv.js".into(), "--x".into()],
+            env: BTreeMap::from([("K".into(), "V".into())]),
+        }
+    );
+    assert!(!loc.enabled);
+    assert_eq!(loc.timeout, Some(1234));
+    let rem = cfgs.iter().find(|c| c.name == "rem").unwrap();
+    assert!(rem.enabled);
+    assert!(
+        matches!(&rem.transport, McpTransportConfig::Http { url, headers }
+        if url == "https://h/mcp" && headers["Authorization"] == "Bearer t")
+    );
+}

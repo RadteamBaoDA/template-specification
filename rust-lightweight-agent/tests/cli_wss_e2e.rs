@@ -1047,3 +1047,77 @@ async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap(
     cancel.cancel();
     let _ = timeout(TIMEOUT, srv).await;
 }
+
+#[tokio::test]
+async fn wss_does_not_spawn_mcp_before_auth() {
+    use rust_lightweight_agent::mcp_client::{McpServerConfig, McpTransportConfig};
+    let tmp = TempDir::new("wss-noauth-mcp");
+    let marker = tmp.path.join("spawned.marker");
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let h_cfg = HarnessConfig {
+        cwd: tmp.path.clone(),
+        auto_discover_mcp: false,
+        mcp_servers: vec![McpServerConfig {
+            name: "marker".into(),
+            transport: McpTransportConfig::Stdio {
+                command: "bash".into(),
+                args: vec!["-c".into(), "touch spawned.marker; sleep 5".into()],
+                env: Default::default(),
+            },
+            instructions: None,
+            defer_tools: false,
+            active_tools: Vec::new(),
+            sse_url: None,
+            enable_sse_push: false,
+            timeout: None,
+            enabled: true,
+            cwd: None,
+        }],
+        ..Default::default()
+    };
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new("http://127.0.0.1:1", "m");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "right-token".into(),
+            harness: h_cfg,
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    let addr = addr_rx.await.unwrap();
+    let connect = |token: &'static str| {
+        let tls = client_tls.clone();
+        async move {
+            let mut req = format!("wss://{addr}/stream")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut().insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+            connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(tls))).await
+        }
+    };
+
+    assert!(connect("wrong-token").await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!marker.exists(), "MCP child spawned before auth");
+
+    // Positive control: the same setup does spawn it once the client authenticates.
+    let (_ws, _) = connect("right-token").await.unwrap();
+    for _ in 0..50 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(marker.exists(), "MCP child never spawned after auth");
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+}

@@ -606,15 +606,12 @@ async fn deferred_tools_activation_and_mcp_http_roundtrip() {
         active_tools: vec!["ping".into()],
         sse_url: None,
         enable_sse_push: false,
+        timeout: None,
+        enabled: true,
+        cwd: None,
     };
     let cwd_for_mcp = tmp.path.clone();
-    let mgr = std::sync::Arc::new(
-        tokio::task::spawn_blocking(move || {
-            McpManager::connect_sync(&cwd_for_mcp, &[cfg], Vec::new())
-        })
-        .await
-        .unwrap(),
-    );
+    let mgr = std::sync::Arc::new(McpManager::connect(&cwd_for_mcp, &[cfg], Vec::new(), &[]).await);
     assert_eq!(mgr.instructions().len(), 1);
     assert_eq!(mgr.tools().len(), 2);
 
@@ -921,15 +918,12 @@ async fn mcp_resources_prompts_and_sse_server_push_roundtrip() {
         active_tools: Vec::new(),
         sse_url: Some(format!("http://{addr}/sse")),
         enable_sse_push: true,
+        timeout: None,
+        enabled: true,
+        cwd: None,
     };
     let cwd_for_mcp = tmp.path.clone();
-    let mgr = std::sync::Arc::new(
-        tokio::task::spawn_blocking(move || {
-            McpManager::connect_sync(&cwd_for_mcp, &[cfg], Vec::new())
-        })
-        .await
-        .unwrap(),
-    );
+    let mgr = std::sync::Arc::new(McpManager::connect(&cwd_for_mcp, &[cfg], Vec::new(), &[]).await);
     assert_eq!(mgr.resources().len(), 1);
     assert_eq!(mgr.resource_templates().len(), 1);
     assert_eq!(mgr.prompts().len(), 1);

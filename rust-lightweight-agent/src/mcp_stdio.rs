@@ -174,16 +174,29 @@ impl StdioRpc {
             g.pending.insert(id, otx);
         }
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if self.tx.send(line.to_string()).await.is_err() {
-            self.state.lock().unwrap().pending.remove(&id);
-            return Err(closed_msg(&self.server, &self.state.lock().unwrap()));
-        }
-        let reason = tokio::select! {
-            r = orx => {
-                return r.unwrap_or_else(|_| Err(closed_msg(&self.server, &self.state.lock().unwrap())));
+        let mut sent = false;
+        let reason = {
+            let send = self.tx.send(line.to_string());
+            tokio::pin!(send);
+            let deadline = tokio::time::sleep(timeout);
+            tokio::pin!(deadline);
+            tokio::pin!(orx);
+            loop {
+                tokio::select! {
+                    r = &mut send, if !sent => {
+                        if r.is_err() {
+                            self.state.lock().unwrap().pending.remove(&id);
+                            return Err(closed_msg(&self.server, &self.state.lock().unwrap()));
+                        }
+                        sent = true;
+                    }
+                    r = &mut orx => {
+                        return r.unwrap_or_else(|_| Err(closed_msg(&self.server, &self.state.lock().unwrap())));
+                    }
+                    () = &mut deadline => break "timeout",
+                    () = cancel.cancelled() => break "aborted",
+                }
             }
-            () = tokio::time::sleep(timeout) => "timeout",
-            () = cancel.cancelled() => "aborted",
         };
         self.state.lock().unwrap().pending.remove(&id);
         let note = json!({

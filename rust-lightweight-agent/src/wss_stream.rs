@@ -238,12 +238,12 @@ fn build_server_tls(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<TlsAcceptor, 
 
 pub async fn serve_wss<F, P>(
     config: WssServerConfig,
-    mut make_provider: F,
+    make_provider: F,
     cancel: CancellationToken,
     bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
 ) -> Result<(), Fault>
 where
-    F: FnMut() -> Result<P, String> + Send,
+    F: Fn() -> Result<P, String> + Send + Sync + 'static,
     P: ModelProvider + 'static,
 {
     if config.token.trim().is_empty() {
@@ -258,6 +258,7 @@ where
         let _ = tx.send(local_addr);
     }
 
+    let make_provider = Arc::new(make_provider);
     loop {
         let accepted = tokio::select! {
             biased;
@@ -269,15 +270,9 @@ where
             Err(_) => continue,
         };
 
-        let provider = match make_provider() {
-            Ok(p) => p,
-            Err(_) => return Err(Fault::Invalid),
-        };
-        let harness = match Harness::new(config.harness.clone()) {
-            Ok(h) => h,
-            Err(_) => return Err(Fault::Invalid),
-        };
-
+        // Nothing (provider, harness, MCP children) is built before the client authenticates.
+        let make_provider = make_provider.clone();
+        let harness_cfg = config.harness.clone();
         let acceptor = acceptor.clone();
         let expected_token = config.token.trim().to_owned();
         let conn_cancel = cancel.child_token();
@@ -326,6 +321,16 @@ where
                 return;
             };
             let (mut ws_write, mut ws_read) = ws.split();
+            // A build failure closes only this connection.
+            let (Ok(provider), Ok(mut harness)) = (make_provider(), Harness::new(harness_cfg))
+            else {
+                let _ = ws_write.close().await;
+                return;
+            };
+            if harness.connect_mcp().await.is_err() {
+                let _ = ws_write.close().await;
+                return;
+            }
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
@@ -899,7 +904,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     let mut cfg = harness.config().clone();
                     cfg.trust_override = Some(trusted);
                     match Harness::new(cfg) {
-                        Ok(new_harness) => {
+                        Ok(mut new_harness) => {
+                            let _ = new_harness.connect_mcp().await;
                             let new_harness =
                                 new_harness.with_interaction_broker(interactions.clone());
                             cached_snapshot = new_harness.state_snapshot();
@@ -1209,7 +1215,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         let mut cfg = harness.config().clone();
                         cfg.trust_override = Some(true);
                         match Harness::new(cfg) {
-                            Ok(rebuilt) => {
+                            Ok(mut rebuilt) => {
+                                let _ = rebuilt.connect_mcp().await;
                                 cached_snapshot = rebuilt.state_snapshot();
                                 cached_commands = rebuilt.commands();
                                 cached_mcp_tools = rebuilt
@@ -1319,7 +1326,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         trust_prompted = true;
                         let mut cfg = harness.config().clone();
                         cfg.trust_override = Some(true);
-                        if let Ok(rebuilt) = Harness::new(cfg) {
+                        if let Ok(mut rebuilt) = Harness::new(cfg) {
+                            let _ = rebuilt.connect_mcp().await;
                             harness = rebuilt.with_interaction_broker(interactions.clone());
                         }
                         emit_interaction_resolved(

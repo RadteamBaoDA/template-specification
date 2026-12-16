@@ -1,7 +1,7 @@
 //! MCP (Model Context Protocol) JSON-RPC 2.0 client supporting stdio & Streamable HTTP/SSE transports.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,14 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp_stdio::{ClientCtx, StdioRpc};
 
-const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -53,6 +58,14 @@ pub struct McpServerConfig {
     pub sse_url: Option<String>,
     #[serde(default, alias = "enable_sse_push")]
     pub enable_sse_push: bool,
+    /// Milliseconds. Connect timeout `timeout.unwrap_or(30_000)`, request timeout `timeout.unwrap_or(60_000)`.
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Stdio only; relative paths resolve against the workspace.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +75,8 @@ pub struct McpServerStatus {
     pub transport: String,
     pub target: String,
     pub connected: bool,
+    /// `connected` | `failed` | `disabled`.
+    pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tools: Vec<String>,
@@ -173,6 +188,81 @@ struct McpServerEntryRaw {
     enable_sse_push: bool,
     #[serde(default)]
     disabled: bool,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+}
+
+/// opencode shape: `{"mcp": {name: {"type":"local","command":[..],"environment":{..}} | {"type":"remote","url":..,"headers":{..}}}}`.
+fn parse_opencode_mcp(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Vec<McpServerConfig>, String> {
+    let mut out = Vec::new();
+    for (name, entry) in map {
+        let str_map = |key: &str| -> BTreeMap<String, String> {
+            entry
+                .get(key)
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let transport = match entry.get("type").and_then(Value::as_str) {
+            Some("local") => {
+                let cmd: Vec<String> = entry
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let Some((command, args)) = cmd.split_first() else {
+                    return Err(format!(
+                        "MCP server {name:?}: local server needs a non-empty command array"
+                    ));
+                };
+                McpTransportConfig::Stdio {
+                    command: command.clone(),
+                    args: args.to_vec(),
+                    env: str_map("environment"),
+                }
+            }
+            Some("remote") => {
+                let Some(url) = entry.get("url").and_then(Value::as_str) else {
+                    return Err(format!("MCP server {name:?}: remote server needs a url"));
+                };
+                McpTransportConfig::Http {
+                    url: url.to_owned(),
+                    headers: str_map("headers"),
+                }
+            }
+            other => return Err(format!("MCP server {name:?}: unsupported type {other:?}")),
+        };
+        out.push(McpServerConfig {
+            name: name.clone(),
+            transport,
+            instructions: None,
+            defer_tools: false,
+            active_tools: Vec::new(),
+            sse_url: None,
+            enable_sse_push: false,
+            timeout: entry.get("timeout").and_then(Value::as_u64),
+            enabled: entry
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            cwd: None,
+        });
+    }
+    Ok(out)
 }
 
 pub fn parse_mcp_servers_json_or_file(raw: &str) -> Result<Vec<McpServerConfig>, String> {
@@ -195,6 +285,12 @@ pub fn parse_mcp_servers_str(content: &str) -> Result<Vec<McpServerConfig>, Stri
         return serde_json::from_str::<Vec<McpServerConfig>>(trimmed)
             .map_err(|err| format!("Invalid MCP servers JSON array: {err}"));
     }
+    if let Ok(Value::Object(top)) = serde_json::from_str::<Value>(trimmed)
+        && !top.contains_key("mcpServers")
+        && let Some(Value::Object(map)) = top.get("mcp")
+    {
+        return parse_opencode_mcp(map);
+    }
     let obj: McpServersFileObject = serde_json::from_str(trimmed)
         .map_err(|err| format!("Invalid MCP servers JSON object: {err}"))?;
     let mut out = Vec::new();
@@ -210,6 +306,9 @@ pub fn parse_mcp_servers_str(content: &str) -> Result<Vec<McpServerConfig>, Stri
             active_tools: entry.active_tools,
             sse_url: entry.sse_url,
             enable_sse_push: entry.enable_sse_push,
+            timeout: entry.timeout,
+            enabled: entry.enabled,
+            cwd: entry.cwd,
         });
     }
     Ok(out)
@@ -251,14 +350,28 @@ pub fn discover_mcp_configs(
 }
 
 enum ServerConn {
-    Stdio(Box<StdioRpc>),
+    Stdio {
+        rpc: Box<StdioRpc>,
+        timeout: Duration,
+    },
     Http {
+        timeout: Duration,
         url: String,
         headers: BTreeMap<String, String>,
         session_id: Mutex<Option<String>>,
         sse_url: Option<String>,
         enable_sse_push: bool,
     },
+}
+
+struct Loaded {
+    conn: Arc<ServerConn>,
+    tools: Vec<McpToolInfo>,
+    resources: Vec<McpResourceInfo>,
+    resource_templates: Vec<McpResourceTemplateInfo>,
+    prompts: Vec<McpPromptInfo>,
+    instructions: Option<String>,
+    diagnostics: Vec<String>,
 }
 
 pub struct McpManager {
@@ -273,7 +386,6 @@ pub struct McpManager {
     notifications: Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: broadcast::Sender<McpServerNotification>,
     next_id: AtomicU64,
-    _runtime_keepalive: Option<oneshot::Sender<()>>,
 }
 
 impl Default for McpManager {
@@ -291,7 +403,6 @@ impl Default for McpManager {
             notifications: Arc::new(Mutex::new(Vec::new())),
             notif_tx,
             next_id: AtomicU64::new(1),
-            _runtime_keepalive: None,
         }
     }
 }
@@ -308,33 +419,6 @@ impl std::fmt::Debug for McpManager {
 }
 
 impl McpManager {
-    /// Blocking connect usable from any context. Runs the async handshake on a dedicated
-    /// current-thread runtime that stays alive for the stdio reader/writer tasks until the
-    /// manager is dropped. Task 11 replaces this with a plain `connect(...).await`.
-    pub fn connect_sync(
-        cwd: &Path,
-        configs: &[McpServerConfig],
-        initial_diags: Vec<String>,
-    ) -> Self {
-        let (cwd, configs) = (cwd.to_path_buf(), configs.to_vec());
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let (keep_tx, keep_rx) = oneshot::channel::<()>();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("MCP runtime");
-            rt.block_on(async move {
-                // ponytail: --shell-env not threaded yet (Task 11 passes HarnessConfig's list)
-                let mut mgr = Self::connect(&cwd, &configs, initial_diags, &[]).await;
-                mgr._runtime_keepalive = Some(keep_tx);
-                let _ = out_tx.send(mgr);
-                let _ = keep_rx.await;
-            });
-        });
-        out_rx.recv().expect("MCP connect thread")
-    }
-
     pub async fn connect(
         cwd: &Path,
         configs: &[McpServerConfig],
@@ -346,67 +430,87 @@ impl McpManager {
             ..Self::default()
         };
 
-        for cfg in configs {
-            let (transport, target) = match &cfg.transport {
-                McpTransportConfig::Stdio { command, args, .. } => {
-                    let tgt = if args.is_empty() {
-                        command.clone()
-                    } else {
-                        format!("{command} {}", args.join(" "))
-                    };
-                    ("stdio".to_owned(), tgt)
+        let describe = |cfg: &McpServerConfig| match &cfg.transport {
+            McpTransportConfig::Stdio { command, args, .. } => {
+                let tgt = if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                };
+                ("stdio".to_owned(), tgt)
+            }
+            McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
+        };
+
+        // Every enabled server connects in parallel; disabled ones are never touched.
+        let results = futures_util::future::join_all(configs.iter().map(|cfg| {
+            let mgr = &mgr;
+            async move {
+                if !cfg.enabled {
+                    return None;
                 }
-                McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
+                let limit =
+                    Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS));
+                Some(
+                    match tokio::time::timeout(limit, mgr.connect_one(cwd, cfg, passthrough)).await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(format!(
+                            "MCP server {:?} timed out after {} ms while connecting",
+                            cfg.name,
+                            limit.as_millis()
+                        )),
+                    },
+                )
+            }
+        }))
+        .await;
+
+        for (cfg, result) in configs.iter().zip(results) {
+            let (transport, target) = describe(cfg);
+            let mut status = McpServerStatus {
+                name: cfg.name.clone(),
+                transport,
+                target,
+                connected: false,
+                status: "disabled".into(),
+                error: None,
+                tools: Vec::new(),
+                remote_tools: Vec::new(),
+                resources_count: 0,
+                prompts_count: 0,
+                instructions: None,
             };
-            let tool_start = mgr.tools.len();
-            let res_start = mgr.resources.len();
-            let prompt_start = mgr.prompts.len();
-            let instr_start = mgr.instructions.len();
-            match mgr.connect_one(cwd, cfg, passthrough).await {
-                Ok(()) => {
-                    let added_tools: Vec<String> = mgr.tools[tool_start..]
-                        .iter()
-                        .map(|t| t.qualified_name.clone())
-                        .collect();
-                    let added_remote: Vec<String> = mgr.tools[tool_start..]
-                        .iter()
-                        .map(|t| t.remote_name.clone())
-                        .collect();
-                    let instr = mgr.instructions[instr_start..]
-                        .first()
-                        .map(|(_, s)| s.clone());
-                    mgr.server_statuses.push(McpServerStatus {
-                        name: cfg.name.clone(),
-                        transport,
-                        target,
-                        connected: true,
-                        error: None,
-                        tools: added_tools,
-                        remote_tools: added_remote,
-                        resources_count: mgr.resources.len().saturating_sub(res_start),
-                        prompts_count: mgr.prompts.len().saturating_sub(prompt_start),
-                        instructions: instr,
-                    });
+            match result {
+                None => {}
+                Some(Ok(l)) => {
+                    status.connected = true;
+                    status.status = "connected".into();
+                    status.tools = l.tools.iter().map(|t| t.qualified_name.clone()).collect();
+                    status.remote_tools = l.tools.iter().map(|t| t.remote_name.clone()).collect();
+                    status.resources_count = l.resources.len();
+                    status.prompts_count = l.prompts.len();
+                    status.instructions = l.instructions.clone();
+                    if let Some(i) = l.instructions {
+                        mgr.instructions.push((cfg.name.clone(), i));
+                    }
+                    mgr.diagnostics.extend(l.diagnostics);
+                    mgr.tools.extend(l.tools);
+                    mgr.resources.extend(l.resources);
+                    mgr.resource_templates.extend(l.resource_templates);
+                    mgr.prompts.extend(l.prompts);
+                    mgr.servers.insert(cfg.name.clone(), l.conn);
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     mgr.diagnostics.push(format!(
                         "MCP server {:?} failed to connect: {err}",
                         cfg.name
                     ));
-                    mgr.server_statuses.push(McpServerStatus {
-                        name: cfg.name.clone(),
-                        transport,
-                        target,
-                        connected: false,
-                        error: Some(err),
-                        tools: Vec::new(),
-                        remote_tools: Vec::new(),
-                        resources_count: 0,
-                        prompts_count: 0,
-                        instructions: None,
-                    });
+                    status.status = "failed".into();
+                    status.error = Some(err);
                 }
             }
+            mgr.server_statuses.push(status);
         }
 
         mgr
@@ -427,11 +531,18 @@ impl McpManager {
     }
 
     async fn connect_one(
-        &mut self,
+        &self,
         cwd: &Path,
         cfg: &McpServerConfig,
         passthrough: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<Loaded, String> {
+        let request_timeout =
+            Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS));
+        let mut loaded_tools = Vec::new();
+        let mut loaded_resources = Vec::new();
+        let mut loaded_templates = Vec::new();
+        let mut loaded_prompts = Vec::new();
+        let mut instructions = None;
         let conn = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 let (notif_tx, mut rx) = broadcast::channel(128);
@@ -441,7 +552,11 @@ impl McpManager {
                     notif_tx,
                     tools_changed: Arc::new(AtomicBool::new(false)),
                 };
-                let rpc = StdioRpc::spawn(command, args, env, cwd, passthrough, ctx)?;
+                let server_cwd = match &cfg.cwd {
+                    Some(c) => cwd.join(c),
+                    None => cwd.to_path_buf(),
+                };
+                let rpc = StdioRpc::spawn(command, args, env, &server_cwd, passthrough, ctx)?;
                 // Forward stdio notifications into the manager's store + broadcast.
                 let (store, tx) = (self.notifications.clone(), self.notif_tx.clone());
                 tokio::spawn(async move {
@@ -456,9 +571,13 @@ impl McpManager {
                         }
                     }
                 });
-                Arc::new(ServerConn::Stdio(Box::new(rpc)))
+                Arc::new(ServerConn::Stdio {
+                    rpc: Box::new(rpc),
+                    timeout: request_timeout,
+                })
             }
             McpTransportConfig::Http { url, headers } => Arc::new(ServerConn::Http {
+                timeout: request_timeout,
                 url: url.clone(),
                 headers: headers.clone(),
                 session_id: Mutex::new(None),
@@ -498,11 +617,11 @@ impl McpManager {
                     .map(ToOwned::to_owned)
             });
         if let Some(instr) = server_instr {
-            self.instructions.push((cfg.name.clone(), instr));
+            instructions = Some(instr);
         }
 
         // Notify initialized
-        if let ServerConn::Stdio(rpc) = conn.as_ref() {
+        if let ServerConn::Stdio { rpc, .. } = conn.as_ref() {
             let _ = rpc.notify("notifications/initialized", json!({})).await;
         }
 
@@ -531,7 +650,7 @@ impl McpManager {
                     .iter()
                     .any(|t| t == remote_name || t == &qualified_name);
                 let initially_deferred = cfg.defer_tools && !explicitly_active;
-                self.tools.push(McpToolInfo {
+                loaded_tools.push(McpToolInfo {
                     qualified_name,
                     server: cfg.name.clone(),
                     remote_name: remote_name.to_owned(),
@@ -557,7 +676,7 @@ impl McpManager {
                     .and_then(Value::as_str)
                     .unwrap_or(uri)
                     .to_owned();
-                self.resources.push(McpResourceInfo {
+                loaded_resources.push(McpResourceInfo {
                     server: cfg.name.clone(),
                     uri: uri.to_owned(),
                     name,
@@ -587,7 +706,7 @@ impl McpManager {
                     .and_then(Value::as_str)
                     .unwrap_or(uri_template)
                     .to_owned();
-                self.resource_templates.push(McpResourceTemplateInfo {
+                loaded_templates.push(McpResourceTemplateInfo {
                     server: cfg.name.clone(),
                     uri_template: uri_template.to_owned(),
                     name,
@@ -634,7 +753,7 @@ impl McpManager {
                             .collect()
                     })
                     .unwrap_or_default();
-                self.prompts.push(McpPromptInfo {
+                loaded_prompts.push(McpPromptInfo {
                     server: cfg.name.clone(),
                     name: name.to_owned(),
                     description: raw
@@ -646,8 +765,23 @@ impl McpManager {
             }
         }
 
-        self.servers.insert(cfg.name.clone(), conn);
-        Ok(())
+        let diagnostics = match conn.as_ref() {
+            ServerConn::Stdio { rpc, .. } => rpc
+                .diagnostics()
+                .into_iter()
+                .map(|d| format!("MCP server {:?}: {d}", cfg.name))
+                .collect(),
+            ServerConn::Http { .. } => Vec::new(),
+        };
+        Ok(Loaded {
+            conn,
+            tools: loaded_tools,
+            resources: loaded_resources,
+            resource_templates: loaded_templates,
+            prompts: loaded_prompts,
+            instructions,
+            diagnostics,
+        })
     }
 
     pub fn tools(&self) -> &[McpToolInfo] {
@@ -689,6 +823,7 @@ impl McpManager {
     pub fn start_sse_listeners(&self, cancel: CancellationToken) {
         for (server, conn) in &self.servers {
             let ServerConn::Http {
+                timeout: _,
                 url,
                 headers,
                 session_id,
@@ -732,19 +867,15 @@ impl McpManager {
         params: Value,
     ) -> Result<Value, String> {
         match conn {
-            ServerConn::Stdio(rpc) => {
-                rpc.request(
-                    method,
-                    params,
-                    MCP_REQUEST_TIMEOUT,
-                    &CancellationToken::new(),
-                )
-                .await
+            ServerConn::Stdio { rpc, timeout } => {
+                rpc.request(method, params, *timeout, &CancellationToken::new())
+                    .await
             }
             ServerConn::Http {
                 url,
                 headers,
                 session_id,
+                timeout,
                 ..
             } => {
                 let req = json!({
@@ -754,16 +885,25 @@ impl McpManager {
                     "params": params,
                 });
                 let sid = session_id.lock().unwrap().clone();
-                let (val, new_sid) = rpc_http_async(
-                    server,
-                    url,
-                    headers,
-                    sid.as_deref(),
-                    &req,
-                    Some(&self.notifications),
-                    Some(&self.notif_tx),
+                let (val, new_sid) = tokio::time::timeout(
+                    *timeout,
+                    rpc_http_async(
+                        server,
+                        url,
+                        headers,
+                        sid.as_deref(),
+                        &req,
+                        Some(&self.notifications),
+                        Some(&self.notif_tx),
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| {
+                    format!(
+                        "MCP request {method} to {server} timed out after {} ms",
+                        timeout.as_millis()
+                    )
+                })??;
                 if let Some(s) = new_sid {
                     *session_id.lock().unwrap() = Some(s);
                 }

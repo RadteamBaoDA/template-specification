@@ -260,6 +260,7 @@ pub struct Harness {
     skills: Vec<Skill>,
     custom_agents: Vec<CustomAgent>,
     mcp_manager: Option<Arc<McpManager>>,
+    mcp_configs: Vec<crate::mcp_client::McpServerConfig>,
     mcp_instructions: Vec<(String, String)>,
     mcp_diagnostics: Vec<String>,
     diagnostics: Vec<ResourceDiagnostic>,
@@ -371,21 +372,6 @@ impl Harness {
                 project_trust.source
             ));
         }
-        let (mcp_manager, mcp_instructions, mcp_diagnostics) =
-            if !mcp_configs.is_empty() || !init_mcp_diags.is_empty() {
-                let mgr = Arc::new(McpManager::connect_sync(
-                    workspace.root(),
-                    &mcp_configs,
-                    init_mcp_diags,
-                ));
-                let instrs = mgr.instructions().to_vec();
-                let diags = mgr.diagnostics().to_vec();
-                registry.attach_mcp(mgr.clone());
-                (Some(mgr), instrs, diags)
-            } else {
-                (None, Vec::new(), Vec::new())
-            };
-
         if !config.deferred_tools.is_empty() {
             registry = registry.with_deferred_tools(config.deferred_tools.clone());
         }
@@ -416,7 +402,7 @@ impl Harness {
             context_files: context_files.clone(),
             skills: skill_res.skills.clone(),
             custom_agents: custom_agents.clone(),
-            mcp_instructions: mcp_instructions.clone(),
+            mcp_instructions: Vec::new(),
         };
 
         let prompt_state = build_system_prompt_state(&prompt_opts)?;
@@ -443,9 +429,10 @@ impl Harness {
             context_files,
             skills: skill_res.skills,
             custom_agents,
-            mcp_manager,
-            mcp_instructions,
-            mcp_diagnostics,
+            mcp_manager: None,
+            mcp_configs,
+            mcp_instructions: Vec::new(),
+            mcp_diagnostics: init_mcp_diags,
             diagnostics: skill_res.diagnostics,
             templates,
             system_prompt,
@@ -526,6 +513,28 @@ impl Harness {
 
     pub fn custom_agents(&self) -> &[CustomAgent] {
         &self.custom_agents
+    }
+
+    /// Connect configured MCP servers (concurrently, bounded by per-server timeouts).
+    /// No-op if already connected or nothing is configured. Bridge mode never calls this.
+    pub async fn connect_mcp(&mut self) -> Result<(), String> {
+        if self.mcp_manager.is_some() || self.mcp_configs.is_empty() {
+            return Ok(());
+        }
+        let mgr = Arc::new(
+            McpManager::connect(
+                self.workspace.root(),
+                &self.mcp_configs,
+                self.mcp_diagnostics.clone(),
+                &self.config.shell_env_passthrough,
+            )
+            .await,
+        );
+        self.mcp_instructions = mgr.instructions().to_vec();
+        self.mcp_diagnostics = mgr.diagnostics().to_vec();
+        self.registry.attach_mcp(mgr.clone());
+        self.mcp_manager = Some(mgr);
+        self.rebuild_system_message()
     }
 
     pub fn mcp_manager(&self) -> Option<&Arc<McpManager>> {

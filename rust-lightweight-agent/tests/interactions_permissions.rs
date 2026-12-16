@@ -902,6 +902,9 @@ async fn mcp_server_statuses_and_get_mcp_status_rpc() {
             active_tools: Vec::new(),
             sse_url: None,
             enable_sse_push: false,
+            timeout: None,
+            enabled: true,
+            cwd: None,
         },
         McpServerConfig {
             name: "broken-mcp".into(),
@@ -915,13 +918,13 @@ async fn mcp_server_statuses_and_get_mcp_status_rpc() {
             active_tools: Vec::new(),
             sse_url: None,
             enable_sse_push: false,
+            timeout: None,
+            enabled: true,
+            cwd: None,
         },
     ];
     let ws_clone = ws.clone();
-    let mgr =
-        tokio::task::spawn_blocking(move || McpManager::connect_sync(&ws_clone, &cfgs, Vec::new()))
-            .await
-            .unwrap();
+    let mgr = McpManager::connect(&ws_clone, &cfgs, Vec::new(), &[]).await;
     let statuses = mgr.server_statuses();
     assert_eq!(statuses.len(), 2);
     assert!(statuses[0].connected);

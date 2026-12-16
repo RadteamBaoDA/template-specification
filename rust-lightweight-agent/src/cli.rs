@@ -211,7 +211,10 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Inspect { harness, json } => match Harness::new(harness) {
-            Ok(h) => {
+            Ok(mut h) => {
+                if let Err(err) = h.connect_mcp().await {
+                    eprintln!("mcp init failed: {err}");
+                }
                 let info = h.inspect();
                 if json {
                     println!("{}", serde_json::to_string_pretty(&info).unwrap());
@@ -271,6 +274,10 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            if let Err(err) = h.connect_mcp().await {
+                eprintln!("mcp init failed: {err}");
+                return ExitCode::FAILURE;
+            }
             let mut p = OpenAiCompatibleProvider::new(provider);
             if rpc {
                 run_stdin_rpc(h, p, cancel).await;
@@ -1446,6 +1453,10 @@ async fn execute_chat(
             return ExitCode::FAILURE;
         }
     };
+    if let Err(err) = h.connect_mcp().await {
+        eprintln!("mcp init failed: {err}");
+        return ExitCode::FAILURE;
+    }
     let mut p = OpenAiCompatibleProvider::new(provider_cfg);
 
     eprintln!(
