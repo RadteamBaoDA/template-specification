@@ -152,6 +152,7 @@ PROVIDER OPTIONS (run, chat, wss-serve):
   --max-retries <N>            Retry attempts on 429/5xx/network errors (or AGENT_MAX_RETRIES)
   --no-retry                   Disable automatic retries (or AGENT_AUTO_RETRY=false)
   --header <KEY:VAL>           Extra HTTP header (repeatable, or AGENT_EXTRA_HEADERS JSON)
+  --shell-env <NAME>           Let bash children inherit a secret-looking env var (repeatable)
   --models-json <JSON|PATH>    Catalog of models for hot-swap (or AGENT_MODELS_JSON)
   --ca-file <PATH>             Custom CA certificate for HTTPS provider (else webpki roots)
 
@@ -796,6 +797,10 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
             "--no-retry" => {
                 auto_retry = false;
                 i += 1;
+            }
+            "--shell-env" => {
+                harness.shell_env_passthrough.push(next(i)?.to_owned());
+                i += 2;
             }
             "--header" => {
                 let raw = next(i)?;

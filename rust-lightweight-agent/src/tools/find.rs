@@ -116,5 +116,8 @@ pub fn execute(
         ));
     }
     let capped = truncate_output(&text, Keep::Head, spill_dir);
-    Ok(text_result(capped.text, json!({ "truncated": more || capped.truncated })))
+    Ok(text_result(
+        capped.text,
+        json!({ "truncated": more || capped.truncated }),
+    ))
 }

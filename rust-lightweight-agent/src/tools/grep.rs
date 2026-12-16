@@ -149,7 +149,10 @@ pub fn execute(
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        if glob.as_ref().is_some_and(|g| !g.matched(entry.path(), false).is_ignore()) {
+        if glob
+            .as_ref()
+            .is_some_and(|g| !g.matched(entry.path(), false).is_ignore())
+        {
             continue;
         }
         let Some(bytes) = read_text_bytes(entry.path()) else {
@@ -180,7 +183,10 @@ pub fn execute(
             }
         }
         if !section.is_empty() {
-            out.push_str(&format!("\n{}:{section}", workspace.rel_posix(entry.path())));
+            out.push_str(&format!(
+                "\n{}:{section}",
+                workspace.rel_posix(entry.path())
+            ));
         }
         if more {
             break 'walk;
@@ -192,7 +198,11 @@ pub fn execute(
     }
     let mut text = format!(
         "Found {count} matches{}{out}",
-        if more { " (more matches available)" } else { "" }
+        if more {
+            " (more matches available)"
+        } else {
+            ""
+        }
     );
     if more {
         text.push_str("\n(Results truncated. Consider using a more specific path or pattern.)");

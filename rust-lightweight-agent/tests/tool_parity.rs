@@ -550,7 +550,10 @@ fn diff_large_file_single_change_fast() {
     let (diff, first) = build_unified_diff(&old, &new, 3);
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_secs(2), "diff took {elapsed:?}");
-    assert!(diff.contains("-line 25000\n") && diff.contains("+changed\n"), "{diff}");
+    assert!(
+        diff.contains("-line 25000\n") && diff.contains("+changed\n"),
+        "{diff}"
+    );
     assert_eq!(first, Some(25000));
 }
 
@@ -584,7 +587,12 @@ async fn grep_respects_root_gitignore_from_subdir() {
     put_file(&tmp.path, ".gitignore", b"gen/\n");
     put_file(&tmp.path, "src/gen/x.rs", b"needle\n");
     put_file(&tmp.path, "src/a.rs", b"needle\n");
-    let out = run_at(&tmp.path, "grep", json!({"pattern": "needle", "path": "src"})).await;
+    let out = run_at(
+        &tmp.path,
+        "grep",
+        json!({"pattern": "needle", "path": "src"}),
+    )
+    .await;
     assert!(out.starts_with("Found 1 matches"), "{out}");
     assert!(out.contains("\nsrc/a.rs:\n  Line 1: needle"), "{out}");
     assert!(!out.contains("gen/x.rs"), "{out}");
@@ -606,7 +614,10 @@ async fn grep_stops_at_limit_with_notice() {
     let tmp = TempDir::new("grep-limit");
     put_file(&tmp.path, "a.txt", "hit\n".repeat(10).as_bytes());
     let out = run_at(&tmp.path, "grep", json!({"pattern": "hit", "limit": 3})).await;
-    assert!(out.starts_with("Found 3 matches (more matches available)"), "{out}");
+    assert!(
+        out.starts_with("Found 3 matches (more matches available)"),
+        "{out}"
+    );
     assert_eq!(out.matches("  Line ").count(), 3, "{out}");
     assert!(
         out.ends_with("\n(Results truncated. Consider using a more specific path or pattern.)"),
@@ -620,7 +631,12 @@ async fn grep_stops_at_limit_with_notice() {
 async fn grep_includes_hidden_files() {
     let tmp = TempDir::new("grep-hidden");
     put_file(&tmp.path, ".env.example", b"API_KEY=1\n");
-    let out = run_at(&tmp.path, "grep", json!({"pattern": "API_KEY", "context": 1})).await;
+    let out = run_at(
+        &tmp.path,
+        "grep",
+        json!({"pattern": "API_KEY", "context": 1}),
+    )
+    .await;
     assert!(out.contains(".env.example:\n  Line 1: API_KEY=1"), "{out}");
 }
 
@@ -665,9 +681,18 @@ async fn grep_output_is_capped_and_context_clamped() {
     let tmp = TempDir::new("grep-cap");
     let line = format!("needle {}\n", "x".repeat(1500));
     put_file(&tmp.path, "a.txt", line.repeat(300).as_bytes());
-    let out = run_at(&tmp.path, "grep", json!({"pattern": "needle", "limit": 1000, "context": 100000})).await;
+    let out = run_at(
+        &tmp.path,
+        "grep",
+        json!({"pattern": "needle", "limit": 1000, "context": 100000}),
+    )
+    .await;
     assert!(out.len() < 51_200 + 600, "len {}", out.len());
-    assert!(out.contains("truncated") && out.contains("Full output saved to"), "{}", &out[out.len() - 300..]);
+    assert!(
+        out.contains("truncated") && out.contains("Full output saved to"),
+        "{}",
+        &out[out.len() - 300..]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -676,7 +701,132 @@ async fn find_output_is_capped_and_limit_clamped() {
     for i in 0..1100 {
         put_file(&tmp.path, &format!("{}{i}.rs", "n".repeat(100)), b"");
     }
-    let out = run_at(&tmp.path, "find", json!({"pattern": "*.rs", "limit": 1_000_000})).await;
+    let out = run_at(
+        &tmp.path,
+        "find",
+        json!({"pattern": "*.rs", "limit": 1_000_000}),
+    )
+    .await;
     assert!(out.len() < 51_200 + 600, "len {}", out.len());
-    assert!(out.contains("Full output saved to"), "{}", &out[out.len() - 300..]);
+    assert!(
+        out.contains("Full output saved to"),
+        "{}",
+        &out[out.len() - 300..]
+    );
+}
+
+fn bash_registry(root: &std::path::Path, passthrough: &[&str]) -> ToolRegistry {
+    use rust_lightweight_agent::tools::shell::ShellSessionEnv;
+    let ws = WorkspaceRoot::new(root, true).unwrap();
+    ToolRegistry::coding(ws, &[], false)
+        .unwrap()
+        .with_shell_env(ShellSessionEnv {
+            output_dir: Some(root.join(".out")),
+            shell_env_passthrough: passthrough.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        })
+}
+
+/// Ok or Err text, whichever the tool produced.
+async fn bash_text(reg: &ToolRegistry, args: Value) -> String {
+    run_tool(reg, "bash", args).await.unwrap_or_else(|e| e)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_timeout_reports_metadata() {
+    let tmp = TempDir::new("bash-timeout");
+    let reg = bash_registry(&tmp.path, &[]);
+    let started = Instant::now();
+    let text = bash_text(&reg, json!({"command": "sleep 5", "timeout": 1})).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(text.contains("<shell_metadata>"), "{text}");
+    assert!(text.contains("exceeding timeout 1 s"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_rejects_timeout_over_max() {
+    let tmp = TempDir::new("bash-maxtimeout");
+    let reg = bash_registry(&tmp.path, &[]);
+    for t in [601, 0] {
+        let err = run_tool(&reg, "bash", json!({"command": "true", "timeout": t}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("timeout must be between 1 and 600 seconds"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_huge_output_bounded_and_spilled() {
+    let tmp = TempDir::new("bash-huge");
+    let reg = bash_registry(&tmp.path, &[]);
+    let text = bash_text(
+        &reg,
+        json!({"command": "head -c 10000000 /dev/zero | tr '\\0' x"}),
+    )
+    .await;
+    assert!(text.len() <= 52_000, "len {}", text.len());
+    assert!(
+        text.contains("Full output saved to:"),
+        "{}",
+        &text[..200.min(text.len())]
+    );
+    let spills: Vec<_> = fs::read_dir(tmp.path.join(".out"))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .collect();
+    assert_eq!(spills, vec![10_000_000]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_background_child_does_not_hang() {
+    let tmp = TempDir::new("bash-bg");
+    let reg = bash_registry(&tmp.path, &[]);
+    let started = Instant::now();
+    let text = bash_text(&reg, json!({"command": "sleep 30 & echo done"})).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(text.contains("done"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_scrubs_secret_env() {
+    let tmp = TempDir::new("bash-env");
+    // SAFETY: only this test touches RLA_TEST_API_KEY.
+    unsafe { std::env::set_var("RLA_TEST_API_KEY", "s3cret") };
+    let cmd = json!({"command": "echo \"[$RLA_TEST_API_KEY]\""});
+    let scrubbed = bash_text(&bash_registry(&tmp.path, &[]), cmd.clone()).await;
+    assert!(
+        scrubbed.contains("[]") && !scrubbed.contains("s3cret"),
+        "{scrubbed}"
+    );
+    let passed = bash_text(&bash_registry(&tmp.path, &["RLA_TEST_API_KEY"]), cmd).await;
+    assert!(passed.contains("[s3cret]"), "{passed}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_workdir_param() {
+    let tmp = TempDir::new("bash-workdir");
+    fs::create_dir_all(tmp.path.join("sub")).unwrap();
+    fs::write(tmp.path.join("sub").join("marker.txt"), "x").unwrap();
+    let reg = bash_registry(&tmp.path, &[]);
+    let text = bash_text(&reg, json!({"command": "ls", "workdir": "sub"})).await;
+    assert!(text.contains("marker.txt"), "{text}");
+    let err = run_tool(
+        &reg,
+        "bash",
+        json!({"command": "ls", "workdir": "sub/marker.txt"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("not a directory"), "{err}");
 }

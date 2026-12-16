@@ -1,13 +1,13 @@
 //! Sandboxed bash and PowerShell command execution tools
 //! (MIT, see third_party/earendil/LICENSE).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -15,13 +15,16 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::text::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationLimit, TruncationOptions, truncate_tail,
-};
+use crate::agent::text::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationOptions, truncate_tail};
 use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{WorkspaceRoot, clean_path};
+use crate::tools::truncate::{Keep, spill_dir, tail_notice, truncate_output};
 
-const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.647;
+const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
+const MAX_TIMEOUT_SECONDS: f64 = 600.0;
+/// Env var names containing any of these (case-insensitive) are hidden from child processes.
+const SECRET_WORDS: [&str; 6] = ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"];
+const READER_JOIN_GRACE: Duration = Duration::from_secs(2);
 const SHELL_COMMAND_ENV_VAR: &str = "AGENT_BASH_COMMAND";
 const WINDOWS_ENV_COMMAND_RUNNER: &str = ": \"${AGENT_BASH_COMMAND?agent: the command was not passed in AGENT_BASH_COMMAND}\"; eval -- \"unset AGENT_BASH_COMMAND; $AGENT_BASH_COMMAND\"";
 const UTF8_OUTPUT_PREFIX: &str =
@@ -49,6 +52,8 @@ pub struct ShellSessionEnv {
     pub model: Option<String>,
     pub reasoning_level: Option<String>,
     pub output_dir: Option<PathBuf>,
+    /// Secret-looking env var names that child processes may still inherit.
+    pub shell_env_passthrough: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +61,7 @@ pub struct ShellSessionEnv {
 pub struct ShellInput {
     pub command: String,
     pub timeout: Option<f64>,
+    pub workdir: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +76,18 @@ struct ResolvedShell {
     program: PathBuf,
     args: Vec<String>,
     transport: CommandTransport,
+}
+
+/// Process env minus secret-looking names (see `SECRET_WORDS`), unless listed in `passthrough`.
+pub fn scrubbed_env(passthrough: &[String]) -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            let upper = name.to_ascii_uppercase();
+            !SECRET_WORDS.iter().any(|w| upper.contains(w))
+                || passthrough.iter().any(|p| p.eq_ignore_ascii_case(&name))
+        })
+        .collect()
 }
 
 pub fn validate_input(args: &Fields) -> Result<ShellInput, String> {
@@ -91,7 +109,8 @@ pub fn schema(kind: ShellKind) -> Value {
         "type": "object",
         "properties": {
             "command": { "type": "string", "description": desc },
-            "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" }
+            "timeout": { "type": "number", "description": format!("Timeout in seconds (optional, default {DEFAULT_TIMEOUT_SECONDS}, max {MAX_TIMEOUT_SECONDS})") },
+            "workdir": { "type": "string", "description": "Directory to run the command in (default: the workspace root). Use this instead of `cd`." }
         },
         "required": ["command"],
         "additionalProperties": false
@@ -100,7 +119,7 @@ pub fn schema(kind: ShellKind) -> Value {
 
 pub fn snippet(kind: ShellKind) -> &'static str {
     match kind {
-        ShellKind::Bash => "Execute bash commands (ls, grep, find, etc.)",
+        ShellKind::Bash => "Execute bash commands (builds, tests, git, etc.)",
         ShellKind::PowerShell => "Execute PowerShell commands",
     }
 }
@@ -118,8 +137,9 @@ pub fn description(kind: ShellKind) -> String {
         ShellKind::PowerShell => "PowerShell",
     };
     format!(
-        "Execute a {shell_name} command in the current working directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-        DEFAULT_MAX_BYTES / 1024
+        "Execute a {shell_name} command on {os} and return stdout and stderr. Use the `workdir` parameter instead of `cd`. Do not use this tool to read, search or edit files: use the read, grep, find, ls, edit and write tools. Chain dependent commands with `&&`. The default timeout is {DEFAULT_TIMEOUT_SECONDS} seconds and the maximum is {MAX_TIMEOUT_SECONDS} seconds. Output is truncated to the last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first); if truncated, the full output is saved to a file.",
+        DEFAULT_MAX_BYTES / 1024,
+        os = std::env::consts::OS,
     )
 }
 
@@ -131,6 +151,92 @@ pub async fn execute(
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
     execute_with_progress(kind, workspace, session_env, args, cancel, None).await
+}
+
+/// Captured command output: a bounded tail ring plus a spill file once output passes the cap.
+struct OutState {
+    ring: Vec<u8>,
+    total: usize,
+    spill: Option<(fs::File, PathBuf)>,
+    spill_dir: PathBuf,
+    kind: ShellKind,
+    /// Bytes appended since the last progress tick (None when nobody listens).
+    pending: Option<Vec<u8>>,
+}
+
+impl OutState {
+    fn push(&mut self, chunk: &[u8]) {
+        const CAP: usize = 2 * DEFAULT_MAX_BYTES;
+        self.total += chunk.len();
+        self.ring.extend_from_slice(chunk);
+        // The ring still holds all output when `total` first crosses the cap (CAP > MAX).
+        if self.spill.is_none() && self.total > DEFAULT_MAX_BYTES {
+            self.open_spill();
+        } else if let Some((file, _)) = self.spill.as_mut() {
+            let _ = file.write_all(chunk);
+        }
+        if self.ring.len() > CAP {
+            self.ring.drain(..self.ring.len() - CAP);
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.extend_from_slice(chunk);
+            if pending.len() > CAP {
+                pending.drain(..pending.len() - CAP);
+            }
+        }
+    }
+
+    fn open_spill(&mut self) {
+        let prefix = match self.kind {
+            ShellKind::Bash => "agent-bash",
+            ShellKind::PowerShell => "agent-powershell",
+        };
+        let seq = OUTPUT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = clean_path(
+            self.spill_dir
+                .join(format!("{prefix}-{}-{seq}.log", std::process::id())),
+        );
+        let opened = fs::create_dir_all(&self.spill_dir)
+            .and_then(|()| fs::File::create(&path))
+            .and_then(|mut f| f.write_all(&self.ring).map(|()| f));
+        if let Ok(file) = opened {
+            self.spill = Some((file, path));
+        }
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    state: Arc<Mutex<OutState>>,
+    done: std_mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        if let Some(mut r) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => state.lock().unwrap().push(&chunk[..n]),
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+}
+
+fn progress_event(delta: &[u8], total: usize, streaming: bool) -> Value {
+    let text = sanitize_binary_output(&String::from_utf8_lossy(delta));
+    let tail = truncate_tail(
+        &text,
+        TruncationOptions {
+            max_lines: DEFAULT_MAX_LINES,
+            max_bytes: DEFAULT_MAX_BYTES,
+        },
+    );
+    json!({
+        "content": [{"type": "text", "text": tail.content}],
+        "details": {"streaming": streaming, "bytes": total},
+    })
 }
 
 pub async fn execute_with_progress(
@@ -154,6 +260,16 @@ pub async fn execute_with_progress(
             root.display()
         ));
     }
+    let cwd = match input.workdir.as_deref() {
+        Some(raw) => {
+            let dir = workspace.resolve_existing(raw)?;
+            if !dir.is_dir() {
+                return Err(format!("workdir is not a directory: {raw}"));
+            }
+            dir
+        }
+        None => root,
+    };
 
     let resolved = match kind {
         ShellKind::Bash => resolve_bash_config()?,
@@ -161,15 +277,17 @@ pub async fn execute_with_progress(
     };
 
     let command = input.command;
-    let timeout_secs_raw = input.timeout;
+    let timeout_secs_label = input.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     let cancel_token = cancel.clone();
     let session_env_clone = session_env.clone();
+    let out_dir = spill_dir(session_env);
+    let out_dir_for_fallback = out_dir.clone();
 
-    let (exit_code, combined, wall_time_seconds, abort_or_timeout) =
+    let (exit_code, state, wall_time_seconds, interrupted) =
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             let mut cmd = Command::new(&resolved.program);
-            cmd.current_dir(&root)
+            cmd.current_dir(&cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
@@ -184,7 +302,9 @@ pub async fn execute_with_progress(
                 cmd.process_group(0);
             }
 
-            // Clean AGENT_* vars then expose active session metadata
+            // Secret-scrubbed env, then clean AGENT_* vars and expose active session metadata.
+            cmd.env_clear();
+            cmd.envs(scrubbed_env(&session_env_clone.shell_env_passthrough));
             cmd.env_remove("AGENT_SESSION_ID")
                 .env_remove("AGENT_SESSION_FILE")
                 .env_remove("AGENT_PROVIDER")
@@ -238,7 +358,6 @@ pub async fn execute_with_progress(
             let mut child = cmd
                 .spawn()
                 .map_err(|err| format!("Failed to spawn shell: {err}"))?;
-            let child_pid = child.id();
 
             if resolved.transport == CommandTransport::Stdin
                 && let Some(mut stdin_pipe) = child.stdin.take()
@@ -246,88 +365,47 @@ pub async fn execute_with_progress(
                 let _ = stdin_pipe.write_all(effective_command.as_bytes());
             }
 
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
-            let live_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-            let out_buf_ref = live_buf.clone();
-            let out_handle = std::thread::spawn(move || {
-                let mut chunk = [0u8; 4096];
-                if let Some(ref mut r) = stdout_pipe {
-                    loop {
-                        match r.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                out_buf_ref.lock().unwrap().extend_from_slice(&chunk[..n]);
-                            }
-                        }
-                    }
-                }
-            });
-            let err_buf_ref = live_buf.clone();
-            let err_handle = std::thread::spawn(move || {
-                let mut chunk = [0u8; 4096];
-                if let Some(ref mut r) = stderr_pipe {
-                    loop {
-                        match r.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                err_buf_ref.lock().unwrap().extend_from_slice(&chunk[..n]);
-                            }
-                        }
-                    }
-                }
-            });
+            let state = Arc::new(Mutex::new(OutState {
+                ring: Vec::new(),
+                total: 0,
+                spill: None,
+                spill_dir: out_dir,
+                kind,
+                pending: progress_tx.as_ref().map(|_| Vec::new()),
+            }));
+            let (done_tx, done_rx) = std_mpsc::channel();
+            spawn_reader(child.stdout.take(), state.clone(), done_tx.clone());
+            spawn_reader(child.stderr.take(), state.clone(), done_tx);
 
-            let mut interrupted: Option<String> = None;
-            let mut last_emitted_len = 0usize;
+            let mut interrupted: Option<Interrupt> = None;
             let mut last_emit_at = Instant::now();
             let status = loop {
                 if cancel_token.is_cancelled() {
-                    kill_process_tree(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    interrupted = Some("Command aborted".to_owned());
+                    terminate(&mut child);
+                    interrupted = Some(Interrupt::Aborted);
                     break None;
                 }
                 if let Some(limit) = timeout_duration
                     && started.elapsed() >= limit
                 {
-                    kill_process_tree(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let secs_label = timeout_secs_raw
-                        .map(|v| format!("{v}"))
-                        .unwrap_or_else(|| format!("{:.1}", limit.as_secs_f64()));
-                    interrupted = Some(format!("Command timed out after {secs_label} seconds"));
+                    terminate(&mut child);
+                    interrupted = Some(Interrupt::TimedOut);
                     break None;
                 }
                 if let Some(ref tx) = progress_tx
                     && last_emit_at.elapsed() >= Duration::from_millis(120)
                 {
-                    let snap = {
-                        let guard = live_buf.lock().unwrap();
-                        if guard.len() > last_emitted_len {
-                            last_emitted_len = guard.len();
-                            Some((
-                                sanitize_binary_output(&String::from_utf8_lossy(&guard)),
-                                guard.len(),
-                            ))
-                        } else {
-                            None
-                        }
+                    let delta = {
+                        let mut guard = state.lock().unwrap();
+                        let total = guard.total;
+                        guard
+                            .pending
+                            .as_mut()
+                            .filter(|p| !p.is_empty())
+                            .map(|p| (std::mem::take(p), total))
                     };
-                    if let Some((raw_snap, bytes)) = snap {
-                        let tail = truncate_tail(
-                            &raw_snap,
-                            TruncationOptions {
-                                max_lines: DEFAULT_MAX_LINES,
-                                max_bytes: DEFAULT_MAX_BYTES,
-                            },
-                        );
-                        let _ = tx.send(json!({
-                            "content": [{"type": "text", "text": tail.content}],
-                            "details": {"streaming": true, "bytes": bytes},
-                        }));
+                    if let Some((delta, total)) = delta {
+                        let _ = tx.send(progress_event(&delta, total, true));
                         last_emit_at = Instant::now();
                     }
                 }
@@ -338,112 +416,83 @@ pub async fn execute_with_progress(
                 }
             };
 
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            let combined = String::from_utf8_lossy(&live_buf.lock().unwrap()).into_owned();
+            // Background children can keep the pipes open: give the readers a short grace
+            // period, then detach them and report what was captured.
+            let deadline = Instant::now() + READER_JOIN_GRACE;
+            for _ in 0..2 {
+                if done_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             if let Some(ref tx) = progress_tx {
-                let guard = live_buf.lock().unwrap();
-                if guard.len() > last_emitted_len {
-                    let clean = sanitize_binary_output(&String::from_utf8_lossy(&guard));
-                    let tail = truncate_tail(
-                        &clean,
-                        TruncationOptions {
-                            max_lines: DEFAULT_MAX_LINES,
-                            max_bytes: DEFAULT_MAX_BYTES,
-                        },
-                    );
-                    let _ = tx.send(json!({
-                        "content": [{"type": "text", "text": tail.content}],
-                        "details": {"streaming": false, "bytes": guard.len()},
-                    }));
+                let mut guard = state.lock().unwrap();
+                let total = guard.total;
+                if let Some(p) = guard.pending.as_mut().filter(|p| !p.is_empty()) {
+                    let delta = std::mem::take(p);
+                    let _ = tx.send(progress_event(&delta, total, false));
                 }
             }
             let code = status.and_then(|s| s.code()).unwrap_or(1);
             let wall_time_seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-            Ok((
-                code,
-                sanitize_binary_output(&combined),
-                wall_time_seconds,
-                interrupted,
-            ))
+            Ok((code, state, wall_time_seconds, interrupted))
         })
         .await
         .map_err(|err| format!("Shell task failed: {err}"))??;
 
-    let truncated = truncate_tail(
-        &combined,
-        TruncationOptions {
-            max_lines: DEFAULT_MAX_LINES,
-            max_bytes: DEFAULT_MAX_BYTES,
-        },
-    );
+    if interrupted == Some(Interrupt::Aborted) {
+        return Err("User aborted the command".into());
+    }
 
-    let full_output_path = if truncated.truncated {
-        save_full_output(kind, session_env.output_dir.as_deref(), &combined)?
-    } else {
-        None
+    let (ring, spilled) = {
+        let guard = state.lock().unwrap();
+        (
+            sanitize_binary_output(&String::from_utf8_lossy(&guard.ring)),
+            guard.spill.as_ref().map(|(_, p)| p.clone()),
+        )
     };
-
-    let empty_default = if abort_or_timeout.is_some() {
-        ""
-    } else {
-        "(no output)"
-    };
-    let mut text = if truncated.content.is_empty() {
-        empty_default.to_owned()
-    } else {
-        truncated.content.clone()
-    };
-
-    if truncated.truncated {
-        let start_line = truncated.total_lines.saturating_sub(truncated.output_lines) + 1;
-        let end_line = truncated.total_lines;
-        let path_note = match &full_output_path {
-            Some(p) => format!("Full output: {}", p.to_string_lossy().replace('\\', "/")),
-            None => "Could not save the full output".to_owned(),
-        };
-        let suffix = if truncated.last_line_partial {
-            format!(
-                "[Showing last {} of line {start_line}. {path_note}]",
-                format_size(truncated.output_bytes)
+    let (body, truncated, full_output_path) = match spilled {
+        Some(path) => {
+            let tail = truncate_tail(&ring, TruncationOptions::default());
+            (
+                format!("{}{}", tail_notice(&path), tail.content),
+                true,
+                Some(path),
             )
-        } else if truncated.truncated_by == Some(TruncationLimit::Lines) {
-            format!(
-                "[Showing lines {start_line}-{end_line} of {}. {path_note}]",
-                truncated.total_lines
-            )
-        } else {
-            format!(
-                "[Showing lines {start_line}-{end_line} of {} ({} limit). {path_note}]",
-                truncated.total_lines,
-                format_size(DEFAULT_MAX_BYTES)
-            )
-        };
-        if !text.is_empty() {
-            text.push_str("\n\n");
         }
-        text.push_str(&suffix);
-    }
+        None => {
+            let t = truncate_output(&ring, Keep::Tail, &out_dir_for_fallback);
+            (t.text, t.truncated, t.spilled)
+        }
+    };
+    let mut text = if body.is_empty() {
+        "(no output)".to_owned()
+    } else {
+        body
+    };
 
-    if let Some(status_msg) = abort_or_timeout {
-        return Err(append_status(&text, &status_msg));
-    }
-
-    if exit_code != 0 {
-        return Err(append_status(
-            &text,
-            &format!("Command exited with code {exit_code}"),
+    if interrupted == Some(Interrupt::TimedOut) {
+        text.push_str(&format!(
+            "\n\n<shell_metadata>\nshell tool terminated command after exceeding timeout {timeout_secs_label} s. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value.\n</shell_metadata>"
         ));
+        return Err(text);
+    }
+
+    text.push_str(&format!("\n\nExit code: {exit_code}"));
+    if exit_code != 0 {
+        return Err(text);
     }
 
     let mut details = Map::new();
     details.insert("exitCode".into(), json!(exit_code));
-    details.insert("truncated".into(), json!(truncated.truncated));
+    details.insert("truncated".into(), json!(truncated));
     details.insert("wallTimeSeconds".into(), json!(wall_time_seconds));
     if let Some(ref p) = full_output_path {
         details.insert(
             "fullOutputPath".into(),
-            json!(p.to_string_lossy().replace('\\', "/")),
+            json!(p.display().to_string()),
         );
     }
 
@@ -458,50 +507,18 @@ pub async fn execute_with_progress(
     })
 }
 
-fn append_status(text: &str, status: &str) -> String {
-    if text.is_empty() {
-        status.to_owned()
-    } else {
-        format!("{text}\n\n{status}")
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    Aborted,
+    TimedOut,
 }
 
 fn resolve_timeout(timeout: Option<f64>) -> Result<Option<Duration>, String> {
-    let Some(secs) = timeout else {
-        return Ok(None);
-    };
-    if !secs.is_finite() || secs <= 0.0 {
-        return Err("Invalid timeout: must be a finite number of seconds".into());
-    }
-    if secs > MAX_TIMEOUT_SECONDS {
-        return Err(format!(
-            "Invalid timeout: maximum is {MAX_TIMEOUT_SECONDS} seconds"
-        ));
+    let secs = timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    if !secs.is_finite() || !(1.0..=MAX_TIMEOUT_SECONDS).contains(&secs) {
+        return Err("timeout must be between 1 and 600 seconds".into());
     }
     Ok(Some(Duration::from_secs_f64(secs)))
-}
-
-fn save_full_output(
-    kind: ShellKind,
-    output_dir: Option<&Path>,
-    content: &str,
-) -> Result<Option<PathBuf>, String> {
-    let dir = output_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    if fs::create_dir_all(&dir).is_err() {
-        return Ok(None);
-    }
-    let prefix = match kind {
-        ShellKind::Bash => "agent-bash",
-        ShellKind::PowerShell => "agent-powershell",
-    };
-    let seq = OUTPUT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = clean_path(dir.join(format!("{prefix}-{}-{seq}.log", std::process::id())));
-    match fs::write(&path, content.as_bytes()) {
-        Ok(()) => Ok(Some(path)),
-        Err(_) => Ok(None),
-    }
 }
 
 fn sanitize_binary_output(input: &str) -> String {
@@ -516,16 +533,6 @@ fn sanitize_binary_output(input: &str) -> String {
                 || (0xFFF9..=0xFFFB).contains(&code))
         })
         .collect()
-}
-
-fn format_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes}B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }
 
 fn bash_config_for_path(shell: PathBuf) -> ResolvedShell {
@@ -737,30 +744,48 @@ fn find_executables_on_path(executable: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn kill_process_tree(pid: u32) {
-    if cfg!(windows) {
+/// Kill the leader and its descendants: Unix TERM to the process group, KILL after 3 s;
+/// Windows `taskkill /T /F`.
+fn terminate(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        signal_group(pid, "-TERM");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        signal_group(pid, "-KILL");
+    }
+    #[cfg(windows)]
+    {
         let taskkill = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("System32")
             .join("taskkill.exe");
         let mut cmd = Command::new(taskkill);
-        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+        cmd.args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
         let _ = cmd.status();
-    } else {
-        let _ = Command::new("kill")
-            .args(["-9", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: u32, signal: &str) {
+    let _ = Command::new("kill")
+        .args([signal, "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

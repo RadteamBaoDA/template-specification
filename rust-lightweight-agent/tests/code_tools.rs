@@ -286,6 +286,7 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
             model: Some("mock-model".into()),
             reasoning_level: Some("off".into()),
             output_dir: Some(out_dir.clone()),
+            ..Default::default()
         });
     assert!(reg.has_tool("bash"));
     let cancel = CancellationToken::new();
@@ -372,7 +373,7 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
         .await
         .unwrap_err();
     assert!(fail_err.contains("fail-msg"));
-    assert!(fail_err.contains("Command exited with code 7"));
+    assert!(fail_err.contains("Exit code: 7"));
 
     // Timeout enforcement kills subprocess
     let timeout_err = reg
@@ -383,12 +384,15 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
                 arguments: Fields::new(),
                 metadata: Fields::new(),
             },
-            &fields(json!({"command": "sleep 10", "timeout": 0.2})),
+            &fields(json!({"command": "sleep 10", "timeout": 1})),
             &cancel,
         )
         .await
         .unwrap_err();
-    assert!(timeout_err.contains("timed out"), "got: {timeout_err}");
+    assert!(
+        timeout_err.contains("<shell_metadata>"),
+        "got: {timeout_err}"
+    );
 
     // Truncated output saves fullOutputPath readable via `read` tool
     let long_res = reg

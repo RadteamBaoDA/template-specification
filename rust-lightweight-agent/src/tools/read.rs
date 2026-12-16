@@ -234,7 +234,12 @@ fn list_directory(
     ))
 }
 
-fn read_file(abs: &Path, rel: &str, offset: usize, limit: usize) -> Result<AgentToolResult, String> {
+fn read_file(
+    abs: &Path,
+    rel: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<AgentToolResult, String> {
     let read_err = |err: io::Error| format!("Failed to read {rel}: {err}");
     let meta_len = fs::metadata(abs).map_err(read_err)?.len();
     let mut file = File::open(abs).map_err(read_err)?;

@@ -91,6 +91,8 @@ pub struct HarnessConfig {
     pub permission_mode: PermissionMode,
     pub non_interactive: bool,
     pub cost_cache_read_per_m: f64,
+    /// Secret-looking env var names bash children may still inherit (`--shell-env NAME`).
+    pub shell_env_passthrough: Vec<String>,
 }
 
 impl Default for HarnessConfig {
@@ -131,6 +133,7 @@ impl Default for HarnessConfig {
             permission_mode: PermissionMode::Bypass,
             non_interactive: false,
             cost_cache_read_per_m: 0.0,
+            shell_env_passthrough: Vec::new(),
         }
     }
 }
@@ -336,6 +339,7 @@ impl Harness {
             model: Some(config.model.id.clone()),
             reasoning_level: Some(config.thinking_level.clone()),
             output_dir: Some(shell_output_dir.clone()),
+            shell_env_passthrough: config.shell_env_passthrough.clone(),
         };
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
