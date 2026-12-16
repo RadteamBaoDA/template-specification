@@ -331,16 +331,6 @@ pub fn build_unified_diff(
 
     let n = old_lines.len();
     let m = new_lines.len();
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if old_lines[i] == new_lines[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
 
     #[derive(Clone, Copy)]
     enum Op<'a> {
@@ -349,28 +339,71 @@ pub fn build_unified_diff(
         Insert(&'a str, usize),
     }
 
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if old_lines[i] == new_lines[j] {
-            ops.push(Op::Equal(old_lines[i], i + 1, j + 1));
+    // Common prefix/suffix are Equal without LCS; the LCS runs only on the middle.
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_mid = &old_lines[prefix..n - suffix];
+    let new_mid = &new_lines[prefix..m - suffix];
+    let (mn, mm) = (old_mid.len(), new_mid.len());
+
+    let mut ops = Vec::with_capacity(n.max(m));
+    for (k, line) in old_lines[..prefix].iter().enumerate() {
+        ops.push(Op::Equal(line, k + 1, k + 1));
+    }
+    if mn * mm <= 4_000_000 {
+        let mut lcs = vec![vec![0usize; mm + 1]; mn + 1];
+        for i in (0..mn).rev() {
+            for j in (0..mm).rev() {
+                lcs[i][j] = if old_mid[i] == new_mid[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < mn && j < mm {
+            let (old_no, new_no) = (prefix + i + 1, prefix + j + 1);
+            if old_mid[i] == new_mid[j] {
+                ops.push(Op::Equal(old_mid[i], old_no, new_no));
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                ops.push(Op::Delete(old_mid[i], old_no));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(new_mid[j], new_no));
+                j += 1;
+            }
+        }
+        while i < mn {
+            ops.push(Op::Delete(old_mid[i], prefix + i + 1));
             i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            ops.push(Op::Delete(old_lines[i], i + 1));
-            i += 1;
-        } else {
-            ops.push(Op::Insert(new_lines[j], j + 1));
+        }
+        while j < mm {
+            ops.push(Op::Insert(new_mid[j], prefix + j + 1));
             j += 1;
         }
+    } else {
+        // Too large for an LCS table: one hunk replacing the whole middle.
+        for (i, line) in old_mid.iter().enumerate() {
+            ops.push(Op::Delete(line, prefix + i + 1));
+        }
+        for (j, line) in new_mid.iter().enumerate() {
+            ops.push(Op::Insert(line, prefix + j + 1));
+        }
     }
-    while i < n {
-        ops.push(Op::Delete(old_lines[i], i + 1));
-        i += 1;
-    }
-    while j < m {
-        ops.push(Op::Insert(new_lines[j], j + 1));
-        j += 1;
+    for k in n - suffix..n {
+        ops.push(Op::Equal(old_lines[k], k + 1, k + m + 1 - n));
     }
 
     let first_changed_line = ops.iter().find_map(|op| match *op {

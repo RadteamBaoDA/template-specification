@@ -539,3 +539,17 @@ async fn edit_output_contains_diff() {
     assert!(out.starts_with("Edit applied successfully.\n\n"), "{out}");
     assert!(out.contains("-two") && out.contains("+TWO"), "{out}");
 }
+
+#[test]
+fn diff_large_file_single_change_fast() {
+    use rust_lightweight_agent::agent::diff::build_unified_diff;
+    const LINES: usize = 50_000;
+    let old: String = (1..=LINES).map(|i| format!("line {i}\n")).collect();
+    let new = old.replacen("line 25000\n", "changed\n", 1);
+    let start = Instant::now();
+    let (diff, first) = build_unified_diff(&old, &new, 3);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "diff took {elapsed:?}");
+    assert!(diff.contains("-line 25000\n") && diff.contains("+changed\n"), "{diff}");
+    assert_eq!(first, Some(25000));
+}
