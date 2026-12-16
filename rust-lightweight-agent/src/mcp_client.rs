@@ -1,21 +1,24 @@
 //! MCP (Model Context Protocol) JSON-RPC 2.0 client supporting stdio & Streamable HTTP/SSE transports.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
+
+use crate::mcp_stdio::{ClientCtx, StdioRpc};
+
+const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -247,21 +250,8 @@ pub fn discover_mcp_configs(
     (by_name.into_values().collect(), diagnostics)
 }
 
-struct StdioConn {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: StdBufReader<ChildStdout>,
-}
-
-impl Drop for StdioConn {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 enum ServerConn {
-    Stdio(Mutex<StdioConn>),
+    Stdio(Box<StdioRpc>),
     Http {
         url: String,
         headers: BTreeMap<String, String>,
@@ -283,6 +273,7 @@ pub struct McpManager {
     notifications: Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: broadcast::Sender<McpServerNotification>,
     next_id: AtomicU64,
+    _runtime_keepalive: Option<oneshot::Sender<()>>,
 }
 
 impl Default for McpManager {
@@ -300,6 +291,7 @@ impl Default for McpManager {
             notifications: Arc::new(Mutex::new(Vec::new())),
             notif_tx,
             next_id: AtomicU64::new(1),
+            _runtime_keepalive: None,
         }
     }
 }
@@ -316,10 +308,38 @@ impl std::fmt::Debug for McpManager {
 }
 
 impl McpManager {
+    /// Blocking connect usable from any context. Runs the async handshake on a dedicated
+    /// current-thread runtime that stays alive for the stdio reader/writer tasks until the
+    /// manager is dropped. Task 11 replaces this with a plain `connect(...).await`.
     pub fn connect_sync(
         cwd: &Path,
         configs: &[McpServerConfig],
         initial_diags: Vec<String>,
+    ) -> Self {
+        let (cwd, configs) = (cwd.to_path_buf(), configs.to_vec());
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (keep_tx, keep_rx) = oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("MCP runtime");
+            rt.block_on(async move {
+                // ponytail: --shell-env not threaded yet (Task 11 passes HarnessConfig's list)
+                let mut mgr = Self::connect(&cwd, &configs, initial_diags, &[]).await;
+                mgr._runtime_keepalive = Some(keep_tx);
+                let _ = out_tx.send(mgr);
+                let _ = keep_rx.await;
+            });
+        });
+        out_rx.recv().expect("MCP connect thread")
+    }
+
+    pub async fn connect(
+        cwd: &Path,
+        configs: &[McpServerConfig],
+        initial_diags: Vec<String>,
+        passthrough: &[String],
     ) -> Self {
         let mut mgr = Self {
             diagnostics: initial_diags,
@@ -342,7 +362,7 @@ impl McpManager {
             let res_start = mgr.resources.len();
             let prompt_start = mgr.prompts.len();
             let instr_start = mgr.instructions.len();
-            match mgr.connect_one(cwd, cfg) {
+            match mgr.connect_one(cwd, cfg, passthrough).await {
                 Ok(()) => {
                     let added_tools: Vec<String> = mgr.tools[tool_start..]
                         .iter()
@@ -406,39 +426,37 @@ impl McpManager {
         let _ = self.notif_tx.send(notif);
     }
 
-    fn connect_one(&mut self, cwd: &Path, cfg: &McpServerConfig) -> Result<(), String> {
+    async fn connect_one(
+        &mut self,
+        cwd: &Path,
+        cfg: &McpServerConfig,
+        passthrough: &[String],
+    ) -> Result<(), String> {
         let conn = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
-                let mut cmd = Command::new(command);
-                cmd.args(args)
-                    .current_dir(cwd)
-                    .envs(env)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000);
-                }
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|err| format!("spawn {command:?} failed: {err}"))?;
-                let stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| "MCP child missing stdin pipe".to_owned())?;
-                let stdout = StdBufReader::new(
-                    child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| "MCP child missing stdout pipe".to_owned())?,
-                );
-                Arc::new(ServerConn::Stdio(Mutex::new(StdioConn {
-                    child,
-                    stdin,
-                    stdout,
-                })))
+                let (notif_tx, mut rx) = broadcast::channel(128);
+                let ctx = ClientCtx {
+                    server: cfg.name.clone(),
+                    root_uri: file_uri(cwd),
+                    notif_tx,
+                    tools_changed: Arc::new(AtomicBool::new(false)),
+                };
+                let rpc = StdioRpc::spawn(command, args, env, cwd, passthrough, ctx)?;
+                // Forward stdio notifications into the manager's store + broadcast.
+                let (store, tx) = (self.notifications.clone(), self.notif_tx.clone());
+                tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(n) => {
+                                store.lock().unwrap().push(n.clone());
+                                let _ = tx.send(n);
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Arc::new(ServerConn::Stdio(Box::new(rpc)))
             }
             McpTransportConfig::Http { url, headers } => Arc::new(ServerConn::Http {
                 url: url.clone(),
@@ -450,26 +468,21 @@ impl McpManager {
         };
 
         // 1. initialize
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "rust-lightweight-agent",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        });
-        let init_resp = rpc_roundtrip_sync(
-            &cfg.name,
-            &conn,
-            &init_req,
-            &self.notifications,
-            &self.notif_tx,
-        )?;
+        let init_resp = self
+            .conn_call(
+                &cfg.name,
+                &conn,
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "rust-lightweight-agent",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await?;
 
         let server_instr = init_resp
             .get("instructions")
@@ -489,27 +502,14 @@ impl McpManager {
         }
 
         // Notify initialized
-        let notif = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {}
-        });
-        let _ = rpc_notify_sync(&conn, &notif);
+        if let ServerConn::Stdio(rpc) = conn.as_ref() {
+            let _ = rpc.notify("notifications/initialized", json!({})).await;
+        }
 
         // 2. tools/list
-        let list_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": "tools/list",
-            "params": {}
-        });
-        let list_resp = rpc_roundtrip_sync(
-            &cfg.name,
-            &conn,
-            &list_req,
-            &self.notifications,
-            &self.notif_tx,
-        )?;
+        let list_resp = self
+            .conn_call(&cfg.name, &conn, "tools/list", json!({}))
+            .await?;
         if let Some(arr) = list_resp.get("tools").and_then(Value::as_array) {
             let safe_server = sanitize_ident(&cfg.name);
             for raw_tool in arr {
@@ -543,19 +543,10 @@ impl McpManager {
         }
 
         // 3. Best-effort resources/list, resources/templates/list, prompts/list
-        let res_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": "resources/list",
-            "params": {}
-        });
-        if let Ok(res_resp) = rpc_roundtrip_sync(
-            &cfg.name,
-            &conn,
-            &res_req,
-            &self.notifications,
-            &self.notif_tx,
-        ) && let Some(arr) = res_resp.get("resources").and_then(Value::as_array)
+        if let Ok(res_resp) = self
+            .conn_call(&cfg.name, &conn, "resources/list", json!({}))
+            .await
+            && let Some(arr) = res_resp.get("resources").and_then(Value::as_array)
         {
             for raw in arr {
                 let Some(uri) = raw.get("uri").and_then(Value::as_str) else {
@@ -582,19 +573,10 @@ impl McpManager {
             }
         }
 
-        let tpl_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": "resources/templates/list",
-            "params": {}
-        });
-        if let Ok(tpl_resp) = rpc_roundtrip_sync(
-            &cfg.name,
-            &conn,
-            &tpl_req,
-            &self.notifications,
-            &self.notif_tx,
-        ) && let Some(arr) = tpl_resp.get("resourceTemplates").and_then(Value::as_array)
+        if let Ok(tpl_resp) = self
+            .conn_call(&cfg.name, &conn, "resources/templates/list", json!({}))
+            .await
+            && let Some(arr) = tpl_resp.get("resourceTemplates").and_then(Value::as_array)
         {
             for raw in arr {
                 let Some(uri_template) = raw.get("uriTemplate").and_then(Value::as_str) else {
@@ -621,19 +603,10 @@ impl McpManager {
             }
         }
 
-        let prompt_req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": "prompts/list",
-            "params": {}
-        });
-        if let Ok(prompt_resp) = rpc_roundtrip_sync(
-            &cfg.name,
-            &conn,
-            &prompt_req,
-            &self.notifications,
-            &self.notif_tx,
-        ) && let Some(arr) = prompt_resp.get("prompts").and_then(Value::as_array)
+        if let Ok(prompt_resp) = self
+            .conn_call(&cfg.name, &conn, "prompts/list", json!({}))
+            .await
+            && let Some(arr) = prompt_resp.get("prompts").and_then(Value::as_array)
         {
             for raw in arr {
                 let Some(name) = raw.get("name").and_then(Value::as_str) else {
@@ -751,27 +724,22 @@ impl McpManager {
         }
     }
 
-    async fn rpc_call(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
-        let Some(conn) = self.servers.get(server).cloned() else {
-            return Err(format!("MCP server {server:?} is not connected"));
-        };
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": self.next_req_id(),
-            "method": method,
-            "params": params,
-        });
-        match conn.as_ref() {
-            ServerConn::Stdio(_) => {
-                let server_name = server.to_owned();
-                let c = conn.clone();
-                let notifs = self.notifications.clone();
-                let tx = self.notif_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    rpc_roundtrip_sync(&server_name, &c, &req, &notifs, &tx)
-                })
+    async fn conn_call(
+        &self,
+        server: &str,
+        conn: &ServerConn,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        match conn {
+            ServerConn::Stdio(rpc) => {
+                rpc.request(
+                    method,
+                    params,
+                    MCP_REQUEST_TIMEOUT,
+                    &CancellationToken::new(),
+                )
                 .await
-                .map_err(|e| format!("MCP task error: {e}"))?
             }
             ServerConn::Http {
                 url,
@@ -779,6 +747,12 @@ impl McpManager {
                 session_id,
                 ..
             } => {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": self.next_req_id(),
+                    "method": method,
+                    "params": params,
+                });
                 let sid = session_id.lock().unwrap().clone();
                 let (val, new_sid) = rpc_http_async(
                     server,
@@ -796,6 +770,13 @@ impl McpManager {
                 Ok(val)
             }
         }
+    }
+
+    async fn rpc_call(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
+        let Some(conn) = self.servers.get(server).cloned() else {
+            return Err(format!("MCP server {server:?} is not connected"));
+        };
+        self.conn_call(server, &conn, method, params).await
     }
 
     pub async fn call_tool(
@@ -921,6 +902,15 @@ impl McpManager {
     }
 }
 
+fn file_uri(p: &Path) -> String {
+    let p = p.to_string_lossy().replace('\\', "/");
+    if p.starts_with('/') {
+        format!("file://{p}")
+    } else {
+        format!("file:///{p}")
+    }
+}
+
 fn sanitize_ident(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -931,19 +921,6 @@ fn sanitize_ident(raw: &str) -> String {
             }
         })
         .collect()
-}
-
-fn rpc_notify_sync(conn: &ServerConn, notif: &Value) -> Result<(), String> {
-    if let ServerConn::Stdio(lock) = conn {
-        let mut guard = lock.lock().unwrap();
-        let line = format!("{notif}\n");
-        guard
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| guard.stdin.flush())
-            .map_err(|e| format!("MCP stdio notify error: {e}"))?;
-    }
-    Ok(())
 }
 
 fn push_notif_to_sinks(
@@ -965,90 +942,7 @@ fn push_notif_to_sinks(
     }
 }
 
-fn rpc_roundtrip_sync(
-    server: &str,
-    conn: &ServerConn,
-    req: &Value,
-    notifs: &Arc<Mutex<Vec<McpServerNotification>>>,
-    tx: &broadcast::Sender<McpServerNotification>,
-) -> Result<Value, String> {
-    match conn {
-        ServerConn::Stdio(lock) => {
-            let mut guard = lock.lock().unwrap();
-            let line = format!("{req}\n");
-            guard
-                .stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| guard.stdin.flush())
-                .map_err(|e| format!("MCP stdio write error: {e}"))?;
-
-            let req_id = req.get("id");
-            for _ in 0..64 {
-                let mut resp_line = String::new();
-                let n = guard
-                    .stdout
-                    .read_line(&mut resp_line)
-                    .map_err(|e| format!("MCP stdio read error: {e}"))?;
-                if n == 0 {
-                    return Err("MCP stdio server closed pipe unexpectedly".into());
-                }
-                let trimmed = resp_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                if val.get("method").is_some() && val.get("id").is_none() {
-                    push_notif_to_sinks(server, &val, notifs, tx);
-                    continue;
-                }
-                if req_id.is_some() && val.get("id") != req_id {
-                    continue;
-                }
-                return unwrap_jsonrpc_result(&val);
-            }
-            Err("MCP stdio server did not return matching JSON-RPC response".into())
-        }
-        ServerConn::Http {
-            url,
-            headers,
-            session_id,
-            ..
-        } => {
-            let server_owned = server.to_owned();
-            let url = url.clone();
-            let headers = headers.clone();
-            let sid = session_id.lock().unwrap().clone();
-            let req = req.clone();
-            let notifs = notifs.clone();
-            let tx = tx.clone();
-            let (val, new_sid) = std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("MCP HTTP runtime error: {e}"))?;
-                rt.block_on(rpc_http_async(
-                    &server_owned,
-                    &url,
-                    &headers,
-                    sid.as_deref(),
-                    &req,
-                    Some(&notifs),
-                    Some(&tx),
-                ))
-            })
-            .join()
-            .map_err(|_| "MCP HTTP worker panicked".to_owned())??;
-            if let Some(s) = new_sid {
-                *session_id.lock().unwrap() = Some(s);
-            }
-            Ok(val)
-        }
-    }
-}
-
-fn unwrap_jsonrpc_result(val: &Value) -> Result<Value, String> {
+pub(crate) fn unwrap_jsonrpc_result(val: &Value) -> Result<Value, String> {
     if let Some(err) = val.get("error") {
         let msg = err
             .get("message")

@@ -7,6 +7,7 @@ pub mod context;
 pub mod engine;
 pub mod harness;
 pub mod mcp_client;
+pub mod mcp_stdio;
 pub mod plan;
 pub mod policy;
 pub mod provider;
