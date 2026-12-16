@@ -232,6 +232,26 @@ fn read_missing_suggests_siblings() {
 }
 
 #[test]
+fn read_missing_outside_jail_suggests_nothing() {
+    let tmp = TempDir::new("read-jail-missing");
+    let outside = &tmp.path;
+    fs::write(outside.join("secret-notes.txt"), "x").unwrap();
+    let ws_dir = outside.join("ws");
+    fs::create_dir(&ws_dir).unwrap();
+    let ws = WorkspaceRoot::new(&ws_dir, true).unwrap();
+
+    let err = read_ok(&ws, json!({"path": "../secret-note"})).unwrap_err();
+    assert_eq!(err, "File not found: ../secret-note", "{err}");
+
+    let abs = outside.join("secret-note");
+    let abs_str = abs.to_string_lossy().into_owned();
+    let err = read_ok(&ws, json!({"path": abs_str})).unwrap_err();
+    assert!(err.starts_with("File not found:"), "{err}");
+    assert!(!err.contains("Did you mean"), "{err}");
+    assert!(!err.contains("secret-notes.txt"), "{err}");
+}
+
+#[test]
 fn read_image_cap_and_bmp_rejected() {
     let tmp = TempDir::new("read-image");
     let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();

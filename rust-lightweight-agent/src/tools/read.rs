@@ -160,24 +160,29 @@ fn text_result(text: String, details: Value) -> AgentToolResult {
 
 fn not_found_message(workspace: &WorkspaceRoot, candidate: &Path) -> String {
     let mut message = format!("File not found: {}", workspace.rel_posix(candidate));
-    if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
-        let needle = name.to_string_lossy().to_lowercase();
-        if let Ok(entries) = fs::read_dir(parent) {
-            let mut hits: Vec<String> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|entry| entry.to_lowercase().contains(&needle))
+    let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) else {
+        return message;
+    };
+    // The candidate is unjailed. List siblings only if its parent passes the same check as a read.
+    let Ok(parent_abs) = workspace.resolve_existing(&parent.to_string_lossy()) else {
+        return message;
+    };
+    let needle = name.to_string_lossy().to_lowercase();
+    if let Ok(entries) = fs::read_dir(&parent_abs) {
+        let mut hits: Vec<String> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|entry| entry.to_lowercase().contains(&needle))
+            .collect();
+        hits.sort();
+        hits.truncate(3);
+        if !hits.is_empty() {
+            let shown: Vec<String> = hits
+                .iter()
+                .map(|hit| workspace.rel_posix(&parent_abs.join(hit)))
                 .collect();
-            hits.sort();
-            hits.truncate(3);
-            if !hits.is_empty() {
-                let shown: Vec<String> = hits
-                    .iter()
-                    .map(|hit| workspace.rel_posix(&parent.join(hit)))
-                    .collect();
-                message.push_str("\n\nDid you mean one of these?\n");
-                message.push_str(&shown.join("\n"));
-            }
+            message.push_str("\n\nDid you mean one of these?\n");
+            message.push_str(&shown.join("\n"));
         }
     }
     message
