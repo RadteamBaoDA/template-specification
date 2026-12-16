@@ -17,7 +17,9 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::types::{AgentToolResult, Block};
 use crate::mcp_stdio::{ClientCtx, StdioRpc};
+use crate::tools::truncate::{Keep, truncate_output};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
@@ -610,7 +612,13 @@ impl McpManager {
 
         // 1. initialize
         let init_resp = self
-            .conn_call(&cfg.name, &conn, "initialize", init_params())
+            .conn_call(
+                &cfg.name,
+                &conn,
+                "initialize",
+                init_params(),
+                &CancellationToken::new(),
+            )
             .await?;
         let negotiated = negotiate_version(&init_resp)?;
         if let ServerConn::Http {
@@ -883,11 +891,11 @@ impl McpManager {
         conn: &ServerConn,
         method: &str,
         params: Value,
+        cancel: &CancellationToken,
     ) -> Result<Value, String> {
         match conn {
             ServerConn::Stdio { rpc, timeout } => {
-                rpc.request(method, params, *timeout, &CancellationToken::new())
-                    .await
+                rpc.request(method, params, *timeout, cancel).await
             }
             ServerConn::Http {
                 session_id,
@@ -1002,7 +1010,9 @@ impl McpManager {
         let mut seen = HashSet::new();
         let mut params = json!({});
         for _ in 0..MAX_LIST_PAGES {
-            let resp = self.conn_call(server, conn, method, params).await?;
+            let resp = self
+                .conn_call(server, conn, method, params, &CancellationToken::new())
+                .await?;
             if let Some(arr) = resp.get(key).and_then(Value::as_array) {
                 out.extend(arr.iter().cloned());
             }
@@ -1022,10 +1032,21 @@ impl McpManager {
     }
 
     async fn rpc_call(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
+        self.rpc_call_cancel(server, method, params, &CancellationToken::new())
+            .await
+    }
+
+    async fn rpc_call_cancel(
+        &self,
+        server: &str,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
         let Some(conn) = self.servers.get(server).cloned() else {
             return Err(format!("MCP server {server:?} is not connected"));
         };
-        self.conn_call(server, &conn, method, params).await
+        self.conn_call(server, &conn, method, params, cancel).await
     }
 
     pub async fn call_tool(
@@ -1033,41 +1054,18 @@ impl McpManager {
         server: &str,
         remote_name: &str,
         arguments: Value,
-    ) -> Result<(String, bool), String> {
+        cancel: &CancellationToken,
+        spill_dir: &Path,
+    ) -> Result<AgentToolResult, String> {
         let result = self
-            .rpc_call(
+            .rpc_call_cancel(
                 server,
                 "tools/call",
-                json!({
-                    "name": remote_name,
-                    "arguments": arguments,
-                }),
+                json!({ "name": remote_name, "arguments": arguments }),
+                cancel,
             )
             .await?;
-
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let text = if let Some(arr) = result.get("content").and_then(Value::as_array) {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(|blk| {
-                    blk.get("text")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or_else(|| Some(blk.to_string()))
-                })
-                .collect();
-            if parts.is_empty() {
-                result.to_string()
-            } else {
-                parts.join("\n")
-            }
-        } else {
-            result.to_string()
-        };
-        Ok((text, is_error))
+        map_call_result(&result, spill_dir)
     }
 
     pub async fn read_resource(
@@ -1538,4 +1536,107 @@ async fn run_http_sse_push_loop(
         }
     }
     Ok(())
+}
+
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Image block when mime is supported and the decoded size fits, else an omission note.
+fn image_or_note(data: &str, mime: &str) -> Block {
+    use base64::prelude::*;
+    let supported = matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    );
+    // Upper bound on decoded size; exact enough for the 5 MiB cap check.
+    let clean = data.trim_end_matches('=');
+    let bytes = BASE64_STANDARD
+        .decode(data)
+        .map(|b| b.len())
+        .unwrap_or(clean.len() * 3 / 4);
+    if supported && bytes <= MAX_IMAGE_BYTES {
+        Block::Image {
+            data: data.to_owned(),
+            mime_type: mime.to_owned(),
+        }
+    } else {
+        text_block(format!("[Image omitted: {mime}, {bytes} bytes]"))
+    }
+}
+
+fn text_block(text: String) -> Block {
+    Block::Text {
+        text,
+        metadata: Default::default(),
+    }
+}
+
+/// Map an MCP `tools/call` result to a tool result; `isError` becomes `Err`.
+pub fn map_call_result(result: &Value, spill_dir: &Path) -> Result<AgentToolResult, String> {
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let items = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<Block> = Vec::new();
+    for it in &items {
+        match it.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => texts.push(s(it, "text")),
+            "image" if !is_error => match image_or_note(&s(it, "data"), &s(it, "mimeType")) {
+                b @ Block::Image { .. } => images.push(b),
+                Block::Text { text, .. } => texts.push(text),
+                _ => {}
+            },
+            "resource" if !is_error => {
+                let r = it.get("resource").cloned().unwrap_or(Value::Null);
+                if let Some(t) = r.get("text").and_then(Value::as_str) {
+                    texts.push(t.to_owned());
+                } else if let Some(blob) = r.get("blob").and_then(Value::as_str) {
+                    match image_or_note(blob, &s(&r, "mimeType")) {
+                        b @ Block::Image { .. } => images.push(b),
+                        _ => texts.push(format!(
+                            "[Binary MCP resource omitted: {} ({})]",
+                            s(&r, "uri"),
+                            s(&r, "mimeType")
+                        )),
+                    }
+                }
+            }
+            "resource_link" if !is_error => {
+                texts.push(format!(
+                    "[Resource link: {} {}]",
+                    s(it, "name"),
+                    s(it, "uri")
+                ));
+            }
+            "audio" if !is_error => texts.push(format!("[Audio omitted: {}]", s(it, "mimeType"))),
+            _ => {}
+        }
+    }
+    if is_error {
+        return Err(if texts.is_empty() {
+            "MCP tool returned an error".into()
+        } else {
+            texts.join("\n\n")
+        });
+    }
+    if items.is_empty()
+        && let Some(sc) = result.get("structuredContent")
+    {
+        texts.push(serde_json::to_string(sc).unwrap_or_default());
+    }
+    let capped = truncate_output(&texts.join("\n\n"), Keep::Head, spill_dir);
+    let mut content = vec![text_block(capped.text)];
+    content.extend(images);
+    Ok(AgentToolResult {
+        content,
+        details: json!({"truncated": capped.truncated}),
+        terminate: None,
+        metadata: Default::default(),
+    })
 }

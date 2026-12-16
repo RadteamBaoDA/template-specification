@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rust_lightweight_agent::agent::types::{AgentToolResult, Block};
 use rust_lightweight_agent::mcp_stdio::{ClientCtx, StdioRpc};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -222,7 +223,7 @@ async fn stdio_tools_list_changed_sets_flag() {
 // ---- lifecycle: concurrent bounded connect, config shapes ----
 
 use rust_lightweight_agent::mcp_client::{
-    McpManager, McpServerConfig, McpTransportConfig, parse_mcp_servers_str,
+    McpManager, McpServerConfig, McpTransportConfig, map_call_result, parse_mcp_servers_str,
 };
 use std::collections::BTreeMap;
 use tokio::net::TcpListener;
@@ -527,8 +528,17 @@ async fn http_reinitializes_on_404_session() {
         &[],
     )
     .await;
-    let (text, is_err) = mgr.call_tool("h", "t", json!({})).await.unwrap();
-    assert_eq!((text.as_str(), is_err), ("ok", false));
+    let r = mgr
+        .call_tool(
+            "h",
+            "t",
+            json!({}),
+            &CancellationToken::new(),
+            &std::env::temp_dir(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&r.content[0], Block::Text { text, .. } if text == "ok"));
     assert_eq!(inits.load(Ordering::SeqCst), 2);
     let log = log.lock().unwrap();
     let calls: Vec<_> = log
@@ -639,4 +649,71 @@ async fn name_collision_reported() {
             .any(|d| d == "MCP tool name collision: mcp__s__a_b from s ignored")
     );
     assert_eq!(t[1].input_schema, json!({"type":"object","properties":{}}));
+}
+
+// ---- Task 13: result mapping ----
+
+fn map(v: Value) -> Result<AgentToolResult, String> {
+    map_call_result(&v, &std::env::temp_dir().join("rla-mcp-test"))
+}
+
+fn text0(r: &AgentToolResult) -> &str {
+    match &r.content[0] {
+        Block::Text { text, .. } => text,
+        _ => panic!("not text"),
+    }
+}
+
+#[test]
+fn mcp_text_joined_and_truncated_with_spill() {
+    let big = (0..3000)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let r =
+        map(json!({"content":[{"type":"text","text":"a"},{"type":"text","text":big}]})).unwrap();
+    assert!(text0(&r).starts_with("a\n\nline 0"));
+    assert!(text0(&r).contains("Full output saved to:"));
+    assert_eq!(r.details["truncated"], true);
+}
+
+#[test]
+fn mcp_image_becomes_image_block() {
+    let r =
+        map(json!({"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}]})).unwrap();
+    assert!(r.content.iter().any(|b| matches!(b, Block::Image { data, mime_type } if data == "aGk=" && mime_type == "image/png")));
+    let r =
+        map(json!({"content":[{"type":"image","data":"aGk=","mimeType":"image/bmp"}]})).unwrap();
+    assert_eq!(text0(&r), "[Image omitted: image/bmp, 2 bytes]");
+}
+
+#[test]
+fn mcp_is_error_becomes_tool_error() {
+    let e = map(
+        json!({"isError":true,"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}),
+    );
+    assert_eq!(e.unwrap_err(), "a\n\nb");
+    assert_eq!(
+        map(json!({"isError":true,"content":[]})).unwrap_err(),
+        "MCP tool returned an error"
+    );
+}
+
+#[test]
+fn mcp_structured_content_used_when_no_content() {
+    let r = map(json!({"content":[],"structuredContent":{"k":1}})).unwrap();
+    assert_eq!(text0(&r), r#"{"k":1}"#);
+}
+
+#[test]
+fn mcp_resource_blob_non_image_omitted_note() {
+    let r = map(json!({"content":[
+        {"type":"resource","resource":{"uri":"file:///x","mimeType":"application/pdf","blob":"aGk="}},
+        {"type":"resource_link","name":"n","uri":"u"},
+        {"type":"audio","data":"","mimeType":"audio/wav"}]}))
+    .unwrap();
+    assert_eq!(
+        text0(&r),
+        "[Binary MCP resource omitted: file:///x (application/pdf)]\n\n[Resource link: n u]\n\n[Audio omitted: audio/wav]"
+    );
 }

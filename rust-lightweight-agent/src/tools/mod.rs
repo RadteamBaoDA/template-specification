@@ -642,24 +642,14 @@ impl ToolRegistry {
                 let Some(ref mcp) = self.mcp else {
                     return Err("MCP manager unavailable".into());
                 };
-                let (text, is_error) = tokio::select! {
+                let spill = truncate::spill_dir(&self.session_env);
+                let mut res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("Operation aborted".into()),
-                    res = mcp.call_tool(&server, &remote_name, Value::Object(args.clone())) => res?,
+                    res = mcp.call_tool(&server, &remote_name, Value::Object(args.clone()), cancel, &spill) => res?,
                 };
-                if is_error {
-                    Err(text)
-                } else {
-                    Ok(AgentToolResult {
-                        content: vec![Block::Text {
-                            text,
-                            metadata: Fields::new(),
-                        }],
-                        details: json!({"server": server, "tool": remote_name}),
-                        terminate: None,
-                        metadata: Fields::new(),
-                    })
-                }
+                res.details = json!({"server": server, "tool": remote_name, "truncated": res.details["truncated"]});
+                Ok(res)
             }
             other => Err(self.not_found(other)),
         }
