@@ -4,7 +4,7 @@ Lightweight, self-contained Rust coding and autonomous execution agent runtime d
 
 ## Highlights
 
-- **Single lightweight binary**: `11,880,448` bytes (`11.3 MiB`) release binary, built with Rust edition 2024 and 13 direct `[dependencies]` (`base64`, `futures-util`, `regex`, `rustls`, `serde`, `serde_json`, `sha2`, `time`, `tokio`, `tokio-rustls`, `tokio-tungstenite`, `tokio-util`, `webpki-roots`).
+- **Single lightweight binary**: `11,880,448` bytes (`11.3 MiB`) release binary, built with Rust edition 2024 and 14 direct `[dependencies]` (`base64`, `futures-util`, `ignore`, `regex`, `rustls`, `serde`, `serde_json`, `sha2`, `time`, `tokio`, `tokio-rustls`, `tokio-tungstenite`, `tokio-util`, `webpki-roots`).
 - **Fast cold start & tiny memory footprint**: `5.67 ms` median cold CLI (`--version`), `9.17 ms` JSONL-RPC ready time, `7.23 MiB` idle Working Set (`1.35 MiB` private RSS), and `13.88 MiB` peak Working Set under workload (see [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md)).
 - **Pure-Rust built-in toolset**: works completely offline without external `rg` or `fd` binaries, supporting sequential or parallel batch tool execution (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, plus deferred tool loading and MCP tool bridging).
 - **Context & harness management**: token accounting, context breakdown (`inspect`), auto-compaction (`--auto-compact-at`, `--autocompact-buffer`), Anthropic cache retention controls, and replayable loop trace verification (`tests/fixtures/loop_traces/`).
@@ -123,14 +123,14 @@ Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pat
 
 ```json
 {"mcp": {
-  "files":  {"type": "local",  "command": ["npx", "-y", "server"], "environment": {"K": "V"}, "cwd": "tools", "timeout": 30000},
+  "files":  {"type": "local",  "command": ["npx", "-y", "server"], "environment": {"K": "V"}, "timeout": 30000},
   "remote": {"type": "remote", "url": "https://host/mcp", "headers": {"Authorization": "Bearer ..."}, "enabled": false}
 }}
 ```
 
 - `timeout` (ms): connect timeout, default 30,000; per-request timeout, default 60,000.
 - `enabled: false`: the server is never started and reports status `disabled`; otherwise status is `connected` or `failed`.
-- `cwd`: working directory of a local (stdio) server.
+- `cwd`: native `mcp_servers` shape only. Working directory of a local (stdio) server, relative to the workspace. The opencode shape does not read `cwd`, so use the native shape to set it.
 - Protocol: requests `2025-11-25`, accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. All servers connect in parallel; list calls paginate by cursor.
 - Tool names are sanitized and capped at 64 characters; `tools/list_changed` notifications refresh the tool list.
 - Results: `isError` becomes a tool error; image content is mapped to image blocks (up to 5 MiB). `ping` and `roots/list` server requests are answered; unknown ones get `-32601`. A dying stdio server fails pending calls immediately.
@@ -177,7 +177,7 @@ Measured on Windows 11 (`win32 10.0.26300`, Intel Core Ultra 5 245K, 14 cores, 6
 | W1 Stream 20 chunks (median, n=10) | `1.27 ms` | `4.12 ms` | **~3.24x faster** |
 | W2 Multi-turn Code Loop (median, n=5) | `19.70 ms` | `17.72 ms` | ~1.11x slower (`Connection: close` per turn vs Node HTTP keep-alive) |
 | W3 Parallel Batch 6x `read` (median, n=5) | `6.39 ms` | `10.09 ms` | **~1.58x faster** |
-| W4 Search 200 files offline (`grep`+`find`, median, n=5) | `16.16 ms` (`PASS`; bimodal `~16`/`~30 ms` per run on this host) | `11.71 ms` (`FAIL`: external `rg`/`fd` missing offline) | **Offline-ready in-process** |
+| W4 Search 200 files offline (`grep`+`find`, n=5) | `~16–30 ms` (bimodal, `PASS`) | `11.71 ms` (`FAIL`: external `rg`/`fd` missing offline) | **Offline-ready in-process** |
 
 Full methodology, charts, percentiles, and feature parity matrix: [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md).
 

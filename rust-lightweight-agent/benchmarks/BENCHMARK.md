@@ -28,7 +28,7 @@ Raw dataset: [results-latest.json](results-latest.json) (TS reference columns; R
 | :--- | ---: | ---: | ---: |
 | Runtime binary size | **11.33 MiB** (`11,880,448 B`) | **87.15 MiB** (`91,380,224 B` Node) | **7.7x smaller** |
 | External runtime packages | **0 B** (self-contained binary) | **626.76 MiB** (`43,522` files in `node_modules`) | **~63x smaller** total footprint |
-| Direct Rust dependencies (`Cargo.toml`) | 13 crates (`dev`: 1) | Monorepo + npm dependency graph | — |
+| Direct Rust dependencies (`Cargo.toml`) | 14 crates (`dev`: 1) | Monorepo + npm dependency graph | — |
 | Core source size | **51** `.rs` files (**21,780 LOC**) | **504** `.ts` files (**115,949 LOC**) | **5.3x fewer LOC** |
 | Cold `--version` (median / p95 / max, n=5) | **5.67 ms** / 8.26 ms / 8.26 ms | **1,281.24 ms** / 1,367.01 ms / 1,367.01 ms | **226x faster** |
 | Cold `--help` (median / p95 / max, n=5) | **5.64 ms** / 6.95 ms / 6.95 ms | **1,350.10 ms** / 1,380.05 ms / 1,380.05 ms | **239x faster** |
@@ -55,7 +55,7 @@ xychart-beta
 | **W1: SSE Stream** (20 text deltas, 10 runs) | **1.27 ms** / 1.29 ms / 1.57 ms | **4.12 ms** / 4.13 ms / 5.23 ms | Rust **3.24x faster** |
 | **W2: Multi-turn Code Loop** (`read` ~500 lines -> `edit` 2 hunks -> `read`, 5 runs) | **19.70 ms** / 20.27 ms / 25.03 ms | **17.72 ms** / 17.88 ms / 19.83 ms | Near parity; Node uses HTTP keep-alive while Rust opens a fresh TCP connection per turn (`Connection: close`) |
 | **W3: 6-Tool Parallel Batch** (`4x read` + `2x write` + disk verification, 5 runs) | **6.39 ms** / 6.43 ms / 6.97 ms | **10.09 ms** / 13.37 ms / 27.41 ms | Rust **1.58x faster** median, **3.9x tighter** P95 tail latency |
-| **W4: 200-File `grep` + `find` (offline)** (5 runs) | **16.16 ms** / 18.63 ms / 29.20 ms (`PASS`, matched `mod_025.py`) | `11.71 ms` (`FAIL`, `isError: true`) | Reference requires external `rg` & `fd` binaries; Rust runs built-in in-process search |
+| **W4: 200-File `grep` + `find` (offline)** (5 runs) | **~16–30 ms** (bimodal; `PASS`, matched `mod_025.py`) | `11.71 ms` (`FAIL`, `isError: true`) | Reference requires external `rg` & `fd` binaries; Rust runs built-in in-process search |
 | **Pinned Loop Trace Parity** (`cargo test --release --locked --test trace_manifest`) | **0.01s** (`14/14` SHA-256 pairs matched) | — | Deterministic harness/event stream parity |
 
 > [!NOTE]
@@ -66,10 +66,12 @@ xychart-beta
     title "Warm Steady-State Median Latency (ms - lower is better)"
     x-axis ["W1 Stream-20", "W2 Code-Loop", "W3 Batch-6", "W4 Search-200 (Rust only)"]
     y-axis "ms" 0 --> 25
-    bar [1.52, 19.83, 6.57, 20.66]
+    bar [1.27, 19.70, 6.39, 29.70]
     bar [4.12, 17.72, 10.09, 0]
 ```
 *(Reference W4 bar is omitted/`0` because `grep` and `find` errored offline without external `rg`/`fd`.)*
+
+W4 bar is the median of the five run medians (29.70 ms); the table shows the bimodal range (~16–30 ms).
 
 ### Engineering Takeaways
 
