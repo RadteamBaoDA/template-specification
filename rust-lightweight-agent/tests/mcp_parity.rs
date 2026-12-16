@@ -566,7 +566,8 @@ async fn tools_list_paginates() {
         &[],
     )
     .await;
-    let names: Vec<_> = mgr.tools().iter().map(|t| t.remote_name.as_str()).collect();
+    let tools = mgr.tools();
+    let names: Vec<_> = tools.iter().map(|t| t.remote_name.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
     assert_eq!(
         log.lock()
@@ -751,4 +752,76 @@ fn mcp_resource_blob_non_image_omitted_note() {
         text0(&r),
         "[Binary MCP resource omitted: file:///x (application/pdf)]\n\n[Resource link: n u]\n\n[Audio omitted: audio/wav]"
     );
+}
+
+// ---- Task 14: list_changed refresh ----
+
+#[tokio::test]
+async fn list_changed_adds_new_tool_next_turn() {
+    use rust_lightweight_agent::mcp_client::McpManager;
+    use rust_lightweight_agent::tools::ToolRegistry;
+    use rust_lightweight_agent::tools::path::WorkspaceRoot;
+
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = split(c);
+    let (sr, mut sw) = split(s);
+    let names = Arc::new(std::sync::Mutex::new(vec!["a"]));
+    let n2 = names.clone();
+    let (go_tx, mut go_rx) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        let mut sr = BufReader::new(sr);
+        loop {
+            tokio::select! {
+                Some(()) = go_rx.recv() => {
+                    n2.lock().unwrap().push("b");
+                    send(&mut sw, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})).await;
+                }
+                line = read_json_opt(&mut sr) => {
+                    let Some(r) = line else { break };
+                    let result = match r["method"].as_str() {
+                        Some("initialize") => json!({"protocolVersion":"2025-11-25","capabilities":{}}),
+                        Some("tools/list") => {
+                            let t: Vec<Value> = n2.lock().unwrap().iter().map(|n| json!({"name":n})).collect();
+                            json!({"tools":t})
+                        }
+                        Some("resources/list") => json!({"resources":[]}),
+                        Some("resources/templates/list") => json!({"resourceTemplates":[]}),
+                        Some("prompts/list") => json!({"prompts":[]}),
+                        _ => continue,
+                    };
+                    if r.get("id").is_some() {
+                        send(&mut sw, json!({"jsonrpc":"2.0","id":r["id"],"result":result})).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join("rla-mcp-listchanged");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = Arc::new(McpManager::connect_io("fake", cr, cw, &dir).await);
+    let ws = WorkspaceRoot::new(&dir, true).unwrap();
+    let mut reg = ToolRegistry::coding(ws, &[], false).unwrap();
+    reg.attach_mcp(mgr.clone());
+    assert!(reg.has_tool("mcp__fake__a"));
+    assert!(!reg.has_tool("mcp__fake__b"));
+    assert!(!mgr.refresh_changed_tools().await, "no flag, no refresh");
+
+    go_tx.send(()).await.unwrap();
+    let deadline = Instant::now() + T;
+    while !mgr.refresh_changed_tools().await {
+        assert!(Instant::now() < deadline, "list_changed never refreshed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    reg.sync_mcp_tools();
+    assert!(reg.has_tool("mcp__fake__a") && reg.has_tool("mcp__fake__b"));
+    assert!(!mgr.refresh_changed_tools().await, "flag cleared");
+}
+
+async fn read_json_opt(r: &mut ServerRead) -> Option<Value> {
+    let mut line = String::new();
+    if r.read_line(&mut line).await.ok()? == 0 {
+        return None;
+    }
+    serde_json::from_str(line.trim()).ok()
 }

@@ -188,13 +188,36 @@ impl ToolRegistry {
                 }
             }
         }
+        self.mcp = Some(manager);
+        self.sync_mcp_tools();
+    }
+
+    /// Rebuild the `ToolOrigin::Mcp` entries from the manager. Tools that still exist keep
+    /// their position and deferred/active state; vanished ones are dropped; new ones are added.
+    pub fn sync_mcp_tools(&mut self) {
+        let Some(manager) = self.mcp.clone() else {
+            return;
+        };
         if self.read_only_mode {
-            self.mcp = Some(manager);
             return;
         }
+        let infos = manager.tools();
+        let stale: Vec<String> = self
+            .mcp_remote
+            .keys()
+            .filter(|n| !infos.iter().any(|i| &i.qualified_name == *n))
+            .cloned()
+            .collect();
+        for name in &stale {
+            self.tools.remove(name);
+            self.mcp_remote.remove(name);
+            self.deferred.lock().unwrap().remove(name);
+        }
+        self.order.retain(|n| !stale.contains(n));
         let mut any_deferred = false;
-        for info in manager.tools() {
-            if self.tools.contains_key(&info.qualified_name) {
+        for info in &infos {
+            let known = self.mcp_remote.contains_key(&info.qualified_name);
+            if !known && self.tools.contains_key(&info.qualified_name) {
                 continue;
             }
             let meta = ToolMetadata {
@@ -208,12 +231,15 @@ impl ToolRegistry {
                     server: info.server.clone(),
                 },
             };
-            self.order.push(info.qualified_name.clone());
             self.tools.insert(info.qualified_name.clone(), meta);
             self.mcp_remote.insert(
                 info.qualified_name.clone(),
                 (info.server.clone(), info.remote_name.clone()),
             );
+            if known {
+                continue;
+            }
+            self.order.push(info.qualified_name.clone());
             if info.initially_deferred {
                 self.deferred
                     .lock()
@@ -222,7 +248,6 @@ impl ToolRegistry {
                 any_deferred = true;
             }
         }
-        self.mcp = Some(manager);
         if any_deferred {
             self.ensure_tool_search();
         }

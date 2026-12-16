@@ -1112,7 +1112,7 @@ impl Harness {
         let mut host = HarnessLoopHost {
             config: &self.config,
             shell_env: &self.shell_env,
-            registry: &self.registry,
+            registry: &mut self.registry,
             custom_agents: &self.custom_agents,
             mcp_manager: self.mcp_manager.as_ref(),
             interactions: self.interactions.clone(),
@@ -1168,7 +1168,7 @@ enum LoopEntry {
 struct HarnessLoopHost<'a, P: ModelProvider> {
     config: &'a HarnessConfig,
     shell_env: &'a ShellSessionEnv,
-    registry: &'a ToolRegistry,
+    registry: &'a mut ToolRegistry,
     custom_agents: &'a [CustomAgent],
     mcp_manager: Option<&'a Arc<McpManager>>,
     interactions: InteractionBroker,
@@ -2050,6 +2050,13 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<EventStream<Value, Message>, String> {
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
+        }
+        // Pick up MCP `tools/list_changed` between turns.
+        if let Some(mcp) = self.mcp_manager
+            && mcp.refresh_changed_tools().await
+        {
+            self.registry.sync_mcp_tools();
+            self.declarations = self.registry.declarations();
         }
         let req = ProviderRequest {
             model: self.config.model.id.clone(),

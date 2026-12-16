@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
@@ -360,6 +360,7 @@ enum ServerConn {
     Stdio {
         rpc: Box<StdioRpc>,
         timeout: Duration,
+        tools_changed: Arc<AtomicBool>,
     },
     Http {
         timeout: Duration,
@@ -370,7 +371,18 @@ enum ServerConn {
         protocol_version: Mutex<Option<String>>,
         sse_url: Option<String>,
         enable_sse_push: bool,
+        tools_changed: Arc<AtomicBool>,
     },
+}
+
+impl ServerConn {
+    fn tools_changed(&self) -> &Arc<AtomicBool> {
+        match self {
+            ServerConn::Stdio { tools_changed, .. } | ServerConn::Http { tools_changed, .. } => {
+                tools_changed
+            }
+        }
+    }
 }
 
 struct Loaded {
@@ -386,12 +398,15 @@ struct Loaded {
 pub struct McpManager {
     servers: HashMap<String, Arc<ServerConn>>,
     server_statuses: Vec<McpServerStatus>,
-    tools: Vec<McpToolInfo>,
+    /// Behind locks: `refresh_changed_tools` updates them through a shared `Arc<McpManager>`.
+    tools: RwLock<Vec<McpToolInfo>>,
     resources: Vec<McpResourceInfo>,
     resource_templates: Vec<McpResourceTemplateInfo>,
     prompts: Vec<McpPromptInfo>,
     instructions: Vec<(String, String)>,
-    diagnostics: Vec<String>,
+    diagnostics: RwLock<Vec<String>>,
+    /// Per server `(defer_tools, active_tools)`, needed to classify tools on refresh.
+    tool_cfg: HashMap<String, (bool, Vec<String>)>,
     notifications: Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: broadcast::Sender<McpServerNotification>,
     next_id: AtomicU64,
@@ -403,12 +418,13 @@ impl Default for McpManager {
         Self {
             servers: HashMap::new(),
             server_statuses: Vec::new(),
-            tools: Vec::new(),
+            tools: RwLock::new(Vec::new()),
             resources: Vec::new(),
             resource_templates: Vec::new(),
             prompts: Vec::new(),
             instructions: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: RwLock::new(Vec::new()),
+            tool_cfg: HashMap::new(),
             notifications: Arc::new(Mutex::new(Vec::new())),
             notif_tx,
             next_id: AtomicU64::new(1),
@@ -420,7 +436,7 @@ impl std::fmt::Debug for McpManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpManager")
             .field("servers", &self.servers.keys().collect::<Vec<_>>())
-            .field("tools", &self.tools.len())
+            .field("tools", &self.tools.read().unwrap().len())
             .field("resources", &self.resources.len())
             .field("prompts", &self.prompts.len())
             .finish()
@@ -435,20 +451,8 @@ impl McpManager {
         passthrough: &[String],
     ) -> Self {
         let mut mgr = Self {
-            diagnostics: initial_diags,
+            diagnostics: RwLock::new(initial_diags),
             ..Self::default()
-        };
-
-        let describe = |cfg: &McpServerConfig| match &cfg.transport {
-            McpTransportConfig::Stdio { command, args, .. } => {
-                let tgt = if args.is_empty() {
-                    command.clone()
-                } else {
-                    format!("{command} {}", args.join(" "))
-                };
-                ("stdio".to_owned(), tgt)
-            }
-            McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
         };
 
         // Every enabled server connects in parallel; disabled ones are never touched.
@@ -477,66 +481,167 @@ impl McpManager {
 
         let mut seen_names: HashSet<String> = HashSet::new();
         for (cfg, result) in configs.iter().zip(results) {
-            let (transport, target) = describe(cfg);
-            let mut status = McpServerStatus {
-                name: cfg.name.clone(),
-                transport,
-                target,
-                connected: false,
-                status: "disabled".into(),
-                error: None,
-                tools: Vec::new(),
-                remote_tools: Vec::new(),
-                resources_count: 0,
-                prompts_count: 0,
-                instructions: None,
-            };
-            match result {
-                None => {}
-                Some(Ok(mut l)) => {
-                    // First registration of a qualified name wins; later ones are reported.
-                    let mut kept = Vec::with_capacity(l.tools.len());
-                    for t in l.tools {
-                        if seen_names.insert(t.qualified_name.clone()) {
-                            kept.push(t);
-                        } else {
-                            mgr.diagnostics.push(format!(
-                                "MCP tool name collision: {} from {} ignored",
-                                t.qualified_name, t.server
-                            ));
-                        }
-                    }
-                    l.tools = kept;
-                    status.connected = true;
-                    status.status = "connected".into();
-                    status.tools = l.tools.iter().map(|t| t.qualified_name.clone()).collect();
-                    status.remote_tools = l.tools.iter().map(|t| t.remote_name.clone()).collect();
-                    status.resources_count = l.resources.len();
-                    status.prompts_count = l.prompts.len();
-                    status.instructions = l.instructions.clone();
-                    if let Some(i) = l.instructions {
-                        mgr.instructions.push((cfg.name.clone(), i));
-                    }
-                    mgr.diagnostics.extend(l.diagnostics);
-                    mgr.tools.extend(l.tools);
-                    mgr.resources.extend(l.resources);
-                    mgr.resource_templates.extend(l.resource_templates);
-                    mgr.prompts.extend(l.prompts);
-                    mgr.servers.insert(cfg.name.clone(), l.conn);
-                }
-                Some(Err(err)) => {
-                    mgr.diagnostics.push(format!(
-                        "MCP server {:?} failed to connect: {err}",
-                        cfg.name
-                    ));
-                    status.status = "failed".into();
-                    status.error = Some(err);
-                }
-            }
-            mgr.server_statuses.push(status);
+            mgr.register(cfg, result, &mut seen_names);
         }
 
         mgr
+    }
+
+    /// Test constructor: one stdio server over caller-supplied streams.
+    pub async fn connect_io<R, W>(name: &str, reader: R, writer: W, cwd: &Path) -> McpManager
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let cfg = McpServerConfig {
+            name: name.to_owned(),
+            transport: McpTransportConfig::Stdio {
+                command: "<io>".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            instructions: None,
+            defer_tools: false,
+            active_tools: Vec::new(),
+            sse_url: None,
+            enable_sse_push: false,
+            timeout: None,
+            enabled: true,
+            cwd: None,
+        };
+        let mut mgr = Self::default();
+        let tools_changed = Arc::new(AtomicBool::new(false));
+        let ctx = ClientCtx {
+            server: name.to_owned(),
+            root_uri: file_uri(cwd),
+            notif_tx: broadcast::channel(128).0,
+            tools_changed: tools_changed.clone(),
+        };
+        let conn = Arc::new(ServerConn::Stdio {
+            rpc: Box::new(StdioRpc::from_io(reader, writer, ctx)),
+            timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
+            tools_changed,
+        });
+        let result = mgr.handshake(&cfg, conn).await;
+        mgr.register(&cfg, Some(result), &mut HashSet::new());
+        mgr
+    }
+
+    /// Fold one server's connect result into the manager (status, tools, resources, ...).
+    fn register(
+        &mut self,
+        cfg: &McpServerConfig,
+        result: Option<Result<Loaded, String>>,
+        seen_names: &mut HashSet<String>,
+    ) {
+        let (transport, target) = match &cfg.transport {
+            McpTransportConfig::Stdio { command, args, .. } => {
+                let tgt = if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                };
+                ("stdio".to_owned(), tgt)
+            }
+            McpTransportConfig::Http { url, .. } => ("http".to_owned(), url.clone()),
+        };
+        let mut status = McpServerStatus {
+            name: cfg.name.clone(),
+            transport,
+            target,
+            connected: false,
+            status: "disabled".into(),
+            error: None,
+            tools: Vec::new(),
+            remote_tools: Vec::new(),
+            resources_count: 0,
+            prompts_count: 0,
+            instructions: None,
+        };
+        match result {
+            None => {}
+            Some(Ok(mut l)) => {
+                let mut diags = Vec::new();
+                l.tools = dedupe_tools(l.tools, seen_names, &mut diags);
+                diags.extend(l.diagnostics);
+                self.diagnostics.get_mut().unwrap().extend(diags);
+                status.connected = true;
+                status.status = "connected".into();
+                status.tools = l.tools.iter().map(|t| t.qualified_name.clone()).collect();
+                status.remote_tools = l.tools.iter().map(|t| t.remote_name.clone()).collect();
+                status.resources_count = l.resources.len();
+                status.prompts_count = l.prompts.len();
+                status.instructions = l.instructions.clone();
+                if let Some(i) = l.instructions {
+                    self.instructions.push((cfg.name.clone(), i));
+                }
+                self.tools.get_mut().unwrap().extend(l.tools);
+                self.resources.extend(l.resources);
+                self.resource_templates.extend(l.resource_templates);
+                self.prompts.extend(l.prompts);
+                self.tool_cfg.insert(
+                    cfg.name.clone(),
+                    (cfg.defer_tools, cfg.active_tools.clone()),
+                );
+                self.servers.insert(cfg.name.clone(), l.conn);
+            }
+            Some(Err(err)) => {
+                self.diagnostics.get_mut().unwrap().push(format!(
+                    "MCP server {:?} failed to connect: {err}",
+                    cfg.name
+                ));
+                status.status = "failed".into();
+                status.error = Some(err);
+            }
+        }
+        self.server_statuses.push(status);
+    }
+
+    /// Re-list tools of every server that sent `notifications/tools/list_changed`.
+    /// Returns `true` when any server's tool list differs afterwards.
+    pub async fn refresh_changed_tools(&self) -> bool {
+        let mut changed = false;
+        for (server, conn) in &self.servers {
+            if !conn.tools_changed().swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            let raw = match self
+                .list_all_conn(server, conn, "tools/list", "tools")
+                .await
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    self.diagnostics.write().unwrap().push(format!(
+                        "MCP server {server:?} tools/list refresh failed: {e}"
+                    ));
+                    continue;
+                }
+            };
+            let (defer, active) = self
+                .tool_cfg
+                .get(server)
+                .map(|(d, a)| (*d, a.as_slice()))
+                .unwrap_or((false, &[]));
+            let fresh = parse_tools(server, defer, active, &raw);
+            let mut tools = self.tools.write().unwrap();
+            // Other servers' names stay reserved; this server's old entries are replaced.
+            let mut seen: HashSet<String> = tools
+                .iter()
+                .filter(|t| &t.server != server)
+                .map(|t| t.qualified_name.clone())
+                .collect();
+            let mut diags = Vec::new();
+            let fresh = dedupe_tools(fresh, &mut seen, &mut diags);
+            let old: Vec<&McpToolInfo> = tools.iter().filter(|t| &t.server == server).collect();
+            if old.len() != fresh.len() || old.iter().zip(&fresh).any(|(o, n)| *o != n) {
+                changed = true;
+            }
+            tools.retain(|t| &t.server != server);
+            tools.extend(fresh);
+            drop(tools);
+            self.diagnostics.write().unwrap().extend(diags);
+        }
+        changed
     }
 
     fn next_req_id(&self) -> u64 {
@@ -561,11 +666,7 @@ impl McpManager {
     ) -> Result<Loaded, String> {
         let request_timeout =
             Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS));
-        let mut loaded_tools = Vec::new();
-        let mut loaded_resources = Vec::new();
-        let mut loaded_templates = Vec::new();
-        let mut loaded_prompts = Vec::new();
-        let mut instructions = None;
+        let tools_changed = Arc::new(AtomicBool::new(false));
         let conn = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 let (notif_tx, mut rx) = broadcast::channel(128);
@@ -573,7 +674,7 @@ impl McpManager {
                     server: cfg.name.clone(),
                     root_uri: file_uri(cwd),
                     notif_tx,
-                    tools_changed: Arc::new(AtomicBool::new(false)),
+                    tools_changed: tools_changed.clone(),
                 };
                 let server_cwd = match &cfg.cwd {
                     Some(c) => cwd.join(c),
@@ -597,6 +698,7 @@ impl McpManager {
                 Arc::new(ServerConn::Stdio {
                     rpc: Box::new(rpc),
                     timeout: request_timeout,
+                    tools_changed,
                 })
             }
             McpTransportConfig::Http { url, headers } => Arc::new(ServerConn::Http {
@@ -607,8 +709,22 @@ impl McpManager {
                 protocol_version: Mutex::new(None),
                 sse_url: cfg.sse_url.clone(),
                 enable_sse_push: cfg.enable_sse_push,
+                tools_changed,
             }),
         };
+        self.handshake(cfg, conn).await
+    }
+
+    /// initialize + list tools/resources/prompts over an already-built connection.
+    async fn handshake(
+        &self,
+        cfg: &McpServerConfig,
+        conn: Arc<ServerConn>,
+    ) -> Result<Loaded, String> {
+        let mut loaded_resources = Vec::new();
+        let mut loaded_templates = Vec::new();
+        let mut loaded_prompts = Vec::new();
+        let mut instructions = None;
 
         // 1. initialize
         let init_resp = self
@@ -648,41 +764,10 @@ impl McpManager {
         let _ = self.notify_initialized(&cfg.name, &conn).await;
 
         // 2. tools/list (paginated)
-        for raw_tool in self
+        let raw_tools = self
             .list_all_conn(&cfg.name, &conn, "tools/list", "tools")
-            .await?
-        {
-            let Some(remote_name) = raw_tool.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let description = raw_tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP tool")
-                .to_owned();
-            let mut input_schema = match raw_tool.get("inputSchema") {
-                Some(v) if v.is_object() => v.clone(),
-                _ => json!({}),
-            };
-            input_schema["type"] = json!("object");
-            if !input_schema.get("properties").is_some_and(Value::is_object) {
-                input_schema["properties"] = json!({});
-            }
-            let qualified_name = qualified_tool_name(&cfg.name, remote_name);
-            let explicitly_active = cfg
-                .active_tools
-                .iter()
-                .any(|t| t == remote_name || t == &qualified_name);
-            let initially_deferred = cfg.defer_tools && !explicitly_active;
-            loaded_tools.push(McpToolInfo {
-                qualified_name,
-                server: cfg.name.clone(),
-                remote_name: remote_name.to_owned(),
-                description,
-                input_schema,
-                initially_deferred,
-            });
-        }
+            .await?;
+        let loaded_tools = parse_tools(&cfg.name, cfg.defer_tools, &cfg.active_tools, &raw_tools);
 
         // 3. Best-effort resources/list, resources/templates/list, prompts/list
         if let Ok(arr) = self
@@ -809,8 +894,8 @@ impl McpManager {
         })
     }
 
-    pub fn tools(&self) -> &[McpToolInfo] {
-        &self.tools
+    pub fn tools(&self) -> Vec<McpToolInfo> {
+        self.tools.read().unwrap().clone()
     }
 
     pub fn server_statuses(&self) -> &[McpServerStatus] {
@@ -833,8 +918,8 @@ impl McpManager {
         &self.instructions
     }
 
-    pub fn diagnostics(&self) -> &[String] {
-        &self.diagnostics
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.diagnostics.read().unwrap().clone()
     }
 
     pub fn drain_notifications(&self) -> Vec<McpServerNotification> {
@@ -854,6 +939,7 @@ impl McpManager {
                 session_id,
                 sse_url,
                 enable_sse_push,
+                tools_changed,
                 ..
             } = conn.as_ref()
             else {
@@ -871,6 +957,7 @@ impl McpManager {
             let notif_store = self.notifications.clone();
             let notif_tx = self.notif_tx.clone();
             let cancel_child = cancel.clone();
+            let flag = tools_changed.clone();
             tokio::spawn(async move {
                 let _ = run_http_sse_push_loop(
                     &server_name,
@@ -878,6 +965,7 @@ impl McpManager {
                     &req_headers,
                     &notif_store,
                     &notif_tx,
+                    &flag,
                     &cancel_child,
                 )
                 .await;
@@ -894,7 +982,7 @@ impl McpManager {
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
         match conn {
-            ServerConn::Stdio { rpc, timeout } => {
+            ServerConn::Stdio { rpc, timeout, .. } => {
                 rpc.request(method, params, *timeout, cancel).await
             }
             ServerConn::Http {
@@ -937,6 +1025,7 @@ impl McpManager {
             session_id,
             protocol_version,
             timeout,
+            tools_changed,
             ..
         } = conn
         else {
@@ -959,6 +1048,7 @@ impl McpManager {
                 &req,
                 Some(&self.notifications),
                 Some(&self.notif_tx),
+                tools_changed,
             ),
         )
         .await
@@ -1149,6 +1239,67 @@ impl McpManager {
     }
 }
 
+/// Normalise raw `tools/list` entries: qualified name, object schema, deferral flag.
+fn parse_tools(
+    server: &str,
+    defer_tools: bool,
+    active_tools: &[String],
+    raw: &[Value],
+) -> Vec<McpToolInfo> {
+    let mut out = Vec::new();
+    for raw_tool in raw {
+        let Some(remote_name) = raw_tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let description = raw_tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("MCP tool")
+            .to_owned();
+        let mut input_schema = match raw_tool.get("inputSchema") {
+            Some(v) if v.is_object() => v.clone(),
+            _ => json!({}),
+        };
+        input_schema["type"] = json!("object");
+        if !input_schema.get("properties").is_some_and(Value::is_object) {
+            input_schema["properties"] = json!({});
+        }
+        let qualified_name = qualified_tool_name(server, remote_name);
+        let explicitly_active = active_tools
+            .iter()
+            .any(|t| t == remote_name || t == &qualified_name);
+        out.push(McpToolInfo {
+            initially_deferred: defer_tools && !explicitly_active,
+            qualified_name,
+            server: server.to_owned(),
+            remote_name: remote_name.to_owned(),
+            description,
+            input_schema,
+        });
+    }
+    out
+}
+
+/// First registration of a qualified name wins; later ones are reported.
+fn dedupe_tools(
+    tools: Vec<McpToolInfo>,
+    seen: &mut HashSet<String>,
+    diags: &mut Vec<String>,
+) -> Vec<McpToolInfo> {
+    let mut kept = Vec::with_capacity(tools.len());
+    for t in tools {
+        if seen.insert(t.qualified_name.clone()) {
+            kept.push(t);
+        } else {
+            diags.push(format!(
+                "MCP tool name collision: {} from {} ignored",
+                t.qualified_name, t.server
+            ));
+        }
+    }
+    kept
+}
+
 fn file_uri(p: &Path) -> String {
     let p = p.to_string_lossy().replace('\\', "/");
     if p.starts_with('/') {
@@ -1207,10 +1358,15 @@ fn push_notif_to_sinks(
     val: &Value,
     notifs: &Arc<Mutex<Vec<McpServerNotification>>>,
     tx: &broadcast::Sender<McpServerNotification>,
+    tools_changed: &AtomicBool,
 ) {
     if let Some(method) = val.get("method").and_then(Value::as_str)
         && val.get("id").is_none()
     {
+        if method == "notifications/tools/list_changed" {
+            tools_changed.store(true, Ordering::SeqCst);
+            return;
+        }
         let notif = McpServerNotification {
             server: server.to_owned(),
             method: method.to_owned(),
@@ -1294,6 +1450,7 @@ async fn rpc_http_async(
     req: &Value,
     notifs: Option<&Arc<Mutex<Vec<McpServerNotification>>>>,
     notif_tx: Option<&broadcast::Sender<McpServerNotification>>,
+    tools_changed: &AtomicBool,
 ) -> Result<(Value, Option<String>), String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
     let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
@@ -1424,7 +1581,7 @@ async fn rpc_http_async(
         if let Ok(val) = serde_json::from_str::<Value>(data) {
             if val.get("method").is_some() && val.get("id").is_none() {
                 if let (Some(ns), Some(tx)) = (notifs, notif_tx) {
-                    push_notif_to_sinks(server, &val, ns, tx);
+                    push_notif_to_sinks(server, &val, ns, tx, tools_changed);
                 }
             } else if req_id.is_none() || val.get("id") == req_id {
                 matched = Some(val);
@@ -1441,6 +1598,7 @@ async fn run_http_sse_push_loop(
     headers: &BTreeMap<String, String>,
     notifs: &Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: &broadcast::Sender<McpServerNotification>,
+    tools_changed: &AtomicBool,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
@@ -1485,7 +1643,7 @@ async fn run_http_sse_push_loop(
             && data.starts_with('{')
             && let Ok(val) = serde_json::from_str::<Value>(data)
         {
-            push_notif_to_sinks(server, &val, notifs, notif_tx);
+            push_notif_to_sinks(server, &val, notifs, notif_tx, tools_changed);
         }
     };
 
