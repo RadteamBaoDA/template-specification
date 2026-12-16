@@ -236,6 +236,11 @@ fn build_server_tls(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<TlsAcceptor, 
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+/// Constant-time byte comparison (length is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub async fn serve_wss<F, P>(
     config: WssServerConfig,
     make_provider: F,
@@ -249,6 +254,8 @@ where
     if config.token.trim().is_empty() {
         return Err(Fault::Denied);
     }
+    // Fail fast on a bad harness config; Harness::new spawns nothing.
+    Harness::new(config.harness.clone()).map_err(|_| Fault::Invalid)?;
     let acceptor = build_server_tls(config.cert_der.clone(), config.key_der.clone())?;
     let listener = TcpListener::bind(config.listen)
         .await
@@ -290,7 +297,7 @@ where
                         .headers()
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
-                        == Some(auth_header.as_str());
+                        .is_some_and(|got| ct_eq(got.as_bytes(), auth_header.as_bytes()));
                     if !authorized {
                         let reject = Response::builder()
                             .status(StatusCode::UNAUTHORIZED)
@@ -321,13 +328,25 @@ where
                 return;
             };
             let (mut ws_write, mut ws_read) = ws.split();
-            // A build failure closes only this connection.
-            let (Ok(provider), Ok(mut harness)) = (make_provider(), Harness::new(harness_cfg))
-            else {
-                let _ = ws_write.close().await;
-                return;
+            // A build failure closes only this connection, but is logged for the operator.
+            let provider = match make_provider() {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("wss-serve: session init failed: {err}");
+                    let _ = ws_write.close().await;
+                    return;
+                }
             };
-            if harness.connect_mcp().await.is_err() {
+            let mut harness = match Harness::new(harness_cfg) {
+                Ok(h) => h,
+                Err(err) => {
+                    eprintln!("wss-serve: session init failed: {err:?}");
+                    let _ = ws_write.close().await;
+                    return;
+                }
+            };
+            if let Err(err) = harness.connect_mcp().await {
+                eprintln!("wss-serve: session init failed: {err:?}");
                 let _ = ws_write.close().await;
                 return;
             }
