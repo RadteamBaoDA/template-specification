@@ -830,3 +830,71 @@ async fn bash_workdir_param() {
     .unwrap_err();
     assert!(err.contains("not a directory"), "{err}");
 }
+
+#[test]
+fn system_prompt_sections_keep_build_order() {
+    use rust_lightweight_agent::agent::prompt::{BuildSystemPromptOptions, build_system_prompt};
+    let tmp = TempDir::new("prompt-order");
+    let rendered = build_system_prompt(&BuildSystemPromptOptions {
+        selected_tools: vec!["read".into()],
+        tool_snippets: [("read".to_string(), "Read files".to_string())].into(),
+        skills: vec![rust_lightweight_agent::agent::skills::Skill {
+            name: "sk".into(),
+            description: "d".into(),
+            file_path: tmp.path.join("SKILL.md"),
+            base_dir: tmp.path.clone(),
+            source: "user".into(),
+            disable_model_invocation: false,
+            license: None,
+            compatibility: None,
+            metadata: Default::default(),
+            allowed_tools: Vec::new(),
+        }],
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let pos = |needle: &str| {
+        rendered
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"))
+    };
+    assert!(pos("coding assistant") < pos("<env>"));
+    assert!(pos("<env>") < pos("<tools>"));
+    assert!(pos("<tools>") < pos("<skills>"));
+    assert!(rendered.contains("Platform: "));
+    assert!(!rendered.contains("Additional tools may be available"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_tool_case_insensitive_repair() {
+    let tmp = TempDir::new("repair");
+    fs::write(tmp.path.join("a.txt"), "hello\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    let out = run_tool(&reg, "Read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    assert!(out.contains("hello"));
+    let err = run_tool(&reg, "nope", json!({})).await.unwrap_err();
+    assert!(
+        err.starts_with("Tool nope not found. Available tools: "),
+        "{err}"
+    );
+    assert!(err.contains("read"));
+}
+
+#[test]
+fn invalid_args_message_format() {
+    let tmp = TempDir::new("invalid");
+    let reg = guard_registry(&tmp.path);
+    let args = fields(json!({"path": 5}));
+    let err = reg.validate_arguments(&call("read", &args)).unwrap_err();
+    assert!(
+        err.starts_with("The read tool was called with invalid arguments: "),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(".\nPlease rewrite the input so it satisfies the expected schema."),
+        "{err}"
+    );
+}

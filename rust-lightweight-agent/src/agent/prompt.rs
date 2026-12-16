@@ -255,6 +255,23 @@ pub struct SystemPromptState {
     pub sections: Option<Vec<(String, String)>>,
 }
 
+fn render_env(cwd: &std::path::Path, declared_tools: &[String]) -> String {
+    let shell = if declared_tools.iter().any(|t| t == "powershell")
+        && !declared_tools.iter().any(|t| t == "bash")
+    {
+        "powershell"
+    } else {
+        "bash"
+    };
+    let git = cwd.ancestors().any(|p| p.join(".git").exists());
+    format!(
+        "Working directory: {}\nPlatform: {}\nShell: {shell}\nGit repository: {}",
+        cwd.to_string_lossy().replace('\\', "/"),
+        std::env::consts::OS,
+        if git { "yes" } else { "no" }
+    )
+}
+
 pub fn build_system_prompt_sections(
     opts: &BuildSystemPromptOptions,
 ) -> Result<Vec<(String, String)>, String> {
@@ -277,8 +294,17 @@ pub fn build_system_prompt_sections(
     } else {
         raw_sections.push((
             "preamble".into(),
-            "You are a coding assistant running inside a lightweight coding agent harness. Help users inspect files, run commands, and modify code.".into(),
+            "You are a coding assistant running inside a lightweight coding agent harness. Help users inspect files, run commands, and modify code.\n\n\
+Coding rules:\n\
+- Read a file before editing it.\n\
+- Prefer edit over write for existing files.\n\
+- Use grep, find and read instead of bash for searching and reading files.\n\
+- Make independent tool calls in parallel.\n\
+- Keep changes minimal and focused on the request.\n\
+- Run relevant tests after making changes.\n\
+- Never commit, push or revert user changes unless asked.".into(),
         ));
+        raw_sections.push(("env".into(), render_env(&opts.cwd, &declared_tools)));
         let visible_tools: Vec<String> = declared_tools
             .iter()
             .filter_map(|name| {
@@ -292,10 +318,7 @@ pub fn build_system_prompt_sections(
         } else {
             visible_tools.join("\n")
         };
-        raw_sections.push((
-            "tools".into(),
-            format!("{tools_text}\n\nAdditional tools may be available."),
-        ));
+        raw_sections.push(("tools".into(), tools_text));
         raw_sections.push((
             "rules".into(),
             build_rules(

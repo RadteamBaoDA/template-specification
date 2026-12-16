@@ -490,10 +490,7 @@ pub async fn execute_with_progress(
     details.insert("truncated".into(), json!(truncated));
     details.insert("wallTimeSeconds".into(), json!(wall_time_seconds));
     if let Some(ref p) = full_output_path {
-        details.insert(
-            "fullOutputPath".into(),
-            json!(p.display().to_string()),
-        );
+        details.insert("fullOutputPath".into(), json!(p.display().to_string()));
     }
 
     Ok(AgentToolResult {

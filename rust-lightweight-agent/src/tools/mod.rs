@@ -201,7 +201,7 @@ impl ToolRegistry {
                 name: info.qualified_name.clone(),
                 description: info.description.clone(),
                 parameters: info.input_schema.clone(),
-                prompt_snippet: format!("MCP tool ({}): {}", info.server, info.description),
+                prompt_snippet: format!("MCP tool ({})", info.server),
                 prompt_guidelines: Vec::new(),
                 read_only: false,
                 origin: ToolOrigin::Mcp {
@@ -361,15 +361,38 @@ impl ToolRegistry {
     }
 
     pub fn prepare_arguments(&self, call: &ToolCall) -> Result<Fields, String> {
+        let call = &*self.repaired(call);
         match call.name.as_str() {
             "edit" => Ok(edit::prepare_arguments(&call.arguments)),
             _ => Ok(call.arguments.clone()),
         }
     }
 
+    /// Case-insensitive tool-name repair (`Read` -> `read`).
+    fn repaired<'a>(&self, call: &'a ToolCall) -> std::borrow::Cow<'a, ToolCall> {
+        if !self.tools.contains_key(&call.name) {
+            let lower = call.name.to_lowercase();
+            if self.tools.contains_key(&lower) {
+                let mut fixed = call.clone();
+                fixed.name = lower;
+                return std::borrow::Cow::Owned(fixed);
+            }
+        }
+        std::borrow::Cow::Borrowed(call)
+    }
+
+    fn not_found(&self, name: &str) -> String {
+        let names: Vec<&str> = self.order.iter().map(String::as_str).collect();
+        format!(
+            "Tool {name} not found. Available tools: {}",
+            names.join(", ")
+        )
+    }
+
     pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
+        let prepared = &*self.repaired(prepared);
         let Some(meta) = self.tools.get(&prepared.name) else {
-            return Err(format!("Tool {} not found", prepared.name));
+            return Err(self.not_found(&prepared.name));
         };
         if self.read_only_mode && !meta.read_only {
             return Err(format!(
@@ -378,74 +401,82 @@ impl ToolRegistry {
             ));
         }
         let val = Value::Object(prepared.arguments.clone());
-        match prepared.name.as_str() {
-            "read" => {
-                let _: read::ReadInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid read args: {e}"))?;
-            }
-            "edit" => {
-                let input: edit::EditInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid edit args: {e}"))?;
-                if input.edits.is_empty() {
-                    return Err("edit requires at least one replacement".into());
+        let checked: Result<(), String> = (|| {
+            match prepared.name.as_str() {
+                "read" => {
+                    let _: read::ReadInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
                 }
-            }
-            "write" => {
-                let _: write::WriteInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid write args: {e}"))?;
-            }
-            "grep" => {
-                let input: grep::GrepInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid grep args: {e}"))?;
-                if input.pattern.is_empty() {
-                    return Err("grep pattern must not be empty".into());
+                "edit" => {
+                    let input: edit::EditInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    if input.edits.is_empty() {
+                        return Err("edit requires at least one replacement".into());
+                    }
                 }
-            }
-            "find" => {
-                let input: find::FindInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid find args: {e}"))?;
-                if input.pattern.trim().is_empty() {
-                    return Err("find pattern must not be empty".into());
+                "write" => {
+                    let _: write::WriteInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
                 }
-            }
-            "ls" => {
-                let _: ls::LsInput =
-                    serde_json::from_value(val).map_err(|e| format!("Invalid ls args: {e}"))?;
-            }
-            "bash" | "powershell" => {
-                let _ = shell::validate_input(&prepared.arguments)?;
-            }
-            "update_plan" => {
-                let _ = plan::validate_input(&prepared.arguments)?;
-            }
-            "ask_user" => {
-                let _ = ask_user::validate_input(&prepared.arguments)?;
-            }
-            "tool_search" => {
-                let _: ToolSearchInput = serde_json::from_value(val)
-                    .map_err(|e| format!("Invalid tool_search args: {e}"))?;
-            }
-            "delegate_agent" => {
-                let input: DelegateAgentInput = serde_json::from_value(val)
-                    .map_err(|e| format!("Invalid delegate_agent args: {e}"))?;
-                if input.agent.trim().is_empty() || input.task.trim().is_empty() {
-                    return Err("delegate_agent requires non-empty agent and task".into());
+                "grep" => {
+                    let input: grep::GrepInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    if input.pattern.is_empty() {
+                        return Err("grep pattern must not be empty".into());
+                    }
                 }
-            }
-            "list_mcp_resources" | "list_mcp_resource_templates" => {
-                let _: McpListServerInput = serde_json::from_value(val)
-                    .map_err(|e| format!("Invalid MCP list args: {e}"))?;
-            }
-            "read_mcp_resource" => {
-                let input: McpReadResourceInput = serde_json::from_value(val)
-                    .map_err(|e| format!("Invalid read_mcp_resource args: {e}"))?;
-                if input.uri.trim().is_empty() {
-                    return Err("read_mcp_resource requires non-empty uri".into());
+                "find" => {
+                    let input: find::FindInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    if input.pattern.trim().is_empty() {
+                        return Err("find pattern must not be empty".into());
+                    }
                 }
+                "ls" => {
+                    let _: ls::LsInput = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                }
+                "bash" | "powershell" => {
+                    let _ = shell::validate_input(&prepared.arguments)?;
+                }
+                "update_plan" => {
+                    let _ = plan::validate_input(&prepared.arguments)?;
+                }
+                "ask_user" => {
+                    let _ = ask_user::validate_input(&prepared.arguments)?;
+                }
+                "tool_search" => {
+                    let _: ToolSearchInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                }
+                "delegate_agent" => {
+                    let input: DelegateAgentInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    if input.agent.trim().is_empty() || input.task.trim().is_empty() {
+                        return Err("delegate_agent requires non-empty agent and task".into());
+                    }
+                }
+                "list_mcp_resources" | "list_mcp_resource_templates" => {
+                    let _: McpListServerInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                }
+                "read_mcp_resource" => {
+                    let input: McpReadResourceInput =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    if input.uri.trim().is_empty() {
+                        return Err("read_mcp_resource requires non-empty uri".into());
+                    }
+                }
+                other if self.mcp_remote.contains_key(other) => {}
+                other => return Err(format!("Unknown tool {other}")),
             }
-            other if self.mcp_remote.contains_key(other) => {}
-            other => return Err(format!("Unknown tool {other}")),
-        }
+            Ok(())
+        })();
+        checked.map_err(|detail| {
+            format!(
+                "The {} tool was called with invalid arguments: {detail}.\nPlease rewrite the input so it satisfies the expected schema.",
+                prepared.name
+            )
+        })?;
         Ok(prepared.arguments.clone())
     }
 
@@ -477,8 +508,9 @@ impl ToolRegistry {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
+        let call = &*self.repaired(call);
         let Some(meta) = self.tools.get(&call.name) else {
-            return Err(format!("Tool {} not found", call.name));
+            return Err(self.not_found(&call.name));
         };
         if self.read_only_mode && !meta.read_only {
             return Err(format!("Tool {} is disabled in read-only mode", call.name));
@@ -623,7 +655,7 @@ impl ToolRegistry {
                     })
                 }
             }
-            other => Err(format!("Tool {other} not found")),
+            other => Err(self.not_found(other)),
         }
     }
 

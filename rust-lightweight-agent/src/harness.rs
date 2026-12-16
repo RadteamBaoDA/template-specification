@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -425,11 +425,8 @@ impl Harness {
 
         let mut sys_meta = Fields::new();
         if let Some(ref sections) = prompt_state.sections {
-            let mut section_map = Map::new();
-            for (k, v) in sections {
-                section_map.insert(k.clone(), Value::String(v.clone()));
-            }
-            sys_meta.insert("sections".into(), Value::Object(section_map));
+            let ordered: Vec<Value> = sections.iter().map(|(k, v)| json!([k, v])).collect();
+            sys_meta.insert("sections".into(), Value::Array(ordered));
         }
         sys_meta.insert("timestamp".into(), now_unix_ms().into());
         let baseline_system = Message::System {
@@ -859,11 +856,8 @@ impl Harness {
         self.system_sections = prompt_state.sections.clone().unwrap_or_default();
         let mut sys_meta = Fields::new();
         if let Some(ref sections) = prompt_state.sections {
-            let mut section_map = Map::new();
-            for (k, v) in sections {
-                section_map.insert(k.clone(), Value::String(v.clone()));
-            }
-            sys_meta.insert("sections".into(), Value::Object(section_map));
+            let ordered: Vec<Value> = sections.iter().map(|(k, v)| json!([k, v])).collect();
+            sys_meta.insert("sections".into(), Value::Array(ordered));
         }
         sys_meta.insert("timestamp".into(), now_unix_ms().into());
         let sys_msg = Message::System {

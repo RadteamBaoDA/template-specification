@@ -1517,9 +1517,15 @@ fn build_usage_value(
 }
 
 pub fn render_system_message_text(content: &UserContent, metadata: &Fields) -> String {
-    if let Some(sections) = metadata.get("sections").and_then(Value::as_object) {
+    if let Some(sections) = metadata.get("sections") {
+        // Ordered `[[name, text], ...]`; legacy object shape (alphabetical) still read.
+        let texts: Vec<&Value> = match sections {
+            Value::Array(items) => items.iter().filter_map(|i| i.get(1)).collect(),
+            Value::Object(map) => map.values().collect(),
+            _ => Vec::new(),
+        };
         let mut ordered = Vec::new();
-        for val in sections.values() {
+        for val in texts {
             if let Some(text) = val.as_str()
                 && !text.is_empty()
             {
