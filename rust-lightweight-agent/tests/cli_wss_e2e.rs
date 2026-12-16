@@ -361,6 +361,13 @@ async fn wss_stream_e2e_skills_tools_and_live_deltas() {
         (
             Duration::ZERO,
             vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w0","type":"function","function":{"name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":35,"completion_tokens":6,"total_tokens":41}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"edit","arguments":"{\"path\":\"src/lib.rs\",\"edits\":[{\"oldText\":\"\\\"old\\\"\",\"newText\":\"\\\"wss\\\"\"}]}"}}]}}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":12,"total_tokens":52}}),
             ],
@@ -469,8 +476,8 @@ async fn wss_stream_e2e_skills_tools_and_live_deltas() {
         panic!("expected text")
     };
     let state_val: Value = serde_json::from_str(&state_txt).unwrap();
-    assert_eq!(state_val["data"]["usage"]["input"], 100);
-    assert_eq!(state_val["data"]["usage"]["output"], 20);
+    assert_eq!(state_val["data"]["usage"]["input"], 135);
+    assert_eq!(state_val["data"]["usage"]["output"], 26);
 
     ws.send(WsMessage::text(
         json!({"id":"x","type":"shutdown"}).to_string(),

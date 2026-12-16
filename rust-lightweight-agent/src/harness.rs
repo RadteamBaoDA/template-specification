@@ -1552,7 +1552,8 @@ async fn run_delegated_subagent<P: ModelProvider>(
         &sub_tools,
         agent.read_only || config.read_only,
     )?
-    .with_shell_env(shell_env.clone());
+    .with_shell_env(shell_env.clone())
+    .with_file_times(parent_registry.file_times());
     if let Some(mgr) = mcp_manager {
         sub_reg.attach_mcp(mgr.clone());
     }

@@ -3,6 +3,7 @@
 pub mod ask_user;
 pub mod edit;
 pub mod file_mutation_queue;
+pub mod file_times;
 pub mod find;
 pub mod grep;
 pub mod ls;
@@ -24,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::types::{AgentToolResult, Block, Fields, ToolCall};
 use crate::mcp_client::McpManager;
+use crate::tools::file_times::FileTimes;
 use crate::tools::path::WorkspaceRoot;
 
 pub const DEFAULT_CODING_TOOLS: &[&str] = &[
@@ -87,6 +89,7 @@ pub struct ToolRegistry {
     mcp: Option<Arc<McpManager>>,
     mcp_remote: BTreeMap<String, (String, String)>,
     mutation_queue: file_mutation_queue::FileMutationQueue,
+    file_times: FileTimes,
 }
 
 impl ToolRegistry {
@@ -130,11 +133,22 @@ impl ToolRegistry {
             mcp: None,
             mcp_remote: BTreeMap::new(),
             mutation_queue: file_mutation_queue::FileMutationQueue::new(),
+            file_times: FileTimes::default(),
         })
     }
 
     pub fn with_shell_env(mut self, session_env: shell::ShellSessionEnv) -> Self {
         self.session_env = session_env;
+        self
+    }
+
+    /// Read/edit guard state; share it with subagent registries so they see the parent's reads.
+    pub fn file_times(&self) -> FileTimes {
+        self.file_times.clone()
+    }
+
+    pub fn with_file_times(mut self, file_times: FileTimes) -> Self {
+        self.file_times = file_times;
         self
     }
 
@@ -473,17 +487,36 @@ impl ToolRegistry {
             "read" => {
                 let ws = self.workspace.clone();
                 let args = args.clone();
-                run_blocking(move || read::execute(&ws, &args)).await
+                let file_times = self.file_times.clone();
+                run_blocking(move || {
+                    let out = read::execute(&ws, &args)?;
+                    if let Some(abs) = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| ws.resolve_existing(raw).ok())
+                        .filter(|abs| abs.is_file())
+                    {
+                        file_times.record(&abs);
+                    }
+                    Ok(out)
+                })
+                .await
             }
             "edit" => {
                 let ws = self.workspace.clone();
                 let args = args.clone();
+                let file_times = self.file_times.clone();
                 match self.queued_path(args.get("path"), WorkspaceRoot::resolve_existing_for_write)
                 {
                     Some(resolved) => {
+                        let key = resolved.clone();
                         self.mutation_queue
                             .with_file_mutation_queue(&resolved, || {
-                                run_blocking(move || edit::execute(&ws, &args))
+                                run_blocking(move || {
+                                    guarded_mutation(&ws, &file_times, &key, || {
+                                        edit::execute(&ws, &args)
+                                    })
+                                })
                             })
                             .await
                     }
@@ -493,11 +526,17 @@ impl ToolRegistry {
             "write" => {
                 let ws = self.workspace.clone();
                 let args = args.clone();
+                let file_times = self.file_times.clone();
                 match self.queued_path(args.get("path"), WorkspaceRoot::resolve_for_write) {
                     Some(resolved) => {
+                        let key = resolved.clone();
                         self.mutation_queue
                             .with_file_mutation_queue(&resolved, || {
-                                run_blocking(move || write::execute(&ws, &args))
+                                run_blocking(move || {
+                                    guarded_mutation(&ws, &file_times, &key, || {
+                                        write::execute(&ws, &args)
+                                    })
+                                })
                             })
                             .await
                     }
@@ -984,6 +1023,25 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
         }),
         other => Err(format!("Unknown built-in tool: {other}")),
     }
+}
+
+/// Runs a mutating tool behind the stale-file guard: check the recorded read state (only when the
+/// target exists), run the tool, then record the new state on success.
+fn guarded_mutation<F>(
+    ws: &WorkspaceRoot,
+    file_times: &FileTimes,
+    path: &std::path::Path,
+    f: F,
+) -> Result<AgentToolResult, String>
+where
+    F: FnOnce() -> Result<AgentToolResult, String>,
+{
+    if path.exists() {
+        file_times.check(path, &ws.rel_posix(path))?;
+    }
+    let out = f()?;
+    file_times.record(path);
+    Ok(out)
 }
 
 /// Runs a blocking file tool off the async runtime so cancellation and other tasks stay responsive.

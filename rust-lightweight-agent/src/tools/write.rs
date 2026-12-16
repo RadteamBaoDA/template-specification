@@ -36,7 +36,7 @@ pub fn guidelines() -> Vec<String> {
 }
 
 pub fn description() -> &'static str {
-    "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
+    "Write content to a file. Creates the file if it doesn't exist. Overwriting an existing file requires reading it first with the read tool, and it must not have changed since. Automatically creates parent directories."
 }
 
 pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResult, String> {

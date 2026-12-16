@@ -61,7 +61,7 @@ pub fn guidelines() -> Vec<String> {
 }
 
 pub fn description() -> &'static str {
-    "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file."
+    "Edit a single file using exact text replacement. The file must be read first with the read tool, and must not have changed since. Every edits[].oldText must match a unique, non-overlapping region of the original file."
 }
 
 pub fn prepare_arguments(raw: &Fields) -> Fields {

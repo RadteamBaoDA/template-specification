@@ -272,3 +272,129 @@ fn read_image_cap_and_bmp_rejected() {
     let err = read_ok(&ws, json!({"path": "pic.bmp"})).unwrap_err();
     assert_eq!(err, "Cannot read binary file: pic.bmp");
 }
+
+fn guard_registry(root: &std::path::Path) -> ToolRegistry {
+    let ws = WorkspaceRoot::new(root, true).unwrap();
+    ToolRegistry::coding(ws, &[], false).unwrap()
+}
+
+async fn run_tool(reg: &ToolRegistry, name: &str, args: Value) -> Result<String, String> {
+    let args = fields(args);
+    let cancel = CancellationToken::new();
+    reg.execute(&call(name, &args), &args, &cancel)
+        .await
+        .map(|res| {
+            res.content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+}
+
+fn edit_args(path: &str, old: &str, new: &str) -> Value {
+    json!({"path": path, "edits": [{"oldText": old, "newText": new}]})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_requires_prior_read() {
+    let tmp = TempDir::new("guard-edit-read");
+    fs::write(tmp.path.join("a.txt"), "hello\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    let err = run_tool(&reg, "edit", edit_args("a.txt", "hello", "bye"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "You must read a.txt before editing it. Use the read tool first."
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_refuses_after_external_change() {
+    let tmp = TempDir::new("guard-edit-stale");
+    fs::write(tmp.path.join("a.txt"), "hello\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    fs::write(tmp.path.join("a.txt"), "hello, changed on disk\n").unwrap();
+    let err = run_tool(&reg, "edit", edit_args("a.txt", "hello", "bye"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "a.txt has been modified since it was last read. Read it again before editing."
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("a.txt")).unwrap(),
+        "hello, changed on disk\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn write_new_file_needs_no_read() {
+    let tmp = TempDir::new("guard-write-new");
+    let reg = guard_registry(&tmp.path);
+    run_tool(
+        &reg,
+        "write",
+        json!({"path": "sub/new.txt", "content": "fresh\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("sub/new.txt")).unwrap(),
+        "fresh\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn write_existing_requires_read() {
+    let tmp = TempDir::new("guard-write-existing");
+    fs::write(tmp.path.join("a.txt"), "old\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    let err = run_tool(&reg, "write", json!({"path": "a.txt", "content": "new\n"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "You must read a.txt before editing it. Use the read tool first."
+    );
+    assert_eq!(fs::read_to_string(tmp.path.join("a.txt")).unwrap(), "old\n");
+
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "write", json!({"path": "a.txt", "content": "new\n"}))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(tmp.path.join("a.txt")).unwrap(), "new\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_after_own_edit_needs_no_reread() {
+    let tmp = TempDir::new("guard-own-edit");
+    fs::write(tmp.path.join("a.txt"), "one two three\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "edit", edit_args("a.txt", "one", "1"))
+        .await
+        .unwrap();
+    run_tool(&reg, "edit", edit_args("a.txt", "two", "2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("a.txt")).unwrap(),
+        "1 2 three\n"
+    );
+}
