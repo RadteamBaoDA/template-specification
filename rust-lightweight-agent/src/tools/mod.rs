@@ -13,6 +13,7 @@ pub mod shell;
 pub mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -433,6 +434,15 @@ impl ToolRegistry {
         Ok(prepared.arguments.clone())
     }
 
+    fn queued_path(
+        &self,
+        raw: Option<&Value>,
+        resolve: fn(&WorkspaceRoot, &str) -> Result<PathBuf, String>,
+    ) -> Option<PathBuf> {
+        let raw = raw?.as_str()?;
+        resolve(&self.workspace, raw).ok()
+    }
+
     pub async fn execute(
         &self,
         call: &ToolCall,
@@ -459,34 +469,57 @@ impl ToolRegistry {
             return Err(format!("Tool {} is disabled in read-only mode", call.name));
         }
         match call.name.as_str() {
-            "read" => read::execute(&self.workspace, args),
+            "read" => {
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                run_blocking(move || read::execute(&ws, &args)).await
+            }
             "edit" => {
-                if let Some(raw_path) = args.get("path").and_then(Value::as_str)
-                    && let Ok(resolved) = self.workspace.resolve_existing_for_write(raw_path)
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                match self.queued_path(args.get("path"), WorkspaceRoot::resolve_existing_for_write)
                 {
-                    let ws = &self.workspace;
-                    self.mutation_queue
-                        .with_file_mutation_queue(&resolved, || async { edit::execute(ws, args) })
-                        .await
-                } else {
-                    edit::execute(&self.workspace, args)
+                    Some(resolved) => {
+                        self.mutation_queue
+                            .with_file_mutation_queue(&resolved, || {
+                                run_blocking(move || edit::execute(&ws, &args))
+                            })
+                            .await
+                    }
+                    None => run_blocking(move || edit::execute(&ws, &args)).await,
                 }
             }
             "write" => {
-                if let Some(raw_path) = args.get("path").and_then(Value::as_str)
-                    && let Ok(resolved) = self.workspace.resolve_for_write(raw_path)
-                {
-                    let ws = &self.workspace;
-                    self.mutation_queue
-                        .with_file_mutation_queue(&resolved, || async { write::execute(ws, args) })
-                        .await
-                } else {
-                    write::execute(&self.workspace, args)
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                match self.queued_path(args.get("path"), WorkspaceRoot::resolve_for_write) {
+                    Some(resolved) => {
+                        self.mutation_queue
+                            .with_file_mutation_queue(&resolved, || {
+                                run_blocking(move || write::execute(&ws, &args))
+                            })
+                            .await
+                    }
+                    None => run_blocking(move || write::execute(&ws, &args)).await,
                 }
             }
-            "grep" => grep::execute(&self.workspace, args),
-            "find" => find::execute(&self.workspace, args),
-            "ls" => ls::execute(&self.workspace, args),
+            "grep" => {
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                let cancel = cancel.clone();
+                run_blocking(move || grep::execute(&ws, &args, &cancel)).await
+            }
+            "find" => {
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                let cancel = cancel.clone();
+                run_blocking(move || find::execute(&ws, &args, &cancel)).await
+            }
+            "ls" => {
+                let ws = self.workspace.clone();
+                let args = args.clone();
+                run_blocking(move || ls::execute(&ws, &args)).await
+            }
             "bash" => {
                 shell::execute_with_progress(
                     shell::ShellKind::Bash,
@@ -950,4 +983,14 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
         }),
         other => Err(format!("Unknown built-in tool: {other}")),
     }
+}
+
+/// Runs a blocking file tool off the async runtime so cancellation and other tasks stay responsive.
+async fn run_blocking<F>(f: F) -> Result<AgentToolResult, String>
+where
+    F: FnOnce() -> Result<AgentToolResult, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("Tool task failed: {err}"))?
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head, truncate_line};
 use crate::agent::types::{AgentToolResult, Block, Fields};
@@ -56,7 +57,11 @@ pub fn description() -> String {
     )
 }
 
-pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResult, String> {
+pub fn execute(
+    workspace: &WorkspaceRoot,
+    args: &Fields,
+    cancel: &CancellationToken,
+) -> Result<AgentToolResult, String> {
     let input: GrepInput = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|err| format!("Invalid grep arguments: {err}"))?;
     if input.pattern.is_empty() {
@@ -82,7 +87,10 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
         files.push(target.clone());
     } else if target.is_dir() {
         let mut ig = GitIgnore::default();
-        collect_files(&target, &target, &mut ig, &mut files);
+        collect_files(&target, &target, &mut ig, &mut files, cancel);
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         files.sort();
     } else {
         return Err(format!(
@@ -98,6 +106,9 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
     let mut any_line_truncated = false;
 
     'outer: for file in files {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         let rel = if single_file {
             workspace.rel_posix(&file)
         } else {
@@ -205,7 +216,13 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
     })
 }
 
-fn collect_files(dir: &Path, root: &Path, ig: &mut GitIgnore, out: &mut Vec<PathBuf>) {
+fn collect_files(
+    dir: &Path,
+    root: &Path,
+    ig: &mut GitIgnore,
+    out: &mut Vec<PathBuf>,
+    cancel: &CancellationToken,
+) {
     ig.load_dir(dir, root);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -214,6 +231,9 @@ fn collect_files(dir: &Path, root: &Path, ig: &mut GitIgnore, out: &mut Vec<Path
     paths.sort();
 
     for path in paths {
+        if cancel.is_cancelled() {
+            return;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -236,7 +256,7 @@ fn collect_files(dir: &Path, root: &Path, ig: &mut GitIgnore, out: &mut Vec<Path
             continue;
         }
         if is_dir {
-            collect_files(&path, root, ig, out);
+            collect_files(&path, root, ig, out, cancel);
         } else if meta.is_file() {
             out.push(path);
         }

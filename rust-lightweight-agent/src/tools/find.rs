@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
 use crate::agent::types::{AgentToolResult, Block, Fields};
@@ -44,7 +45,11 @@ pub fn description() -> String {
     )
 }
 
-pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResult, String> {
+pub fn execute(
+    workspace: &WorkspaceRoot,
+    args: &Fields,
+    cancel: &CancellationToken,
+) -> Result<AgentToolResult, String> {
     let input: FindInput = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|err| format!("Invalid find arguments: {err}"))?;
     if input.pattern.trim().is_empty() {
@@ -67,7 +72,11 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
         effective_limit,
         &mut matches,
         &mut limit_reached,
+        cancel,
     );
+    if cancel.is_cancelled() {
+        return Err("Operation aborted".into());
+    }
 
     if matches.is_empty() {
         return Ok(AgentToolResult {
@@ -125,8 +134,9 @@ fn walk_find(
     limit: usize,
     out: &mut Vec<String>,
     limit_reached: &mut bool,
+    cancel: &CancellationToken,
 ) {
-    if *limit_reached {
+    if *limit_reached || cancel.is_cancelled() {
         return;
     }
     ig.load_dir(dir, root);
@@ -137,7 +147,7 @@ fn walk_find(
     paths.sort();
 
     for path in paths {
-        if *limit_reached {
+        if *limit_reached || cancel.is_cancelled() {
             return;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -169,7 +179,7 @@ fn walk_find(
                 }
                 out.push(format!("{rel}/"));
             }
-            walk_find(&path, root, pattern, ig, limit, out, limit_reached);
+            walk_find(&path, root, pattern, ig, limit, out, limit_reached, cancel);
         } else if meta.is_file() && glob_matches(pattern, &rel) {
             if out.len() >= limit {
                 *limit_reached = true;
