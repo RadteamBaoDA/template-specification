@@ -47,6 +47,11 @@ pub trait Tools: Sized {
         false
     }
 
+    /// Canonical tool name for a case-variant call name, if any.
+    fn canonical_tool_name(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     async fn execute_batch_parallel(
         &mut self,
         prepared: Vec<(ToolCall, Fields)>,

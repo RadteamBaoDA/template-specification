@@ -381,6 +381,12 @@ impl ToolRegistry {
         std::borrow::Cow::Borrowed(call)
     }
 
+    /// Canonical (lowercase) name when `name` is a case variant of a registered tool.
+    pub fn canonical_name(&self, name: &str) -> Option<String> {
+        let lower = name.to_lowercase();
+        (!self.tools.contains_key(name) && self.tools.contains_key(&lower)).then_some(lower)
+    }
+
     fn not_found(&self, name: &str) -> String {
         let names: Vec<&str> = self.order.iter().map(String::as_str).collect();
         format!(

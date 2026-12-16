@@ -1248,6 +1248,10 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         self.registry.tool_is_sequential(name)
     }
 
+    fn canonical_tool_name(&self, name: &str) -> Option<String> {
+        self.registry.canonical_name(name)
+    }
+
     async fn execute_batch_parallel(
         &mut self,
         prepared: Vec<(ToolCall, Fields)>,
@@ -1418,6 +1422,10 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
 
     fn has_tool(&self, name: &str) -> bool {
         self.registry.has_tool(name)
+    }
+
+    fn canonical_tool_name(&self, name: &str) -> Option<String> {
+        self.registry.canonical_name(name)
     }
 
     fn monotonic_ms(&mut self) -> f64 {

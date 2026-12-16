@@ -600,3 +600,47 @@ async fn harness_parallel_tool_batching_anthropic_cache_control_and_image_tool_r
     assert!(stats.cache_hit_rate > 40.0);
     assert!(harness.context_breakdown().calibrated);
 }
+
+#[tokio::test]
+async fn harness_canonicalises_tool_call_names_before_dispatch() {
+    let tmp = TempDir::new("canon");
+    fs::write(tmp.path.join("a.txt"), "hello").unwrap();
+    let turns = vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})],
+    ];
+    let (base_url, _req_rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let msgs = harness
+        .prompt("go", &mut provider, Some(ev_tx), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut starts = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let AgentEvent::ToolExecutionStart { tool_name, .. } = ev {
+            starts.push(tool_name);
+        }
+    }
+    assert_eq!(starts, vec!["read"]);
+    let stored: Vec<String> = msgs
+        .iter()
+        .flat_map(|m| match m {
+            Message::Assistant { content, .. } => content.clone(),
+            _ => vec![],
+        })
+        .filter_map(|b| match b {
+            Block::ToolCall(c) => Some(c.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored, vec!["read"]);
+}

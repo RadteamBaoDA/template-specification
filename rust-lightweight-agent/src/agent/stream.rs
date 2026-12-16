@@ -48,6 +48,7 @@ pub(super) async fn stream_assistant_response(
     let Message::Assistant {
         stop_reason,
         metadata,
+        content,
         ..
     } = &mut message
     else {
@@ -55,6 +56,13 @@ pub(super) async fn stream_assistant_response(
     };
     if *stop_reason == StopReason::Pending {
         return Err("pending is not terminal".into());
+    }
+    for block in content.iter_mut() {
+        if let Block::ToolCall(call) = block
+            && let Some(name) = host.canonical_tool_name(&call.name)
+        {
+            call.name = name;
+        }
     }
     metadata.insert(
         "thinkingLevel".into(),
