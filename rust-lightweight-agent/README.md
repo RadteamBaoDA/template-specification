@@ -115,7 +115,7 @@ Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pat
 
 ### Shell Environment Scrubbing
 
-`bash` children do not inherit secret-looking environment variables (names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, or `CREDENTIAL`). Opt specific variables back in with `--shell-env NAME` (repeatable); there is no default allowlist.
+`bash` children do not inherit secret-looking environment variables (names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, or `CREDENTIAL`). Opt specific variables back in with `--shell-env NAME` (repeatable); there is no default allowlist. The same scrubbing applies to stdio MCP servers; `--shell-env NAME` passes a variable to them too, and a server's own `env`/`environment` map is always applied.
 
 ### MCP Configuration
 
@@ -130,7 +130,7 @@ Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pat
 
 - `timeout` (ms): connect timeout, default 30,000; per-request timeout, default 60,000.
 - `enabled: false`: the server is never started and reports status `disabled`; otherwise status is `connected` or `failed`.
-- `cwd`: native `mcp_servers` shape only. Working directory of a local (stdio) server, relative to the workspace. The opencode shape does not read `cwd`, so use the native shape to set it.
+- `cwd`: native `mcpServers` shape (or the JSON array form) only. Working directory of a local (stdio) server, relative to the workspace. The opencode shape does not read `cwd`, so use the native shape to set it.
 - Protocol: requests `2025-11-25`, accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. All servers connect in parallel; list calls paginate by cursor.
 - Tool names are sanitized and capped at 64 characters; `tools/list_changed` notifications refresh the tool list.
 - Results: `isError` becomes a tool error; image content is mapped to image blocks (up to 5 MiB). `ping` and `roots/list` server requests are answered; unknown ones get `-32601`. A dying stdio server fails pending calls immediately.
@@ -148,6 +148,7 @@ Workspace-local configuration uses `.agent/` and `.agents/`:
 Two Dockerfiles are included for containerized deployments:
 
 - [`Dockerfile.sandbox`](Dockerfile.sandbox): Debian `bookworm-slim` runtime with `bash`, `ca-certificates`, `curl`, `git`, `openssl`, `procps`, `python3`, exposing port `8443` and defaulting to `wss-serve`.
+  The agent spawns child processes (`bash`, stdio MCP servers); run the container under an init (`docker run --init` or tini) so orphaned background children are reaped.
 - [`Dockerfile`](Dockerfile): Distroless fail-closed `bridge` runtime image with third-party notices at `/usr/share/licenses/earendil/LICENSE`.
 
 Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, `docker`, and `opensandbox` modes plus live FE interaction/permission flows via `interaction_request` / `interaction_response`).

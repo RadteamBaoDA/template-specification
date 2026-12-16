@@ -59,13 +59,13 @@ xychart-beta
 | **Pinned Loop Trace Parity** (`cargo test --release --locked --test trace_manifest`) | **0.01s** (`14/14` SHA-256 pairs matched) | — | Deterministic harness/event stream parity |
 
 > [!NOTE]
-> Rust columns re-measured 2026-12-16 on the tool/MCP parity branch (`node benchmarks/run-benchmark.mjs`, rust-only, `--baseline-cmd` omitted); TS reference columns are carried over from the original run. The release binary grew to `11,880,448 B` (limit `12,215,808 B`) from the `ignore`/`globset` crates and the new tools. W3 median stayed within +3% (`6.28-6.74 ms` over 5 runs). W4 median is bimodal on this host (`~16 ms` or `~30 ms` per run, min `15.6 ms` every run, vs the earlier `20.66 ms`): the five runs gave `16.85`, `31.14`, `30.36`, `29.70`, `16.16 ms`; the table reports the last run.
+> Rust columns re-measured 2026-12-16 on the tool/MCP parity branch (`node benchmarks/run-benchmark.mjs`, rust-only, `--baseline-cmd` omitted); TS reference columns are carried over from the original run. The release binary grew to `11,880,448 B` (limit `12,215,808 B`) from the `ignore`/`globset` crates and the new tools. W3 median stayed within +3% (`6.28-6.74 ms` over 5 runs). W4 median is bimodal on this host (`~16 ms` or `~30 ms` per run, min `15.6 ms` every run, vs the earlier `20.66 ms`): the five runs gave `16.85`, `31.14`, `30.36`, `29.70`, `16.16 ms`; the table shows the range and the chart uses the median of the five run medians (29.70 ms).
 
 ```mermaid
 xychart-beta
     title "Warm Steady-State Median Latency (ms - lower is better)"
     x-axis ["W1 Stream-20", "W2 Code-Loop", "W3 Batch-6", "W4 Search-200 (Rust only)"]
-    y-axis "ms" 0 --> 25
+    y-axis "ms" 0 --> 35
     bar [1.27, 19.70, 6.39, 29.70]
     bar [4.12, 17.72, 10.09, 0]
 ```
