@@ -162,12 +162,17 @@ struct OutState {
     kind: ShellKind,
     /// Bytes appended since the last progress tick (None when nobody listens).
     pending: Option<Vec<u8>>,
+    /// Set once the tool has returned: late bytes from background children are discarded.
+    detached: bool,
 }
 
 impl OutState {
     fn push(&mut self, chunk: &[u8]) {
         const CAP: usize = 2 * DEFAULT_MAX_BYTES;
         self.total += chunk.len();
+        if self.detached {
+            return;
+        }
         self.ring.extend_from_slice(chunk);
         // The ring still holds all output when `total` first crosses the cap (CAP > MAX).
         if self.spill.is_none() && self.total > DEFAULT_MAX_BYTES {
@@ -372,6 +377,7 @@ pub async fn execute_with_progress(
                 spill_dir: out_dir,
                 kind,
                 pending: progress_tx.as_ref().map(|_| Vec::new()),
+                detached: false,
             }));
             let (done_tx, done_rx) = std_mpsc::channel();
             spawn_reader(child.stdout.take(), state.clone(), done_tx.clone());
@@ -427,6 +433,7 @@ pub async fn execute_with_progress(
                     break;
                 }
             }
+            state.lock().unwrap().detached = true;
             if let Some(ref tx) = progress_tx {
                 let mut guard = state.lock().unwrap();
                 let total = guard.total;

@@ -205,6 +205,27 @@ fn read_rejects_binary_and_reads_latin1() {
 }
 
 #[test]
+fn read_caps_huge_single_line() {
+    let tmp = TempDir::new("read-hugeline");
+    fs::write(
+        tmp.path.join("big.txt"),
+        format!("{}\nb\n", "a".repeat(1 << 20)),
+    )
+    .unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let out = read_ok(&ws, json!({"path": "big.txt"})).unwrap();
+    assert!(
+        out.contains(&format!(
+            "1: {}... (line truncated to 2000 chars)",
+            "a".repeat(2000)
+        )),
+        "{}",
+        &out[..200.min(out.len())]
+    );
+    assert!(out.contains("2: b"), "{out}");
+}
+
+#[test]
 fn read_lists_directory() {
     let tmp = TempDir::new("read-dir");
     fs::create_dir_all(tmp.path.join("sub")).unwrap();
@@ -745,6 +766,47 @@ async fn bash_timeout_reports_metadata() {
     );
     assert!(text.contains("<shell_metadata>"), "{text}");
     assert!(text.contains("exceeding timeout 1 s"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_abort_returns_user_aborted() {
+    let tmp = TempDir::new("bash-abort");
+    let reg = bash_registry(&tmp.path, &[]);
+    let args = fields(json!({"command": "sleep 30"}));
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c2.cancel();
+    });
+    let started = Instant::now();
+    let err = reg
+        .execute(&call("bash", &args), &args, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "User aborted the command");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn bash_timeout_kills_process_group() {
+    let tmp = TempDir::new("bash-pgroup");
+    let reg = bash_registry(&tmp.path, &[]);
+    let started = Instant::now();
+    let _ = bash_text(
+        &reg,
+        json!({"command": "sleep 30 & echo $! > bg.pid; wait", "timeout": 1}),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(6));
+    let pid = fs::read_to_string(tmp.path.join("bg.pid")).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "background child survived the timeout");
 }
 
 #[tokio::test(flavor = "current_thread")]

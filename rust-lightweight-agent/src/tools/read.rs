@@ -15,6 +15,7 @@ use crate::tools::path::WorkspaceRoot;
 
 const DEFAULT_LINE_LIMIT: usize = 2_000;
 const MAX_LINE_CHARS: usize = 2_000;
+const LINE_BYTE_CAP: u64 = 4 * MAX_LINE_CHARS as u64 + 4;
 const MAX_OUTPUT_BYTES: usize = DEFAULT_MAX_BYTES;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const SNIFF_BYTES: u64 = 4_096;
@@ -214,7 +215,16 @@ fn list_directory(
             "Offset {offset} is out of range for this directory ({total} entries)"
         ));
     }
-    let end = offset.saturating_sub(1).saturating_add(limit).min(total);
+    let mut end = offset.saturating_sub(1).saturating_add(limit).min(total);
+    // Same byte cap as every other tool: stop adding entries once it would be exceeded.
+    let mut bytes = 0usize;
+    for (i, name) in names[offset - 1..end].iter().enumerate() {
+        bytes += name.len() + 1;
+        if bytes > MAX_OUTPUT_BYTES {
+            end = offset - 1 + i;
+            break;
+        }
+    }
     let mut lines: Vec<String> = names[offset - 1..end].to_vec();
     let truncated = end < total;
     if truncated {
@@ -325,8 +335,29 @@ fn stream_lines<R: BufRead>(
     let mut collecting = true;
     loop {
         raw.clear();
-        if reader.read_until(b'\n', &mut raw).map_err(read_err)? == 0 {
+        // Bounded per line: a multi-GB single line must not be buffered whole.
+        if (&mut reader)
+            .take(LINE_BYTE_CAP)
+            .read_until(b'\n', &mut raw)
+            .map_err(read_err)?
+            == 0
+        {
             break;
+        }
+        if raw.len() as u64 == LINE_BYTE_CAP && raw.last() != Some(&b'\n') {
+            // Drain the rest of the line without storing it; it counts as one line.
+            loop {
+                let buf = reader.fill_buf().map_err(read_err)?;
+                if buf.is_empty() {
+                    break;
+                }
+                let found = buf.iter().position(|&b| b == b'\n');
+                let used = found.map_or(buf.len(), |i| i + 1);
+                reader.consume(used);
+                if found.is_some() {
+                    break;
+                }
+            }
         }
         total += 1;
         if !collecting || total < offset {
