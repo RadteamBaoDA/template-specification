@@ -246,7 +246,7 @@ fn patch_keeps_base_and_validates_the_result_with_a_trusted_diff() {
     let candidate = propose_patch(
         edits.clone(),
         std::slice::from_ref(&source),
-        &[source.path.clone()],
+        std::slice::from_ref(&source.path),
         |files| {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path, "src/a.rs");

@@ -132,7 +132,7 @@ pub fn load_skills_from_dir_with_mode(
     mode: SkillDiscoveryMode,
 ) -> LoadSkillsResult {
     let mut ig = IgnoreRules::default();
-    load_skills_from_dir_internal(dir, source, mode, true, &mut ig, dir)
+    load_skills_from_dir_internal(dir, source, mode, true, &mut ig)
 }
 
 pub fn find_git_repo_root(start_dir: &Path) -> Option<PathBuf> {
@@ -380,7 +380,6 @@ fn load_skills_from_dir_internal(
     mode: SkillDiscoveryMode,
     is_root: bool,
     ig: &mut IgnoreRules,
-    root: &Path,
 ) -> LoadSkillsResult {
     let mut skills = Vec::new();
     let mut diagnostics = Vec::new();
@@ -425,7 +424,7 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            let sub = load_skills_from_dir_internal(&entry, source, mode, false, ig, root);
+            let sub = load_skills_from_dir_internal(&entry, source, mode, false, ig);
             skills.extend(sub.skills);
             diagnostics.extend(sub.diagnostics);
         } else if meta.is_file()

@@ -402,8 +402,8 @@ pub fn build_unified_diff(
             ops.push(Op::Insert(line, prefix + j + 1));
         }
     }
-    for k in n - suffix..n {
-        ops.push(Op::Equal(old_lines[k], k + 1, k + m + 1 - n));
+    for (k, line) in old_lines.iter().enumerate().take(n).skip(n - suffix) {
+        ops.push(Op::Equal(line, k + 1, k + m + 1 - n));
     }
 
     let first_changed_line = ops.iter().find_map(|op| match *op {
