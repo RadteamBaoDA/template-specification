@@ -16,6 +16,8 @@ pub struct SingleEditInput {
     pub old_text: String,
     #[serde(rename = "newText")]
     pub new_text: String,
+    #[serde(rename = "replaceAll", default)]
+    pub replace_all: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,7 +38,8 @@ pub fn schema() -> Value {
                     "type": "object",
                     "properties": {
                         "oldText": { "type": "string", "description": "Exact text for one targeted replacement. Must be unique in the original file." },
-                        "newText": { "type": "string", "description": "Replacement text for this targeted edit." }
+                        "newText": { "type": "string", "description": "Replacement text for this targeted edit." },
+                        "replaceAll": { "type": "boolean", "description": "Replace every occurrence of oldText (default false)" }
                     },
                     "required": ["oldText", "newText"],
                     "additionalProperties": false
@@ -134,6 +137,7 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
         .map(|e| EditOp {
             old_text: e.old_text,
             new_text: e.new_text,
+            replace_all: e.replace_all,
         })
         .collect();
     let applied = apply_edits_to_original_content(&raw, &ops)?;
@@ -141,10 +145,20 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
         .map_err(|err| format!("Failed to write {}: {err}", input.path))?;
 
     let rel = workspace.rel_posix(&abs);
+    let diff_lines: Vec<&str> = applied.unified_diff.lines().collect();
+    let shown = if diff_lines.len() > 60 {
+        format!(
+            "{}\n... ({} more diff lines)",
+            diff_lines[..60].join("\n"),
+            diff_lines.len() - 60
+        )
+    } else {
+        diff_lines.join("\n")
+    };
     let patch = format!("--- a/{rel}\n+++ b/{rel}\n{}", applied.unified_diff);
     Ok(AgentToolResult {
         content: vec![Block::Text {
-            text: format!("Successfully replaced text in {}.", input.path),
+            text: format!("Edit applied successfully.\n\n{shown}"),
             metadata: Fields::new(),
         }],
         details: json!({

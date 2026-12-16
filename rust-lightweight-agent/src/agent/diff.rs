@@ -1,13 +1,14 @@
-//! Fuzzy text matching, edit replacement application, and unified diff generation
-//! edit application, and unified diff generation (MIT, see third_party/earendil/LICENSE).
+//! Edit replacement application (replacer chain, byte-exact splice) and unified diff generation
+//! (MIT, see third_party/earendil/LICENSE).
 
 use crate::agent::frontmatter::split_bom;
-use crate::agent::text::{TextReplacement, apply_replacements_to_original, normalize_to_lf};
+use crate::agent::text::normalize_to_lf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditOp {
     pub old_text: String,
     pub new_text: String,
+    pub replace_all: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,142 +18,307 @@ pub struct AppliedEdit {
     pub first_changed_line: Option<usize>,
 }
 
-pub fn normalize_for_fuzzy_match(text: &str) -> String {
-    let stripped_lines: Vec<String> = text
-        .split('\n')
-        .map(|line| line.trim_end().to_owned())
-        .collect();
-    let joined = stripped_lines.join("\n");
-    let mut out = String::with_capacity(joined.len());
-    for ch in joined.chars() {
-        let mapped = match ch {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-            | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        };
-        out.push(mapped);
+const ERR_NOT_FOUND: &str = "Could not find oldText in the file. It must match exactly, including whitespace, indentation, and line endings.";
+const ERR_MULTIPLE: &str = "Found multiple matches for oldText. Provide more surrounding context to make the match unique, or set replaceAll.";
+const ERR_IDENTICAL: &str = "No changes to apply: oldText and newText are identical.";
+const ERR_EMPTY: &str =
+    "oldText cannot be empty when editing an existing file. Use write for a full-file replacement.";
+const ERR_DISPROPORTIONATE: &str = "Refusing replacement because the matched span is much larger than oldText. Provide a more precise oldText.";
+
+type Replacer = for<'a> fn(&'a str, &'a str) -> Vec<&'a str>;
+
+/// Opencode-style chain subset: each replacer yields candidate substrings of the body.
+const REPLACERS: [Replacer; 5] = [
+    simple,
+    line_trimmed,
+    whitespace_normalized,
+    indentation_flexible,
+    trimmed_boundary,
+];
+
+fn simple<'a>(_body: &'a str, find: &'a str) -> Vec<&'a str> {
+    vec![find]
+}
+
+/// Byte ranges of each line, excluding its `\n` / `\r\n` terminator.
+fn line_spans(body: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (i, b) in body.bytes().enumerate() {
+        if b == b'\n' {
+            let end = if i > start && body.as_bytes()[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            spans.push((start, end));
+            start = i + 1;
+        }
+    }
+    spans.push((start, body.len()));
+    spans
+}
+
+fn line_trimmed<'a>(body: &'a str, find: &'a str) -> Vec<&'a str> {
+    let lines = line_spans(body);
+    let mut search: Vec<&str> = find.split('\n').collect();
+    let trailing_newline = search.last() == Some(&"");
+    if trailing_newline {
+        search.pop();
+    }
+    let mut out = Vec::new();
+    if search.is_empty() || search.len() > lines.len() {
+        return out;
+    }
+    for i in 0..=lines.len() - search.len() {
+        let ok = search
+            .iter()
+            .enumerate()
+            .all(|(j, s)| body[lines[i + j].0..lines[i + j].1].trim() == s.trim());
+        if ok {
+            let start = lines[i].0;
+            let mut end = lines[i + search.len() - 1].1;
+            if trailing_newline {
+                if body[end..].starts_with("\r\n") {
+                    end += 2;
+                } else if body[end..].starts_with('\n') {
+                    end += 1;
+                }
+            }
+            out.push(&body[start..end]);
+        }
     }
     out
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Find `words` separated by one-or-more whitespace chars, anywhere inside `line`.
+fn find_word_run<'a>(line: &'a str, words: &[&str]) -> Option<&'a str> {
+    for (start, _) in line.char_indices() {
+        let mut pos = start;
+        let mut ok = true;
+        for (k, w) in words.iter().enumerate() {
+            if k > 0 {
+                let rest = &line[pos..];
+                let trimmed = rest.trim_start();
+                if trimmed.len() == rest.len() {
+                    ok = false;
+                    break;
+                }
+                pos += rest.len() - trimmed.len();
+            }
+            if !line[pos..].starts_with(w) {
+                ok = false;
+                break;
+            }
+            pos += w.len();
+        }
+        if ok {
+            return Some(&line[start..pos]);
+        }
+    }
+    None
+}
+
+fn whitespace_normalized<'a>(body: &'a str, find: &'a str) -> Vec<&'a str> {
+    let norm_find = collapse_ws(find);
+    let mut out = Vec::new();
+    if norm_find.is_empty() {
+        return out;
+    }
+    let lines = line_spans(body);
+    let words: Vec<&str> = find.split_whitespace().collect();
+    for &(s, e) in &lines {
+        let line = &body[s..e];
+        let norm = collapse_ws(line);
+        if norm == norm_find {
+            out.push(line);
+        } else if norm.contains(&norm_find)
+            && let Some(m) = find_word_run(line, &words)
+        {
+            out.push(m);
+        }
+    }
+    let n = find.split('\n').count();
+    if n > 1 && n <= lines.len() {
+        for i in 0..=lines.len() - n {
+            let block = &body[lines[i].0..lines[i + n - 1].1];
+            if collapse_ws(block) == norm_find {
+                out.push(block);
+            }
+        }
+    }
+    out
+}
+
+fn remove_indentation(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take_while(|c| c.is_whitespace()).count())
+        .min();
+    let Some(min_indent) = min_indent else {
+        return text.to_owned();
+    };
+    lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                *l
+            } else {
+                match l.char_indices().nth(min_indent) {
+                    Some((i, _)) => &l[i..],
+                    None => "",
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn indentation_flexible<'a>(body: &'a str, find: &'a str) -> Vec<&'a str> {
+    let norm_find = remove_indentation(find);
+    let lines = line_spans(body);
+    let n = find.split('\n').count();
+    let mut out = Vec::new();
+    if n > lines.len() {
+        return out;
+    }
+    for i in 0..=lines.len() - n {
+        let block = &body[lines[i].0..lines[i + n - 1].1];
+        if remove_indentation(block) == norm_find {
+            out.push(block);
+        }
+    }
+    out
+}
+
+fn trimmed_boundary<'a>(body: &'a str, find: &'a str) -> Vec<&'a str> {
+    let trimmed = find.trim();
+    let mut out = Vec::new();
+    if trimmed == find {
+        return out;
+    }
+    if body.contains(trimmed) {
+        out.push(trimmed);
+    }
+    let lines = line_spans(body);
+    let n = find.split('\n').count();
+    if n <= lines.len() {
+        for i in 0..=lines.len() - n {
+            let block = &body[lines[i].0..lines[i + n - 1].1];
+            if block.trim() == trimmed {
+                out.push(block);
+            }
+        }
+    }
+    out
+}
+
+fn is_disproportionate(span: &str, old: &str) -> bool {
+    let old_lines = old.split('\n').count();
+    let span_lines = span.split('\n').count();
+    if span_lines >= (old_lines + 3).max(old_lines * 2) {
+        return true;
+    }
+    if old_lines == 1 {
+        return false;
+    }
+    let old_len = old.trim().chars().count();
+    span.trim().chars().count() > (old_len + 500).max(old_len * 4)
+}
+
+/// Resolve one edit to byte spans of `body` (all occurrences when `replace_all`).
+fn locate(body: &str, old: &str, replace_all: bool) -> Result<Vec<(usize, usize)>, &'static str> {
+    let mut found = false;
+    for replacer in REPLACERS {
+        for cand in replacer(body, old) {
+            let spans: Vec<(usize, usize)> = body
+                .match_indices(cand)
+                .map(|(i, m)| (i, i + m.len()))
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
+            found = true;
+            if is_disproportionate(cand, old) {
+                return Err(ERR_DISPROPORTIONATE);
+            }
+            if replace_all || spans.len() == 1 {
+                return Ok(spans);
+            }
+        }
+    }
+    Err(if found { ERR_MULTIPLE } else { ERR_NOT_FOUND })
 }
 
 pub fn apply_edits_to_original_content(raw: &str, edits: &[EditOp]) -> Result<AppliedEdit, String> {
     if edits.is_empty() {
         return Err("Edit requires at least one replacement.".into());
     }
-    let (bom, content) = split_bom(raw);
-    let normalized = normalize_to_lf(content);
-    let fuzzy_content = normalize_for_fuzzy_match(&normalized);
-    let mut use_fuzzy = false;
-
-    let mut matched_ranges: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
-    for (idx, edit) in edits.iter().enumerate() {
-        let old_norm = normalize_to_lf(&edit.old_text);
-        let new_norm = normalize_to_lf(&edit.new_text);
-        if old_norm.is_empty() {
-            return Err(format!("Edit #{idx}: oldText must not be empty."));
-        }
-        if let Some((start, end)) = find_unique_byte_range(&normalized, &old_norm)? {
-            matched_ranges.push((start, end, new_norm.into_owned()));
+    let (bom, body) = split_bom(raw);
+    let crlf = body.contains("\r\n");
+    let to_file_endings = |t: &str| {
+        let lf = normalize_to_lf(t);
+        if crlf {
+            lf.replace('\n', "\r\n")
         } else {
-            let fuzzy_old = normalize_for_fuzzy_match(&old_norm);
-            let fuzzy_matches = find_all_byte_ranges(&fuzzy_content, &fuzzy_old);
-            if fuzzy_matches.is_empty() {
-                return Err(format!(
-                    "Could not find the exact text in file for edit #{idx}."
-                ));
-            }
-            if fuzzy_matches.len() > 1 {
-                return Err(format!(
-                    "Found {} occurrences of oldText for edit #{idx}; oldText must be unique.",
-                    fuzzy_matches.len()
-                ));
-            }
-            use_fuzzy = true;
-            let (fstart, fend) = fuzzy_matches[0];
-            matched_ranges.push((fstart, fend, new_norm.into_owned()));
+            lf.into_owned()
+        }
+    };
+
+    // (start, end, edit index, replacement)
+    let mut spans: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        let prefix = if edits.len() > 1 {
+            format!("edits[{idx}]: ")
+        } else {
+            String::new()
+        };
+        if edit.old_text.is_empty() {
+            return Err(format!("{prefix}{ERR_EMPTY}"));
+        }
+        if edit.old_text == edit.new_text {
+            return Err(format!("{prefix}{ERR_IDENTICAL}"));
+        }
+        let old = to_file_endings(&edit.old_text);
+        let new = to_file_endings(&edit.new_text);
+        let found = locate(body, &old, edit.replace_all).map_err(|e| format!("{prefix}{e}"))?;
+        for (s, e) in found {
+            spans.push((s, e, idx, new.clone()));
         }
     }
 
-    matched_ranges.sort_by_key(|(start, _, _)| *start);
-    for pair in matched_ranges.windows(2) {
+    spans.sort_by_key(|(s, e, ..)| (*s, *e));
+    for pair in spans.windows(2) {
         if pair[0].1 > pair[1].0 {
-            return Err(
-                "Edits overlap or are nested; merge adjacent changes into one edit.".into(),
-            );
+            let (a, b) = (pair[0].2.min(pair[1].2), pair[0].2.max(pair[1].2));
+            return Err(format!(
+                "edits[{a}] and edits[{b}] overlap. Merge them into one edit."
+            ));
         }
     }
 
-    let base_for_utf16: &str = if use_fuzzy {
-        &fuzzy_content
-    } else {
-        normalized.as_ref()
-    };
-
-    let mut byte_pos = 0usize;
-    let mut utf16_pos = 0usize;
-    let mut replacements = Vec::with_capacity(matched_ranges.len());
-    for (start, end, new_text) in &matched_ranges {
-        utf16_pos += base_for_utf16[byte_pos..*start].encode_utf16().count();
-        let match_len = base_for_utf16[*start..*end].encode_utf16().count();
-        replacements.push(TextReplacement {
-            match_index: utf16_pos,
-            match_length: match_len,
-            new_text: new_text.clone(),
-        });
-        byte_pos = *end;
-        utf16_pos += match_len;
+    let mut updated_body = String::with_capacity(body.len());
+    let mut pos = 0;
+    for (s, e, _, new) in &spans {
+        updated_body.push_str(&body[pos..*s]);
+        updated_body.push_str(new);
+        pos = *e;
     }
+    updated_body.push_str(&body[pos..]);
 
-    let updated_body = if use_fuzzy {
-        let mut out = fuzzy_content.clone();
-        for (start, end, new_text) in matched_ranges.iter().rev() {
-            out.replace_range(*start..*end, new_text);
-        }
-        out
-    } else {
-        apply_replacements_to_original(content, &replacements)
-            .map_err(|_| "Invalid UTF-16 replacement offset.".to_owned())?
-    };
-
-    let old_lf = normalized.as_ref();
-    let new_lf_owned = normalize_to_lf(&updated_body);
-    let new_lf = new_lf_owned.as_ref();
-    if old_lf == new_lf {
-        return Err("No changes made to file; replacement produced identical content.".into());
-    }
-
-    let (unified_diff, first_changed_line) = build_unified_diff(old_lf, new_lf, 3);
+    let (unified_diff, first_changed_line) =
+        build_unified_diff(&normalize_to_lf(body), &normalize_to_lf(&updated_body), 3);
     Ok(AppliedEdit {
         updated: format!("{bom}{updated_body}"),
         unified_diff,
         first_changed_line,
     })
-}
-
-fn find_unique_byte_range(haystack: &str, needle: &str) -> Result<Option<(usize, usize)>, String> {
-    let matches = find_all_byte_ranges(haystack, needle);
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(Some(matches[0])),
-        count => Err(format!(
-            "Found {count} occurrences of oldText; oldText must be unique."
-        )),
-    }
-}
-
-fn find_all_byte_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut offset = 0usize;
-    while let Some(pos) = haystack[offset..].find(needle) {
-        let start = offset + pos;
-        let end = start + needle.len();
-        ranges.push((start, end));
-        offset = start + needle.chars().next().map_or(1, char::len_utf8);
-    }
-    ranges
 }
 
 pub fn build_unified_diff(

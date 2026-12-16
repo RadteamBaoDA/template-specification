@@ -165,7 +165,10 @@ fn read_numbers_lines_and_paginates() {
     assert!(out.ends_with("\n</content>"), "{out}");
 
     let tail = read_ok(&ws, json!({"path": "five.txt", "offset": 4})).unwrap();
-    assert!(tail.contains("4: d\n5: e\n\n(End of file - total 5 lines)"), "{tail}");
+    assert!(
+        tail.contains("4: d\n5: e\n\n(End of file - total 5 lines)"),
+        "{tail}"
+    );
     assert!(
         read_ok(&ws, json!({"path": "five.txt", "offset": 9}))
             .unwrap_err()
@@ -210,7 +213,10 @@ fn read_lists_directory() {
     let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
     let out = read_ok(&ws, json!({"path": "."})).unwrap();
     assert!(out.contains("<type>directory</type>"), "{out}");
-    assert!(out.contains("<entries>\na.txt\nb.txt\nsub/\n(3 entries)\n</entries>"), "{out}");
+    assert!(
+        out.contains("<entries>\na.txt\nb.txt\nsub/\n(3 entries)\n</entries>"),
+        "{out}"
+    );
     let page = read_ok(&ws, json!({"path": ".", "limit": 2})).unwrap();
     assert!(
         page.contains("(Showing 2 of 3 entries. Use 'offset' parameter to read beyond entry 2)"),
@@ -397,4 +403,139 @@ async fn edit_after_own_edit_needs_no_reread() {
         fs::read_to_string(tmp.path.join("a.txt")).unwrap(),
         "1 2 three\n"
     );
+}
+
+use rust_lightweight_agent::agent::diff::{EditOp, apply_edits_to_original_content};
+
+fn op(old: &str, new: &str, replace_all: bool) -> EditOp {
+    EditOp {
+        old_text: old.into(),
+        new_text: new.into(),
+        replace_all,
+    }
+}
+
+#[test]
+fn edit_exact_unique() {
+    let applied =
+        apply_edits_to_original_content("alpha\nbeta\n", &[op("beta", "BETA", false)]).unwrap();
+    assert_eq!(applied.updated, "alpha\nBETA\n");
+}
+
+#[test]
+fn edit_ambiguous_errors_multiple_matches() {
+    let err = apply_edits_to_original_content("x\nx\n", &[op("x", "y", false)]).unwrap_err();
+    assert_eq!(
+        err,
+        "Found multiple matches for oldText. Provide more surrounding context to make the match unique, or set replaceAll."
+    );
+    let err = apply_edits_to_original_content("x\n", &[op("zzz", "y", false)]).unwrap_err();
+    assert!(err.starts_with("Could not find oldText in the file."));
+    let err = apply_edits_to_original_content("x\n", &[op("x", "y", false), op("q", "r", false)])
+        .unwrap_err();
+    assert!(err.starts_with("edits[1]: Could not find oldText"), "{err}");
+    let err = apply_edits_to_original_content("x\n", &[op("x", "x", false)]).unwrap_err();
+    assert_eq!(
+        err,
+        "No changes to apply: oldText and newText are identical."
+    );
+    let err = apply_edits_to_original_content("x\n", &[op("", "x", false)]).unwrap_err();
+    assert!(err.starts_with("oldText cannot be empty"));
+}
+
+#[test]
+fn edit_replace_all() {
+    let applied = apply_edits_to_original_content("a-é-a-é-a\n", &[op("a", "Z", true)]).unwrap();
+    assert_eq!(applied.updated, "Z-é-Z-é-Z\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_fuzzy_preserves_untouched_bytes() {
+    let tmp = TempDir::new("edit-fuzzy-bytes");
+    let original =
+        "\u{feff}keep   \r\nsay \u{201C}smart\u{201D}\u{00A0}x\r\n    target line  \r\nlast\r\n";
+    fs::write(tmp.path.join("f.txt"), original).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "f.txt"}))
+        .await
+        .unwrap();
+    run_tool(
+        &reg,
+        "edit",
+        edit_args("f.txt", "    target line\nlast", "    new line\nlast"),
+    )
+    .await
+    .unwrap();
+    let got = fs::read(tmp.path.join("f.txt")).unwrap();
+    let expect =
+        "\u{feff}keep   \r\nsay \u{201C}smart\u{201D}\u{00A0}x\r\n    new line\r\nlast\r\n";
+    assert_eq!(String::from_utf8(got).unwrap(), expect);
+}
+
+#[test]
+fn edit_fuzzy_linetrimmed_preserves_crlf_and_untouched() {
+    let original = "\u{feff}keep   \r\n    target line  \r\nsay \u{201C}q\u{201D}\r\n";
+    let applied = apply_edits_to_original_content(
+        original,
+        &[op("target line  \nsay", "new line\nsay", false)],
+    );
+    // trailing-space mismatch in the first line still resolves via LineTrimmed
+    let applied = applied.unwrap();
+    assert!(applied.updated.starts_with("\u{feff}keep   \r\n"));
+    assert_eq!(applied.updated.matches("\r\n").count(), 3);
+    assert!(applied.updated.contains("\u{201C}q\u{201D}"));
+}
+
+#[test]
+fn edit_indentation_flexible() {
+    let body = "fn a() {\n        if x {\n            y();\n        }\n}\n";
+    let applied = apply_edits_to_original_content(
+        body,
+        &[op("if x {\n    y();\n}", "if z {\n    w();\n}", false)],
+    )
+    .unwrap();
+    assert!(
+        applied.updated.contains("if z {\n    w();\n}"),
+        "{}",
+        applied.updated
+    );
+    assert!(applied.updated.starts_with("fn a() {\n"));
+}
+
+#[test]
+fn edit_size_guard_refuses_huge_span() {
+    let body = format!("a\n{}b\n", " ".repeat(600));
+    let err = apply_edits_to_original_content(&body, &[op("a\nb", "x", false)]).unwrap_err();
+    assert_eq!(
+        err,
+        "Refusing replacement because the matched span is much larger than oldText. Provide a more precise oldText."
+    );
+}
+
+#[test]
+fn edit_overlapping_edits_rejected() {
+    let err = apply_edits_to_original_content(
+        "abcdef",
+        &[op("abcd", "x", false), op("cdef", "y", false)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "edits[0] and edits[1] overlap. Merge them into one edit."
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_output_contains_diff() {
+    let tmp = TempDir::new("edit-output");
+    fs::write(tmp.path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    let out = run_tool(&reg, "edit", edit_args("a.txt", "two", "TWO"))
+        .await
+        .unwrap();
+    assert!(out.starts_with("Edit applied successfully.\n\n"), "{out}");
+    assert!(out.contains("-two") && out.contains("+TWO"), "{out}");
 }

@@ -247,31 +247,36 @@ fn prompt_templates_and_system_prompt_sections() {
 
 #[test]
 fn edit_diff_preserves_mixed_endings_and_supports_fuzzy_fallback() {
-    let mixed = "\u{feff}line1\r\nline2\nline3\r\n";
+    let mixed = "\u{feff}line1\r\nline2\r\nline3\r\n";
     let applied = apply_edits_to_original_content(
         mixed,
         &[EditOp {
             old_text: "line2\n".into(),
             new_text: "LINE2\nEXTRA\n".into(),
+            replace_all: false,
         }],
     )
     .unwrap();
-    assert_eq!(applied.updated, "\u{feff}line1\r\nLINE2\nEXTRA\nline3\r\n");
+    assert_eq!(
+        applied.updated,
+        "\u{feff}line1\r\nLINE2\r\nEXTRA\r\nline3\r\n"
+    );
     assert_eq!(applied.first_changed_line, Some(2));
     assert!(applied.unified_diff.contains("-line2"));
     assert!(applied.unified_diff.contains("+LINE2"));
 
-    // Fuzzy smart-quote + trailing whitespace fallback
-    let curly = "let msg = \u{201C}hello\u{201D};   \nreturn msg;\n";
+    // Trailing-whitespace fallback splices only the matched line
+    let padded = "let a = 1;   \nlet b = 2;\n";
     let fuzzy = apply_edits_to_original_content(
-        curly,
+        padded,
         &[EditOp {
-            old_text: "let msg = \"hello\";".into(),
-            new_text: "let msg = \"world\";".into(),
+            old_text: "let a = 1;\nlet b = 2;".into(),
+            new_text: "let a = 9;\nlet b = 2;".into(),
+            replace_all: false,
         }],
     )
     .unwrap();
-    assert_eq!(fuzzy.updated, "let msg = \"world\";\nreturn msg;\n");
+    assert_eq!(fuzzy.updated, "let a = 9;\nlet b = 2;\n");
 
     // Overlapping edits rejected
     let err = apply_edits_to_original_content(
@@ -280,10 +285,12 @@ fn edit_diff_preserves_mixed_endings_and_supports_fuzzy_fallback() {
             EditOp {
                 old_text: "abcd".into(),
                 new_text: "x".into(),
+                replace_all: false,
             },
             EditOp {
                 old_text: "cdef".into(),
                 new_text: "y".into(),
+                replace_all: false,
             },
         ],
     )
