@@ -141,7 +141,7 @@ async fn stdio_dropped_request_sends_cancelled_aborted() {
     assert_eq!(note["params"]["reason"], "aborted");
 }
 
-/// A launcher leader dies on drop but its grandchild keeps stdout open; stdin must still close.
+/// Dropping the transport must close the child's stdin, so a foreground reader sees EOF.
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_drop_closes_child_stdin() {
@@ -155,12 +155,14 @@ async fn stdio_drop_closes_child_stdin() {
         notif_tx,
         tools_changed: Arc::new(AtomicBool::new(false)),
     };
+    // Foreground `cat`: the marker can only be written after stdin reaches EOF.
     let args = vec![
         "-c".to_owned(),
-        "(cat >/dev/null; touch eof.marker) & wait".to_owned(),
+        "cat >/dev/null; touch eof.marker".to_owned(),
     ];
     let rpc = StdioRpc::spawn("sh", &args, &Default::default(), &dir, &[], ctx).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!marker.exists(), "stdin hit EOF while transport was alive");
     drop(rpc);
     let started = Instant::now();
     while !marker.exists() && started.elapsed() < Duration::from_secs(2) {
@@ -898,6 +900,8 @@ async fn cancelled_refresh_returns_promptly_and_rearms_flag() {
     let (go_tx, mut go_rx) = tokio::sync::mpsc::channel::<()>(1);
     let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let h2 = hang.clone();
+    let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lc2 = list_calls.clone();
     tokio::spawn(async move {
         let mut sr = BufReader::new(sr);
         loop {
@@ -910,7 +914,10 @@ async fn cancelled_refresh_returns_promptly_and_rearms_flag() {
                     let Some(r) = line else { break };
                     let result = match r["method"].as_str() {
                         Some("initialize") => json!({"protocolVersion":"2025-11-25","capabilities":{}}),
-                        Some("tools/list") if h2.load(std::sync::atomic::Ordering::SeqCst) => continue,
+                        Some("tools/list") if h2.load(std::sync::atomic::Ordering::SeqCst) => {
+                            lc2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            continue;
+                        }
                         Some("tools/list") => json!({"tools":[{"name":"a"}]}),
                         Some("resources/list") => json!({"resources":[]}),
                         Some("resources/templates/list") => json!({"resourceTemplates":[]}),
@@ -939,8 +946,22 @@ async fn cancelled_refresh_returns_promptly_and_rearms_flag() {
     let t0 = Instant::now();
     assert!(!mgr.refresh_changed_tools(&cancel).await);
     assert!(t0.elapsed() < Duration::from_secs(1), "cancel not honored");
-    // Flag re-armed: a second refresh (already cancelled) still sees it flagged and fails again.
-    let n = mgr.diagnostics().len();
-    assert!(!mgr.refresh_changed_tools(&cancel).await);
-    assert!(mgr.diagnostics().len() > n, "flag was not re-armed");
+    // Flag re-armed: a second refresh must send a fresh tools/list to the live server.
+    tokio::time::sleep(Duration::from_millis(50)).await; // let the server read the first request
+    let calls = list_calls.load(Ordering::SeqCst);
+    let diags = mgr.diagnostics().len();
+    let cancel2 = tokio_util::sync::CancellationToken::new();
+    let c3 = cancel2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c3.cancel();
+    });
+    assert!(!mgr.refresh_changed_tools(&cancel2).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        list_calls.load(Ordering::SeqCst) > calls,
+        "flag was not re-armed"
+    );
+    // Identical failure text is recorded once, not once per turn.
+    assert_eq!(mgr.diagnostics().len(), diags, "duplicate diagnostic");
 }

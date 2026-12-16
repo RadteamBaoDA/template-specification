@@ -628,7 +628,8 @@ impl McpManager {
                     }
                     let msg = format!("MCP server {server:?} tools/list refresh failed: {e}");
                     let mut diags = self.diagnostics.write().unwrap();
-                    if !dead || !diags.contains(&msg) {
+                    // Re-armed live servers fail identically every turn: record identical text once.
+                    if !diags.contains(&msg) {
                         diags.push(msg);
                     }
                     continue;

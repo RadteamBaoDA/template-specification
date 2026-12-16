@@ -801,12 +801,26 @@ async fn bash_timeout_kills_process_group() {
     .await;
     assert!(started.elapsed() < Duration::from_secs(6));
     let pid = fs::read_to_string(tmp.path.join("bg.pid")).unwrap();
-    let alive = std::process::Command::new("kill")
-        .args(["-0", pid.trim()])
+    let pid = pid.trim();
+    let signalable = std::process::Command::new("kill")
+        .args(["-0", pid])
         .status()
         .unwrap()
         .success();
-    assert!(!alive, "background child survived the timeout");
+    // A killed child that PID 1 never reaps stays a zombie: `kill -0` still succeeds but it is dead.
+    let zombie = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim_start()
+                .starts_with('Z')
+        })
+        .unwrap_or(false);
+    assert!(
+        !signalable || zombie,
+        "background child survived the timeout"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
