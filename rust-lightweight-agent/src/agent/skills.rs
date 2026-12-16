@@ -387,7 +387,7 @@ fn load_skills_from_dir_internal(
     if !dir.is_dir() {
         return LoadSkillsResult::default();
     }
-    ig.add_dir(dir, root);
+    ig.add_dir(dir);
 
     let Ok(entries) = fs::read_dir(dir) else {
         return LoadSkillsResult::default();
@@ -397,8 +397,7 @@ fn load_skills_from_dir_internal(
 
     let skill_md = dir.join("SKILL.md");
     if skill_md.is_file() {
-        let rel = rel_posix(root, &skill_md);
-        if !ig.ignores(&rel, false) {
+        if !ig.ignores(&skill_md, false) {
             let (skill, diags) = load_skill_from_file(&skill_md, source);
             if let Some(skill) = skill {
                 skills.push(skill);
@@ -422,8 +421,7 @@ fn load_skills_from_dir_internal(
             continue;
         };
         let is_dir = meta.is_dir();
-        let rel = rel_posix(root, &entry);
-        if ig.ignores(&rel, is_dir) {
+        if ig.ignores(&entry, is_dir) {
             continue;
         }
         if is_dir {
@@ -634,126 +632,38 @@ pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
     canonical_key(a) == canonical_key(b)
 }
 
-fn rel_posix(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
+/// Per-directory ignore files, outermost first; the last decisive match wins.
 #[derive(Default)]
 struct IgnoreRules {
-    rules: Vec<IgnoreRule>,
-}
-
-struct IgnoreRule {
-    negated: bool,
-    pattern: String,
-    dir_only: bool,
+    dirs: Vec<(PathBuf, ignore::gitignore::Gitignore)>,
 }
 
 impl IgnoreRules {
-    fn add_dir(&mut self, dir: &Path, root: &Path) {
-        let rel = rel_posix(root, dir);
-        let prefix = if rel.is_empty() || rel == "." {
-            String::new()
-        } else {
-            format!("{rel}/")
-        };
+    fn add_dir(&mut self, dir: &Path) {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
         for name in IGNORE_FILES {
             let path = dir.join(name);
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("\\#")) {
-                    continue;
-                }
-                let (negated, mut pat) = if let Some(rest) = trimmed.strip_prefix('!') {
-                    (true, rest)
-                } else if let Some(rest) = trimmed.strip_prefix("\\!") {
-                    (false, rest)
-                } else {
-                    (false, trimmed)
-                };
-                if let Some(rest) = pat.strip_prefix('/') {
-                    pat = rest;
-                }
-                let dir_only = pat.ends_with('/');
-                let pat_clean = pat.trim_end_matches('/');
-                let full = if prefix.is_empty() {
-                    pat_clean.to_owned()
-                } else {
-                    format!("{prefix}{pat_clean}")
-                };
-                self.rules.push(IgnoreRule {
-                    negated,
-                    pattern: full,
-                    dir_only,
-                });
+            if path.is_file() {
+                let _ = builder.add(path);
             }
+        }
+        if let Ok(gi) = builder.build() {
+            self.dirs.push((dir.to_path_buf(), gi));
         }
     }
 
-    fn ignores(&self, rel_path: &str, is_dir: bool) -> bool {
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
         let mut ignored = false;
-        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-        for rule in &self.rules {
-            if rule.dir_only && !is_dir {
+        for (dir, gi) in &self.dirs {
+            if !path.starts_with(dir) {
                 continue;
             }
-            let matched = if rule.pattern.contains('/') {
-                simple_glob_match(&rule.pattern, rel_path)
-            } else {
-                simple_glob_match(&rule.pattern, file_name)
-                    || simple_glob_match(&rule.pattern, rel_path)
-            };
-            if matched {
-                ignored = !rule.negated;
+            match gi.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => ignored = true,
+                ignore::Match::Whitelist(_) => ignored = false,
+                ignore::Match::None => {}
             }
         }
         ignored
-    }
-}
-
-pub(crate) fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    glob_match_chars(
-        &pattern.chars().collect::<Vec<_>>(),
-        &text.chars().collect::<Vec<_>>(),
-    )
-}
-
-fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
-    if pat.is_empty() {
-        return text.is_empty();
-    }
-    if pat.len() >= 2 && pat[0] == '*' && pat[1] == '*' {
-        let mut next_pat = &pat[2..];
-        if next_pat.first() == Some(&'/') {
-            next_pat = &next_pat[1..];
-        }
-        if glob_match_chars(next_pat, text) {
-            return true;
-        }
-        for idx in 0..text.len() {
-            if glob_match_chars(next_pat, &text[idx + 1..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    match pat[0] {
-        '*' => {
-            if glob_match_chars(&pat[1..], text) {
-                return true;
-            }
-            if !text.is_empty() && text[0] != '/' {
-                return glob_match_chars(pat, &text[1..]);
-            }
-            false
-        }
-        '?' => !text.is_empty() && text[0] != '/' && glob_match_chars(&pat[1..], &text[1..]),
-        c => !text.is_empty() && text[0] == c && glob_match_chars(&pat[1..], &text[1..]),
     }
 }

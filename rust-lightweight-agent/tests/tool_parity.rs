@@ -553,3 +553,109 @@ fn diff_large_file_single_change_fast() {
     assert!(diff.contains("-line 25000\n") && diff.contains("+changed\n"), "{diff}");
     assert_eq!(first, Some(25000));
 }
+
+async fn run_at(root: &std::path::Path, name: &str, args: Value) -> String {
+    let ws = WorkspaceRoot::new(root, true).unwrap();
+    let registry = ToolRegistry::coding(ws, &[], false).unwrap();
+    let args = fields(args);
+    let res = registry
+        .execute(&call(name, &args), &args, &CancellationToken::new())
+        .await
+        .unwrap();
+    res.content
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn put_file(root: &std::path::Path, rel: &str, body: &[u8]) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, body).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grep_respects_root_gitignore_from_subdir() {
+    let tmp = TempDir::new("grep-ignore");
+    put_file(&tmp.path, ".gitignore", b"gen/\n");
+    put_file(&tmp.path, "src/gen/x.rs", b"needle\n");
+    put_file(&tmp.path, "src/a.rs", b"needle\n");
+    let out = run_at(&tmp.path, "grep", json!({"pattern": "needle", "path": "src"})).await;
+    assert!(out.starts_with("Found 1 matches"), "{out}");
+    assert!(out.contains("\nsrc/a.rs:\n  Line 1: needle"), "{out}");
+    assert!(!out.contains("gen/x.rs"), "{out}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grep_skips_binary_and_git_dir() {
+    let tmp = TempDir::new("grep-bin");
+    put_file(&tmp.path, "bin.dat", b"needle\0\x01\x02");
+    put_file(&tmp.path, ".git/config", b"needle\n");
+    put_file(&tmp.path, "ok.txt", b"needle\n");
+    let out = run_at(&tmp.path, "grep", json!({"pattern": "needle"})).await;
+    assert!(out.contains("ok.txt:"), "{out}");
+    assert!(!out.contains("bin.dat") && !out.contains(".git"), "{out}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grep_stops_at_limit_with_notice() {
+    let tmp = TempDir::new("grep-limit");
+    put_file(&tmp.path, "a.txt", "hit\n".repeat(10).as_bytes());
+    let out = run_at(&tmp.path, "grep", json!({"pattern": "hit", "limit": 3})).await;
+    assert!(out.starts_with("Found 3 matches (more matches available)"), "{out}");
+    assert_eq!(out.matches("  Line ").count(), 3, "{out}");
+    assert!(
+        out.ends_with("\n(Results truncated. Consider using a more specific path or pattern.)"),
+        "{out}"
+    );
+    let none = run_at(&tmp.path, "grep", json!({"pattern": "zzz"})).await;
+    assert_eq!(none, "No files found");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn grep_includes_hidden_files() {
+    let tmp = TempDir::new("grep-hidden");
+    put_file(&tmp.path, ".env.example", b"API_KEY=1\n");
+    let out = run_at(&tmp.path, "grep", json!({"pattern": "API_KEY", "context": 1})).await;
+    assert!(out.contains(".env.example:\n  Line 1: API_KEY=1"), "{out}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn find_respects_gitignore_and_limit() {
+    let tmp = TempDir::new("find");
+    put_file(&tmp.path, ".gitignore", b"*.log\n");
+    put_file(&tmp.path, ".hidden.rs", b"");
+    put_file(&tmp.path, "a.rs", b"");
+    put_file(&tmp.path, "b.rs", b"");
+    put_file(&tmp.path, "sub/c.rs", b"");
+    put_file(&tmp.path, "x.log", b"");
+    let out = run_at(&tmp.path, "find", json!({"pattern": "*.rs"})).await;
+    assert_eq!(out, "a.rs\nb.rs\nsub/c.rs");
+    let out = run_at(&tmp.path, "find", json!({"pattern": "*.log"})).await;
+    assert_eq!(out, "No files found");
+    let out = run_at(&tmp.path, "find", json!({"pattern": "*.rs", "limit": 2})).await;
+    assert_eq!(
+        out,
+        "a.rs\nb.rs\n(Results are truncated: showing first 2 results. Consider using a more specific path or pattern.)"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn grep_does_not_follow_symlink_outside_workspace() {
+    let tmp = TempDir::new("grep-symlink");
+    let outside = tmp.path.join("outside");
+    let ws = tmp.path.join("ws");
+    put_file(&outside, "secret.txt", b"needle\n");
+    fs::create_dir_all(&ws).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("s.txt")).unwrap();
+    let out = run_at(&ws, "grep", json!({"pattern": "needle"})).await;
+    assert_eq!(out, "No files found");
+    let out = run_at(&ws, "find", json!({"pattern": "*"})).await;
+    assert_eq!(out, "No files found");
+}

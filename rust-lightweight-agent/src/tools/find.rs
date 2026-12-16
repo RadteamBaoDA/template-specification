@@ -1,17 +1,14 @@
-//! Glob file search tool (MIT, see third_party/earendil/LICENSE).
+//! Glob file search tool on the `ignore` walker (MIT, see third_party/earendil/LICENSE).
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
+use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head};
 use crate::agent::types::{AgentToolResult, Block, Fields};
-use crate::tools::path::{GitIgnore, WorkspaceRoot, glob_matches};
+use crate::tools::path::{WorkspaceRoot, glob_filter};
 
-const DEFAULT_LIMIT: usize = 1000;
+const DEFAULT_LIMIT: usize = 100;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +24,7 @@ pub fn schema() -> Value {
         "properties": {
             "pattern": { "type": "string", "description": "Glob pattern relative to the search directory" },
             "path": { "type": "string", "description": "Directory to search in (default: current directory)" },
-            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of results (default: 1000)" }
+            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of results (default: 100)" }
         },
         "required": ["pattern"],
         "additionalProperties": false
@@ -40,9 +37,20 @@ pub fn snippet() -> &'static str {
 
 pub fn description() -> String {
     format!(
-        "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to {DEFAULT_LIMIT} results or {}KB.",
-        DEFAULT_MAX_BYTES / 1024
+        "Search for files by glob pattern. Returns workspace-relative file paths, sorted by name. Respects .gitignore and .git/info/exclude, skips hidden files and .git. Returns at most {DEFAULT_LIMIT} results by default."
     )
+}
+
+fn text_result(text: String, details: Value) -> AgentToolResult {
+    AgentToolResult {
+        content: vec![Block::Text {
+            text,
+            metadata: Fields::new(),
+        }],
+        details,
+        terminate: None,
+        metadata: Fields::new(),
+    }
 }
 
 pub fn execute(
@@ -55,137 +63,54 @@ pub fn execute(
     if input.pattern.trim().is_empty() {
         return Err("Find pattern must not be empty".into());
     }
-    let search_root = workspace.resolve_existing(input.path.as_deref().unwrap_or("."))?;
-    if !search_root.is_dir() {
-        return Err(format!("Not a directory: {}", search_root.display()));
+    let root = workspace.resolve_existing(input.path.as_deref().unwrap_or("."))?;
+    if !root.is_dir() {
+        return Err(format!("Not a directory: {}", root.display()));
     }
-    let effective_limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
 
-    let mut matches = Vec::new();
-    let mut ig = GitIgnore::default();
-    let mut limit_reached = false;
-    walk_find(
-        &search_root,
-        &search_root,
-        &input.pattern,
-        &mut ig,
-        effective_limit,
-        &mut matches,
-        &mut limit_reached,
-        cancel,
-    );
-    if cancel.is_cancelled() {
-        return Err("Operation aborted".into());
-    }
+    let glob = glob_filter(&root, &input.pattern)?;
 
-    if matches.is_empty() {
-        return Ok(AgentToolResult {
-            content: vec![Block::Text {
-                text: "No files found matching pattern".into(),
-                metadata: Fields::new(),
-            }],
-            details: Value::Object(Fields::new()),
-            terminate: None,
-            metadata: Fields::new(),
-        });
-    }
+    let walker = WalkBuilder::new(&root)
+        // hidden skipped via filter_entry, not `.hidden(true)`, so it also holds for whitelisted names
+        .hidden(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(false)
+        .sort_by_file_name(Ord::cmp)
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .build();
 
-    matches.sort();
-    let joined = matches.join("\n");
-    let truncation = truncate_head(
-        &joined,
-        TruncationOptions {
-            max_lines: usize::MAX,
-            max_bytes: DEFAULT_MAX_BYTES,
-        },
-    );
-
-    let mut text = truncation.content.clone();
-    let mut notices = Vec::new();
-    if limit_reached {
-        notices.push(format!("{effective_limit} results limit reached"));
-    }
-    if truncation.truncated {
-        notices.push(format!("{}KB limit reached", DEFAULT_MAX_BYTES / 1024));
-    }
-    if !notices.is_empty() {
-        text.push_str(&format!("\n\n[{}]", notices.join(". ")));
-    }
-
-    Ok(AgentToolResult {
-        content: vec![Block::Text {
-            text,
-            metadata: Fields::new(),
-        }],
-        details: json!({
-            "resultLimitReached": limit_reached.then_some(effective_limit),
-            "truncated": truncation.truncated,
-        }),
-        terminate: None,
-        metadata: Fields::new(),
-    })
-}
-
-fn walk_find(
-    dir: &Path,
-    root: &Path,
-    pattern: &str,
-    ig: &mut GitIgnore,
-    limit: usize,
-    out: &mut Vec<String>,
-    limit_reached: &mut bool,
-    cancel: &CancellationToken,
-) {
-    if *limit_reached || cancel.is_cancelled() {
-        return;
-    }
-    ig.load_dir(dir, root);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    paths.sort();
-
-    for path in paths {
-        if *limit_reached || cancel.is_cancelled() {
-            return;
+    let mut found: Vec<String> = Vec::new();
+    let mut more = false;
+    for entry in walker {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".git" || name == "node_modules" {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        if !glob.matched(entry.path(), false).is_ignore() {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_dir = meta.is_dir();
-        if ig.is_ignored(&rel, is_dir) {
-            continue;
+        if found.len() >= limit {
+            more = true;
+            break;
         }
-        if is_dir {
-            if glob_matches(pattern, &rel) {
-                if out.len() >= limit {
-                    *limit_reached = true;
-                    return;
-                }
-                out.push(format!("{rel}/"));
-            }
-            walk_find(&path, root, pattern, ig, limit, out, limit_reached, cancel);
-        } else if meta.is_file() && glob_matches(pattern, &rel) {
-            if out.len() >= limit {
-                *limit_reached = true;
-                return;
-            }
-            out.push(rel);
-        }
+        found.push(workspace.rel_posix(entry.path()));
     }
+
+    if found.is_empty() {
+        return Ok(text_result("No files found".into(), json!({})));
+    }
+    let mut text = found.join("\n");
+    if more {
+        text.push_str(&format!(
+            "\n(Results are truncated: showing first {limit} results. Consider using a more specific path or pattern.)"
+        ));
+    }
+    Ok(text_result(text, json!({ "truncated": more })))
 }

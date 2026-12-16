@@ -145,8 +145,8 @@ async fn read_write_edit_grep_find_ls_and_jail() {
         .await
         .unwrap();
     let grep_txt = text_of(&grep_res);
-    assert!(grep_txt.contains("src/lib.rs:1: pub fn greet()"));
-    assert!(grep_txt.contains("src/lib.rs-2-"));
+    assert!(grep_txt.contains("src/lib.rs:\n  Line 1: pub fn greet()"));
+    assert!(grep_txt.contains("  Line 2- "));
 
     // read with offset & limit
     let read_res = reg

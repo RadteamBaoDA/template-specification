@@ -1,20 +1,24 @@
-//! Content search tool using pure-Rust regex
+//! Content search tool on the `ignore` walker + `regex`
 //! (MIT, see third_party/earendil/LICENSE).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
 
+use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::text::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_head, truncate_line};
 use crate::agent::types::{AgentToolResult, Block, Fields};
-use crate::tools::path::{GitIgnore, WorkspaceRoot, glob_matches};
+use crate::tools::path::{WorkspaceRoot, glob_filter};
 
 const DEFAULT_LIMIT: usize = 100;
-const GREP_MAX_LINE_LENGTH: usize = 500;
+const MAX_LIMIT: usize = 1000;
+const MAX_LINE_CHARS: usize = 2000;
+// author's call: files above 10 MiB are skipped, never read whole.
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8192;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +43,7 @@ pub fn schema() -> Value {
             "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
             "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
             "context": { "type": "integer", "minimum": 0, "description": "Number of lines before and after each match (default: 0)" },
-            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of matches to return (default: 100)" }
+            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of matches to return (default: 100, max: 1000)" }
         },
         "required": ["pattern"],
         "additionalProperties": false
@@ -52,9 +56,33 @@ pub fn snippet() -> &'static str {
 
 pub fn description() -> String {
     format!(
-        "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to {DEFAULT_LIMIT} matches or {}KB.",
-        DEFAULT_MAX_BYTES / 1024
+        "Search file contents for a pattern. Returns matching lines grouped by file with line numbers. Respects .gitignore and .git/info/exclude, includes hidden files, skips .git, binary files and files over 10 MiB. Returns at most {DEFAULT_LIMIT} matches by default (max {MAX_LIMIT}); lines are cut at {MAX_LINE_CHARS} chars."
     )
+}
+
+fn text_result(text: String, details: Value) -> AgentToolResult {
+    AgentToolResult {
+        content: vec![Block::Text {
+            text,
+            metadata: Fields::new(),
+        }],
+        details,
+        terminate: None,
+        metadata: Fields::new(),
+    }
+}
+
+fn is_binary_or_huge(path: &std::path::Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        return None;
+    }
+    Some(bytes)
 }
 
 pub fn execute(
@@ -79,186 +107,96 @@ pub fn execute(
         .map_err(|err| format!("Invalid search regex: {err}"))?;
 
     let target = workspace.resolve_existing(input.path.as_deref().unwrap_or("."))?;
-    let effective_limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
-    let context_lines = input.context.unwrap_or(0);
-
-    let mut files = Vec::new();
-    if target.is_file() {
-        files.push(target.clone());
-    } else if target.is_dir() {
-        let mut ig = GitIgnore::default();
-        collect_files(&target, &target, &mut ig, &mut files, cancel);
-        if cancel.is_cancelled() {
-            return Err("Operation aborted".into());
-        }
-        files.sort();
-    } else {
+    if !target.is_file() && !target.is_dir() {
         return Err(format!(
             "Path is neither a file nor directory: {}",
             target.display()
         ));
     }
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let ctx = input.context.unwrap_or(0);
 
-    let single_file = target.is_file();
-    let mut output_lines = Vec::new();
-    let mut match_count = 0usize;
-    let mut match_limit_reached = false;
-    let mut any_line_truncated = false;
+    let mut walker = WalkBuilder::new(&target);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(false)
+        .sort_by_file_name(Ord::cmp)
+        .filter_entry(|e| e.file_name() != ".git");
+    let glob = match input.glob.as_deref() {
+        Some(g) if target.is_dir() => Some(glob_filter(&target, g)?),
+        _ => None,
+    };
 
-    'outer: for file in files {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut more = false;
+
+    'walk: for entry in walker.build() {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        let rel = if single_file {
-            workspace.rel_posix(&file)
-        } else {
-            file.strip_prefix(&target)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
-        if let Some(ref glob) = input.glob
-            && !single_file
-            && !glob_matches(glob, &rel)
-        {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(bytes) = fs::read(&file) else {
-            continue;
-        };
-        if bytes.contains(&0) {
+        if glob.as_ref().is_some_and(|g| !g.matched(entry.path(), false).is_ignore()) {
             continue;
         }
-        let Ok(text) = String::from_utf8(bytes) else {
+        let Some(bytes) = is_binary_or_huge(entry.path()) else {
             continue;
         };
-        let lines: Vec<&str> = text.split('\n').collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
         let mut emitted = vec![false; lines.len()];
+        let mut section = String::new();
 
         for (idx, line) in lines.iter().enumerate() {
-            if !regex.is_match(line.trim_end_matches('\r')) {
+            if !regex.is_match(line) {
                 continue;
             }
-            match_count += 1;
-            let start = idx.saturating_sub(context_lines);
-            let end = (idx + context_lines + 1).min(lines.len());
-            for (line_idx, content) in lines.iter().enumerate().take(end).skip(start) {
-                if emitted[line_idx] {
+            if count >= limit {
+                more = true;
+                break;
+            }
+            count += 1;
+            let start = idx.saturating_sub(ctx);
+            let end = (idx + ctx + 1).min(lines.len());
+            for i in start..end {
+                if std::mem::replace(&mut emitted[i], true) {
                     continue;
                 }
-                emitted[line_idx] = true;
-                let clean = content.trim_end_matches('\r');
-                let (clipped, truncated) = truncate_line(clean, GREP_MAX_LINE_LENGTH);
-                if truncated {
-                    any_line_truncated = true;
-                }
-                let sep = if line_idx == idx { ':' } else { '-' };
-                output_lines.push(format!("{rel}{sep}{}{sep} {clipped}", line_idx + 1));
+                let sep = if i == idx { ':' } else { '-' };
+                section.push_str(&format!("\n  Line {}{sep} {}", i + 1, clip(lines[i])));
             }
-            if match_count >= effective_limit {
-                match_limit_reached = true;
-                break 'outer;
-            }
+        }
+        if !section.is_empty() {
+            out.push_str(&format!("\n{}:{section}", workspace.rel_posix(entry.path())));
+        }
+        if more {
+            break 'walk;
         }
     }
 
-    if output_lines.is_empty() {
-        return Ok(AgentToolResult {
-            content: vec![Block::Text {
-                text: "No matches found".into(),
-                metadata: Fields::new(),
-            }],
-            details: Value::Object(Fields::new()),
-            terminate: None,
-            metadata: Fields::new(),
-        });
+    if count == 0 {
+        return Ok(text_result("No files found".into(), json!({})));
     }
-
-    let joined = output_lines.join("\n");
-    let truncation = truncate_head(
-        &joined,
-        TruncationOptions {
-            max_lines: usize::MAX,
-            max_bytes: DEFAULT_MAX_BYTES,
-        },
+    let mut text = format!(
+        "Found {count} matches{}{out}",
+        if more { " (more matches available)" } else { "" }
     );
-
-    let mut text = truncation.content.clone();
-    let mut notices = Vec::new();
-    if match_limit_reached {
-        notices.push(format!("{effective_limit} matches limit reached"));
+    if more {
+        text.push_str("\n(Results truncated. Consider using a more specific path or pattern.)");
     }
-    if truncation.truncated {
-        notices.push(format!("{}KB limit reached", DEFAULT_MAX_BYTES / 1024));
-    }
-    if any_line_truncated {
-        notices.push(format!(
-            "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars"
-        ));
-    }
-    if !notices.is_empty() {
-        text.push_str(&format!("\n\n[{}]", notices.join(". ")));
-    }
-
-    Ok(AgentToolResult {
-        content: vec![Block::Text {
-            text,
-            metadata: Fields::new(),
-        }],
-        details: json!({
-            "matches": match_count,
-            "matchLimitReached": match_limit_reached.then_some(effective_limit),
-            "linesTruncated": any_line_truncated,
-            "truncated": truncation.truncated,
-        }),
-        terminate: None,
-        metadata: Fields::new(),
-    })
+    Ok(text_result(text, json!({ "matches": count, "truncated": more })))
 }
 
-fn collect_files(
-    dir: &Path,
-    root: &Path,
-    ig: &mut GitIgnore,
-    out: &mut Vec<PathBuf>,
-    cancel: &CancellationToken,
-) {
-    ig.load_dir(dir, root);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    paths.sort();
-
-    for path in paths {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".git" || name == "node_modules" {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_dir = meta.is_dir();
-        if ig.is_ignored(&rel, is_dir) {
-            continue;
-        }
-        if is_dir {
-            collect_files(&path, root, ig, out, cancel);
-        } else if meta.is_file() {
-            out.push(path);
-        }
+fn clip(line: &str) -> String {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((i, _)) => format!("{}...", &line[..i]),
+        None => line.to_owned(),
     }
 }
