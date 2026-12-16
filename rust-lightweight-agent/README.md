@@ -1,11 +1,11 @@
 # rust-lightweight-agent
 
-Lightweight, self-contained Rust coding and autonomous execution agent runtime designed for sandboxed execution, CLI/RPC scripting, and WSS streaming. Ships as a single static-friendly binary (~9.9 MiB release build) with pure-Rust built-in coding tools, dynamic LLM provider configuration, project skills/instructions loading, context management with auto-compaction, MCP client integration, and fail-closed Docker bridge/sandbox support.
+Lightweight, self-contained Rust coding and autonomous execution agent runtime designed for sandboxed execution, CLI/RPC scripting, and WSS streaming. Ships as a single static-friendly binary (~11.3 MiB release build) with pure-Rust built-in coding tools, dynamic LLM provider configuration, project skills/instructions loading, context management with auto-compaction, MCP client integration, and fail-closed Docker bridge/sandbox support.
 
 ## Highlights
 
-- **Single lightweight binary**: `10,384,896` bytes (`9.9 MiB`) release binary, built with Rust edition 2024 and 13 direct `[dependencies]` (`base64`, `futures-util`, `regex`, `rustls`, `serde`, `serde_json`, `sha2`, `time`, `tokio`, `tokio-rustls`, `tokio-tungstenite`, `tokio-util`, `webpki-roots`).
-- **Fast cold start & tiny memory footprint**: `6.39 ms` median cold CLI (`--version`), `9.62 ms` JSONL-RPC ready time, `6.41 MiB` idle Working Set (`1.23 MiB` private RSS), and `11.05 MiB` peak Working Set under workload (see [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md)).
+- **Single lightweight binary**: `11,880,448` bytes (`11.3 MiB`) release binary, built with Rust edition 2024 and 13 direct `[dependencies]` (`base64`, `futures-util`, `regex`, `rustls`, `serde`, `serde_json`, `sha2`, `time`, `tokio`, `tokio-rustls`, `tokio-tungstenite`, `tokio-util`, `webpki-roots`).
+- **Fast cold start & tiny memory footprint**: `5.67 ms` median cold CLI (`--version`), `9.17 ms` JSONL-RPC ready time, `7.23 MiB` idle Working Set (`1.35 MiB` private RSS), and `13.88 MiB` peak Working Set under workload (see [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md)).
 - **Pure-Rust built-in toolset**: works completely offline without external `rg` or `fd` binaries, supporting sequential or parallel batch tool execution (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, plus deferred tool loading and MCP tool bridging).
 - **Context & harness management**: token accounting, context breakdown (`inspect`), auto-compaction (`--auto-compact-at`, `--autocompact-buffer`), Anthropic cache retention controls, and replayable loop trace verification (`tests/fixtures/loop_traces/`).
 - **Dynamic models, skills & subagents**: configure models via CLI flags, environment variables, or `--models-json` / `AGENT_MODELS_JSON`; load workspace skills/instructions and subagents from `.agent/` and `.agents/`.
@@ -77,6 +77,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `--defer-tools` | `AGENT_DEFER_TOOLS` | Enable deferred tool schema loading |
 | `--agent-path` | — | Path to subagent definitions |
 | `--mcp-config`, `--no-mcp` | `AGENT_MCP_SERVERS_JSON` | Configure or disable MCP servers |
+| `--shell-env` | — | Let `bash` children inherit a named secret-looking env var (repeatable) |
 | `--tool-execution` | `AGENT_TOOL_EXECUTION` | Tool execution policy (sequential / parallel batching) |
 | `--trust`, `--untrusted`, `--project-trust` | `AGENT_TRUST_PROJECT`, `AGENT_PROJECT_TRUST` | Project trust override |
 | `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode (`bypass` default, `auto-edit`, `ask`, `ask-all`) |
@@ -95,6 +96,44 @@ When executing shell commands (`bash` tool), the runtime exports:
 - `AGENT_MODEL`
 - `AGENT_REASONING_LEVEL`
 - `AGENT_SHELL_PATH`
+
+Secret-looking variables are scrubbed from the child environment (see [Shell Environment Scrubbing](#shell-environment-scrubbing)).
+
+### Built-in Tool Limits (opencode parity)
+
+All tools bound their own output to **2000 lines / 51,200 bytes** (whole lines). When output is cut, the tool appends `The tool call succeeded but the output was truncated. Full output saved to: <file>` plus a hint to use `grep` or `read` with `offset`/`limit`; the full text is written to a spill file.
+
+| Tool | Limits and behavior |
+| :--- | :--- |
+| `read` | Default `limit` 2000 lines, each line capped at 2000 chars (`... (line truncated to 2000 chars)`). Binary files are refused (`Cannot read binary file: X`); non-UTF-8 text reads lossily. Images (png, jpeg, gif, webp) are returned as base64 up to **5 MiB**. |
+| `edit` | Fuzzy replacers (exact, line-trimmed, whitespace-normalized, indentation-flexible, trimmed-boundary); optional `edits[].replaceAll`. Refuses oversized fuzzy matches. Bytes outside the matched span (CRLF, BOM) are preserved. Rejects files changed on disk since the last `read`. |
+| `grep` | 100 matches, each line capped at 2000 chars; includes hidden files, excludes `.git`, honors `.gitignore`, skips binaries, does not follow symlinks. |
+| `find` | 100 results; hidden files excluded, honors `.gitignore`, excludes `.git`. |
+| `bash` | `timeout` in seconds (default **120**, max **600**); optional `workdir`; model receives the tail of the output, full output goes to a spill file after 50 KB. |
+
+Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pattern,path,glob,ignoreCase,literal,context,limit}`, ...); only `edits[].replaceAll` and `bash.workdir` are additive.
+
+### Shell Environment Scrubbing
+
+`bash` children do not inherit secret-looking environment variables (names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, or `CREDENTIAL`). Opt specific variables back in with `--shell-env NAME` (repeatable); there is no default allowlist.
+
+### MCP Configuration
+
+`.agent/mcp.json` (or `--mcp-config` / `AGENT_MCP_SERVERS_JSON`) accepts the native `{"mcpServers":{...}}` shape and the opencode shape:
+
+```json
+{"mcp": {
+  "files":  {"type": "local",  "command": ["npx", "-y", "server"], "environment": {"K": "V"}, "cwd": "tools", "timeout": 30000},
+  "remote": {"type": "remote", "url": "https://host/mcp", "headers": {"Authorization": "Bearer ..."}, "enabled": false}
+}}
+```
+
+- `timeout` (ms): connect timeout, default 30,000; per-request timeout, default 60,000.
+- `enabled: false`: the server is never started and reports status `disabled`; otherwise status is `connected` or `failed`.
+- `cwd`: working directory of a local (stdio) server.
+- Protocol: requests `2025-11-25`, accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. All servers connect in parallel; list calls paginate by cursor.
+- Tool names are sanitized and capped at 64 characters; `tools/list_changed` notifications refresh the tool list.
+- Results: `isError` becomes a tool error; image content is mapped to image blocks (up to 5 MiB). `ping` and `roots/list` server requests are answered; unknown ones get `-32601`. A dying stdio server fails pending calls immediately.
 
 ## Workspace Directory Convention
 
@@ -129,16 +168,16 @@ Measured on Windows 11 (`win32 10.0.26300`, Intel Core Ultra 5 245K, 14 cores, 6
 
 | Metric | `rust-lightweight-agent` | TS/Node.js Reference (v1.10.0) | Delta |
 | :--- | :--- | :--- | :--- |
-| Cold CLI `--version` (median, n=5) | `6.39 ms` | `1281.24 ms` | **~200x faster** |
-| Cold CLI `--help` (median, n=5) | `6.98 ms` | `1350.10 ms` | **~193x faster** |
-| JSONL-RPC Ready | `9.62 ms` | `1324.45 ms` | **~138x faster** |
-| Idle Memory (Working Set / Private) | `6.41 MiB` / `1.23 MiB` | `145.17 MiB` / `183.18 MiB` | **~22.6x / ~149x lower** |
-| Peak Memory (Working Set / Private) | `11.05 MiB` / `4.41 MiB` | `209.27 MiB` / `289.68 MiB` | **~18.9x / ~65.7x lower** |
-| Binary / Package Footprint | `9.9 MiB` single binary (`0` `node_modules`) | `87.15 MiB` Node + `626.76 MiB` `node_modules` (`43,522` files) | **~72x smaller** |
-| W1 Stream 20 chunks (median, n=10) | `1.52 ms` | `4.12 ms` | **~2.71x faster** |
-| W2 Multi-turn Code Loop (median, n=5) | `19.83 ms` | `17.72 ms` | ~1.12x slower (`Connection: close` per turn vs Node HTTP keep-alive) |
-| W3 Parallel Batch 6x `read` (median, n=5) | `6.57 ms` | `10.09 ms` | **~1.54x faster** |
-| W4 Search 200 files offline (`grep`+`find`, median, n=5) | `20.66 ms` (`PASS`) | `11.71 ms` (`FAIL`: external `rg`/`fd` missing offline) | **Offline-ready in-process** |
+| Cold CLI `--version` (median, n=5) | `5.67 ms` | `1281.24 ms` | **~226x faster** |
+| Cold CLI `--help` (median, n=5) | `5.64 ms` | `1350.10 ms` | **~239x faster** |
+| JSONL-RPC Ready | `9.17 ms` | `1324.45 ms` | **~144x faster** |
+| Idle Memory (Working Set / Private) | `7.23 MiB` / `1.35 MiB` | `145.17 MiB` / `183.18 MiB` | **~20.1x / ~136x lower** |
+| Peak Memory (Working Set / Private) | `13.88 MiB` / `6.22 MiB` | `209.27 MiB` / `289.68 MiB` | **~15.1x / ~46.6x lower** |
+| Binary / Package Footprint | `11.3 MiB` single binary (`0` `node_modules`) | `87.15 MiB` Node + `626.76 MiB` `node_modules` (`43,522` files) | **~63x smaller** |
+| W1 Stream 20 chunks (median, n=10) | `1.27 ms` | `4.12 ms` | **~3.24x faster** |
+| W2 Multi-turn Code Loop (median, n=5) | `19.70 ms` | `17.72 ms` | ~1.11x slower (`Connection: close` per turn vs Node HTTP keep-alive) |
+| W3 Parallel Batch 6x `read` (median, n=5) | `6.39 ms` | `10.09 ms` | **~1.58x faster** |
+| W4 Search 200 files offline (`grep`+`find`, median, n=5) | `16.16 ms` (`PASS`; bimodal `~16`/`~30 ms` per run on this host) | `11.71 ms` (`FAIL`: external `rg`/`fd` missing offline) | **Offline-ready in-process** |
 
 Full methodology, charts, percentiles, and feature parity matrix: [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md).
 
