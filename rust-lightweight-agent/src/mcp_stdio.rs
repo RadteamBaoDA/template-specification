@@ -37,6 +37,20 @@ struct State {
     diagnostics: Vec<String>,
 }
 
+struct PendingGuard<'a> {
+    rpc: &'a StdioRpc,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.rpc.cancel_pending(self.id, "aborted");
+        }
+    }
+}
+
 pub struct StdioRpc {
     server: String,
     tx: mpsc::Sender<String>,
@@ -142,7 +156,7 @@ impl StdioRpc {
         });
 
         let server = ctx.server.clone();
-        let (st, reply_tx, name) = (state.clone(), tx.clone(), server.clone());
+        let (st, reply_tx, name) = (state.clone(), tx.downgrade(), server.clone());
         tokio::spawn(async move {
             read_loop(reader, &ctx, &st, &reply_tx).await;
             close(&name, &st);
@@ -173,6 +187,12 @@ impl StdioRpc {
             }
             g.pending.insert(id, otx);
         }
+        // Dropping this future mid-flight (registry abort) still cancels the request.
+        let mut guard = PendingGuard {
+            rpc: self,
+            id,
+            armed: true,
+        };
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut sent = false;
         let reason = {
@@ -186,11 +206,13 @@ impl StdioRpc {
                     r = &mut send, if !sent => {
                         if r.is_err() {
                             self.state.lock().unwrap().pending.remove(&id);
+                            guard.armed = false;
                             return Err(closed_msg(&self.server, &self.state.lock().unwrap()));
                         }
                         sent = true;
                     }
                     r = &mut orx => {
+                        guard.armed = false;
                         return r.unwrap_or_else(|_| Err(closed_msg(&self.server, &self.state.lock().unwrap())));
                     }
                     () = &mut deadline => break "timeout",
@@ -198,13 +220,8 @@ impl StdioRpc {
                 }
             }
         };
-        self.state.lock().unwrap().pending.remove(&id);
-        let note = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": {"requestId": id, "reason": reason},
-        });
-        let _ = self.tx.try_send(note.to_string());
+        guard.armed = false;
+        self.cancel_pending(id, reason);
         Err(if reason == "timeout" {
             format!(
                 "MCP request {method} to {} timed out after {} ms",
@@ -214,6 +231,16 @@ impl StdioRpc {
         } else {
             "Operation aborted".to_owned()
         })
+    }
+
+    fn cancel_pending(&self, id: u64, reason: &str) {
+        self.state.lock().unwrap().pending.remove(&id);
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": id, "reason": reason},
+        });
+        let _ = self.tx.try_send(note.to_string());
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -242,7 +269,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     reader: R,
     ctx: &ClientCtx,
     state: &Mutex<State>,
-    reply_tx: &mpsc::Sender<String>,
+    reply_tx: &mpsc::WeakSender<String>,
 ) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
@@ -286,7 +313,12 @@ fn diag(state: &Mutex<State>, msg: String) {
     }
 }
 
-fn dispatch(val: Value, ctx: &ClientCtx, state: &Mutex<State>, reply_tx: &mpsc::Sender<String>) {
+fn dispatch(
+    val: Value,
+    ctx: &ClientCtx,
+    state: &Mutex<State>,
+    reply_tx: &mpsc::WeakSender<String>,
+) {
     if let Some(method) = val.get("method").and_then(Value::as_str) {
         let Some(id) = val.get("id") else {
             if method == "notifications/tools/list_changed" {
@@ -308,7 +340,10 @@ fn dispatch(val: Value, ctx: &ClientCtx, state: &Mutex<State>, reply_tx: &mpsc::
                 "code": -32601, "message": "Method not found"}}),
         };
         // ponytail: try_send drops the reply if 64 writes are queued; add backpressure if it ever matters
-        let _ = reply_tx.try_send(reply.to_string());
+        // Weak sender: the reader must not keep the writer (and the child's stdin) alive.
+        if let Some(tx) = reply_tx.upgrade() {
+            let _ = tx.try_send(reply.to_string());
+        }
         return;
     }
     let id = val.get("id").and_then(|i| {

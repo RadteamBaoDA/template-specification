@@ -620,10 +620,17 @@ impl McpManager {
             let raw = match raw {
                 Ok(raw) => raw,
                 Err(e) => {
-                    conn.tools_changed().store(true, Ordering::SeqCst);
-                    self.diagnostics.write().unwrap().push(format!(
-                        "MCP server {server:?} tools/list refresh failed: {e}"
-                    ));
+                    // A dead stdio server can never answer: do not re-arm, do not repeat the diagnostic.
+                    let dead =
+                        matches!(conn.as_ref(), ServerConn::Stdio { rpc, .. } if rpc.is_closed());
+                    if !dead {
+                        conn.tools_changed().store(true, Ordering::SeqCst);
+                    }
+                    let msg = format!("MCP server {server:?} tools/list refresh failed: {e}");
+                    let mut diags = self.diagnostics.write().unwrap();
+                    if !dead || !diags.contains(&msg) {
+                        diags.push(msg);
+                    }
                     continue;
                 }
             };
@@ -649,7 +656,12 @@ impl McpManager {
             tools.retain(|t| &t.server != server);
             tools.extend(fresh);
             drop(tools);
-            self.diagnostics.write().unwrap().extend(diags);
+            let mut all = self.diagnostics.write().unwrap();
+            for d in diags {
+                if !all.contains(&d) {
+                    all.push(d);
+                }
+            }
         }
         changed
     }
@@ -1728,7 +1740,7 @@ async fn run_http_sse_push_loop(
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Image block when mime is supported and the decoded size fits, else an omission note.
-fn image_or_note(data: &str, mime: &str) -> Block {
+pub(crate) fn image_or_note(data: &str, mime: &str) -> Block {
     use base64::prelude::*;
     let mime_lc = mime.to_ascii_lowercase();
     let supported = matches!(
@@ -1806,7 +1818,7 @@ pub fn map_call_result(result: &Value, spill_dir: &Path) -> Result<AgentToolResu
         return Err(if texts.is_empty() {
             "MCP tool returned an error".into()
         } else {
-            texts.join("\n\n")
+            truncate_output(&texts.join("\n\n"), Keep::Head, spill_dir).text
         });
     }
     if items.is_empty()

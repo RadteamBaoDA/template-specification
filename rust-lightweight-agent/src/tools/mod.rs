@@ -814,39 +814,41 @@ impl ToolRegistry {
                 })?,
         };
         let contents = mcp.read_resource(&server, &input.uri).await?;
-        let mut blocks = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        let mut extra: Vec<Block> = Vec::new();
         for item in &contents {
             if let Some(ref txt) = item.text {
-                blocks.push(Block::Text {
-                    text: txt.clone(),
-                    metadata: Fields::new(),
-                });
+                texts.push(txt.clone());
             } else if let Some(ref blob) = item.blob {
                 let mime = item
                     .mime_type
                     .clone()
                     .unwrap_or_else(|| "application/octet-stream".into());
                 if mime.starts_with("image/") {
-                    blocks.push(Block::Text {
-                        text: format!("Read MCP image resource {} [{mime}]", input.uri),
-                        metadata: Fields::new(),
-                    });
-                    blocks.push(Block::Image {
-                        data: blob.clone(),
-                        mime_type: mime,
-                    });
+                    texts.push(format!("Read MCP image resource {} [{mime}]", input.uri));
+                    extra.push(crate::mcp_client::image_or_note(blob, &mime));
                 } else {
-                    blocks.push(Block::Text {
-                        text: format!(
-                            "[Binary MCP resource {} ({mime}, {} base64 chars)]",
-                            input.uri,
-                            blob.len()
-                        ),
-                        metadata: Fields::new(),
-                    });
+                    texts.push(format!(
+                        "[Binary MCP resource {} ({mime}, {} base64 chars)]",
+                        input.uri,
+                        blob.len()
+                    ));
                 }
             }
         }
+        let capped = truncate::truncate_output(
+            &texts.join("\n\n"),
+            truncate::Keep::Head,
+            &truncate::spill_dir(&self.session_env),
+        );
+        let mut blocks = Vec::new();
+        if !capped.text.is_empty() {
+            blocks.push(Block::Text {
+                text: capped.text,
+                metadata: Fields::new(),
+            });
+        }
+        blocks.extend(extra);
         if blocks.is_empty() {
             blocks.push(Block::Text {
                 text: "(empty MCP resource)".into(),
@@ -855,7 +857,7 @@ impl ToolRegistry {
         }
         Ok(AgentToolResult {
             content: blocks,
-            details: json!({ "server": server, "uri": input.uri, "count": contents.len() }),
+            details: json!({ "server": server, "uri": input.uri, "count": contents.len(), "truncated": capped.truncated }),
             terminate: None,
             metadata: Fields::new(),
         })

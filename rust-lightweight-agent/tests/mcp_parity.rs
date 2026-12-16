@@ -127,6 +127,51 @@ async fn stdio_request_timeout_sends_cancelled() {
 }
 
 #[tokio::test]
+async fn stdio_dropped_request_sends_cancelled_aborted() {
+    let (rpc, mut sr, _sw, _) = fake();
+    {
+        let never = CancellationToken::new();
+        let fut = rpc.request("slow", json!({}), T, &never);
+        let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
+    }
+    let req = read_json(&mut sr).await;
+    let note = read_json(&mut sr).await;
+    assert_eq!(note["method"], "notifications/cancelled");
+    assert_eq!(note["params"]["requestId"], req["id"]);
+    assert_eq!(note["params"]["reason"], "aborted");
+}
+
+/// A launcher leader dies on drop but its grandchild keeps stdout open; stdin must still close.
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_drop_closes_child_stdin() {
+    let dir = std::env::temp_dir().join(format!("rla-eof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("eof.marker");
+    let (notif_tx, _) = broadcast::channel(16);
+    let ctx = ClientCtx {
+        server: "eof".into(),
+        root_uri: "file:///work".into(),
+        notif_tx,
+        tools_changed: Arc::new(AtomicBool::new(false)),
+    };
+    let args = vec![
+        "-c".to_owned(),
+        "(cat >/dev/null; touch eof.marker) & wait".to_owned(),
+    ];
+    let rpc = StdioRpc::spawn("sh", &args, &Default::default(), &dir, &[], ctx).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(rpc);
+    let started = Instant::now();
+    while !marker.exists() && started.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let seen = marker.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(seen, "child stdin was never closed");
+}
+
+#[tokio::test]
 async fn stdio_server_exit_fails_pending_fast() {
     let (rpc, mut sr, sw, _) = fake();
     let server = tokio::spawn(async move {
@@ -733,6 +778,17 @@ fn mcp_is_error_becomes_tool_error() {
         map(json!({"isError":true,"content":[]})).unwrap_err(),
         "MCP tool returned an error"
     );
+}
+
+#[test]
+fn mcp_is_error_text_truncated() {
+    let big = (0..3000)
+        .map(|i| format!("err {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let e = map(json!({"isError":true,"content":[{"type":"text","text":big}]})).unwrap_err();
+    assert!(e.contains("truncated"), "{}", &e[..200.min(e.len())]);
+    assert!(e.len() <= 52_000, "len {}", e.len());
 }
 
 #[test]
