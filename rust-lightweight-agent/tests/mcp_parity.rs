@@ -688,6 +688,41 @@ fn mcp_image_becomes_image_block() {
 }
 
 #[test]
+fn mcp_image_only_has_no_empty_text_block() {
+    let r =
+        map(json!({"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}]})).unwrap();
+    assert_eq!(r.content.len(), 1);
+    assert!(matches!(&r.content[0], Block::Image { mime_type, .. } if mime_type == "image/png"));
+    assert!(
+        r.content
+            .iter()
+            .all(|b| !matches!(b, Block::Text { text, .. } if text.is_empty()))
+    );
+}
+
+#[test]
+fn mcp_all_ignored_content_gets_placeholder() {
+    let r = map(json!({"content":[{"type":"unknown"}]})).unwrap();
+    assert_eq!(r.content.len(), 1);
+    assert_eq!(text0(&r), "(no output)");
+}
+
+#[test]
+fn mcp_image_mime_is_case_insensitive() {
+    let r =
+        map(json!({"content":[{"type":"image","data":"aGk=","mimeType":"image/PNG"}]})).unwrap();
+    assert!(matches!(&r.content[0], Block::Image { mime_type, .. } if mime_type == "image/png"));
+}
+
+#[test]
+fn mcp_undecodable_image_becomes_note() {
+    let r = map(json!({"content":[{"type":"image","data":"!!!notbase64","mimeType":"image/png"}]}))
+        .unwrap();
+    assert_eq!(r.content.len(), 1);
+    assert_eq!(text0(&r), "[Image omitted: image/png, 12 bytes]");
+}
+
+#[test]
 fn mcp_is_error_becomes_tool_error() {
     let e = map(
         json!({"isError":true,"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}),

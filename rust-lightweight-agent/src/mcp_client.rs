@@ -1543,23 +1543,20 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Image block when mime is supported and the decoded size fits, else an omission note.
 fn image_or_note(data: &str, mime: &str) -> Block {
     use base64::prelude::*;
+    let mime_lc = mime.to_ascii_lowercase();
     let supported = matches!(
-        mime,
+        mime_lc.as_str(),
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     );
-    // Upper bound on decoded size; exact enough for the 5 MiB cap check.
-    let clean = data.trim_end_matches('=');
-    let bytes = BASE64_STANDARD
-        .decode(data)
-        .map(|b| b.len())
-        .unwrap_or(clean.len() * 3 / 4);
-    if supported && bytes <= MAX_IMAGE_BYTES {
-        Block::Image {
+    // Undecodable data would make the provider request fail, so it is omitted too.
+    // Its size is reported as the raw data length.
+    match BASE64_STANDARD.decode(data) {
+        Ok(decoded) if supported && decoded.len() <= MAX_IMAGE_BYTES => Block::Image {
             data: data.to_owned(),
-            mime_type: mime.to_owned(),
-        }
-    } else {
-        text_block(format!("[Image omitted: {mime}, {bytes} bytes]"))
+            mime_type: mime_lc,
+        },
+        Ok(decoded) => text_block(format!("[Image omitted: {mime}, {} bytes]", decoded.len())),
+        Err(_) => text_block(format!("[Image omitted: {mime}, {} bytes]", data.len())),
     }
 }
 
@@ -1631,8 +1628,14 @@ pub fn map_call_result(result: &Value, spill_dir: &Path) -> Result<AgentToolResu
         texts.push(serde_json::to_string(sc).unwrap_or_default());
     }
     let capped = truncate_output(&texts.join("\n\n"), Keep::Head, spill_dir);
-    let mut content = vec![text_block(capped.text)];
+    let mut content = Vec::new();
+    if !capped.text.is_empty() {
+        content.push(text_block(capped.text));
+    }
     content.extend(images);
+    if content.is_empty() {
+        content.push(text_block("(no output)".into()));
+    }
     Ok(AgentToolResult {
         content,
         details: json!({"truncated": capped.truncated}),
