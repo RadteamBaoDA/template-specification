@@ -10,6 +10,7 @@ pub mod path;
 pub mod plan;
 pub mod read;
 pub mod shell;
+pub mod truncate;
 pub mod write;
 
 use std::collections::{BTreeMap, BTreeSet};

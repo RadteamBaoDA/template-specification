@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rust_lightweight_agent::agent::types::{Fields, ToolCall};
 use rust_lightweight_agent::tools::ToolRegistry;
 use rust_lightweight_agent::tools::path::WorkspaceRoot;
+use rust_lightweight_agent::tools::truncate::{Keep, truncate_output};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -79,4 +80,56 @@ async fn file_tools_run_off_runtime_and_cancel() {
         elapsed < Duration::from_secs(2),
         "grep took {elapsed:?} after cancellation"
     );
+}
+
+fn numbered_lines(count: usize) -> String {
+    (0..count).map(|i| format!("line {i}\n")).collect()
+}
+
+#[test]
+fn truncate_head_spills_and_hints() {
+    let tmp = TempDir::new("truncate-head");
+    let original = numbered_lines(3000);
+    let out = truncate_output(&original, Keep::Head, &tmp.path);
+
+    assert!(out.truncated);
+    let spilled = out.spilled.clone().expect("spill file");
+    assert_eq!(fs::read_to_string(&spilled).unwrap(), original);
+    assert_eq!(fs::read_to_string(&spilled).unwrap().lines().count(), 3000);
+    let hint = format!(
+        "The tool call succeeded but the output was truncated. Full output saved to: {}\nUse grep to search the full content or read with offset/limit to view specific sections.",
+        spilled.display()
+    );
+    assert!(out.text.ends_with(&hint), "text: {}", out.text);
+    assert!(out.text.contains("...1000 lines truncated...\n\n"));
+    let preview = out.text.split("\n\n...").next().unwrap();
+    assert!(preview.lines().count() <= 2000);
+    assert!(preview.starts_with("line 0\n"));
+}
+
+#[test]
+fn truncate_tail_keeps_last_lines() {
+    let tmp = TempDir::new("truncate-tail");
+    let original = numbered_lines(3000);
+    let out = truncate_output(&original, Keep::Tail, &tmp.path);
+
+    assert!(out.truncated);
+    let spilled = out.spilled.clone().expect("spill file");
+    assert!(out.text.starts_with(&format!(
+        "...output truncated...\n\nFull output saved to: {}\n\n",
+        spilled.display()
+    )));
+    assert!(out.text.contains("line 2999"));
+    assert!(!out.text.contains("line 0\n"));
+}
+
+#[test]
+fn truncate_noop_under_limits() {
+    let tmp = TempDir::new("truncate-noop");
+    let original = numbered_lines(10);
+    let out = truncate_output(&original, Keep::Head, &tmp.path);
+
+    assert!(!out.truncated);
+    assert_eq!(out.text, original);
+    assert_eq!(out.spilled, None);
 }
