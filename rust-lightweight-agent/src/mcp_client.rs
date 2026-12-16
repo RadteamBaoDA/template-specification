@@ -599,18 +599,28 @@ impl McpManager {
 
     /// Re-list tools of every server that sent `notifications/tools/list_changed`.
     /// Returns `true` when any server's tool list differs afterwards.
-    pub async fn refresh_changed_tools(&self) -> bool {
+    /// Flagged servers are re-listed concurrently; `cancel` aborts them, and a failed
+    /// refresh re-arms the flag (stale list kept) so the next turn retries.
+    pub async fn refresh_changed_tools(&self, cancel: &CancellationToken) -> bool {
+        let flagged = self
+            .servers
+            .iter()
+            .filter(|(_, conn)| conn.tools_changed().swap(false, Ordering::SeqCst));
+        let results = futures_util::future::join_all(flagged.map(|(server, conn)| async move {
+            let r = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("cancelled".to_string()),
+                r = self.list_all_conn(server, conn, "tools/list", "tools", cancel) => r,
+            };
+            (server, conn, r)
+        }))
+        .await;
         let mut changed = false;
-        for (server, conn) in &self.servers {
-            if !conn.tools_changed().swap(false, Ordering::SeqCst) {
-                continue;
-            }
-            let raw = match self
-                .list_all_conn(server, conn, "tools/list", "tools")
-                .await
-            {
+        for (server, conn, raw) in results {
+            let raw = match raw {
                 Ok(raw) => raw,
                 Err(e) => {
+                    conn.tools_changed().store(true, Ordering::SeqCst);
                     self.diagnostics.write().unwrap().push(format!(
                         "MCP server {server:?} tools/list refresh failed: {e}"
                     ));
@@ -765,13 +775,25 @@ impl McpManager {
 
         // 2. tools/list (paginated)
         let raw_tools = self
-            .list_all_conn(&cfg.name, &conn, "tools/list", "tools")
+            .list_all_conn(
+                &cfg.name,
+                &conn,
+                "tools/list",
+                "tools",
+                &CancellationToken::new(),
+            )
             .await?;
         let loaded_tools = parse_tools(&cfg.name, cfg.defer_tools, &cfg.active_tools, &raw_tools);
 
         // 3. Best-effort resources/list, resources/templates/list, prompts/list
         if let Ok(arr) = self
-            .list_all_conn(&cfg.name, &conn, "resources/list", "resources")
+            .list_all_conn(
+                &cfg.name,
+                &conn,
+                "resources/list",
+                "resources",
+                &CancellationToken::new(),
+            )
             .await
         {
             for raw in &arr {
@@ -805,6 +827,7 @@ impl McpManager {
                 &conn,
                 "resources/templates/list",
                 "resourceTemplates",
+                &CancellationToken::new(),
             )
             .await
         {
@@ -834,7 +857,13 @@ impl McpManager {
         }
 
         if let Ok(arr) = self
-            .list_all_conn(&cfg.name, &conn, "prompts/list", "prompts")
+            .list_all_conn(
+                &cfg.name,
+                &conn,
+                "prompts/list",
+                "prompts",
+                &CancellationToken::new(),
+            )
             .await
         {
             for raw in &arr {
@@ -1086,7 +1115,8 @@ impl McpManager {
         let Some(conn) = self.servers.get(server).cloned() else {
             return Err(format!("MCP server {server:?} is not connected"));
         };
-        self.list_all_conn(server, &conn, method, key).await
+        self.list_all_conn(server, &conn, method, key, &CancellationToken::new())
+            .await
     }
 
     async fn list_all_conn(
@@ -1095,14 +1125,13 @@ impl McpManager {
         conn: &ServerConn,
         method: &str,
         key: &str,
+        cancel: &CancellationToken,
     ) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut params = json!({});
         for _ in 0..MAX_LIST_PAGES {
-            let resp = self
-                .conn_call(server, conn, method, params, &CancellationToken::new())
-                .await?;
+            let resp = self.conn_call(server, conn, method, params, cancel).await?;
             if let Some(arr) = resp.get(key).and_then(Value::as_array) {
                 out.extend(arr.iter().cloned());
             }

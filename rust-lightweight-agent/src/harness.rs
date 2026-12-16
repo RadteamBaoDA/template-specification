@@ -2053,7 +2053,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         }
         // Pick up MCP `tools/list_changed` between turns.
         if let Some(mcp) = self.mcp_manager
-            && mcp.refresh_changed_tools().await
+            && mcp.refresh_changed_tools(&self.cancel).await
         {
             self.registry.sync_mcp_tools();
             self.declarations = self.registry.declarations();

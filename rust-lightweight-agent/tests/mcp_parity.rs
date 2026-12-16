@@ -805,17 +805,23 @@ async fn list_changed_adds_new_tool_next_turn() {
     reg.attach_mcp(mgr.clone());
     assert!(reg.has_tool("mcp__fake__a"));
     assert!(!reg.has_tool("mcp__fake__b"));
-    assert!(!mgr.refresh_changed_tools().await, "no flag, no refresh");
+    assert!(
+        !mgr.refresh_changed_tools(&Default::default()).await,
+        "no flag, no refresh"
+    );
 
     go_tx.send(()).await.unwrap();
     let deadline = Instant::now() + T;
-    while !mgr.refresh_changed_tools().await {
+    while !mgr.refresh_changed_tools(&Default::default()).await {
         assert!(Instant::now() < deadline, "list_changed never refreshed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     reg.sync_mcp_tools();
     assert!(reg.has_tool("mcp__fake__a") && reg.has_tool("mcp__fake__b"));
-    assert!(!mgr.refresh_changed_tools().await, "flag cleared");
+    assert!(
+        !mgr.refresh_changed_tools(&Default::default()).await,
+        "flag cleared"
+    );
 }
 
 async fn read_json_opt(r: &mut ServerRead) -> Option<Value> {
@@ -824,4 +830,61 @@ async fn read_json_opt(r: &mut ServerRead) -> Option<Value> {
         return None;
     }
     serde_json::from_str(line.trim()).ok()
+}
+
+#[tokio::test]
+async fn cancelled_refresh_returns_promptly_and_rearms_flag() {
+    use rust_lightweight_agent::mcp_client::McpManager;
+
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = split(c);
+    let (sr, mut sw) = split(s);
+    let (go_tx, mut go_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h2 = hang.clone();
+    tokio::spawn(async move {
+        let mut sr = BufReader::new(sr);
+        loop {
+            tokio::select! {
+                Some(()) = go_rx.recv() => {
+                    h2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    send(&mut sw, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})).await;
+                }
+                line = read_json_opt(&mut sr) => {
+                    let Some(r) = line else { break };
+                    let result = match r["method"].as_str() {
+                        Some("initialize") => json!({"protocolVersion":"2025-11-25","capabilities":{}}),
+                        Some("tools/list") if h2.load(std::sync::atomic::Ordering::SeqCst) => continue,
+                        Some("tools/list") => json!({"tools":[{"name":"a"}]}),
+                        Some("resources/list") => json!({"resources":[]}),
+                        Some("resources/templates/list") => json!({"resourceTemplates":[]}),
+                        Some("prompts/list") => json!({"prompts":[]}),
+                        _ => continue,
+                    };
+                    if r.get("id").is_some() {
+                        send(&mut sw, json!({"jsonrpc":"2.0","id":r["id"],"result":result})).await;
+                    }
+                }
+            }
+        }
+    });
+    let dir = std::env::temp_dir().join("rla-mcp-cancelrefresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = Arc::new(McpManager::connect_io("fake", cr, cw, &dir).await);
+    go_tx.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await; // let the flag land
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    let t0 = Instant::now();
+    assert!(!mgr.refresh_changed_tools(&cancel).await);
+    assert!(t0.elapsed() < Duration::from_secs(1), "cancel not honored");
+    // Flag re-armed: a second refresh (already cancelled) still sees it flagged and fails again.
+    let n = mgr.diagnostics().len();
+    assert!(!mgr.refresh_changed_tools(&cancel).await);
+    assert!(mgr.diagnostics().len() > n, "flag was not re-armed");
 }
