@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rust_lightweight_agent::agent::types::{Fields, ToolCall};
+use rust_lightweight_agent::agent::types::{Block, Fields, ToolCall};
 use rust_lightweight_agent::tools::ToolRegistry;
 use rust_lightweight_agent::tools::path::WorkspaceRoot;
 use rust_lightweight_agent::tools::truncate::{Keep, truncate_output};
@@ -132,4 +132,123 @@ fn truncate_noop_under_limits() {
     assert!(!out.truncated);
     assert_eq!(out.text, original);
     assert_eq!(out.spilled, None);
+}
+
+fn read_ok(ws: &WorkspaceRoot, args: Value) -> Result<String, String> {
+    rust_lightweight_agent::tools::read::execute(ws, &fields(args)).map(|res| {
+        res.content
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+#[test]
+fn read_numbers_lines_and_paginates() {
+    let tmp = TempDir::new("read-lines");
+    fs::write(tmp.path.join("five.txt"), "a\nb\nc\nd\ne\n").unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let out = read_ok(&ws, json!({"path": "five.txt", "offset": 2, "limit": 2})).unwrap();
+    assert!(out.contains("2: b\n3: c"), "{out}");
+    assert!(
+        out.contains("(Showing lines 2-3 of 5. Use offset=4 to continue.)"),
+        "{out}"
+    );
+    assert!(
+        out.starts_with("<path>five.txt</path>\n<type>file</type>\n<content>\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("\n</content>"), "{out}");
+
+    let tail = read_ok(&ws, json!({"path": "five.txt", "offset": 4})).unwrap();
+    assert!(tail.contains("4: d\n5: e\n\n(End of file - total 5 lines)"), "{tail}");
+    assert!(
+        read_ok(&ws, json!({"path": "five.txt", "offset": 9}))
+            .unwrap_err()
+            .contains("Offset 9 is out of range for this file (5 lines)")
+    );
+}
+
+#[test]
+fn read_caps_bytes_with_continue_hint() {
+    let tmp = TempDir::new("read-cap");
+    let body: String = (0..3000).map(|_| format!("{}\n", "y".repeat(39))).collect();
+    fs::write(tmp.path.join("long.txt"), &body).unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let out = read_ok(&ws, json!({"path": "long.txt"})).unwrap();
+    assert!(
+        out.contains("\n\n(Output capped at 50 KB. Showing lines 1-"),
+        "{out}"
+    );
+    assert!(out.contains("Use offset="), "{out}");
+    assert!(!out.contains("End of file"), "{out}");
+    assert!(out.len() <= 50 * 1024 + 200, "output {} bytes", out.len());
+}
+
+#[test]
+fn read_rejects_binary_and_reads_latin1() {
+    let tmp = TempDir::new("read-binary");
+    fs::write(tmp.path.join("bin.dat"), b"\0abc\n").unwrap();
+    fs::write(tmp.path.join("latin.txt"), b"caf\xe9\n").unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let err = read_ok(&ws, json!({"path": "bin.dat"})).unwrap_err();
+    assert_eq!(err, "Cannot read binary file: bin.dat");
+    let out = read_ok(&ws, json!({"path": "latin.txt"})).unwrap();
+    assert!(out.contains("1: caf"), "{out}");
+}
+
+#[test]
+fn read_lists_directory() {
+    let tmp = TempDir::new("read-dir");
+    fs::create_dir_all(tmp.path.join("sub")).unwrap();
+    fs::write(tmp.path.join("b.txt"), "x").unwrap();
+    fs::write(tmp.path.join("a.txt"), "x").unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let out = read_ok(&ws, json!({"path": "."})).unwrap();
+    assert!(out.contains("<type>directory</type>"), "{out}");
+    assert!(out.contains("<entries>\na.txt\nb.txt\nsub/\n(3 entries)\n</entries>"), "{out}");
+    let page = read_ok(&ws, json!({"path": ".", "limit": 2})).unwrap();
+    assert!(
+        page.contains("(Showing 2 of 3 entries. Use 'offset' parameter to read beyond entry 2)"),
+        "{page}"
+    );
+}
+
+#[test]
+fn read_missing_suggests_siblings() {
+    let tmp = TempDir::new("read-missing");
+    fs::write(tmp.path.join("Readme.MD"), "x").unwrap();
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let err = read_ok(&ws, json!({"path": "readme"})).unwrap_err();
+    assert!(err.starts_with("File not found: readme"), "{err}");
+    assert!(
+        err.contains("Did you mean one of these?\nReadme.MD"),
+        "{err}"
+    );
+}
+
+#[test]
+fn read_image_cap_and_bmp_rejected() {
+    let tmp = TempDir::new("read-image");
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+
+    let mut big = vec![0u8; 5 * 1024 * 1024 + 1];
+    big[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+    fs::write(tmp.path.join("big.jpg"), &big).unwrap();
+    let err = read_ok(&ws, json!({"path": "big.jpg"})).unwrap_err();
+    assert_eq!(err, "Image too large: 5242881 bytes (max 5242880)");
+
+    let mut bmp = [0u8; 30];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[26] = 1;
+    bmp[28] = 24;
+    fs::write(tmp.path.join("pic.bmp"), bmp).unwrap();
+    let err = read_ok(&ws, json!({"path": "pic.bmp"})).unwrap_err();
+    assert_eq!(err, "Cannot read binary file: pic.bmp");
 }

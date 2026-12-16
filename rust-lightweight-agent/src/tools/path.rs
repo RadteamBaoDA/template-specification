@@ -64,6 +64,11 @@ impl WorkspaceRoot {
         Ok(canonical)
     }
 
+    /// The path `raw` names, joined onto the root but not resolved. Used to explain a missing file.
+    pub fn candidate_path(&self, raw: &str) -> Result<PathBuf, String> {
+        self.join_raw(raw)
+    }
+
     pub fn resolve_existing_for_write(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw)?;
         let canonical = clean_path(

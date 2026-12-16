@@ -1,17 +1,28 @@
-//! File & image read tool (MIT, see third_party/earendil/LICENSE).
+//! File, directory & image read tool (MIT, see third_party/earendil/LICENSE).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agent::text::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationLimit, TruncationOptions, truncate_head,
-};
+use crate::agent::text::DEFAULT_MAX_BYTES;
 use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::WorkspaceRoot;
+
+const DEFAULT_LINE_LIMIT: usize = 2_000;
+const MAX_LINE_CHARS: usize = 2_000;
+const MAX_OUTPUT_BYTES: usize = DEFAULT_MAX_BYTES;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const SNIFF_BYTES: u64 = 4_096;
+const BINARY_EXTENSIONS: &[&str] = &[
+    "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "exe", "dll", "so", "dylib", "bin", "o",
+    "a", "lib", "class", "jar", "war", "pyc", "wasm", "pdf", "sqlite", "db", "ttf", "otf", "woff",
+    "woff2", "eot", "mp3", "mp4", "mov", "avi", "mkv", "wav", "flac", "ogg", "iso", "dmg", "msi",
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,9 +36,9 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
-            "offset": { "type": "integer", "minimum": 1, "description": "Line number to start reading from (1-indexed)" },
-            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to read" }
+            "path": { "type": "string", "description": "Path to the file or directory to read (relative to the workspace, or absolute)" },
+            "offset": { "type": "integer", "minimum": 1, "description": "Line number to start reading from (1-indexed); for directories, the entry number" },
+            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines (or directory entries) to return. Default 2000" }
         },
         "required": ["path"],
         "additionalProperties": false
@@ -44,15 +55,14 @@ pub fn guidelines() -> Vec<String> {
 
 pub fn description() -> String {
     format!(
-        "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Text output is truncated to {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). Use offset and limit for large files.",
+        "Read a file or list a directory. Text output is numbered `N: line` (1-indexed), up to {DEFAULT_LINE_LIMIT} lines by default and capped at {}KB; use offset (first line) and limit to page through large files. Images (png, jpeg, gif, webp, max 5 MiB) are returned as image content. Binary files are rejected. Directories list their entries, with subdirectories ending in /.",
         DEFAULT_MAX_BYTES / 1024
     )
 }
 
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Sniff supported image MIME types from magic header bytes.
+/// Sniff supported image MIME types from magic header bytes (png, jpeg, gif, webp).
 pub fn detect_supported_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && bytes.len() >= 4 {
         return if bytes[3] == 0xF7 {
@@ -73,9 +83,6 @@ pub fn detect_supported_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
-    }
-    if bytes.starts_with(b"BM") && is_valid_bmp(bytes) {
-        return Some("image/bmp");
     }
     None
 }
@@ -117,146 +124,270 @@ fn is_animated_png(bytes: &[u8]) -> bool {
     false
 }
 
-fn is_valid_bmp(bytes: &[u8]) -> bool {
-    if bytes.len() < 26 {
-        return false;
-    }
-    let declared_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-    let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    if declared_size != 0 && declared_size < 26 {
-        return false;
-    }
-    if pixel_offset < 14 + dib_size {
-        return false;
-    }
-    if declared_size != 0 && pixel_offset >= declared_size {
-        return false;
-    }
-    let (planes, bpp) = if dib_size == 12 {
-        (
-            u16::from_le_bytes([bytes[22], bytes[23]]),
-            u16::from_le_bytes([bytes[24], bytes[25]]),
-        )
-    } else if (40..=124).contains(&dib_size) {
-        if bytes.len() < 30 {
-            return false;
-        }
-        (
-            u16::from_le_bytes([bytes[26], bytes[27]]),
-            u16::from_le_bytes([bytes[28], bytes[29]]),
-        )
-    } else {
-        return false;
-    };
-    planes == 1 && matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
-}
-
 pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResult, String> {
     let input: ReadInput = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|err| format!("Invalid read arguments: {err}"))?;
-    let abs = workspace.resolve_existing(&input.path)?;
-    let bytes = fs::read(&abs).map_err(|err| format!("Failed to read {}: {err}", input.path))?;
-    if let Some(mime_type) = detect_supported_image_mime_type(&bytes) {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "Image file {} is {} bytes, exceeds {}MB limit",
-                input.path,
-                bytes.len(),
-                MAX_IMAGE_BYTES / (1024 * 1024)
-            ));
+    let offset = input.offset.unwrap_or(1).max(1);
+    let limit = input.limit.unwrap_or(DEFAULT_LINE_LIMIT).max(1);
+    let abs = match workspace.resolve_existing(&input.path) {
+        Ok(abs) => abs,
+        Err(err) => {
+            let candidate = workspace.candidate_path(&input.path)?;
+            if candidate.exists() {
+                return Err(err);
+            }
+            return Err(not_found_message(workspace, &candidate));
         }
-        let encoded = BASE64_STANDARD.encode(&bytes);
-        return Ok(AgentToolResult {
-            content: vec![
-                Block::Text {
-                    text: format!("Read image file [{mime_type}] ({} bytes)", bytes.len()),
-                    metadata: Fields::new(),
-                },
-                Block::Image {
-                    data: encoded,
-                    mime_type: mime_type.to_owned(),
-                },
-            ],
-            details: json!({
-                "isImage": true,
-                "mimeType": mime_type,
-                "byteLength": bytes.len(),
-            }),
-            terminate: None,
-            metadata: Fields::new(),
-        });
-    }
-    if bytes.contains(&0) {
-        return Err(format!("Cannot read binary file: {}", input.path));
-    }
-    let text =
-        String::from_utf8(bytes).map_err(|_| format!("File is not valid UTF-8: {}", input.path))?;
-
-    let all_lines: Vec<&str> = text.split('\n').collect();
-    let total_lines = all_lines.len();
-    let start_line = input.offset.unwrap_or(1).saturating_sub(1);
-    if start_line >= total_lines {
-        return Err(format!(
-            "Offset {} is beyond end of file ({total_lines} lines total)",
-            input.offset.unwrap_or(1)
-        ));
-    }
-    let end_line = match input.limit {
-        Some(limit) => start_line.saturating_add(limit).min(total_lines),
-        None => total_lines,
     };
-    let selected = all_lines[start_line..end_line].join("\n");
-    let truncation = truncate_head(
-        &selected,
-        TruncationOptions {
-            max_lines: DEFAULT_MAX_LINES,
-            max_bytes: DEFAULT_MAX_BYTES,
-        },
-    );
+    let rel = workspace.rel_posix(&abs);
+    if abs.is_dir() {
+        return list_directory(&abs, &rel, offset, limit);
+    }
+    read_file(&abs, &rel, offset, limit)
+}
 
-    let output_text = if truncation.first_line_exceeds_limit {
-        let first_bytes = all_lines[start_line].len();
-        format!(
-            "[Line {} is {} bytes, exceeds {} bytes limit. Read cannot display this line.]",
-            start_line + 1,
-            first_bytes,
-            DEFAULT_MAX_BYTES
-        )
-    } else if truncation.truncated {
-        let shown_start = start_line + 1;
-        let shown_end = start_line + truncation.output_lines;
-        let next_offset = shown_end + 1;
-        let reason = match truncation.truncated_by {
-            Some(TruncationLimit::Lines) => format!("{DEFAULT_MAX_LINES} lines"),
-            _ => format!("{}KB", DEFAULT_MAX_BYTES / 1024),
-        };
-        format!(
-            "{}\n\n[Showing lines {shown_start}-{shown_end} of {total_lines} ({reason} limit). Use offset={next_offset} to continue.]",
-            truncation.content
-        )
-    } else if end_line < total_lines {
-        let remaining = total_lines - end_line;
-        format!(
-            "{}\n\n[{remaining} more lines in file. Use offset={} to continue.]",
-            truncation.content,
-            end_line + 1
-        )
-    } else {
-        truncation.content
-    };
-
-    Ok(AgentToolResult {
+fn text_result(text: String, details: Value) -> AgentToolResult {
+    AgentToolResult {
         content: vec![Block::Text {
-            text: output_text,
+            text,
             metadata: Fields::new(),
         }],
+        details,
+        terminate: None,
+        metadata: Fields::new(),
+    }
+}
+
+fn not_found_message(workspace: &WorkspaceRoot, candidate: &Path) -> String {
+    let mut message = format!("File not found: {}", workspace.rel_posix(candidate));
+    if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+        let needle = name.to_string_lossy().to_lowercase();
+        if let Ok(entries) = fs::read_dir(parent) {
+            let mut hits: Vec<String> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|entry| entry.to_lowercase().contains(&needle))
+                .collect();
+            hits.sort();
+            hits.truncate(3);
+            if !hits.is_empty() {
+                let shown: Vec<String> = hits
+                    .iter()
+                    .map(|hit| workspace.rel_posix(&parent.join(hit)))
+                    .collect();
+                message.push_str("\n\nDid you mean one of these?\n");
+                message.push_str(&shown.join("\n"));
+            }
+        }
+    }
+    message
+}
+
+fn list_directory(
+    abs: &Path,
+    rel: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<AgentToolResult, String> {
+    let read_err = |err: io::Error| format!("Failed to read {rel}: {err}");
+    let mut names: Vec<String> = fs::read_dir(abs)
+        .map_err(read_err)?
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    let total = names.len();
+    if offset > total.max(1) {
+        return Err(format!(
+            "Offset {offset} is out of range for this directory ({total} entries)"
+        ));
+    }
+    let end = offset.saturating_sub(1).saturating_add(limit).min(total);
+    let mut lines: Vec<String> = names[offset - 1..end].to_vec();
+    let truncated = end < total;
+    if truncated {
+        lines.push(format!(
+            "(Showing {end} of {total} entries. Use 'offset' parameter to read beyond entry {end})"
+        ));
+    } else {
+        lines.push(format!("({total} entries)"));
+    }
+    let text = format!(
+        "<path>{rel}</path>\n<type>directory</type>\n<entries>\n{}\n</entries>",
+        lines.join("\n")
+    );
+    Ok(text_result(
+        text,
+        json!({ "isDirectory": true, "totalEntries": total, "truncated": truncated }),
+    ))
+}
+
+fn read_file(abs: &Path, rel: &str, offset: usize, limit: usize) -> Result<AgentToolResult, String> {
+    let read_err = |err: io::Error| format!("Failed to read {rel}: {err}");
+    let meta_len = fs::metadata(abs).map_err(read_err)?.len();
+    let mut file = File::open(abs).map_err(read_err)?;
+    let mut head = Vec::new();
+    file.by_ref()
+        .take(SNIFF_BYTES)
+        .read_to_end(&mut head)
+        .map_err(read_err)?;
+    if detect_supported_image_mime_type(&head).is_some() {
+        return read_image(abs, rel, meta_len);
+    }
+    if has_binary_extension(abs) || looks_binary(&head) {
+        return Err(format!("Cannot read binary file: {rel}"));
+    }
+    let reader = BufReader::new(Cursor::new(head).chain(file));
+    stream_lines(reader, rel, offset, limit)
+}
+
+fn read_image(abs: &Path, rel: &str, meta_len: u64) -> Result<AgentToolResult, String> {
+    if meta_len > MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Image too large: {meta_len} bytes (max {MAX_IMAGE_BYTES})"
+        ));
+    }
+    let bytes = fs::read(abs).map_err(|err| format!("Failed to read {rel}: {err}"))?;
+    let Some(mime_type) = detect_supported_image_mime_type(&bytes) else {
+        return Err(format!("Cannot read binary file: {rel}"));
+    };
+    let encoded = BASE64_STANDARD.encode(&bytes);
+    Ok(AgentToolResult {
+        content: vec![
+            Block::Text {
+                text: format!("Read image file [{mime_type}] ({} bytes)", bytes.len()),
+                metadata: Fields::new(),
+            },
+            Block::Image {
+                data: encoded,
+                mime_type: mime_type.to_owned(),
+            },
+        ],
         details: json!({
-            "totalLines": total_lines,
-            "startLine": start_line + 1,
-            "truncated": truncation.truncated,
+            "isImage": true,
+            "mimeType": mime_type,
+            "byteLength": bytes.len(),
         }),
         terminate: None,
         metadata: Fields::new(),
     })
+}
+
+fn has_binary_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// Binary if the sample holds a NUL, or more than 30% control bytes (other than tab, LF, CR, FF).
+fn looks_binary(sample: &[u8]) -> bool {
+    if sample.contains(&0) {
+        return true;
+    }
+    let suspicious = sample
+        .iter()
+        .filter(|&&b| b < 9 || (14..=31).contains(&b))
+        .count();
+    suspicious * 10 > sample.len() * 3
+}
+
+/// Streams lines, keeping only the requested window. Lines past the window are counted, not stored.
+fn stream_lines<R: BufRead>(
+    mut reader: R,
+    rel: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<AgentToolResult, String> {
+    let read_err = |err: io::Error| format!("Failed to read {rel}: {err}");
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    let mut shown: Vec<String> = Vec::new();
+    let mut shown_bytes = 0usize;
+    let mut byte_capped = false;
+    let mut collecting = true;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw).map_err(read_err)? == 0 {
+            break;
+        }
+        total += 1;
+        if !collecting || total < offset {
+            continue;
+        }
+        if shown.len() >= limit {
+            collecting = false;
+            continue;
+        }
+        let line = format_line(total, &raw);
+        if shown_bytes + line.len() + 1 > MAX_OUTPUT_BYTES {
+            byte_capped = true;
+            collecting = false;
+            continue;
+        }
+        shown_bytes += line.len() + 1;
+        shown.push(line);
+    }
+
+    if offset > total.max(1) {
+        return Err(format!(
+            "Offset {offset} is out of range for this file ({total} lines)"
+        ));
+    }
+    let end = offset - 1 + shown.len();
+    let footer = if end < total {
+        if byte_capped {
+            format!(
+                "Output capped at {} KB. Showing lines {offset}-{end}. Use offset={} to continue.",
+                MAX_OUTPUT_BYTES / 1024,
+                end + 1
+            )
+        } else {
+            format!(
+                "Showing lines {offset}-{end} of {total}. Use offset={} to continue.",
+                end + 1
+            )
+        }
+    } else {
+        format!("End of file - total {total} lines")
+    };
+    let text = format!(
+        "<path>{rel}</path>\n<type>file</type>\n<content>\n{}\n\n({footer})\n</content>",
+        shown.join("\n")
+    );
+    Ok(text_result(
+        text,
+        json!({
+            "totalLines": total,
+            "startLine": offset,
+            "endLine": end,
+            "truncated": end < total,
+        }),
+    ))
+}
+
+/// `N: text` with the line terminator removed, lossy UTF-8, and a per-line character cap.
+fn format_line(number: usize, raw: &[u8]) -> String {
+    let mut end = raw.len();
+    if end > 0 && raw[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > 0 && raw[end - 1] == b'\r' {
+        end -= 1;
+    }
+    let text = String::from_utf8_lossy(&raw[..end]);
+    match text.char_indices().nth(MAX_LINE_CHARS) {
+        Some((cut, _)) => format!(
+            "{number}: {}... (line truncated to {MAX_LINE_CHARS} chars)",
+            &text[..cut]
+        ),
+        None => format!("{number}: {text}"),
+    }
 }

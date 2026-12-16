@@ -305,7 +305,7 @@ async fn external_skill_read_root_and_bash_powershell_execution() {
         )
         .await
         .unwrap();
-    assert_eq!(text_of(&read_res), "Ref content");
+    assert!(text_of(&read_res).contains("1: Ref content"));
 
     // Writing or editing into external skill directory is still denied
     assert!(
@@ -770,7 +770,8 @@ async fn read_tool_detects_images_and_returns_base64_blocks() {
     bmp[14] = 40;
     bmp[26] = 1;
     bmp[28] = 24;
-    assert_eq!(detect_supported_image_mime_type(&bmp), Some("image/bmp"));
+    // BMP is not a supported image type: it falls through to the binary error
+    assert_eq!(detect_supported_image_mime_type(&bmp), None);
 
     let res = reg
         .execute(
