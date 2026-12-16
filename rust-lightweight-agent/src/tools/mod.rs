@@ -547,13 +547,15 @@ impl ToolRegistry {
                 let ws = self.workspace.clone();
                 let args = args.clone();
                 let cancel = cancel.clone();
-                run_blocking(move || grep::execute(&ws, &args, &cancel)).await
+                let spill = truncate::spill_dir(&self.session_env);
+                run_blocking(move || grep::execute(&ws, &args, &spill, &cancel)).await
             }
             "find" => {
                 let ws = self.workspace.clone();
                 let args = args.clone();
                 let cancel = cancel.clone();
-                run_blocking(move || find::execute(&ws, &args, &cancel)).await
+                let spill = truncate::spill_dir(&self.session_env);
+                run_blocking(move || find::execute(&ws, &args, &spill, &cancel)).await
             }
             "ls" => {
                 let ws = self.workspace.clone();

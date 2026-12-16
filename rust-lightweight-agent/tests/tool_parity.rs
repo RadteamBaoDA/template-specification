@@ -659,3 +659,24 @@ async fn grep_does_not_follow_symlink_outside_workspace() {
     let out = run_at(&ws, "find", json!({"pattern": "*"})).await;
     assert_eq!(out, "No files found");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn grep_output_is_capped_and_context_clamped() {
+    let tmp = TempDir::new("grep-cap");
+    let line = format!("needle {}\n", "x".repeat(1500));
+    put_file(&tmp.path, "a.txt", line.repeat(300).as_bytes());
+    let out = run_at(&tmp.path, "grep", json!({"pattern": "needle", "limit": 1000, "context": 100000})).await;
+    assert!(out.len() < 51_200 + 600, "len {}", out.len());
+    assert!(out.contains("truncated") && out.contains("Full output saved to"), "{}", &out[out.len() - 300..]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn find_output_is_capped_and_limit_clamped() {
+    let tmp = TempDir::new("find-cap");
+    for i in 0..1100 {
+        put_file(&tmp.path, &format!("{}{i}.rs", "n".repeat(100)), b"");
+    }
+    let out = run_at(&tmp.path, "find", json!({"pattern": "*.rs", "limit": 1_000_000})).await;
+    assert!(out.len() < 51_200 + 600, "len {}", out.len());
+    assert!(out.contains("Full output saved to"), "{}", &out[out.len() - 300..]);
+}

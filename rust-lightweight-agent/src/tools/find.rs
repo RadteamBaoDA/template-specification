@@ -7,8 +7,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{WorkspaceRoot, glob_filter};
+use crate::tools::truncate::{Keep, truncate_output};
 
 const DEFAULT_LIMIT: usize = 100;
+const MAX_LIMIT: usize = 1000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +39,7 @@ pub fn snippet() -> &'static str {
 
 pub fn description() -> String {
     format!(
-        "Search for files by glob pattern. Returns workspace-relative file paths, sorted by name. Respects .gitignore and .git/info/exclude, skips hidden files and .git. Returns at most {DEFAULT_LIMIT} results by default."
+        "Search for files by glob pattern. Returns workspace-relative file paths, sorted by name. Respects .gitignore and .git/info/exclude, skips hidden files and .git. Returns at most {DEFAULT_LIMIT} results by default (max {MAX_LIMIT})."
     )
 }
 
@@ -56,6 +58,7 @@ fn text_result(text: String, details: Value) -> AgentToolResult {
 pub fn execute(
     workspace: &WorkspaceRoot,
     args: &Fields,
+    spill_dir: &std::path::Path,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
     let input: FindInput = serde_json::from_value(Value::Object(args.clone()))
@@ -67,7 +70,7 @@ pub fn execute(
     if !root.is_dir() {
         return Err(format!("Not a directory: {}", root.display()));
     }
-    let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     let glob = glob_filter(&root, &input.pattern)?;
 
@@ -112,5 +115,6 @@ pub fn execute(
             "\n(Results are truncated: showing first {limit} results. Consider using a more specific path or pattern.)"
         ));
     }
-    Ok(text_result(text, json!({ "truncated": more })))
+    let capped = truncate_output(&text, Keep::Head, spill_dir);
+    Ok(text_result(capped.text, json!({ "truncated": more || capped.truncated })))
 }

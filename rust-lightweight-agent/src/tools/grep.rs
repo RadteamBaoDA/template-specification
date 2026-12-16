@@ -12,9 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::types::{AgentToolResult, Block, Fields};
 use crate::tools::path::{WorkspaceRoot, glob_filter};
+use crate::tools::truncate::{Keep, truncate_output};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
+const MAX_CONTEXT: usize = 20;
 const MAX_LINE_CHARS: usize = 2000;
 // author's call: files above 10 MiB are skipped, never read whole.
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -42,7 +44,7 @@ pub fn schema() -> Value {
             "glob": { "type": "string", "description": "Filter files by glob pattern relative to path" },
             "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
             "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
-            "context": { "type": "integer", "minimum": 0, "description": "Number of lines before and after each match (default: 0)" },
+            "context": { "type": "integer", "minimum": 0, "description": "Number of lines before and after each match (default: 0, max: 20)" },
             "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of matches to return (default: 100, max: 1000)" }
         },
         "required": ["pattern"],
@@ -72,22 +74,26 @@ fn text_result(text: String, details: Value) -> AgentToolResult {
     }
 }
 
-fn is_binary_or_huge(path: &std::path::Path) -> Option<Vec<u8>> {
+/// File contents, or `None` when the file is over the size cap, unreadable, or binary (NUL in first 8 KiB).
+fn read_text_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = vec![0u8; (meta.len() as usize).min(BINARY_SNIFF_BYTES)];
+    file.read_exact(&mut bytes).ok()?;
+    if bytes.contains(&0) {
         return None;
     }
+    file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
 
 pub fn execute(
     workspace: &WorkspaceRoot,
     args: &Fields,
+    spill_dir: &std::path::Path,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
     let input: GrepInput = serde_json::from_value(Value::Object(args.clone()))
@@ -114,7 +120,7 @@ pub fn execute(
         ));
     }
     let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let ctx = input.context.unwrap_or(0);
+    let ctx = input.context.unwrap_or(0).min(MAX_CONTEXT);
 
     let mut walker = WalkBuilder::new(&target);
     walker
@@ -146,7 +152,7 @@ pub fn execute(
         if glob.as_ref().is_some_and(|g| !g.matched(entry.path(), false).is_ignore()) {
             continue;
         }
-        let Some(bytes) = is_binary_or_huge(entry.path()) else {
+        let Some(bytes) = read_text_bytes(entry.path()) else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
@@ -191,7 +197,11 @@ pub fn execute(
     if more {
         text.push_str("\n(Results truncated. Consider using a more specific path or pattern.)");
     }
-    Ok(text_result(text, json!({ "matches": count, "truncated": more })))
+    let capped = truncate_output(&text, Keep::Head, spill_dir);
+    Ok(text_result(
+        capped.text,
+        json!({ "matches": count, "truncated": more || capped.truncated }),
+    ))
 }
 
 fn clip(line: &str) -> String {
