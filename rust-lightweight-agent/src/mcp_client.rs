@@ -1,6 +1,6 @@
 //! MCP (Model Context Protocol) JSON-RPC 2.0 client supporting stdio & Streamable HTTP/SSE transports.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use std::time::Duration;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
@@ -20,6 +21,10 @@ use crate::mcp_stdio::{ClientCtx, StdioRpc};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_LIST_PAGES: usize = 1000;
+const MAX_TOOL_NAME: usize = 64;
 
 fn default_true() -> bool {
     true
@@ -359,6 +364,8 @@ enum ServerConn {
         url: String,
         headers: BTreeMap<String, String>,
         session_id: Mutex<Option<String>>,
+        /// Negotiated by `initialize`; sent as `MCP-Protocol-Version` on later requests.
+        protocol_version: Mutex<Option<String>>,
         sse_url: Option<String>,
         enable_sse_push: bool,
     },
@@ -466,6 +473,7 @@ impl McpManager {
         }))
         .await;
 
+        let mut seen_names: HashSet<String> = HashSet::new();
         for (cfg, result) in configs.iter().zip(results) {
             let (transport, target) = describe(cfg);
             let mut status = McpServerStatus {
@@ -483,7 +491,20 @@ impl McpManager {
             };
             match result {
                 None => {}
-                Some(Ok(l)) => {
+                Some(Ok(mut l)) => {
+                    // First registration of a qualified name wins; later ones are reported.
+                    let mut kept = Vec::with_capacity(l.tools.len());
+                    for t in l.tools {
+                        if seen_names.insert(t.qualified_name.clone()) {
+                            kept.push(t);
+                        } else {
+                            mgr.diagnostics.push(format!(
+                                "MCP tool name collision: {} from {} ignored",
+                                t.qualified_name, t.server
+                            ));
+                        }
+                    }
+                    l.tools = kept;
                     status.connected = true;
                     status.status = "connected".into();
                     status.tools = l.tools.iter().map(|t| t.qualified_name.clone()).collect();
@@ -581,6 +602,7 @@ impl McpManager {
                 url: url.clone(),
                 headers: headers.clone(),
                 session_id: Mutex::new(None),
+                protocol_version: Mutex::new(None),
                 sse_url: cfg.sse_url.clone(),
                 enable_sse_push: cfg.enable_sse_push,
             }),
@@ -588,20 +610,15 @@ impl McpManager {
 
         // 1. initialize
         let init_resp = self
-            .conn_call(
-                &cfg.name,
-                &conn,
-                "initialize",
-                json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "rust-lightweight-agent",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )
+            .conn_call(&cfg.name, &conn, "initialize", init_params())
             .await?;
+        let negotiated = negotiate_version(&init_resp)?;
+        if let ServerConn::Http {
+            protocol_version, ..
+        } = conn.as_ref()
+        {
+            *protocol_version.lock().unwrap() = Some(negotiated);
+        }
 
         let server_instr = init_resp
             .get("instructions")
@@ -620,54 +637,51 @@ impl McpManager {
             instructions = Some(instr);
         }
 
-        // Notify initialized
-        if let ServerConn::Stdio { rpc, .. } = conn.as_ref() {
-            let _ = rpc.notify("notifications/initialized", json!({})).await;
-        }
+        let _ = self.notify_initialized(&cfg.name, &conn).await;
 
-        // 2. tools/list
-        let list_resp = self
-            .conn_call(&cfg.name, &conn, "tools/list", json!({}))
-            .await?;
-        if let Some(arr) = list_resp.get("tools").and_then(Value::as_array) {
-            let safe_server = sanitize_ident(&cfg.name);
-            for raw_tool in arr {
-                let Some(remote_name) = raw_tool.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let description = raw_tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("MCP tool")
-                    .to_owned();
-                let input_schema = raw_tool
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-                let qualified_name = format!("mcp__{safe_server}__{}", sanitize_ident(remote_name));
-                let explicitly_active = cfg
-                    .active_tools
-                    .iter()
-                    .any(|t| t == remote_name || t == &qualified_name);
-                let initially_deferred = cfg.defer_tools && !explicitly_active;
-                loaded_tools.push(McpToolInfo {
-                    qualified_name,
-                    server: cfg.name.clone(),
-                    remote_name: remote_name.to_owned(),
-                    description,
-                    input_schema,
-                    initially_deferred,
-                });
+        // 2. tools/list (paginated)
+        for raw_tool in self
+            .list_all_conn(&cfg.name, &conn, "tools/list", "tools")
+            .await?
+        {
+            let Some(remote_name) = raw_tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let description = raw_tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP tool")
+                .to_owned();
+            let mut input_schema = match raw_tool.get("inputSchema") {
+                Some(v) if v.is_object() => v.clone(),
+                _ => json!({}),
+            };
+            input_schema["type"] = json!("object");
+            if !input_schema.get("properties").is_some_and(Value::is_object) {
+                input_schema["properties"] = json!({});
             }
+            let qualified_name = qualified_tool_name(&cfg.name, remote_name);
+            let explicitly_active = cfg
+                .active_tools
+                .iter()
+                .any(|t| t == remote_name || t == &qualified_name);
+            let initially_deferred = cfg.defer_tools && !explicitly_active;
+            loaded_tools.push(McpToolInfo {
+                qualified_name,
+                server: cfg.name.clone(),
+                remote_name: remote_name.to_owned(),
+                description,
+                input_schema,
+                initially_deferred,
+            });
         }
 
         // 3. Best-effort resources/list, resources/templates/list, prompts/list
-        if let Ok(res_resp) = self
-            .conn_call(&cfg.name, &conn, "resources/list", json!({}))
+        if let Ok(arr) = self
+            .list_all_conn(&cfg.name, &conn, "resources/list", "resources")
             .await
-            && let Some(arr) = res_resp.get("resources").and_then(Value::as_array)
         {
-            for raw in arr {
+            for raw in &arr {
                 let Some(uri) = raw.get("uri").and_then(Value::as_str) else {
                     continue;
                 };
@@ -692,12 +706,16 @@ impl McpManager {
             }
         }
 
-        if let Ok(tpl_resp) = self
-            .conn_call(&cfg.name, &conn, "resources/templates/list", json!({}))
+        if let Ok(arr) = self
+            .list_all_conn(
+                &cfg.name,
+                &conn,
+                "resources/templates/list",
+                "resourceTemplates",
+            )
             .await
-            && let Some(arr) = tpl_resp.get("resourceTemplates").and_then(Value::as_array)
         {
-            for raw in arr {
+            for raw in &arr {
                 let Some(uri_template) = raw.get("uriTemplate").and_then(Value::as_str) else {
                     continue;
                 };
@@ -722,12 +740,11 @@ impl McpManager {
             }
         }
 
-        if let Ok(prompt_resp) = self
-            .conn_call(&cfg.name, &conn, "prompts/list", json!({}))
+        if let Ok(arr) = self
+            .list_all_conn(&cfg.name, &conn, "prompts/list", "prompts")
             .await
-            && let Some(arr) = prompt_resp.get("prompts").and_then(Value::as_array)
         {
-            for raw in arr {
+            for raw in &arr {
                 let Some(name) = raw.get("name").and_then(Value::as_str) else {
                     continue;
                 };
@@ -829,6 +846,7 @@ impl McpManager {
                 session_id,
                 sse_url,
                 enable_sse_push,
+                ..
             } = conn.as_ref()
             else {
                 continue;
@@ -872,44 +890,135 @@ impl McpManager {
                     .await
             }
             ServerConn::Http {
-                url,
-                headers,
                 session_id,
-                timeout,
+                protocol_version,
                 ..
             } => {
-                let req = json!({
-                    "jsonrpc": "2.0",
-                    "id": self.next_req_id(),
-                    "method": method,
-                    "params": params,
-                });
-                let sid = session_id.lock().unwrap().clone();
-                let (val, new_sid) = tokio::time::timeout(
-                    *timeout,
-                    rpc_http_async(
-                        server,
-                        url,
-                        headers,
-                        sid.as_deref(),
-                        &req,
-                        Some(&self.notifications),
-                        Some(&self.notif_tx),
-                    ),
-                )
-                .await
-                .map_err(|_| {
-                    format!(
-                        "MCP request {method} to {server} timed out after {} ms",
-                        timeout.as_millis()
-                    )
-                })??;
-                if let Some(s) = new_sid {
-                    *session_id.lock().unwrap() = Some(s);
+                let had_session = session_id.lock().unwrap().is_some();
+                let first = self.http_once(server, conn, method, params.clone()).await;
+                // Expired session: clear it, re-initialize, retry once.
+                if had_session
+                    && method != "initialize"
+                    && matches!(&first, Err(e) if e.starts_with("MCP HTTP 404"))
+                {
+                    *session_id.lock().unwrap() = None;
+                    *protocol_version.lock().unwrap() = None;
+                    let init = self
+                        .http_once(server, conn, "initialize", init_params())
+                        .await?;
+                    *protocol_version.lock().unwrap() = Some(negotiate_version(&init)?);
+                    let _ = self.notify_initialized(server, conn).await;
+                    return self.http_once(server, conn, method, params).await;
                 }
-                Ok(val)
+                first
             }
         }
+    }
+
+    /// One HTTP exchange (no recovery). Notifications (`notifications/*`) carry no id.
+    async fn http_once(
+        &self,
+        server: &str,
+        conn: &ServerConn,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let ServerConn::Http {
+            url,
+            headers,
+            session_id,
+            protocol_version,
+            timeout,
+            ..
+        } = conn
+        else {
+            return Err("not an HTTP MCP connection".into());
+        };
+        let mut req = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        if !method.starts_with("notifications/") {
+            req["id"] = json!(self.next_req_id());
+        }
+        let sid = session_id.lock().unwrap().clone();
+        let pv = protocol_version.lock().unwrap().clone();
+        let (val, new_sid) = tokio::time::timeout(
+            *timeout,
+            rpc_http_async(
+                server,
+                url,
+                headers,
+                sid.as_deref(),
+                pv.as_deref(),
+                &req,
+                Some(&self.notifications),
+                Some(&self.notif_tx),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "MCP request {method} to {server} timed out after {} ms",
+                timeout.as_millis()
+            )
+        })??;
+        if let Some(s) = new_sid {
+            *session_id.lock().unwrap() = Some(s);
+        }
+        Ok(val)
+    }
+
+    async fn notify_initialized(&self, server: &str, conn: &ServerConn) -> Result<(), String> {
+        match conn {
+            ServerConn::Stdio { rpc, .. } => {
+                rpc.notify("notifications/initialized", json!({})).await
+            }
+            ServerConn::Http { .. } => self
+                .http_once(server, conn, "notifications/initialized", json!({}))
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// Follow `nextCursor` until exhausted (max 1000 pages; a repeated cursor is an error).
+    pub async fn list_all(
+        &self,
+        server: &str,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<Value>, String> {
+        let Some(conn) = self.servers.get(server).cloned() else {
+            return Err(format!("MCP server {server:?} is not connected"));
+        };
+        self.list_all_conn(server, &conn, method, key).await
+    }
+
+    async fn list_all_conn(
+        &self,
+        server: &str,
+        conn: &ServerConn,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut params = json!({});
+        for _ in 0..MAX_LIST_PAGES {
+            let resp = self.conn_call(server, conn, method, params).await?;
+            if let Some(arr) = resp.get(key).and_then(Value::as_array) {
+                out.extend(arr.iter().cloned());
+            }
+            let Some(next) = resp
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+            else {
+                return Ok(out);
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(format!("MCP {method} pagination cursor repeated"));
+            }
+            params = json!({"cursor": next});
+        }
+        Err(format!("MCP {method} exceeded {MAX_LIST_PAGES} pages"))
     }
 
     async fn rpc_call(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
@@ -1051,6 +1160,38 @@ fn file_uri(p: &Path) -> String {
     }
 }
 
+fn init_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {"roots": {"listChanged": false}},
+        "clientInfo": {
+            "name": "rust-lightweight-agent",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    })
+}
+
+/// Server's chosen version must be one we speak. A server that omits it is treated as
+/// accepting ours (author's call: lenient toward minimal servers).
+fn negotiate_version(init_resp: &Value) -> Result<String, String> {
+    match init_resp.get("protocolVersion").and_then(Value::as_str) {
+        None => Ok(PROTOCOL_VERSION.to_owned()),
+        Some(v) if SUPPORTED_PROTOCOLS.contains(&v) => Ok(v.to_owned()),
+        Some(v) => Err(format!("Unsupported MCP protocol version {v}")),
+    }
+}
+
+/// `mcp__{server}__{tool}`; over 64 chars -> first 55 + `_` + 8 hex of SHA-256(full name).
+fn qualified_tool_name(server: &str, tool: &str) -> String {
+    let full = format!("mcp__{}__{}", sanitize_ident(server), sanitize_ident(tool));
+    if full.len() <= MAX_TOOL_NAME {
+        return full;
+    }
+    let digest = Sha256::digest(full.as_bytes());
+    let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{}_{hex}", &full[..MAX_TOOL_NAME - 9]) // sanitized => ASCII, byte slice is safe
+}
+
 fn sanitize_ident(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -1145,11 +1286,13 @@ async fn open_http_stream(url: &str) -> Result<(String, u16, String, Box<dyn Mcp
     Ok((host, port, path_and_query, stream))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rpc_http_async(
     server: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     session_id: Option<&str>,
+    protocol_version: Option<&str>,
     req: &Value,
     notifs: Option<&Arc<Mutex<Vec<McpServerNotification>>>>,
     notif_tx: Option<&broadcast::Sender<McpServerNotification>>,
@@ -1163,6 +1306,9 @@ async fn rpc_http_async(
     );
     if let Some(sid) = session_id {
         raw_req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
+    if let Some(v) = protocol_version {
+        raw_req.push_str(&format!("MCP-Protocol-Version: {v}\r\n"));
     }
     for (k, v) in headers {
         let ck: String = k.chars().filter(|&c| c != '\r' && c != '\n').collect();
@@ -1257,6 +1403,10 @@ async fn rpc_http_async(
     let text = String::from_utf8_lossy(&resp_bytes);
     if !(200..300).contains(&status_code) {
         return Err(format!("MCP HTTP {status_code}: {}", text.trim()));
+    }
+
+    if req.get("id").is_none() {
+        return Ok((Value::Null, new_session_id)); // notification: 202/empty body is fine
     }
 
     if text.trim_start().starts_with('{') {

@@ -366,3 +366,277 @@ fn opencode_config_shape_parses() {
         if url == "https://h/mcp" && headers["Authorization"] == "Bearer t")
     );
 }
+
+// ---- protocol: negotiation, session recovery, pagination, naming ----
+
+type Log = Arc<std::sync::Mutex<Vec<(Value, String)>>>;
+type Handler = dyn Fn(&Value, &str) -> (u16, Value, Option<String>) + Send + Sync;
+
+/// Scriptable HTTP MCP server. Handler gets (request body, lowercased raw headers) and returns
+/// (status, result-or-body, session id to set). Every request is appended to the returned log.
+async fn http_script(
+    h: impl Fn(&Value, &str) -> (u16, Value, Option<String>) + Send + Sync + 'static,
+) -> (String, Log) {
+    let h: Arc<Handler> = Arc::new(h);
+    let log: Log = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (h, log) = (h.clone(), log2.clone());
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let (mut len, mut hdrs) = (0usize, String::new());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    hdrs.push_str(&line.to_ascii_lowercase());
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.lock().unwrap().push((req.clone(), hdrs.clone()));
+                let (status, result, sid) = h(&req, &hdrs);
+                let resp = if status == 200 {
+                    json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
+                } else {
+                    result.to_string()
+                };
+                let sid = sid
+                    .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                    .unwrap_or_default();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/mcp"), log)
+}
+
+fn method_of(req: &Value) -> &str {
+    req["method"].as_str().unwrap_or("")
+}
+
+#[tokio::test]
+async fn initialize_negotiates_and_rejects_unknown_version() {
+    let (ok, ok_log) = http_script(|r, _| match method_of(r) {
+        "initialize" => (200, json!({"protocolVersion":"2025-06-18"}), None),
+        _ => (200, json!({"tools":[]}), None),
+    })
+    .await;
+    let (bad, _) = http_script(|_, _| (200, json!({"protocolVersion":"1999-01-01"}), None)).await;
+    let cfgs = vec![http_cfg("ok", ok, None), http_cfg("bad", bad, None)];
+    let mgr = McpManager::connect(&std::env::temp_dir(), &cfgs, Vec::new(), &[]).await;
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].status, "connected");
+    assert_eq!(st[1].status, "failed");
+    assert!(
+        st[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Unsupported MCP protocol version 1999-01-01"),
+        "{:?}",
+        st[1].error
+    );
+    let log = ok_log.lock().unwrap();
+    let p = &log[0].0["params"];
+    assert_eq!(p["protocolVersion"], "2025-11-25");
+    assert_eq!(p["capabilities"], json!({"roots":{"listChanged":false}}));
+    assert_eq!(p["clientInfo"]["name"], "rust-lightweight-agent");
+    // negotiated version (not the requested one) is what later requests carry
+    assert!(
+        log.iter()
+            .skip(1)
+            .all(|(_, h)| h.contains("mcp-protocol-version: 2025-06-18"))
+    );
+}
+
+#[tokio::test]
+async fn http_sends_protocol_version_header() {
+    let (url, log) = http_script(|r, _| match method_of(r) {
+        "initialize" => (
+            200,
+            json!({"protocolVersion":"2025-11-25"}),
+            Some("s1".into()),
+        ),
+        _ => (200, json!({"tools":[]}), None),
+    })
+    .await;
+    McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("h", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let log = log.lock().unwrap();
+    assert!(!log[0].1.contains("mcp-protocol-version"));
+    let later: Vec<_> = log.iter().skip(1).collect();
+    assert!(
+        later
+            .iter()
+            .any(|(r, _)| method_of(r) == "notifications/initialized")
+    );
+    assert!(later.iter().any(|(r, _)| method_of(r) == "tools/list"));
+    for (_, h) in later {
+        assert!(h.contains("mcp-protocol-version: 2025-11-25"), "{h}");
+        assert!(h.contains("mcp-session-id: s1"), "{h}");
+    }
+}
+
+#[tokio::test]
+async fn http_reinitializes_on_404_session() {
+    let inits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let i2 = inits.clone();
+    let (url, log) = http_script(move |r, h| match method_of(r) {
+        "initialize" => {
+            let n = i2.fetch_add(1, Ordering::SeqCst) + 1;
+            (
+                200,
+                json!({"protocolVersion":"2025-11-25"}),
+                Some(format!("s{n}")),
+            )
+        }
+        "tools/list" => (200, json!({"tools":[{"name":"t"}]}), None),
+        "tools/call" if h.contains("mcp-session-id: s1") => (404, json!({"error":"gone"}), None),
+        "tools/call" => (200, json!({"content":[{"type":"text","text":"ok"}]}), None),
+        _ => (200, json!({}), None),
+    })
+    .await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("h", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let (text, is_err) = mgr.call_tool("h", "t", json!({})).await.unwrap();
+    assert_eq!((text.as_str(), is_err), ("ok", false));
+    assert_eq!(inits.load(Ordering::SeqCst), 2);
+    let log = log.lock().unwrap();
+    let calls: Vec<_> = log
+        .iter()
+        .filter(|(r, _)| method_of(r) == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].1.contains("mcp-session-id: s2"));
+}
+
+#[tokio::test]
+async fn tools_list_paginates() {
+    let (url, log) = http_script(
+        |r, _| match (method_of(r), r["params"]["cursor"].as_str()) {
+            ("tools/list", None) => (200, json!({"tools":[{"name":"a"}],"nextCursor":"c2"}), None),
+            ("tools/list", Some("c2")) => (200, json!({"tools":[{"name":"b"}]}), None),
+            _ => (200, json!({}), None),
+        },
+    )
+    .await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("h", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let names: Vec<_> = mgr.tools().iter().map(|t| t.remote_name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| method_of(r) == "tools/list")
+            .count(),
+        2
+    );
+
+    // a repeated cursor is an error, not an endless loop
+    let (url, _) = http_script(|r, _| match method_of(r) {
+        "tools/list" => (200, json!({"tools":[],"nextCursor":"same"}), None),
+        _ => (200, json!({}), None),
+    })
+    .await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("h", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let err = mgr.server_statuses()[0].error.clone().unwrap();
+    assert!(
+        err.contains("MCP tools/list pagination cursor repeated"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn long_tool_names_capped_and_unique() {
+    let a = format!("{}a", "x".repeat(79));
+    let b = format!("{}b", "x".repeat(79));
+    let (url, _) = http_script(move |r, _| match method_of(r) {
+        "tools/list" => (200, json!({"tools":[{"name":a},{"name":b}]}), None),
+        _ => (200, json!({}), None),
+    })
+    .await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("srv", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let t = mgr.tools();
+    assert_eq!(t.len(), 2);
+    assert!(
+        t.iter()
+            .all(|t| t.qualified_name.len() <= 64 && t.qualified_name.starts_with("mcp__srv__"))
+    );
+    assert_ne!(t[0].qualified_name, t[1].qualified_name);
+}
+
+#[tokio::test]
+async fn name_collision_reported() {
+    let (url, _) = http_script(|r, _| match method_of(r) {
+        "tools/list" => (
+            200,
+            json!({"tools":[{"name":"a.b","description":"first"},{"name":"a_b"},{"name":"c","inputSchema":{}}]}),
+            None,
+        ),
+        _ => (200, json!({}), None),
+    })
+    .await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("s", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let t = mgr.tools();
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[0].description, "first");
+    assert!(
+        mgr.diagnostics()
+            .iter()
+            .any(|d| d == "MCP tool name collision: mcp__s__a_b from s ignored")
+    );
+    assert_eq!(t[1].input_schema, json!({"type":"object","properties":{}}));
+}
