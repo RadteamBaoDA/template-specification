@@ -1219,10 +1219,15 @@ fn wss_serve_lock_permissions_flag_and_env() {
 /// Starts a wss server with `lock`, sends each request, returns the response for each.
 async fn wss_rpc(lock: bool, reqs: Vec<Value>) -> Vec<Value> {
     let tmp = TempDir::new("wss-lock");
+    wss_rpc_in(&tmp, lock, reqs).await
+}
+
+async fn wss_rpc_in(tmp: &TempDir, lock: bool, reqs: Vec<Value>) -> Vec<Value> {
     setup_workspace(&tmp.path);
     let (cert_der, key_der, client_tls) = build_ephemeral_tls();
     let h_cfg = HarnessConfig {
         cwd: tmp.path.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
         permission_mode: PermissionMode::Ask,
         default_project_trust: DefaultProjectTrust::Ask,
         lock_permissions: lock,
@@ -1551,11 +1556,15 @@ async fn wss_second_authenticated_session_rejected_with_503() {
 
 #[tokio::test]
 async fn wss_save_session_rejects_path_traversal() {
-    let r = wss_rpc(
+    let tmp = TempDir::new("wss-trav");
+    let r = wss_rpc_in(
+        &tmp,
         false,
         vec![json!({"id":"1","type":"save_session","path":"../x"})],
     )
     .await;
+    let sessions = tmp.path.join("agent-home").join("sessions");
+    assert!(!sessions.join("../x").exists() && !sessions.join("../x.jsonl").exists());
     assert_eq!(r[0]["success"], false, "{}", r[0]);
     assert!(
         r[0]["error"]

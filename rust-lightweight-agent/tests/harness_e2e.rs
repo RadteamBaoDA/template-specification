@@ -659,6 +659,8 @@ fn rpc_session_harness(tmp: &TempDir) -> Harness {
 fn rpc_session_names_are_confined() {
     let tmp = TempDir::new("rpcsess");
     let harness = rpc_session_harness(&tmp);
+    let long = format!("{}.jsonl", "a".repeat(123));
+    assert_eq!(long.len(), 129);
     for bad in [
         "..",
         "../x",
@@ -672,6 +674,12 @@ fn rpc_session_names_are_confined() {
         "com1",
         "LPT9.jsonl",
         "a..b",
+        "a:b.jsonl",
+        "COM1.jsonl",
+        "s1",
+        ".jsonl",
+        "Cargo.toml",
+        long.as_str(),
     ] {
         let err = harness.resolve_rpc_session_path(Some(bad)).unwrap_err();
         assert!(err.contains("use a bare file name"), "{bad}: {err}");
@@ -687,6 +695,19 @@ fn rpc_session_names_are_confined() {
 }
 
 #[test]
+fn rpc_session_existing_regular_file_accepted() {
+    let tmp = TempDir::new("rpcsess-reg");
+    let harness = rpc_session_harness(&tmp);
+    let dir = tmp.path.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("s2.jsonl"), "x").unwrap();
+    assert_eq!(
+        harness.resolve_rpc_session_path(Some("s2.jsonl")).unwrap(),
+        dir.join("s2.jsonl")
+    );
+}
+
+#[test]
 fn rpc_session_symlink_out_of_dir_refused() {
     let tmp = TempDir::new("rpcsess-link");
     let harness = rpc_session_harness(&tmp);
@@ -694,13 +715,56 @@ fn rpc_session_symlink_out_of_dir_refused() {
     fs::create_dir_all(&dir).unwrap();
     let outside = tmp.path.join("outside.txt");
     fs::write(&outside, "x").unwrap();
+    let missing = tmp.path.join("missing.txt");
     #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&outside, dir.join("evil")).is_ok();
+    let linked = std::os::unix::fs::symlink(&outside, dir.join("evil.jsonl")).is_ok()
+        && std::os::unix::fs::symlink(&missing, dir.join("dangling.jsonl")).is_ok();
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(&outside, dir.join("evil")).is_ok();
+    let linked = std::os::windows::fs::symlink_file(&outside, dir.join("evil.jsonl")).is_ok()
+        && std::os::windows::fs::symlink_file(&missing, dir.join("dangling.jsonl")).is_ok();
     if !linked {
         eprintln!("symlink creation denied; skipping");
         return;
     }
-    assert!(harness.resolve_rpc_session_path(Some("evil")).is_err());
+    assert!(
+        harness
+            .resolve_rpc_session_path(Some("evil.jsonl"))
+            .is_err()
+    );
+    assert!(
+        harness
+            .resolve_rpc_session_path(Some("dangling.jsonl"))
+            .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn rpc_session_junction_refused() {
+    let tmp = TempDir::new("rpcsess-junction");
+    let harness = rpc_session_harness(&tmp);
+    let dir = tmp.path.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let outside = tmp.path.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+    let link = dir.join("evil.jsonl");
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "mklink failed: {st:?}");
+    assert!(
+        harness
+            .resolve_rpc_session_path(Some("evil.jsonl"))
+            .is_err()
+    );
+    fs::remove_dir(&outside).unwrap();
+    assert!(
+        harness
+            .resolve_rpc_session_path(Some("evil.jsonl"))
+            .is_err()
+    );
+    fs::remove_dir(&link).unwrap();
 }

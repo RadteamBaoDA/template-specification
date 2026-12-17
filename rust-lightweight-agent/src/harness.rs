@@ -877,6 +877,7 @@ impl Harness {
                 .iter()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
             || n.contains("..")
+            || !n.strip_suffix(".jsonl").is_some_and(|s| !s.is_empty())
             || reserved
         {
             return Err(bad());
@@ -885,12 +886,16 @@ impl Harness {
             .sessions_dir()
             .ok_or_else(|| "No sessions directory available".to_owned())?;
         let target = dir.join(n);
-        if target.exists() {
-            let canon_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
-            let canon = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
-            if !clean_path(canon).starts_with(clean_path(canon_dir)) {
-                return Err(bad());
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => return Err(bad()),
+            Ok(_) => {
+                let canon_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+                let canon = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
+                if !clean_path(canon).starts_with(clean_path(canon_dir)) {
+                    return Err(bad());
+                }
             }
+            Err(_) => {}
         }
         Ok(target)
     }
