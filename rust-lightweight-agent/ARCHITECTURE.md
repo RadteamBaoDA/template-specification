@@ -20,7 +20,7 @@ Core agent loop, tool execution, prompt assembly, context management, and parity
 | Coding tools, image read & MCP client | `tools::{mod,path,read,edit,write,grep,find,ls,plan,shell,file_mutation_queue,truncate,file_times}`, `mcp_client`, `mcp_stdio` (`tool_search`, `delegate_agent`, MCP stdio/HTTP/SSE push `mcp__*`, `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`, MCP `prompts/*`, image `read` base64 blocks, `update_plan` DAG) | `code_tools`, `harness_e2e`, `cli_wss_e2e` |
 | Tool output limits & stale-file guard | `tools::truncate` (`truncate_output`, `tail_notice`, spill files: 2000 lines / 51,200 B), `tools::file_times` (read-before-edit mtime check) | `tool_parity`, `code_tools` |
 | MCP stdio transport | `mcp_stdio` (child process, request/response correlation, fails pending calls when the server exits; `mcp_client` owns config, negotiation, pagination, `list_changed`) | `mcp_parity` |
-| Stateful harness, providers, sessions & transport | `harness` (`Harness`, `ContextBreakdown`, `QueueHandle`), `provider` (OpenAI+Anthropic SSE, retry, `ModelSpec` hot-swap), `session` (LLM compaction & JSONL persistence), `wss_stream` (`serve_wss`, `drive_rpc_session`), `cli`, `bridge` | `harness_e2e`, `cli_wss_e2e` |
+| Stateful harness, providers, sessions & transport | `harness` (`Harness`, `ContextBreakdown`, `QueueHandle`), `provider` (OpenAI+Anthropic SSE, retry, `ModelSpec` hot-swap), `session` (LLM compaction & JSONL persistence), `wss_stream` (`serve_wss`, `drive_rpc_session`), `cli` | `harness_e2e`, `cli_wss_e2e` |
 
 ## Boundaries
 

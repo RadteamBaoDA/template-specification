@@ -1,4 +1,4 @@
-//! CLI argument parser and command runner for `inspect`, `run`, `wss-serve`, and `bridge`.
+//! CLI argument parser and command runner for `inspect`, `run`, and `wss-serve`.
 
 use std::io::{self, BufRead as _, Read as _, Write};
 use std::net::SocketAddr;
@@ -15,7 +15,6 @@ use crate::agent::skills::expand_skill_command;
 use crate::agent::tools::ToolExecutionMode;
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustStore, resolve_project_trust};
 use crate::agent::types::{AgentEvent, Block, Message};
-use crate::bridge::{self, Config as BridgeConfig};
 use crate::harness::{Harness, HarnessConfig};
 use crate::mcp_client::parse_mcp_servers_json_or_file;
 use crate::provider::{
@@ -24,7 +23,6 @@ use crate::provider::{
 };
 use crate::tools::plan::render_plan_markdown;
 use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
-use crate::wire::Fault;
 use crate::wss_stream::{
     RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, load_cert_or_key_der, serve_wss,
 };
@@ -88,9 +86,6 @@ pub enum Command {
         provider: OpenAiCompatibleConfig,
         limits: WssLimits,
     },
-    Bridge {
-        config: Option<BridgeConfig>,
-    },
 }
 
 pub fn help_text() -> &'static str {
@@ -107,7 +102,6 @@ SUBCOMMANDS:
   chat          Interactive multi-turn coding-agent CLI REPL
   run           Run a prompt (arg or stdin, --format text|jsonl) or headless --rpc loop
   wss-serve     Start an authenticated TLS WebSocket streaming RPC server (cw.agent.v1)
-  bridge        Connect outbound to BE WSS bridge (also default when no subcommand given)
 
 COMMON HARNESS OPTIONS:
   --cwd <DIR>                  Workspace root (default: .)
@@ -174,19 +168,12 @@ WSS-SERVE OPTIONS:
   --tls-cert <PATH>            Server certificate (PEM or DER)
   --tls-key <PATH>             Server PKCS#8 private key (PEM or DER)
   --token-file <PATH>          File containing expected Bearer token
-
-BRIDGE OPTIONS:
-  --url <WSS_URL>              BE WSS URL (or AGENT_WSS_URL)
-  --allocation-id <ID>         Allocation ID (or AGENT_ALLOCATION_ID)
-  --generation <N>             Positive generation number (or AGENT_GENERATION)
-  --token-file <PATH>          Bootstrap token file (or AGENT_TOKEN_FILE)
-  --ca-file <PATH>             Bridge CA DER/PEM file (or AGENT_CA_FILE)
 "
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     if args.is_empty() {
-        return Ok(Command::Bridge { config: None });
+        return Err(help_text().to_owned());
     }
     match args[0].as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
@@ -197,7 +184,6 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "chat" => parse_chat(&args[1..]),
         "run" => parse_run(&args[1..]),
         "wss-serve" => parse_wss_serve(&args[1..]),
-        "bridge" => parse_bridge(&args[1..]),
         other => Err(format!(
             "Unknown subcommand {other:?}. Run with --help for usage."
         )),
@@ -357,25 +343,6 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                 }
             }
         }
-        Command::Bridge { config } => {
-            let cfg = match config {
-                Some(c) => c,
-                None => match bridge_config_from_env() {
-                    Ok(c) => c,
-                    Err(_) => {
-                        eprintln!("agent exit: Denied");
-                        return ExitCode::from(2);
-                    }
-                },
-            };
-            match bridge::run(cfg, cancel).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(fault) => {
-                    eprintln!("agent exit: {fault:?}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
     }
 }
 
@@ -457,25 +424,6 @@ async fn run_stdin_rpc(
     let _ = session.await;
     drop(out_tx);
     let _ = writer.await;
-}
-
-pub fn bridge_config_from_env() -> Result<BridgeConfig, Fault> {
-    let url = std::env::var("AGENT_WSS_URL").map_err(|_| Fault::Denied)?;
-    let allocation_id = std::env::var("AGENT_ALLOCATION_ID").map_err(|_| Fault::Denied)?;
-    let generation = std::env::var("AGENT_GENERATION")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&gen_num| gen_num > 0)
-        .ok_or(Fault::Denied)?;
-    let token_file = PathBuf::from(std::env::var("AGENT_TOKEN_FILE").map_err(|_| Fault::Denied)?);
-    let ca_file = PathBuf::from(std::env::var("AGENT_CA_FILE").map_err(|_| Fault::Denied)?);
-    Ok(BridgeConfig {
-        url,
-        allocation_id,
-        generation,
-        token_file,
-        ca_file,
-    })
 }
 
 struct CommonOptions {
@@ -1253,71 +1201,6 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
         harness: common.harness,
         provider,
         limits,
-    })
-}
-
-fn parse_bridge(args: &[String]) -> Result<Command, String> {
-    if args.is_empty() {
-        return Ok(Command::Bridge { config: None });
-    }
-    let mut url = std::env::var("AGENT_WSS_URL").ok();
-    let mut allocation_id = std::env::var("AGENT_ALLOCATION_ID").ok();
-    let mut generation = std::env::var("AGENT_GENERATION")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok());
-    let mut token_file = std::env::var("AGENT_TOKEN_FILE").ok().map(PathBuf::from);
-    let mut ca_file = std::env::var("AGENT_CA_FILE").ok().map(PathBuf::from);
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        let next = |idx: usize| -> Result<&str, String> {
-            args.get(idx + 1)
-                .map(String::as_str)
-                .ok_or_else(|| format!("Flag {arg} requires a value"))
-        };
-        match arg {
-            "--url" => {
-                url = Some(next(i)?.to_owned());
-                i += 2;
-            }
-            "--allocation-id" => {
-                allocation_id = Some(next(i)?.to_owned());
-                i += 2;
-            }
-            "--generation" => {
-                generation = Some(
-                    next(i)?
-                        .parse()
-                        .map_err(|_| "Invalid --generation".to_owned())?,
-                );
-                i += 2;
-            }
-            "--token-file" => {
-                token_file = Some(PathBuf::from(next(i)?));
-                i += 2;
-            }
-            "--ca-file" => {
-                ca_file = Some(PathBuf::from(next(i)?));
-                i += 2;
-            }
-            other => return Err(format!("Unknown bridge flag: {other}")),
-        }
-    }
-
-    let config = BridgeConfig {
-        url: url.ok_or_else(|| "Missing --url / AGENT_WSS_URL".to_owned())?,
-        allocation_id: allocation_id
-            .ok_or_else(|| "Missing --allocation-id / AGENT_ALLOCATION_ID".to_owned())?,
-        generation: generation
-            .filter(|&g| g > 0)
-            .ok_or_else(|| "Missing or invalid --generation / AGENT_GENERATION".to_owned())?,
-        token_file: token_file
-            .ok_or_else(|| "Missing --token-file / AGENT_TOKEN_FILE".to_owned())?,
-        ca_file: ca_file.ok_or_else(|| "Missing --ca-file / AGENT_CA_FILE".to_owned())?,
-    };
-    Ok(Command::Bridge {
-        config: Some(config),
     })
 }
 

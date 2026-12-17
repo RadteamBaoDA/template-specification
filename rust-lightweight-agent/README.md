@@ -1,6 +1,6 @@
 # rust-lightweight-agent
 
-Lightweight, self-contained Rust coding and autonomous execution agent runtime designed for sandboxed execution, CLI/RPC scripting, and WSS streaming. Ships as a single static-friendly binary (~11.3 MiB release build) with pure-Rust built-in coding tools, dynamic LLM provider configuration, project skills/instructions loading, context management with auto-compaction, MCP client integration, and fail-closed Docker bridge/sandbox support.
+Lightweight, self-contained Rust coding and autonomous execution agent runtime designed for sandboxed execution, CLI/RPC scripting, and WSS streaming. Ships as a single static-friendly binary (~11.3 MiB release build) with pure-Rust built-in coding tools, dynamic LLM provider configuration, project skills/instructions loading, context management with auto-compaction, MCP client integration, and Docker sandbox support.
 
 ## Highlights
 
@@ -9,7 +9,7 @@ Lightweight, self-contained Rust coding and autonomous execution agent runtime d
 - **Pure-Rust built-in toolset**: works completely offline without external `rg` or `fd` binaries, supporting sequential or parallel batch tool execution (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, plus deferred tool loading and MCP tool bridging).
 - **Context & harness management**: token accounting, context breakdown (`inspect`), auto-compaction (`--auto-compact-at`, `--autocompact-buffer`), Anthropic cache retention controls, and replayable loop trace verification (`tests/fixtures/loop_traces/`).
 - **Dynamic models, skills & subagents**: configure models via CLI flags, environment variables, or `--models-json` / `AGENT_MODELS_JSON`; load workspace skills/instructions and subagents from `.agent/` and `.agents/`.
-- **Transports**: interactive `chat`, single-shot `run` (`--format` / `--rpc` JSONL mode), `wss-serve` WebSocket TLS streaming server, and distroless `bridge` mode.
+- **Transports**: interactive `chat`, single-shot `run` (`--format` / `--rpc` JSONL mode), and `wss-serve` WebSocket TLS streaming server.
 
 ## Quick Start
 
@@ -44,7 +44,6 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `chat` | Interactive terminal agent session |
 | `run` | Execute a single prompt or start persistent JSONL-RPC mode (`--rpc` / `--format`) |
 | `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust; the prompt's bypass option is disabled when locked; `--max-connections N` (authenticated sessions, default 8; extra upgrades get HTTP 503; pre-auth handshakes are capped separately at 32) and `--idle-timeout-secs N` (default 900) bound sessions and idle time) |
-| `bridge` | Run allocation-scoped bridge transport (`--url`, `--allocation-id`, `--generation`, `--ca-file`) |
 
 ## Common CLI Flags & Environment Variables
 
@@ -149,11 +148,10 @@ Workspace-local configuration uses `.agent/` and `.agents/`:
 
 ## Docker Images
 
-Two Dockerfiles are included for containerized deployments:
+One Dockerfile is included for containerized deployments:
 
 - [`Dockerfile.sandbox`](Dockerfile.sandbox): Debian `bookworm-slim` runtime with `bash`, `ca-certificates`, `curl`, `git`, `openssl`, `procps`, `python3`, exposing port `8443` and defaulting to `wss-serve`.
   The agent spawns child processes (`bash`, stdio MCP servers); run the container under an init (`docker run --init` or tini) so orphaned background children are reaped.
-- [`Dockerfile`](Dockerfile): Distroless fail-closed `bridge` runtime image with third-party notices at `/usr/share/licenses/earendil/LICENSE`.
 
 Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, `docker`, and `opensandbox` modes plus live FE interaction/permission flows via `interaction_request` / `interaction_response`). The dev server binds `127.0.0.1` by default and requires a per-start token on every route including `/` (open the `?token=` URL printed at startup; the agent gets a separate LLM key valid only on `/mock-llm/*`) plus an Origin/Host allowlist on HTTP and WebSocket.
 
@@ -166,7 +164,7 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map (`src/agent/*`, `src/tools/*`, `src/harness.rs`, `src/context.rs`, `src/mcp_client.rs`, `src/plan.rs`, `src/policy.rs`, `src/wss_stream.rs`, etc.), component boundaries, and third-party notices in `third_party/earendil/`.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map (`src/agent/*`, `src/tools/*`, `src/harness.rs`, `src/mcp_client.rs`, `src/plan.rs`, `src/wss_stream.rs`, etc.), component boundaries, and third-party notices in `third_party/earendil/`.
 
 ## Benchmark Summary
 

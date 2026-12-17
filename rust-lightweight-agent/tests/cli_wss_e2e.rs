@@ -1646,3 +1646,17 @@ async fn get_state_after_agent_end_is_idle_and_current() {
     drop(cmd_tx);
     let _ = timeout(TIMEOUT, session).await;
 }
+
+#[test]
+fn no_subcommand_prints_usage_and_exits_2() {
+    let out = Command::new(BIN).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wss-serve"));
+}
+
+#[test]
+fn bridge_subcommand_is_unknown() {
+    let out = Command::new(BIN).arg("bridge").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown subcommand \"bridge\""));
+}
