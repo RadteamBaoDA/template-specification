@@ -1474,6 +1474,18 @@ fn redact_stderr_hides_env_values_and_bearer() {
 }
 
 #[test]
+fn redact_stderr_handles_whitespace_runs_and_overlaps() {
+    use rust_lightweight_agent::mcp_stdio::redact_stderr;
+    assert_eq!(redact_stderr("Bearer  tok", &[]), "Bearer  [REDACTED]");
+    assert_eq!(redact_stderr("Bearer\ttok", &[]), "Bearer\t[REDACTED]");
+    let secrets = vec!["xxxxabcd".to_owned(), "abcdyyyy".to_owned()];
+    assert_eq!(
+        redact_stderr("x xxxxabcdyyyy y", &secrets),
+        "x [REDACTED] y"
+    );
+}
+
+#[test]
 fn redact_stderr_is_order_independent_for_nested_secrets() {
     use rust_lightweight_agent::mcp_stdio::redact_stderr;
     let text = "token abcdefgh-extra end";
@@ -1496,7 +1508,7 @@ async fn failed_stdio_status_redacts_secrets() {
         command: "sh".into(),
         args: vec![
             "-c".into(),
-            "echo key=$FAKE_SECRET >&2; echo 'Authorization: Bearer abc123xyz' >&2; exec sleep 30"
+            "echo key=$FAKE_SECRET >&2; echo out=$FAKE_SECRET; echo 'Authorization: Bearer abc123xyz' >&2; exec sleep 30"
                 .into(),
         ],
         env: BTreeMap::from([("FAKE_SECRET".to_owned(), "hunter2-hunter2".to_owned())]),
@@ -1512,7 +1524,7 @@ async fn failed_stdio_status_redacts_secrets_windows() {
         command: "cmd".into(),
         args: vec![
             "/C".into(),
-            "echo key=%FAKE_SECRET% 1>&2 & echo Authorization: Bearer abc123xyz 1>&2 & ping -n 5 127.0.0.1 >nul 2>&1".into(),
+            "echo key=%FAKE_SECRET% 1>&2 & echo out=%FAKE_SECRET% & echo Authorization: Bearer abc123xyz 1>&2 & ping -n 5 127.0.0.1 >nul 2>&1".into(),
         ],
         env: BTreeMap::from([("FAKE_SECRET".to_owned(), "hunter2-hunter2".to_owned())]),
     };
@@ -1627,4 +1639,47 @@ async fn rpc_shutdown_during_mcp_wait_is_immediate() {
     assert!(t0.elapsed() < Duration::from_millis(300));
     assert!(bodies.lock().unwrap().is_empty(), "LLM was called");
     cancel.cancel();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_drop_kills_grandchild_windows() {
+    let dir = std::env::temp_dir().join(format!("mcp-tree-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = http_cfg("tree", String::new(), Some(500));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "cmd".into(),
+        args: vec!["/C".into(), "cmd /C ping -n 30 127.0.0.1 > held.txt".into()],
+        env: BTreeMap::new(),
+    };
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    drop(mgr);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A surviving ping would still hold held.txt open.
+    std::fs::remove_file(dir.join("held.txt")).expect("grandchild still holds held.txt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_drop_kills_grandchild_unix() {
+    let dir = std::env::temp_dir().join(format!("mcp-tree-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = http_cfg("tree", String::new(), Some(500));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "sh".into(),
+        args: vec!["-c".into(), "sleep 30 & echo $! > pid; wait".into()],
+        env: BTreeMap::new(),
+    };
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    drop(mgr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "grandchild survived");
+    let _ = std::fs::remove_dir_all(&dir);
 }

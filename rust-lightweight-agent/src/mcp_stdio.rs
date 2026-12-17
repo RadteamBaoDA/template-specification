@@ -35,9 +35,22 @@ struct State {
     pending: HashMap<u64, Reply>,
     closed: bool,
     stderr: VecDeque<u8>,
+    /// The ring dropped bytes: its head may start inside a secret.
+    stderr_truncated: bool,
     /// Configured env values (>= 8 chars) scrubbed from stderr text before it is reported.
     secrets: Vec<String>,
     diagnostics: Vec<String>,
+}
+
+impl State {
+    fn push_stderr(&mut self, bytes: &[u8]) {
+        self.stderr.extend(bytes);
+        let excess = self.stderr.len().saturating_sub(STDERR_RING);
+        if excess > 0 {
+            self.stderr_truncated = true;
+            self.stderr.drain(..excess);
+        }
+    }
 }
 
 struct PendingGuard<'a> {
@@ -54,47 +67,178 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+#[cfg(windows)]
+mod job {
+    //! Job Object with KILL_ON_JOB_CLOSE: dropping the handle kills the whole MCP process tree.
+    use std::ffi::c_void;
+    use std::os::windows::io::RawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct BasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(a: *mut c_void, n: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            j: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(j: *mut c_void, p: *mut c_void) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    pub struct KillOnClose(*mut c_void);
+
+    // SAFETY: a job handle is an opaque kernel handle, usable from any thread.
+    unsafe impl Send for KillOnClose {}
+    // SAFETY: as above; the handle is only closed in `Drop`.
+    unsafe impl Sync for KillOnClose {}
+
+    impl Drop for KillOnClose {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed exactly once here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl KillOnClose {
+        pub fn assign(process: RawHandle) -> Option<Self> {
+            // SAFETY: plain Win32 calls; `process` is a live child handle owned by the caller and
+            // `info` outlives the call with the size passed.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let job = Self(h); // closes on every early return below
+                let mut info = ExtendedLimit::default();
+                info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if SetInformationJobObject(
+                    h,
+                    9, // JobObjectExtendedLimitInformation
+                    (&raw const info).cast(),
+                    size_of::<ExtendedLimit>() as u32,
+                ) == 0
+                    || AssignProcessToJobObject(h, process.cast()) == 0
+                {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+    }
+}
+
 pub struct StdioRpc {
     server: String,
     tx: mpsc::Sender<String>,
     state: Arc<Mutex<State>>,
     next_id: AtomicU64,
     _child: Option<Child>,
+    #[cfg(windows)]
+    _job: Option<job::KillOnClose>,
+}
+
+#[cfg(unix)]
+impl Drop for StdioRpc {
+    fn drop(&mut self) {
+        // The child leads its own process group (spawn); kill the group only while the leader
+        // is alive, so the pgid cannot have been reused.
+        if let Some(child) = self._child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+            && let Some(pid) = child.id()
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: plain libc call with a pgid we created via process_group(0).
+            unsafe { kill(-(pid as i32), 9) };
+        }
+    }
 }
 
 /// Redact stderr text before it reaches status/diagnostics (R-10): configured env values and
-/// the token after `Bearer `.
+/// the token after `Bearer`. All spans are found on the original text, merged, then replaced once.
 pub fn redact_stderr(text: &str, secrets: &[String]) -> String {
-    // Longest first, so a secret that contains another is fully replaced before its prefix.
-    let mut sorted: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|s| s.len() >= 8)
-        .collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    sorted.dedup();
-    let mut out = text.to_owned();
-    for s in sorted {
-        out = out.replace(s, "[REDACTED]");
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for s in secrets.iter().filter(|s| s.len() >= 8) {
+        spans.extend(
+            text.match_indices(s.as_str())
+                .map(|(i, m)| (i, i + m.len())),
+        );
     }
-    let lower = out.to_ascii_lowercase(); // ASCII-only lowering keeps byte offsets aligned
-    let (mut res, mut at) = (String::new(), 0);
-    while let Some(i) = lower[at..].find("bearer ") {
-        let tok = at + i + "bearer ".len();
-        let end = out[tok..]
+    let lower = text.to_ascii_lowercase(); // ASCII-only lowering keeps byte offsets aligned
+    let mut at = 0;
+    while let Some(i) = lower[at..].find("bearer") {
+        let after = at + i + "bearer".len();
+        at = after;
+        let rest = &text[after..];
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let tok = after + (rest.len() - rest.trim_start().len());
+        let end = text[tok..]
             .find(char::is_whitespace)
-            .map_or(out.len(), |e| tok + e);
-        res.push_str(&out[at..tok]);
-        res.push_str("[REDACTED]");
+            .map_or(text.len(), |e| tok + e);
+        spans.push((tok, end));
         at = end;
     }
-    res.push_str(&out[at..]);
-    res
+    spans.sort_unstable();
+    let (mut out, mut pos) = (String::new(), 0);
+    let mut iter = spans.into_iter().peekable();
+    while let Some((start, mut end)) = iter.next() {
+        while let Some(&(s2, e2)) = iter.peek()
+            && s2 <= end
+        {
+            end = end.max(e2);
+            iter.next();
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str("[REDACTED]");
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 
 fn stderr_text(state: &State) -> String {
     let raw =
         String::from_utf8_lossy(&state.stderr.iter().copied().collect::<Vec<_>>()).into_owned();
+    // A ring cut can start inside a secret: drop the partial first line.
+    let raw = if state.stderr_truncated {
+        match raw.split_once('\n') {
+            Some((_, rest)) => rest.to_owned(),
+            None => return "[stderr truncated]".to_owned(),
+        }
+    } else {
+        raw
+    };
     redact_stderr(&raw, &state.secrets)
 }
 
@@ -182,6 +326,8 @@ impl StdioRpc {
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("spawn {command:?} failed: {err}"))?;
@@ -190,7 +336,12 @@ impl StdioRpc {
         let stderr = child.stderr.take().ok_or("MCP child missing stderr pipe")?;
         let mut rpc = Self::build(stdout, stdin, ctx);
         let state = rpc.state.clone();
-        state.lock().unwrap().secrets = env.values().filter(|v| v.len() >= 8).cloned().collect();
+        state.lock().unwrap().secrets = env
+            .values()
+            .cloned()
+            .chain(passthrough.iter().filter_map(|n| std::env::var(n).ok()))
+            .filter(|v| v.len() >= 8)
+            .collect();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buf = [0u8; 1024];
@@ -199,11 +350,14 @@ impl StdioRpc {
                     break;
                 }
                 let mut g = state.lock().unwrap();
-                g.stderr.extend(&buf[..n]);
-                let excess = g.stderr.len().saturating_sub(STDERR_RING);
-                g.stderr.drain(..excess);
+                g.push_stderr(&buf[..n]);
             }
         });
+        // ponytail: a grandchild started before AssignProcessToJobObject escapes; CREATE_SUSPENDED needs the thread handle std does not expose
+        #[cfg(windows)]
+        {
+            rpc._job = child.raw_handle().and_then(job::KillOnClose::assign);
+        }
         rpc._child = Some(child);
         Ok(rpc)
     }
@@ -250,6 +404,8 @@ impl StdioRpc {
             state,
             next_id: AtomicU64::new(1),
             _child: None,
+            #[cfg(windows)]
+            _job: None,
         }
     }
 
@@ -374,11 +530,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(text) else {
+            let red = redact_stderr(text, &state.lock().unwrap().secrets);
             diag(
                 state,
                 format!(
                     "non-JSON line: {}",
-                    text.chars().take(200).collect::<String>()
+                    red.chars().take(200).collect::<String>()
                 ),
             );
             continue;
@@ -435,5 +592,60 @@ fn dispatch(
         && let Some(reply) = state.lock().unwrap().pending.remove(&id)
     {
         let _ = reply.send(unwrap_jsonrpc_result(&val));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_ring_cut_does_not_leak_secret_tail() {
+        let secret = "SECRETSECRETSECRET".to_owned();
+        let mut st = State {
+            secrets: vec![secret.clone()],
+            ..Default::default()
+        };
+        st.push_stderr(format!("{secret}\n").as_bytes());
+        // Pushes the head of the ring into the middle of the secret.
+        st.push_stderr(&vec![b'a'; STDERR_RING - 8]);
+        st.push_stderr(b"\nend\n");
+        assert!(st.stderr_truncated);
+        let out = stderr_text(&st);
+        assert!(!out.contains("SECRET") && !out.contains("RET"), "{out}");
+        assert!(out.contains("end"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn non_json_stdout_diagnostic_is_redacted() {
+        let (client_end, mut server_end) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(client_end);
+        let (notif_tx, _) = broadcast::channel(4);
+        let rpc = StdioRpc::from_io(
+            r,
+            w,
+            ClientCtx {
+                server: "t".into(),
+                root_uri: String::new(),
+                notif_tx,
+                tools_changed: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        rpc.state.lock().unwrap().secrets = vec!["hunter2-hunter2".into()];
+        server_end
+            .write_all(b"key=hunter2-hunter2 Bearer abc\n")
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if !rpc.diagnostics().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d = rpc.diagnostics().join("\n");
+        assert!(
+            d.contains("[REDACTED]") && !d.contains("hunter2") && !d.contains("abc"),
+            "{d}"
+        );
     }
 }
