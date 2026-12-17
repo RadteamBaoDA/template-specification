@@ -149,6 +149,11 @@ pub trait ModelProvider: Send {
         Vec::new()
     }
 
+    /// The spec requests are sent with right now (also when its id is not in the catalog).
+    fn active_model(&self) -> Option<ModelSpec> {
+        None
+    }
+
     fn set_auto_retry(&mut self, _enabled: bool) {}
 }
 
@@ -505,6 +510,10 @@ impl ModelProvider for OpenAiCompatibleProvider {
         } else {
             self.config.available_models.clone()
         }
+    }
+
+    fn active_model(&self) -> Option<ModelSpec> {
+        Some(self.config.active_model_spec())
     }
 
     fn set_auto_retry(&mut self, enabled: bool) {

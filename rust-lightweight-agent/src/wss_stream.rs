@@ -1501,6 +1501,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                 let catalog = provider.available_models();
                 let spec = match checked_model_spec(
                     &catalog,
+                    provider.active_model(),
                     &current_id,
                     &current_provider,
                     context_window,
@@ -2017,9 +2018,11 @@ struct SetModelRequest {
 
 /// Builds the spec for a remote `set_model`. Base URL and key env come from the server catalog
 /// only: a client value is accepted when absent or equal to the reference entry (the catalog
-/// entry for `model_id`, else the current model's). Unlisted ids keep the current URL and key.
+/// entry for `model_id`, else the current model's: its catalog entry, or `active` when the
+/// current id is itself unlisted). Unlisted ids keep the current URL and key.
 fn checked_model_spec(
     catalog: &[ModelSpec],
+    active: Option<ModelSpec>,
     current_id: &str,
     current_provider: &str,
     current_context_window: u64,
@@ -2028,7 +2031,8 @@ fn checked_model_spec(
     let matched = catalog.iter().find(|m| m.id == req.model_id).cloned();
     let reference = matched
         .clone()
-        .or_else(|| catalog.iter().find(|m| m.id == current_id).cloned());
+        .or_else(|| catalog.iter().find(|m| m.id == current_id).cloned())
+        .or(active);
     let (ref_url, ref_key) = reference
         .as_ref()
         .map(|m| (m.base_url.as_ref(), m.api_key_env.as_ref()))
@@ -2040,7 +2044,9 @@ fn checked_model_spec(
     }
     // D-28: an unlisted id starts from the reference spec (current model when no catalog entry)
     // with only id/name replaced; the literal fallback is used only when there is no reference.
-    let reference_cw = reference.as_ref().map(|m| m.context_window);
+    let max_context_window = reference
+        .as_ref()
+        .map_or(current_context_window, |m| m.context_window);
     let mut spec = match matched {
         Some(m) => m,
         None => match reference {
@@ -2076,7 +2082,7 @@ fn checked_model_spec(
     if let Some(cw) = req.context_window {
         // D-28: a client may shrink the window but never raise it above the server's value
         // (a huge window would switch auto-compaction off).
-        spec.context_window = reference_cw.map_or(cw, |max| cw.min(max));
+        spec.context_window = cw.min(max_context_window);
     }
     if req.max_tokens.is_some() {
         spec.max_tokens = req.max_tokens;
@@ -2149,6 +2155,7 @@ mod set_model_spec_tests {
         let catalog = vec![current.clone()];
         let spec = checked_model_spec(
             &catalog,
+            None,
             "cur",
             "anthropic",
             200_000,
@@ -2170,6 +2177,7 @@ mod set_model_spec_tests {
         assert!(
             checked_model_spec(
                 &catalog,
+                None,
                 "cur",
                 "anthropic",
                 200_000,
@@ -2177,6 +2185,65 @@ mod set_model_spec_tests {
             )
             .is_err()
         );
+    }
+
+    /// After one unlisted `set_model` the current id is not in the catalog: the active spec is
+    /// the reference, so protocol/costs survive a second unlisted id and the window stays capped.
+    #[test]
+    fn chained_unlisted_ids_keep_spec_and_window_cap() {
+        let listed = ModelSpec {
+            id: "listed".into(),
+            name: "Listed".into(),
+            provider: "anthropic".into(),
+            base_url: None,
+            api_key_env: None,
+            api_protocol: ApiProtocol::AnthropicMessages,
+            context_window: 200_000,
+            max_tokens: None,
+            reasoning: false,
+            cost_input_per_m: 3.0,
+            cost_output_per_m: 15.0,
+            cost_cache_read_per_m: 0.3,
+            cost_cache_write_per_m: 3.75,
+            cache_retention: None,
+        };
+        let catalog = vec![listed.clone()];
+        let active = ModelSpec {
+            id: "first-unlisted".into(),
+            base_url: Some("https://api.example".into()),
+            ..listed
+        };
+        let mut req = request("second-unlisted", None);
+        req.context_window = Some(10_000_000);
+        let spec = checked_model_spec(
+            &catalog,
+            Some(active.clone()),
+            "first-unlisted",
+            "anthropic",
+            200_000,
+            req,
+        )
+        .unwrap();
+        assert_eq!(spec.api_protocol, ApiProtocol::AnthropicMessages);
+        assert_eq!(spec.cost_input_per_m, 3.0);
+        assert_eq!(spec.context_window, 200_000);
+        // The lock compares against the active URL.
+        assert!(
+            checked_model_spec(
+                &catalog,
+                Some(active),
+                "first-unlisted",
+                "anthropic",
+                200_000,
+                request("second-unlisted", Some("https://evil.example")),
+            )
+            .is_err()
+        );
+        // No reference at all: still capped at the server's current window.
+        let mut req = request("x", None);
+        req.context_window = Some(10_000_000);
+        let spec = checked_model_spec(&[], None, "gone", "p", 64_000, req).unwrap();
+        assert_eq!(spec.context_window, 64_000);
     }
 }
 
