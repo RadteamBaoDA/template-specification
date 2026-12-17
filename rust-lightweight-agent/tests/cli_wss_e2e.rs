@@ -9,6 +9,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rust_lightweight_agent::agent::prompt::SystemPromptModel;
+use rust_lightweight_agent::agent::interactions::PermissionMode;
+use rust_lightweight_agent::agent::trust::DefaultProjectTrust;
+use rust_lightweight_agent::cli::{Command as CliCommand, parse_args};
 use rust_lightweight_agent::harness::HarnessConfig;
 use rust_lightweight_agent::provider::{
     ApiProtocol, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
@@ -1120,4 +1123,57 @@ async fn wss_does_not_spawn_mcp_before_auth() {
     assert!(marker.exists(), "MCP child never spawned after auth");
     cancel.cancel();
     let _ = timeout(TIMEOUT, srv).await;
+}
+
+fn pargs(s: &str) -> Vec<String> {
+    s.split_whitespace().map(str::to_owned).collect()
+}
+
+fn wss_harness(s: &str) -> HarnessConfig {
+    assert!(std::env::var_os("AGENT_PERMISSION_MODE").is_none());
+    assert!(std::env::var_os("AGENT_PROJECT_TRUST").is_none());
+    let line = format!("{s} --api-url http://x --tls-cert c --tls-key k --token-file t");
+    match parse_args(&pargs(&line)).unwrap() {
+        CliCommand::WssServe { harness, .. } => harness,
+        _ => panic!("expected WssServe"),
+    }
+}
+
+fn run_harness(s: &str) -> HarnessConfig {
+    assert!(std::env::var_os("AGENT_PERMISSION_MODE").is_none());
+    match parse_args(&pargs(&format!("run --api-url http://x {s}"))).unwrap() {
+        CliCommand::Run { harness, .. } => harness,
+        _ => panic!("expected Run"),
+    }
+}
+
+#[test]
+fn wss_serve_defaults_to_ask_and_untrusted_workspace() {
+    let h = wss_harness("wss-serve");
+    assert_eq!(h.permission_mode, PermissionMode::Ask);
+    assert_eq!(h.default_project_trust, DefaultProjectTrust::Ask);
+    assert_eq!(h.trust_override, None);
+}
+
+#[test]
+fn wss_serve_bypass_flag_does_not_auto_trust() {
+    let h = wss_harness("wss-serve --bypass-permissions");
+    assert_eq!(h.permission_mode, PermissionMode::Bypass);
+    assert_eq!(h.trust_override, None);
+}
+
+#[test]
+fn wss_serve_explicit_trust_and_mode_win() {
+    let h = wss_harness("wss-serve --permission-mode auto-edit --trust");
+    assert_eq!(h.permission_mode, PermissionMode::AutoEdit);
+    assert_eq!(h.trust_override, Some(true));
+}
+
+#[test]
+fn run_keeps_bypass_and_auto_trust_defaults() {
+    assert_eq!(run_harness("hi").permission_mode, PermissionMode::Bypass);
+    assert_eq!(
+        run_harness("--bypass-permissions").trust_override,
+        Some(true)
+    );
 }

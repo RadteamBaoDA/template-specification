@@ -79,8 +79,8 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `--mcp-config`, `--no-mcp` | `AGENT_MCP_SERVERS_JSON` | Configure or disable MCP servers |
 | `--shell-env` | — | Let `bash` children inherit a named secret-looking env var (repeatable) |
 | `--tool-execution` | `AGENT_TOOL_EXECUTION` | Tool execution policy (sequential / parallel batching) |
-| `--trust`, `--untrusted`, `--project-trust` | `AGENT_TRUST_PROJECT`, `AGENT_PROJECT_TRUST` | Project trust override |
-| `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode (`bypass` default, `auto-edit`, `ask`, `ask-all`) |
+| `--trust`, `--untrusted`, `--project-trust` | `AGENT_TRUST_PROJECT`, `AGENT_PROJECT_TRUST` | Project trust override (`wss-serve` defaults to `ask`; bypass does not imply trust there) |
+| `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode (`bypass` default; `wss-serve` defaults to `ask`, `auto-edit`, `ask`, `ask-all`) |
 | `--non-interactive` | `AGENT_NON_INTERACTIVE` | Never wait on FE question/permission prompts |
 | `--no-auto-compaction`, `--auto-compact-at`, `--autocompact-buffer` | `AGENT_AUTO_COMPACT_AT`, `AGENT_AUTOCOMPACT_BUFFER` | Context auto-compaction controls |
 | `--session`, `--max-turns` | — | Session persistence file and turn limit |
@@ -155,7 +155,7 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 
 ### Frontend Interaction & Permission Protocol (`run --rpc` / `wss-serve`)
 
-- **Permission modes**: `bypass` (default for sandboxes — skips tool confirmations and auto-trusts workspace unless `--untrusted`), `auto-edit` (asks on shell/subagent/MCP), `ask` (asks on mutating/shell tools), and `ask-all`. Switchable live via `set_permission_mode`.
+- **Permission modes**: `bypass` (default for sandboxes — skips tool confirmations and auto-trusts workspace unless `--untrusted`; `wss-serve` defaults to `ask` mode and `ask` project trust, and bypass does not auto-trust there), `auto-edit` (asks on shell/subagent/MCP), `ask` (asks on mutating/shell tools), and `ask-all`. Switchable live via `set_permission_mode`.
 - **FE outbound requests (`type: "interaction_request"`)**: emitted for tool permissions (`kind: "permission"`), built-in `ask_user` tool questions/confirmations (`kind: "question" | "confirm"`), and workspace trust (`kind: "trust"`).
 - **FE replies (`type: "interaction_response"`)**: resolves waiting requests with `decision` (`allow_once`, `allow_session`, `allow_all`, `deny`, `submit`, `confirm`, `cancel`, `allow_remember`), optional `selected[]`, `text`, and `remember`. The runtime broadcasts `type: "interaction_resolved"` when answered or cancelled.
 

@@ -124,8 +124,8 @@ COMMON HARNESS OPTIONS:
   --tool-execution <MODE>      parallel | sequential (default: parallel, or AGENT_TOOL_EXECUTION)
   --trust                      Explicitly trust workspace project resources (.agent/*, .mcp.json)
   --untrusted                  Do not load workspace project-local .agent/*, .mcp.json, .agents/*
-  --project-trust <POLICY>     always | ask | never (default: always, or AGENT_PROJECT_TRUST)
-  --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass, or AGENT_PERMISSION_MODE)
+  --project-trust <POLICY>     always | ask | never (default: always; wss-serve: ask; or AGENT_PROJECT_TRUST)
+  --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass; wss-serve: ask; or AGENT_PERMISSION_MODE)
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
@@ -489,10 +489,22 @@ struct CommonOptions {
     cache_retention: CacheRetention,
     no_shell: bool,
     allow_shell: bool,
+    /// Permission mode came from `--permission-mode`/`--bypass-permissions` or their env vars.
+    permission_explicit: bool,
+    /// Trust came from `--trust`/`--untrusted`/`--project-trust` or their env vars.
+    trust_explicit: bool,
     rest: Vec<String>,
 }
 
 fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
+    parse_common_with(args, true)
+}
+
+/// `bypass_implies_trust`: local commands trust the workspace when bypass is explicit;
+/// `wss-serve` passes false (remote clients must not get auto-trust).
+fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<CommonOptions, String> {
+    let mut permission_explicit = false;
+    let mut trust_explicit = false;
     let mut harness = HarnessConfig::default();
     let mut api_url = std::env::var("OPENAI_BASE_URL")
         .ok()
@@ -628,6 +640,7 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
         && !pt.trim().is_empty()
     {
         harness.default_project_trust = DefaultProjectTrust::parse_str(&pt)?;
+        trust_explicit = true;
     }
     if let Ok(to) = std::env::var("AGENT_TRUST_PROJECT")
         && !to.trim().is_empty()
@@ -636,11 +649,13 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
             to.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
         ));
+        trust_explicit = true;
     }
     if let Ok(pm) = std::env::var("AGENT_PERMISSION_MODE")
         && !pm.trim().is_empty()
     {
         harness.permission_mode = PermissionMode::parse_str(&pm)?;
+        permission_explicit = true;
     }
     let mut explicit_bypass = false;
     if let Ok(bp) = std::env::var("AGENT_BYPASS_PERMISSIONS")
@@ -651,6 +666,7 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
     {
         harness.permission_mode = PermissionMode::Bypass;
         explicit_bypass = true;
+        permission_explicit = true;
     }
     if let Ok(ni) = std::env::var("AGENT_NON_INTERACTIVE")
         && matches!(
@@ -877,23 +893,28 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
             }
             "--trust" => {
                 harness.trust_override = Some(true);
+                trust_explicit = true;
                 i += 1;
             }
             "--untrusted" => {
                 harness.trust_override = Some(false);
+                trust_explicit = true;
                 i += 1;
             }
             "--project-trust" => {
                 harness.default_project_trust = DefaultProjectTrust::parse_str(next(i)?)?;
+                trust_explicit = true;
                 i += 2;
             }
             "--permission-mode" => {
                 harness.permission_mode = PermissionMode::parse_str(next(i)?)?;
+                permission_explicit = true;
                 i += 2;
             }
             "--bypass-permissions" | "--dangerously-skip-permissions" => {
                 harness.permission_mode = PermissionMode::Bypass;
                 explicit_bypass = true;
+                permission_explicit = true;
                 i += 1;
             }
             "--non-interactive" => {
@@ -911,7 +932,7 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
         }
     }
 
-    if explicit_bypass && harness.trust_override.is_none() {
+    if bypass_implies_trust && explicit_bypass && harness.trust_override.is_none() {
         harness.trust_override = Some(true);
     }
 
@@ -939,6 +960,8 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
         cache_retention,
         no_shell,
         allow_shell,
+        permission_explicit,
+        trust_explicit,
         rest,
     })
 }
@@ -1138,7 +1161,14 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
-    let mut common = parse_common(args)?;
+    let mut common = parse_common_with(args, false)?;
+    // Remote-safe defaults (D-5): ask for tools and workspace trust unless explicitly set.
+    if !common.permission_explicit {
+        common.harness.permission_mode = PermissionMode::Ask;
+    }
+    if !common.trust_explicit {
+        common.harness.default_project_trust = DefaultProjectTrust::Ask;
+    }
     let mut listen: SocketAddr = "127.0.0.1:8443".parse().unwrap();
     let mut cert_file = None;
     let mut key_file = None;
