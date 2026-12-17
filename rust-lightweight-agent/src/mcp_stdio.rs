@@ -198,11 +198,13 @@ pub fn redact_stderr(text: &str, secrets: &[String]) -> String {
     while let Some(i) = lower[at..].find("bearer") {
         let after = at + i + "bearer".len();
         at = after;
+        // Skip only blanks: a newline before any token means nothing is redacted for this hit.
         let rest = &text[after..];
-        if !rest.starts_with(char::is_whitespace) {
+        let blanks = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let tok = after + blanks;
+        if blanks == 0 || matches!(text[tok..].chars().next(), None | Some('\n' | '\r')) {
             continue;
         }
-        let tok = after + (rest.len() - rest.trim_start().len());
         let end = text[tok..]
             .find(char::is_whitespace)
             .map_or(text.len(), |e| tok + e);
@@ -314,11 +316,27 @@ impl StdioRpc {
         };
         #[cfg(not(windows))]
         let program = command;
+        // Passthrough values are taken from the exact entries given to the child (S-2).
+        let inherited = scrubbed_env(passthrough);
+        let secrets: Vec<String> = env
+            .values()
+            .cloned()
+            .chain(
+                inherited
+                    .iter()
+                    .filter(|(n, _)| {
+                        let n = n.to_string_lossy();
+                        passthrough.iter().any(|p| p.eq_ignore_ascii_case(&n))
+                    })
+                    .map(|(_, v)| v.to_string_lossy().into_owned()),
+            )
+            .filter(|v| v.len() >= 8)
+            .collect();
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(scrubbed_env(passthrough))
+            .envs(inherited)
             .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -334,14 +352,9 @@ impl StdioRpc {
         let stdin = child.stdin.take().ok_or("MCP child missing stdin pipe")?;
         let stdout = child.stdout.take().ok_or("MCP child missing stdout pipe")?;
         let stderr = child.stderr.take().ok_or("MCP child missing stderr pipe")?;
-        let mut rpc = Self::build(stdout, stdin, ctx);
+        // Secrets are registered before the reader tasks start (S-1).
+        let mut rpc = Self::build(stdout, stdin, ctx, secrets);
         let state = rpc.state.clone();
-        state.lock().unwrap().secrets = env
-            .values()
-            .cloned()
-            .chain(passthrough.iter().filter_map(|n| std::env::var(n).ok()))
-            .filter(|v| v.len() >= 8)
-            .collect();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buf = [0u8; 1024];
@@ -367,16 +380,19 @@ impl StdioRpc {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::build(reader, writer, ctx)
+        Self::build(reader, writer, ctx, Vec::new())
     }
 
-    fn build<R, W>(reader: R, mut writer: W, ctx: ClientCtx) -> Self
+    fn build<R, W>(reader: R, mut writer: W, ctx: ClientCtx, secrets: Vec<String>) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (tx, mut rx) = mpsc::channel::<String>(64);
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            secrets,
+            ..State::default()
+        }));
 
         let (st, wname) = (state.clone(), ctx.server.clone());
         tokio::spawn(async move {

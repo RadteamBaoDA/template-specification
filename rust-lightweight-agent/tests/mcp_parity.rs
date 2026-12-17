@@ -1478,6 +1478,8 @@ fn redact_stderr_handles_whitespace_runs_and_overlaps() {
     use rust_lightweight_agent::mcp_stdio::redact_stderr;
     assert_eq!(redact_stderr("Bearer  tok", &[]), "Bearer  [REDACTED]");
     assert_eq!(redact_stderr("Bearer\ttok", &[]), "Bearer\t[REDACTED]");
+    // A newline ends the Bearer hit: the next line's first word stays visible.
+    assert_eq!(redact_stderr("Bearer\nhello", &[]), "Bearer\nhello");
     let secrets = vec!["xxxxabcd".to_owned(), "abcdyyyy".to_owned()];
     assert_eq!(
         redact_stderr("x xxxxabcdyyyy y", &secrets),
