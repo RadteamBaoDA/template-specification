@@ -118,7 +118,7 @@ Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pat
 
 ### Shell Environment Scrubbing
 
-`bash` children do not inherit secret-looking environment variables (names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, or `CREDENTIAL`). Opt specific variables back in with `--shell-env NAME` (repeatable); there is no default allowlist. The same scrubbing applies to stdio MCP servers; `--shell-env NAME` passes a variable to them too, and a server's own `env`/`environment` map is always applied.
+`bash` children do not inherit secret-looking environment variables (names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, or `CREDENTIAL`, or any `_`-separated word `PAT`, `AUTH`, `COOKIE`, `PRIVATE` (so `SSH_AUTH_SOCK` is scrubbed: pass `--shell-env SSH_AUTH_SOCK` for git over SSH)). Opt specific variables back in with `--shell-env NAME` (repeatable); there is no default allowlist. The same scrubbing applies to stdio MCP servers; `--shell-env NAME` passes a variable to them too, and a server's own `env`/`environment` map is always applied.
 
 ### MCP Configuration
 
@@ -162,6 +162,7 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 - **Permission modes**: `bypass` (default for sandboxes — skips tool confirmations and auto-trusts workspace unless `--untrusted`; `wss-serve` defaults to `ask` mode and `ask` project trust, and bypass does not auto-trust there), `auto-edit` (asks on shell/subagent/MCP), `ask` (asks on mutating/shell tools), and `ask-all`. Switchable live via `set_permission_mode`.
 - **FE outbound requests (`type: "interaction_request"`)**: emitted for tool permissions (`kind: "permission"`), built-in `ask_user` tool questions/confirmations (`kind: "question" | "confirm"`), and workspace trust (`kind: "trust"`).
 - **FE replies (`type: "interaction_response"`)**: resolves waiting requests with `decision` (`allow_once`, `allow_session`, `allow_all`, `deny`, `submit`, `confirm`, `cancel`, `allow_remember`), optional `selected[]`, `text`, and `remember`. The runtime broadcasts `type: "interaction_resolved"` when answered or cancelled.
+- **Session files (`save_session` / `load_session`)**: `path` is a bare file name matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, ending in `.jsonl`, with no `..`, not a Windows reserved name and not a symlink. It is resolved under `dirname(--session)`, else `<--agent-dir | ~/.agent>/sessions`. `save_session` without `path` writes `--session`.
 
 ## Architecture
 

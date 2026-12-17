@@ -475,7 +475,7 @@ impl McpManager {
                         Err(_) => Err(format!(
                             "MCP server {:?} timed out after {} ms while connecting",
                             cfg.name,
-                            backstop.as_millis()
+                            limit.as_millis()
                         )),
                     },
                 )

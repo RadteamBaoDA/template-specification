@@ -2186,7 +2186,8 @@ export function createSandboxServer({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const srv = createSandboxServer();
   srv.listen().then(({ port, host }) => {
-    console.log(`Mock UI + OpenSandbox/Docker BE listening on http://${host}:${port}/?token=${srv.token}`);
+    const shown = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host.includes(":") ? `[${host}]` : host;
+    console.log(`Mock UI + OpenSandbox/Docker BE listening on http://${shown}:${port}/?token=${srv.token}`);
     console.log(`Sandbox mode: ${DEFAULT_SANDBOX_MODE}, image: ${DEFAULT_SANDBOX_IMAGE}`);
   });
   let shuttingDown = false;

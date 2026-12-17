@@ -152,7 +152,7 @@ PROVIDER OPTIONS (run, chat, wss-serve):
   --temperature <FLOAT>        Sampling temperature (or AGENT_TEMPERATURE)
   --max-tokens <N>             Max completion tokens (or AGENT_MAX_TOKENS)
   --context-window <N>         Context window tokens for compaction (or AGENT_CONTEXT_WINDOW)
-  --timeout-secs <N>           Provider HTTP/TLS timeout seconds (or AGENT_TIMEOUT_SECS)
+  --timeout-secs <N>           Provider response-header timeout seconds (or AGENT_TIMEOUT_SECS); connect/TLS: AGENT_CONNECT_TIMEOUT_SECS, stream idle: AGENT_STREAM_IDLE_TIMEOUT_SECS
   --max-retries <N>            Retry attempts on 429/5xx/network errors (or AGENT_MAX_RETRIES)
   --no-retry                   Disable automatic retries (or AGENT_AUTO_RETRY=false)
   --header <KEY:VAL>           Extra HTTP header (repeatable, or AGENT_EXTRA_HEADERS JSON)
