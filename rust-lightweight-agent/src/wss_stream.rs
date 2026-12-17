@@ -311,6 +311,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// D-21: how long a cancelled server waits for connection tasks (session save included).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 pub async fn serve_wss<F, P>(
     config: WssServerConfig,
     make_provider: F,
@@ -340,10 +343,12 @@ where
     let pending = Arc::new(Semaphore::new(config.limits.max_pending_handshakes));
     let limits = config.limits.clone();
     let mut conn_seq: u64 = 0;
+    let mut conns = tokio::task::JoinSet::<()>::new();
     loop {
+        while conns.try_join_next().is_some() {}
         let accepted = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(()),
+            _ = cancel.cancelled() => break,
             res = listener.accept() => res,
         };
         let (tcp, _) = match accepted {
@@ -371,7 +376,7 @@ where
         let expected_token = config.token.trim().to_owned();
         let conn_cancel = cancel.child_token();
 
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let ws_cfg = WebSocketConfig::default()
                 .max_message_size(Some(limits.max_message_size))
                 .max_frame_size(Some(limits.max_frame_size));
@@ -579,6 +584,13 @@ where
             let _ = session_task.await;
         });
     }
+
+    // D-21: cancelled connections finish their session save, bounded by SHUTDOWN_GRACE.
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 struct ActiveTurn<P: ModelProvider> {

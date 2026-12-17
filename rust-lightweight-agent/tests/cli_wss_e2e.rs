@@ -1827,6 +1827,76 @@ async fn wss_session_file_per_connection() {
     let _ = timeout(TIMEOUT, srv).await;
 }
 
+#[tokio::test]
+async fn serve_wss_waits_for_sessions_on_cancel() {
+    let tmp = TempDir::new("wss-shutdown-wait");
+    let ws_dir = tmp.path.join("ws");
+    setup_workspace(&ws_dir);
+    let sess_dir = tmp.path.join("sess");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let base = sess_dir.join("s.jsonl");
+
+    // 33 deltas 300 ms apart (about 10 s): the turn is still streaming when the server is cancelled.
+    let mut chunks = vec![json!({"choices":[{"delta":{"content":"x"}}]}); 32];
+    chunks.push(json!({"choices":[{"delta":{"content":"end"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}));
+    let mock = spawn_mock_sse_server(vec![(Duration::from_millis(300), chunks)]).await;
+
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(mock, "m");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "session-token".into(),
+            limits: WssLimits::default(),
+            harness: HarnessConfig {
+                cwd: ws_dir.clone(),
+                agent_dir: Some(tmp.path.join("agent-home")),
+                session_path: Some(base.clone()),
+                ..Default::default()
+            },
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    let addr = addr_rx.await.unwrap();
+
+    let mut ws = sess_connect(addr, &client_tls).await;
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"keep me"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val["type"] == "event" && val["event"]["type"] == "message_update" {
+            break;
+        }
+    }
+
+    // Shutdown mid-turn: serve_wss must wait for the session save before returning.
+    cancel.cancel();
+    timeout(Duration::from_secs(3), srv)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let files: Vec<PathBuf> = fs::read_dir(&sess_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let saved = fs::read_to_string(&files[0]).unwrap();
+    assert!(saved.contains("keep me"), "{saved}");
+}
+
 /// Server in Ask mode whose mock model calls `bash` once, then answers "done".
 async fn spawn_ask_server(
     limits: WssLimits,
