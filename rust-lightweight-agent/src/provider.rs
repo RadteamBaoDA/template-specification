@@ -112,6 +112,20 @@ pub struct ModelSpec {
     pub cache_retention: Option<CacheRetention>,
 }
 
+/// True when a provider error message says the prompt exceeded the context window (D-24).
+pub fn is_context_overflow(err: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+        "too many tokens",
+        "input is too long",
+    ];
+    let err = err.to_lowercase();
+    PHRASES.iter().any(|p| err.contains(p))
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderRequest {
     pub model: String,

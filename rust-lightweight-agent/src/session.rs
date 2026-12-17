@@ -342,6 +342,21 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// Context-size estimate (D-24): a System message counts its content text only; its metadata
+/// (`sections`, `toolsAdded`, `toolsRemoved`) duplicates the prompt and tool declarations, which
+/// callers count separately.
+pub fn estimate_context_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::System { content, .. } => {
+                estimate_text_tokens(&user_content_text(content)).max(1)
+            }
+            other => estimate_message_tokens(other),
+        })
+        .sum()
+}
+
 pub fn select_compaction_split(
     messages: &[Message],
     keep_recent_tokens: u64,
@@ -362,7 +377,7 @@ pub fn select_compaction_split(
 
     let mut chosen_cut = None;
     for &cut in cut_candidates.iter().rev() {
-        let suffix_tokens: u64 = messages[cut..].iter().map(estimate_message_tokens).sum();
+        let suffix_tokens = estimate_context_tokens(&messages[cut..]);
         if suffix_tokens >= keep_recent_tokens && cut > start_idx {
             chosen_cut = Some(cut);
             break;
@@ -458,7 +473,7 @@ pub fn apply_compaction_summary(
     summary_text: String,
     mode: &str,
 ) -> CompactionResult {
-    let before_tokens = estimate_messages_tokens(messages);
+    let before_tokens = estimate_context_tokens(messages);
     let removed_messages = cut_idx.saturating_sub(start_idx);
     if removed_messages == 0 {
         return CompactionResult {
@@ -494,7 +509,7 @@ pub fn apply_compaction_summary(
     rebuilt.extend_from_slice(&messages[cut_idx..]);
     *messages = rebuilt;
 
-    let after_tokens = estimate_messages_tokens(messages);
+    let after_tokens = estimate_context_tokens(messages);
     CompactionResult {
         compacted: true,
         mode: mode.to_owned(),
@@ -511,7 +526,7 @@ pub fn compact_messages(
     keep_recent_tokens: u64,
     custom_instructions: Option<&str>,
 ) -> CompactionResult {
-    let before_tokens = estimate_messages_tokens(messages);
+    let before_tokens = estimate_context_tokens(messages);
     let Some((start_idx, cut_idx)) = select_compaction_split(messages, keep_recent_tokens) else {
         return CompactionResult {
             compacted: false,

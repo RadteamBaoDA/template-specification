@@ -36,10 +36,10 @@ use crate::mcp_client::{
     McpManager, McpPromptInfo, McpResourceInfo, McpResourceTemplateInfo, McpServerConfig,
     McpServerNotification, McpServerStatus, discover_mcp_configs,
 };
-use crate::provider::{ModelProvider, ModelSpec, ProviderRequest};
+use crate::provider::{ModelProvider, ModelSpec, ProviderRequest, is_context_overflow};
 use crate::session::{
     CompactionResult, ContextBreakdown, ContextCategoryBreakdown, ContextItemDetail, SessionHeader,
-    apply_compaction_summary, compact_messages, estimate_json_tokens, estimate_messages_tokens,
+    apply_compaction_summary, compact_messages, estimate_context_tokens, estimate_json_tokens,
     estimate_text_tokens, format_messages_for_summarizer, load_session, save_session,
     select_compaction_split,
 };
@@ -766,7 +766,7 @@ impl Harness {
         cancel: CancellationToken,
     ) -> CompactionResult {
         let keep_recent = self.compaction_keep_recent_tokens();
-        let before_tokens = estimate_messages_tokens(&self.messages);
+        let before_tokens = estimate_context_tokens(&self.messages);
         let Some((start_idx, cut_idx)) = select_compaction_split(&self.messages, keep_recent)
         else {
             return CompactionResult {
@@ -1253,6 +1253,9 @@ impl Harness {
             compact_at,
             keep_recent_tokens,
             compacted_mid_run: false,
+            rearm_at: 0,
+            force_compact: false,
+            overflow_retried: false,
             max_turns_hit: false,
             checkpoint: self
                 .config
@@ -1333,6 +1336,11 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     compact_at: Option<u64>,
     keep_recent_tokens: u64,
     compacted_mid_run: bool,
+    /// After an ineffective compaction: do not fire again before the estimate reaches this (D-24).
+    rearm_at: u64,
+    /// Set by the overflow retry: compact the loop's own context on the next `prepare_next_turn`.
+    force_compact: bool,
+    overflow_retried: bool,
     /// D-22: set by `finish_turn` when the cap ends the run with tool results pending.
     max_turns_hit: bool,
     /// D-18: session file and header written after every completed turn.
@@ -1367,7 +1375,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                         let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
                         if total_prompt > 0 {
                             *self.last_reported_input_tokens = Some(total_prompt);
-                            let delta_msgs = estimate_messages_tokens(&self.messages_out);
+                            let delta_msgs = estimate_context_tokens(&self.messages_out);
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
                     }
@@ -1885,7 +1893,7 @@ fn raw_active_token_estimate(
         .map(|(_, _, schema)| estimate_json_tokens(schema))
         .sum();
     let msg_toks = if messages.len() > 1 {
-        estimate_messages_tokens(&messages[1..])
+        estimate_context_tokens(&messages[1..])
     } else {
         0
     };
@@ -2056,7 +2064,7 @@ fn compute_context_breakdown(
     } else {
         &[]
     };
-    let messages_raw = estimate_messages_tokens(msgs_slice);
+    let messages_raw = estimate_context_tokens(msgs_slice);
 
     let (calibrated, scale, raw_delta) = match last_reported_input_tokens {
         Some(reported) if last_estimated_at_report > 0 && reported >= 50 => {
@@ -2209,17 +2217,22 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         let decl_tokens = serde_json::to_string(&self.declarations)
             .map_or(0, |s| s.len() as u64)
             .div_ceil(4);
-        if let Some(at) = self.compact_at
-            && decl_tokens + estimate_messages_tokens(&context.messages) >= at
-        {
-            let plan = self.registry.plan_snapshot();
-            let res = compact_messages(&mut context.messages, &plan, self.keep_recent_tokens, None);
-            if res.compacted {
-                self.compacted_mid_run = true;
-            }
-            // ponytail: no-gain guard — one ineffective firing disables mid-run compaction for this run; the provider's context error is the backstop
-            if !res.compacted || decl_tokens + res.after_tokens >= at {
-                self.compact_at = None;
+        if let Some(at) = self.compact_at {
+            let tokens = decl_tokens + estimate_context_tokens(&context.messages);
+            if self.force_compact || tokens >= at.max(self.rearm_at) {
+                self.force_compact = false;
+                let plan = self.registry.plan_snapshot();
+                let res =
+                    compact_messages(&mut context.messages, &plan, self.keep_recent_tokens, None);
+                if res.compacted {
+                    self.compacted_mid_run = true;
+                }
+                // Ineffective firing: wait for growth instead of firing every turn or never again.
+                self.rearm_at = if !res.compacted || decl_tokens + res.after_tokens >= at {
+                    tokens + self.keep_recent_tokens / 4
+                } else {
+                    0
+                };
             }
         }
         Ok(vec![])
@@ -2242,12 +2255,33 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        let req = ProviderRequest {
+        let mut req = ProviderRequest {
             model: self.config.model.id.clone(),
             messages,
             tools: self.declarations.clone(),
             thinking_level: self.config.thinking_level.clone(),
         };
+        let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
+            Err(e)
+                if self.compact_at.is_some()
+                    && !self.overflow_retried
+                    && is_context_overflow(&e) =>
+            {
+                e
+            }
+            other => return other,
+        };
+        // D-24: an overflow rejected before the body started — compact the outgoing messages
+        // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
+        // have `prepare_next_turn` compact the loop's own context the same way.
+        // ponytail: overflow retried once per run; per-turn retry if providers shrink windows mid-run
+        let plan = self.registry.plan_snapshot();
+        if !compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted {
+            return Err(err);
+        }
+        self.overflow_retried = true;
+        self.force_compact = true;
+        self.compacted_mid_run = true;
         self.provider.stream(req, self.cancel.clone()).await
     }
 

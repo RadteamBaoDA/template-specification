@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_lightweight_agent::agent::types::{Block, Message, StopReason, ToolCall, UserContent};
 use rust_lightweight_agent::session::{
-    SessionHeader, SessionRecord, compact_messages, format_messages_for_summarizer, load_session,
-    save_session, save_session_with_temp,
+    SessionHeader, SessionRecord, compact_messages, estimate_context_tokens,
+    estimate_messages_tokens, format_messages_for_summarizer, load_session, save_session,
+    save_session_with_temp,
 };
 use rust_lightweight_agent::tools::plan::CodingPlanState;
 
@@ -323,4 +324,24 @@ fn llm_summarizer_input_keeps_long_user_text() {
     let rendered =
         format_messages_for_summarizer(&[user_msg(&long)], &CodingPlanState::default(), None);
     assert!(rendered.contains(&long));
+}
+
+#[test]
+fn context_estimate_ignores_system_metadata() {
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "sections".into(),
+        serde_json::json!([{ "text": "x".repeat(4000) }]),
+    );
+    metadata.insert(
+        "toolsAdded".into(),
+        serde_json::json!([{ "name": "a", "d": "y".repeat(500) }, { "name": "b" }, { "name": "c" }]),
+    );
+    let sys = Message::System {
+        content: UserContent::Text("x".repeat(4000)),
+        metadata,
+    };
+    assert_eq!(estimate_context_tokens(std::slice::from_ref(&sys)), 1000);
+    // Documents the old double count.
+    assert!(estimate_messages_tokens(std::slice::from_ref(&sys)) > 2000);
 }

@@ -43,13 +43,20 @@ impl Drop for TempDir {
 async fn start_mock_openai_server(
     turns: Vec<Vec<Value>>,
 ) -> (String, tokio::sync::oneshot::Receiver<Vec<Value>>) {
+    start_mock_openai_server_with(turns.into_iter().map(Ok).collect()).await
+}
+
+/// `Err(body)` answers that request with HTTP 400 and `body`.
+async fn start_mock_openai_server_with(
+    turns: Vec<Result<Vec<Value>, String>>,
+) -> (String, tokio::sync::oneshot::Receiver<Vec<Value>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (req_tx, req_rx) = tokio::sync::oneshot::channel();
 
     tokio::spawn(async move {
         let mut recorded_requests = Vec::new();
-        for sse_chunks in turns {
+        for turn in turns {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut content_length = 0usize;
@@ -70,17 +77,25 @@ async fn start_mock_openai_server(
             let parsed: Value = serde_json::from_slice(&body_buf).unwrap();
             recorded_requests.push(parsed);
 
-            let mut body = String::new();
-            for chunk in sse_chunks {
-                body.push_str(&format!("data: {chunk}\n\n"));
-            }
-            body.push_str("data: [DONE]\n\n");
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
+            let resp = match turn {
+                Ok(sse_chunks) => {
+                    let mut body = String::new();
+                    for chunk in sse_chunks {
+                        body.push_str(&format!("data: {chunk}\n\n"));
+                    }
+                    body.push_str("data: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                Err(body) => format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                ),
+            };
             socket.write_all(resp.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         }
@@ -1205,7 +1220,7 @@ fn read_call_turn(id: &str, path: &str) -> Vec<Value> {
 
 /// Four turns, each reading a ~2 KB file; returns (requests, harness).
 async fn long_run_with_big_reads(auto_compaction: bool) -> (Vec<Value>, Harness) {
-    long_run_with_threshold(auto_compaction, 16_000).await
+    long_run_with_threshold(auto_compaction, 9_000).await
 }
 
 async fn long_run_with_threshold(auto_compaction: bool, threshold: u64) -> (Vec<Value>, Harness) {
@@ -1499,4 +1514,168 @@ async fn session_checkpointed_after_each_turn() {
         session_shape(&final_loaded.messages),
         ["user", "assistant", "toolResult", "assistant"]
     );
+}
+
+const OVERFLOW_BODY: &str =
+    r#"{"error":{"code":"context_length_exceeded","message":"maximum context length"}}"#;
+
+fn assert_tool_pairs_intact(req: &Value) {
+    let msgs = req["messages"].as_array().unwrap();
+    let ids = |role: &str, f: &dyn Fn(&Value) -> Vec<String>| -> Vec<String> {
+        let mut v: Vec<String> = msgs
+            .iter()
+            .filter(|m| m["role"] == role)
+            .flat_map(f)
+            .collect();
+        v.sort();
+        v
+    };
+    let calls = ids("assistant", &|m| {
+        m["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    });
+    let results = ids("tool", &|m| {
+        vec![m["tool_call_id"].as_str().unwrap().to_owned()]
+    });
+    assert_eq!(calls, results, "split tool pair");
+}
+
+/// Three 2 KB reads, then `after` as request 4 onwards; auto-compaction threshold out of reach.
+async fn overflow_run(
+    after: Vec<Result<Vec<Value>, String>>,
+    session: Option<PathBuf>,
+) -> (Result<Vec<Message>, String>, Vec<Value>, Harness) {
+    let tmp = TempDir::new("overflow");
+    for (i, c) in ['A', 'B', 'C'].iter().enumerate() {
+        fs::write(
+            tmp.path.join(format!("f{i}.txt")),
+            format!("{}\n", c.to_string().repeat(80)).repeat(125),
+        )
+        .unwrap();
+    }
+    let mut turns = vec![
+        Ok(read_call_turn("c0", "f0.txt")),
+        Ok(read_call_turn("c1", "f1.txt")),
+        Ok(read_call_turn("c2", "f2.txt")),
+    ];
+    turns.extend(after);
+    let (base_url, rx) = start_mock_openai_server_with(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        context_window: 40_000,
+        auto_compaction: true,
+        auto_compact_threshold: Some(40_000),
+        session_path: session,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    let res = harness
+        .prompt("read them", &mut provider, None, CancellationToken::new())
+        .await;
+    drop(provider);
+    // A missing request leaves the mock waiting: fail the assertions instead of hanging.
+    let reqs = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_or_else(|_| vec![], Result::unwrap);
+    (res, reqs, harness)
+}
+
+fn done_turn() -> Vec<Value> {
+    vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})]
+}
+
+#[tokio::test]
+async fn context_overflow_error_compacts_and_retries_once() {
+    let tmp = TempDir::new("overflow-session");
+    let session = tmp.path.join("s.jsonl");
+    let (res, reqs, harness) = overflow_run(
+        vec![Err(OVERFLOW_BODY.into()), Ok(done_turn())],
+        Some(session.clone()),
+    )
+    .await;
+    res.unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert!(!reqs[3].to_string().contains("<compaction_summary"));
+    assert!(reqs[4].to_string().contains("<compaction_summary"));
+    assert_tool_pairs_intact(&reqs[4]);
+    let h = harness.messages();
+    let results = h
+        .iter()
+        .filter(|m| matches!(m, Message::ToolResult { .. }))
+        .count();
+    let calls = h
+        .iter()
+        .filter(|m| {
+            matches!(m, Message::Assistant { content, .. }
+            if content.iter().any(|b| matches!(b, Block::ToolCall(_))))
+        })
+        .count();
+    assert_eq!(calls, results, "history split a tool pair");
+}
+
+#[tokio::test]
+async fn second_overflow_in_same_run_is_returned() {
+    let (res, reqs, _h) = overflow_run(
+        vec![Err(OVERFLOW_BODY.into()), Err(OVERFLOW_BODY.into())],
+        None,
+    )
+    .await;
+    assert!(res.unwrap_err().contains("maximum context length"));
+    assert_eq!(reqs.len(), 5);
+}
+
+#[tokio::test]
+async fn mid_run_compaction_rearms_after_growth() {
+    // The first firing drops only the prompt and call; the huge result stays and keeps the
+    // context over the threshold (ineffective). Growth must re-arm it.
+    let tmp = TempDir::new("rearm");
+    fs::write(
+        tmp.path.join("big.txt"),
+        format!("{}\n", "Z".repeat(80)).repeat(500),
+    )
+    .unwrap();
+    for i in 0..3 {
+        fs::write(
+            tmp.path.join(format!("f{i}.txt")),
+            format!("{}\n", "Y".repeat(80)).repeat(125),
+        )
+        .unwrap();
+    }
+    let turns = vec![
+        read_call_turn("c0", "big.txt"),
+        read_call_turn("c1", "f0.txt"),
+        read_call_turn("c2", "f1.txt"),
+        read_call_turn("c3", "f2.txt"),
+        done_turn(),
+    ];
+    let (base_url, rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        context_window: 12_000,
+        auto_compaction: true,
+        auto_compact_threshold: Some(3_000),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    harness
+        .prompt("read them", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 5);
+    let z = "Z".repeat(80);
+    assert!(reqs[1].to_string().contains("<compaction_summary"));
+    assert!(
+        reqs[1].to_string().contains(&z),
+        "firing 1 keeps the result"
+    );
+    assert!(!reqs[4].to_string().contains(&z), "never re-armed");
 }
