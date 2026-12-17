@@ -37,11 +37,14 @@ function loadDotEnvFile(filePath, overrideExisting = false) {
 }
 
 const ENV_LOADED_FROM = [];
-if (loadDotEnvFile(path.join(__dirname, ".env"))) {
-  ENV_LOADED_FROM.push("mock-ui/.env");
-}
-if (loadDotEnvFile(path.resolve(__dirname, "..", ".env"))) {
-  ENV_LOADED_FROM.push(".env");
+// `node --test` sets NODE_TEST_CONTEXT: tests must not pick up a local .env (bind host, real keys).
+if (!process.env.NODE_TEST_CONTEXT) {
+  if (loadDotEnvFile(path.join(__dirname, ".env"))) {
+    ENV_LOADED_FROM.push("mock-ui/.env");
+  }
+  if (loadDotEnvFile(path.resolve(__dirname, "..", ".env"))) {
+    ENV_LOADED_FROM.push(".env");
+  }
 }
 
 function parseBoolEnv(raw, fallback) {
