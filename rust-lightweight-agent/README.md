@@ -40,7 +40,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | :--- | :--- |
 | `inspect` | Inspect resolved workspace instructions, skills, `.agent/mcp.json`, subagents, trust status, and context layout (`--json` supported) |
 | `skills list \| validate \| show` | Discover, validate, and display skill definitions |
-| `trust status \| allow \| deny \| reset` | Manage project trust policy for workspace configs, hooks, and MCP servers |
+| `trust status \| allow \| deny \| reset` | Manage project trust policy for workspace configs and MCP servers |
 | `chat` | Interactive terminal agent session |
 | `run` | Execute a single prompt or start persistent JSONL-RPC mode (`--rpc` / `--format`). Exit codes: `0` ok; `1` run error, or the last reply ended with an error (`error: …` on stderr); `130` aborted; `3` stopped at `--max-turns` (`stopped: reached --max-turns N` on stderr). `--rpc` and `chat` do not use these codes: prompt errors are printed and the loop goes on |
 | `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust; the prompt's bypass option is disabled when locked; `--max-connections N` (authenticated sessions, default 8; extra upgrades get HTTP 503; pre-auth handshakes are capped separately at 32) `--idle-timeout-secs N` (default 900; paused while a prompt turn runs) and `--ping-interval-secs N` (default 30; a peer silent for 2xN is dropped) bound sessions and idle time; a permission or ask_user prompt unanswered for 120 min is denied) |

@@ -24,7 +24,8 @@ use crate::agent::prompt::{
     build_system_prompt_state, expand_prompt_template, load_prompt_templates,
 };
 use crate::agent::skills::{
-    DiagnosticKind, ResourceDiagnostic, Skill, expand_skill_command, load_skills,
+    DiagnosticKind, MAX_SKILL_DESCRIPTIONS_CHARS, ResourceDiagnostic, Skill, expand_skill_command,
+    load_skills, skills_over_budget,
 };
 use crate::agent::subagents::{
     CustomAgent, load_custom_agents_with_diagnostics, normalize_agent_tool,
@@ -397,6 +398,16 @@ impl Harness {
             }
         }
         let mut diagnostics = skill_res.diagnostics;
+        let omitted = skills_over_budget(&skill_res.skills);
+        if omitted > 0 {
+            diagnostics.push(ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
+                message: format!(
+                    "skills: {omitted} descriptions omitted (budget {MAX_SKILL_DESCRIPTIONS_CHARS} chars)"
+                ),
+                path: PathBuf::new(),
+            });
+        }
         diagnostics.extend(agent_diags);
         if !custom_agents.is_empty() {
             registry.enable_delegate_agent();

@@ -14,7 +14,7 @@ use rust_lightweight_agent::agent::prompt::{
 };
 use rust_lightweight_agent::agent::skills::{
     DiagnosticKind, SkillReadTool, expand_skill_command, format_skills_for_prompt, load_skills,
-    validate_skill_name,
+    skills_over_budget, validate_skill_name,
 };
 use rust_lightweight_agent::agent::subagents::{
     load_custom_agents, load_custom_agents_with_diagnostics, normalize_agent_tool,
@@ -795,4 +795,79 @@ fn frontmatter_nested_map_and_block_scalar_unchanged() {
     );
     assert_eq!(parsed.fields["note"], "line1\nline2");
     assert_eq!(parsed.fields["name"], "x");
+}
+
+fn write_budget_skill(root: &std::path::Path, name: &str, description: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\nBody of {name}."),
+    )
+    .unwrap();
+}
+
+#[test]
+fn skills_prompt_respects_description_budget() {
+    let tmp = TempDir::new("budget");
+    let cwd = tmp.path.join("proj");
+    let skills_root = cwd.join(".agent").join("skills");
+    let long = "x".repeat(1000);
+    for i in 0..12 {
+        write_budget_skill(&skills_root, &format!("skill-{i:02}"), &long);
+    }
+    let loaded = load_skills(&cwd, Some(&tmp.path.join("agent")), &[], true);
+    assert_eq!(loaded.skills.len(), 12);
+
+    let xml = format_skills_for_prompt(&loaded.skills, SkillReadTool::Read);
+    assert_eq!(xml.matches("<description>").count(), 8, "{xml}");
+    assert_eq!(xml.matches("<location>").count(), 12);
+    assert_eq!(xml.matches("<name>").count(), 12);
+    assert_eq!(skills_over_budget(&loaded.skills), 4);
+}
+
+#[test]
+fn skills_prompt_small_set_unchanged_and_no_budget_diagnostic() {
+    let tmp = TempDir::new("budget-small");
+    let cwd = tmp.path.join("proj");
+    let skills_root = cwd.join(".agent").join("skills");
+    write_budget_skill(&skills_root, "alpha", "Short alpha skill");
+    write_budget_skill(&skills_root, "beta", "Short beta skill");
+    let loaded = load_skills(&cwd, Some(&tmp.path.join("agent")), &[], true);
+    assert_eq!(loaded.skills.len(), 2);
+
+    let xml = format_skills_for_prompt(&loaded.skills, SkillReadTool::Read);
+    assert_eq!(xml.matches("<description>").count(), 2);
+    assert!(xml.contains("<description>Short alpha skill</description>"));
+    assert!(xml.contains("<description>Short beta skill</description>"));
+    assert_eq!(skills_over_budget(&loaded.skills), 0);
+}
+
+#[test]
+fn skills_description_budget_diagnostic_recorded_by_harness() {
+    let tmp = TempDir::new("budget-harness");
+    let cwd = tmp.path.join("proj");
+    let skills_root = cwd.join(".agent").join("skills");
+    let long = "y".repeat(1000);
+    for i in 0..12 {
+        write_budget_skill(&skills_root, &format!("skill-{i:02}"), &long);
+    }
+    let harness = Harness::new(HarnessConfig {
+        cwd: cwd.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
+        ..Default::default()
+    })
+    .unwrap();
+    let inspection = harness.inspect();
+    let budget_diags: Vec<_> = inspection
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("descriptions omitted"))
+        .collect();
+    assert_eq!(budget_diags.len(), 1, "{:?}", inspection.diagnostics);
+    assert_eq!(budget_diags[0].kind, DiagnosticKind::Warning);
+    assert_eq!(
+        budget_diags[0].message,
+        "skills: 4 descriptions omitted (budget 8000 chars)"
+    );
 }

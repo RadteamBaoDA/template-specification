@@ -301,11 +301,38 @@ pub fn load_skills(
     }
 }
 
-pub fn format_skills_for_prompt(skills: &[Skill], read_tool: SkillReadTool) -> String {
-    let visible: Vec<&Skill> = skills
+/// Total description budget (chars) for the skills prompt section (D-40).
+pub const MAX_SKILL_DESCRIPTIONS_CHARS: usize = 8_000;
+
+/// Skills the model can see, in order, with a flag per skill: `true` when its description
+/// is omitted. Once the running description total would exceed the budget, that skill and
+/// every later one lose their description.
+fn description_omit_flags(skills: &[Skill]) -> Vec<(&Skill, bool)> {
+    let mut total = 0usize;
+    let mut over = false;
+    skills
         .iter()
         .filter(|s| !s.disable_model_invocation)
-        .collect();
+        .map(|s| {
+            if !over {
+                total += s.description.chars().count();
+                over = total > MAX_SKILL_DESCRIPTIONS_CHARS;
+            }
+            (s, over)
+        })
+        .collect()
+}
+
+/// Number of model-visible skills whose description is dropped from the prompt (D-40).
+pub fn skills_over_budget(skills: &[Skill]) -> usize {
+    description_omit_flags(skills)
+        .iter()
+        .filter(|(_, omit)| *omit)
+        .count()
+}
+
+pub fn format_skills_for_prompt(skills: &[Skill], read_tool: SkillReadTool) -> String {
+    let visible = description_omit_flags(skills);
     if visible.is_empty() {
         return String::new();
     }
@@ -328,14 +355,16 @@ pub fn format_skills_for_prompt(skills: &[Skill], read_tool: SkillReadTool) -> S
         "<available_skills>".to_owned(),
     ];
 
-    for skill in visible {
+    for (skill, omit_description) in visible {
         let loc = skill.file_path.to_string_lossy().replace('\\', "/");
         lines.push("  <skill>".into());
         lines.push(format!("    <name>{}</name>", escape_xml(&skill.name)));
-        lines.push(format!(
-            "    <description>{}</description>",
-            escape_xml(&skill.description)
-        ));
+        if !omit_description {
+            lines.push(format!(
+                "    <description>{}</description>",
+                escape_xml(&skill.description)
+            ));
+        }
         lines.push(format!("    <location>{}</location>", escape_xml(&loc)));
         lines.push("  </skill>".into());
     }
