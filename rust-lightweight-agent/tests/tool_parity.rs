@@ -1046,3 +1046,60 @@ async fn write_through_inside_symlink_still_works() {
         "new\n"
     );
 }
+
+// NTFS junctions need no privilege, so these run on any Windows host. A failed mklink fails the test.
+#[cfg(windows)]
+fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_refuses_dangling_junction_component() {
+    let tmp = TempDir::new("write-dangling-junction");
+    let (ws, outside) = (tmp.path.join("ws"), tmp.path.join("outside"));
+    let missing = outside.join("missing_dir");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&missing).unwrap();
+    make_junction(&ws.join("d"), &missing);
+    fs::remove_dir(&missing).unwrap(); // junction now dangles
+    let reg = guard_registry(&ws);
+    let err = run_tool(&reg, "write", json!({"path": "d/x.txt", "content": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Access denied:"), "{err}");
+    assert!(
+        err.contains("symlink whose target cannot be resolved"),
+        "{err}"
+    );
+    assert!(!missing.exists());
+    fs::remove_dir(ws.join("d")).unwrap(); // remove the link itself, never through it
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_refuses_junction_to_outside_dir() {
+    let tmp = TempDir::new("write-junction-escape");
+    let (ws, outside) = (tmp.path.join("ws"), tmp.path.join("outside"));
+    let real = outside.join("real_dir");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    make_junction(&ws.join("e"), &real);
+    let reg = guard_registry(&ws);
+    let err = run_tool(&reg, "write", json!({"path": "e/x.txt", "content": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Access denied:"), "{err}");
+    assert!(!real.join("x.txt").exists());
+    fs::remove_dir(ws.join("e")).unwrap(); // remove the link itself, never through it
+}

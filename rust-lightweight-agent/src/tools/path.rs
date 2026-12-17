@@ -92,13 +92,23 @@ impl WorkspaceRoot {
             probe = parent;
         }
         if fs::symlink_metadata(probe).is_ok() {
-            // Existing by lstat but unresolvable => dangling link; writing would create its target.
-            let canonical_ancestor = clean_path(fs::canonicalize(probe).map_err(|_| {
-                format!(
-                    "Access denied: {} is a symlink whose target cannot be resolved",
-                    probe.display()
-                )
-            })?);
+            // Existing by lstat but unresolvable: a dangling link (writing would create its target),
+            // or another failure (permission, loop, over-long path). Both fail closed.
+            let canonical_ancestor = match fs::canonicalize(probe) {
+                Ok(p) => clean_path(p),
+                Err(err) => {
+                    let is_link =
+                        fs::symlink_metadata(probe).is_ok_and(|m| m.file_type().is_symlink());
+                    return Err(if is_link {
+                        format!(
+                            "Access denied: {} is a symlink whose target cannot be resolved",
+                            probe.display()
+                        )
+                    } else {
+                        format!("Access denied: cannot resolve {}: {err}", probe.display())
+                    });
+                }
+            };
             self.ensure_inside(&canonical_ancestor)?;
         }
         // ponytail: check-then-write TOCTOU remains; openat2/O_NOFOLLOW if the sandbox shares the workspace with hostile processes
