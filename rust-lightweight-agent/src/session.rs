@@ -104,13 +104,28 @@ pub struct CompactionResult {
     pub summary: Option<String>,
 }
 
+/// Atomic save to a unique temp file next to `path`. A temp name that already exists
+/// (stale file, planted link) is never reused: take the next counter value, up to 16 tries.
 pub fn save_session(
     path: &Path,
     header: &SessionHeader,
     messages: &[Message],
     plan: &CodingPlanState,
 ) -> Result<(), String> {
-    save_session_with_temp(path, &temp_path_for(path), header, messages, plan)
+    let content = prepare_save(path, header, messages, plan)?;
+    let mut last_err = None;
+    for _ in 0..16 {
+        match publish(path, &temp_path_for(path), &content) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(err),
+            Err(err) => return Err(save_err(path, err)),
+            Ok(()) => return Ok(()),
+        }
+    }
+    Err(format!(
+        "Failed to write session {}: no free temp name after 16 attempts ({})",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -125,8 +140,11 @@ fn temp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.tmp-{}-{n}", std::process::id()))
 }
 
-/// Atomic save: the content goes to `tmp_path` first, then replaces `path` by rename.
-/// Readers see either the old file or the new one, never a partial write.
+fn save_err(path: &Path, err: std::io::Error) -> String {
+    format!("Failed to write session {}: {err}", path.display())
+}
+
+/// Test seam: like `save_session` but with an explicit temp path, which must not exist.
 #[doc(hidden)]
 pub fn save_session_with_temp(
     path: &Path,
@@ -135,6 +153,16 @@ pub fn save_session_with_temp(
     messages: &[Message],
     plan: &CodingPlanState,
 ) -> Result<(), String> {
+    let content = prepare_save(path, header, messages, plan)?;
+    publish(path, tmp_path, &content).map_err(|err| save_err(path, err))
+}
+
+fn prepare_save(
+    path: &Path,
+    header: &SessionHeader,
+    messages: &[Message],
+    plan: &CodingPlanState,
+) -> Result<String, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -160,18 +188,28 @@ pub fn save_session_with_temp(
                 .map_err(|e| format!("Failed to serialize session plan: {e}"))?,
         );
     }
-    let content = format!("{}\n", lines.join("\n"));
+    Ok(format!("{}\n", lines.join("\n")))
+}
 
-    let write = || -> std::io::Result<()> {
-        let mut file = fs::File::create(tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp_path, path)
-    };
-    if let Err(err) = write() {
+/// Exclusively create `tmp_path` (owner-only on unix), write, fsync, rename over `path`.
+/// The temp file is removed on failure only if this call created it.
+fn publish(path: &Path, tmp_path: &Path, content: &str) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // Open failure means we created nothing: leave whatever sits at tmp_path alone.
+    let mut file = opts.open(tmp_path)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written.and_then(|()| fs::rename(tmp_path, path)) {
         let _ = fs::remove_file(tmp_path);
-        return Err(format!("Failed to write session {}: {err}", path.display()));
+        return Err(err);
     }
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -195,14 +233,10 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
     let mut messages = Vec::new();
     let mut plan = CodingPlanState::default();
     // A crash mid-write can leave a partial final line with no trailing newline.
-    let last_nonempty = raw
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .last()
-        .map(|(idx, _)| idx);
+    let lines: Vec<&str> = raw.lines().collect();
+    let last_nonempty = lines.iter().rposition(|l| !l.trim().is_empty());
 
-    for (idx, line) in raw.lines().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

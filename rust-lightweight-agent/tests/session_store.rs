@@ -119,3 +119,72 @@ fn failed_save_keeps_previous_file() {
     let loaded = load_session(&file).unwrap();
     assert_eq!(loaded.messages.len(), 2, "previous session must survive");
 }
+
+#[test]
+fn load_session_rejects_corrupt_last_line_with_newline() {
+    let dir = TempDir::new("corrupt-last");
+    let file = dir.path.join("s.jsonl");
+    let hdr = serde_json::to_string(&SessionRecord::Header(header())).unwrap();
+    fs::write(&file, format!("{hdr}\n{{\"recordType\":\"mess\n")).unwrap();
+    assert!(load_session(&file).is_err());
+}
+
+#[test]
+fn load_session_accepts_crlf() {
+    let dir = TempDir::new("crlf");
+    let file = dir.path.join("s.jsonl");
+    let hdr = serde_json::to_string(&SessionRecord::Header(header())).unwrap();
+    let msgs = messages(2);
+    let raw = format!(
+        "{hdr}\r\n{}\r\n{}\r\n",
+        message_line(&msgs[0]),
+        message_line(&msgs[1])
+    );
+    fs::write(&file, raw).unwrap();
+    assert_eq!(load_session(&file).unwrap().messages.len(), 2);
+}
+
+#[test]
+fn load_session_partial_header_only_no_panic() {
+    let dir = TempDir::new("partial-header");
+    let file = dir.path.join("s.jsonl");
+    fs::write(&file, r#"{"recordType":"hea"#).unwrap();
+    // The partial final line (no newline) is skipped, so this loads as an empty session.
+    let loaded = load_session(&file).expect("partial last line is tolerated");
+    assert!(loaded.header.is_none());
+    assert!(loaded.messages.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_session_refuses_existing_temp_path_link() {
+    let dir = TempDir::new("symlink");
+    let file = dir.path.join("s.jsonl");
+    let outside = dir.path.join("outside.txt");
+    fs::write(&outside, "original").unwrap();
+    let tmp = dir.path.join("planted.tmp");
+    std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+
+    let result = save_session_with_temp(
+        &file,
+        &tmp,
+        &header(),
+        &messages(1),
+        &CodingPlanState::default(),
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "original");
+    assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+    assert!(!file.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_session_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("mode");
+    let file = dir.path.join("s.jsonl");
+    save_session(&file, &header(), &messages(1), &CodingPlanState::default()).unwrap();
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
