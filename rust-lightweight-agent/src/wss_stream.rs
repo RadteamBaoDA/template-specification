@@ -196,8 +196,11 @@ pub struct WssServerConfig {
 /// Server-side resource limits (D-7).
 #[derive(Clone, Debug)]
 pub struct WssLimits {
-    /// Concurrent connections; extra TCP connections are dropped before TLS.
+    /// Concurrent authenticated sessions; the upgrade is rejected with 503 when full.
     pub max_connections: usize,
+    /// Concurrent pre-auth handshakes (TLS + upgrade); extra TCP connections are
+    /// dropped before TLS.
+    pub max_pending_handshakes: usize,
     /// TLS accept plus WebSocket upgrade.
     pub handshake_timeout: Duration,
     /// Reset by any inbound or outbound frame.
@@ -210,6 +213,7 @@ impl Default for WssLimits {
     fn default() -> Self {
         Self {
             max_connections: 8,
+            max_pending_handshakes: 32,
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15 * 60),
             max_message_size: 8 << 20,
@@ -298,6 +302,7 @@ where
 
     let make_provider = Arc::new(make_provider);
     let slots = Arc::new(Semaphore::new(config.limits.max_connections));
+    let pending = Arc::new(Semaphore::new(config.limits.max_pending_handshakes));
     let limits = config.limits.clone();
     loop {
         let accepted = tokio::select! {
@@ -309,10 +314,11 @@ where
             Ok(pair) => pair,
             Err(_) => continue,
         };
-        // Over the cap: drop the TCP stream before any TLS work.
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        // Over the pre-auth cap: drop the TCP stream before any TLS work.
+        let Ok(pending_permit) = pending.clone().try_acquire_owned() else {
             continue;
         };
+        let slots = slots.clone();
         let limits = limits.clone();
 
         // Nothing (provider, harness, MCP children) is built before the client authenticates.
@@ -323,11 +329,13 @@ where
         let conn_cancel = cancel.child_token();
 
         tokio::spawn(async move {
-            let _permit = permit;
             let ws_cfg = WebSocketConfig::default()
                 .max_message_size(Some(limits.max_message_size))
                 .max_frame_size(Some(limits.max_frame_size));
             let auth_header = format!("Bearer {expected_token}");
+            // The session permit is taken in the upgrade callback, after the token check.
+            let session_permit = Arc::new(std::sync::Mutex::new(None));
+            let permit_slot = session_permit.clone();
             let handshake = async {
                 let tls = acceptor.accept(tcp).await.map_err(|_| ())?;
                 tokio_tungstenite::accept_hdr_async_with_config(
@@ -345,6 +353,16 @@ where
                             .body(Some("unauthorized".into()))
                             .unwrap();
                         return Err(reject);
+                    }
+                    match slots.try_acquire_owned() {
+                        Ok(p) => *permit_slot.lock().unwrap() = Some(p),
+                        Err(_) => {
+                            let reject = Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Some("too many sessions".into()))
+                                .unwrap();
+                            return Err(reject);
+                        }
                     }
                     let wants_subproto = req
                         .headers()
@@ -367,16 +385,23 @@ where
             .await
             .map_err(|_| ())
             };
-            let Ok(Ok(ws)) = tokio::time::timeout(limits.handshake_timeout, handshake).await else {
+            let handshake_res = tokio::time::timeout(limits.handshake_timeout, handshake).await;
+            drop(pending_permit);
+            let Ok(Ok(ws)) = handshake_res else {
                 return;
             };
+            let Some(_permit) = session_permit.lock().unwrap().take() else {
+                return;
+            };
+            let io_bound = limits.idle_timeout;
+            let close_bound = limits.idle_timeout.min(Duration::from_secs(5));
             let (mut ws_write, mut ws_read) = ws.split();
             // A build failure closes only this connection, but is logged for the operator.
             let provider = match make_provider() {
                 Ok(p) => p,
                 Err(err) => {
                     eprintln!("wss-serve: session init failed: {err}");
-                    let _ = ws_write.close().await;
+                    let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                     return;
                 }
             };
@@ -384,13 +409,13 @@ where
                 Ok(h) => h,
                 Err(err) => {
                     eprintln!("wss-serve: session init failed: {err:?}");
-                    let _ = ws_write.close().await;
+                    let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                     return;
                 }
             };
             if let Err(err) = harness.connect_mcp().await {
                 eprintln!("wss-serve: session init failed: {err:?}");
-                let _ = ws_write.close().await;
+                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                 return;
             }
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
@@ -411,25 +436,28 @@ where
                 tokio::select! {
                     biased;
                     _ = conn_cancel.cancelled() => {
-                        let _ = ws_write.close().await;
+                        let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                         break;
                     }
                     _ = &mut idle_sleep => {
                         conn_cancel.cancel();
-                        let _ = ws_write.close().await;
+                        let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                         break;
                     }
                     out_line = out_rx.recv() => {
                         idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
                         match out_line {
                             Some(line) => {
-                                if ws_write.send(WsMessage::text(line)).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(io_bound, ws_write.send(WsMessage::text(line))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     conn_cancel.cancel();
                                     break;
                                 }
                             }
                             None => {
-                                let _ = ws_write.close().await;
+                                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                                 break;
                             }
                         }
@@ -440,7 +468,11 @@ where
                             Some(Ok(WsMessage::Text(text))) => {
                                 match serde_json::from_str::<RpcCommand>(&text) {
                                     Ok(cmd) => {
-                                        if cmd_tx.send(cmd).await.is_err() {
+                                        if !matches!(
+                                            tokio::time::timeout(io_bound, cmd_tx.send(cmd)).await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            conn_cancel.cancel();
                                             break;
                                         }
                                     }
@@ -458,7 +490,10 @@ where
                                 }
                             }
                             Some(Ok(WsMessage::Ping(payload))) => {
-                                if ws_write.send(WsMessage::Pong(payload)).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(io_bound, ws_write.send(WsMessage::Pong(payload))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     conn_cancel.cancel();
                                     break;
                                 }

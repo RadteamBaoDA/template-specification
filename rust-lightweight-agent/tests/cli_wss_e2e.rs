@@ -1458,3 +1458,93 @@ async fn wss_rejects_oversize_message() {
     assert!(end.is_ok(), "oversize message did not end the stream");
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn wss_activity_resets_idle_timer() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        idle_timeout: Duration::from_millis(300),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        ws.send(WsMessage::Ping(vec![1].into()))
+            .await
+            .expect("session closed despite activity");
+    }
+    let end = timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "silent session not closed");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_handshake_slot_released_after_timeout() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        max_pending_handshakes: 1,
+        handshake_timeout: Duration::from_millis(200),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = timeout(Duration::from_secs(1), tcp.read(&mut buf))
+        .await
+        .expect("silent client not dropped")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    let mut ok = false;
+    for _ in 0..20 {
+        if connect_limited(addr, &tls).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "handshake slot not released after timeout");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_silent_peers_do_not_consume_session_slots() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        max_connections: 1,
+        ..WssLimits::default()
+    })
+    .await;
+    let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(connect_limited(addr, &tls).await.is_ok());
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_second_authenticated_session_rejected_with_503() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        max_connections: 1,
+        ..WssLimits::default()
+    })
+    .await;
+    let conn1 = connect_limited(addr, &tls).await.unwrap();
+    let err = connect_limited(addr, &tls).await.unwrap_err();
+    assert!(err.contains("503"), "expected 503, got: {err}");
+    drop(conn1);
+    let mut ok = false;
+    for _ in 0..20 {
+        if connect_limited(addr, &tls).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "session slot not released");
+    cancel.cancel();
+}

@@ -129,7 +129,7 @@ COMMON HARNESS OPTIONS:
   --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass; wss-serve: ask; or AGENT_PERMISSION_MODE)
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
   --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust; the prompt's bypass option is disabled (or AGENT_LOCK_PERMISSIONS=1)
-  --max-connections <N>        wss-serve only: concurrent connection cap (default: 8)
+  --max-connections <N>        wss-serve only: concurrent authenticated session cap (default: 8)
   --idle-timeout-secs <N>      wss-serve only: close a connection after N seconds without frames (default: 900)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
