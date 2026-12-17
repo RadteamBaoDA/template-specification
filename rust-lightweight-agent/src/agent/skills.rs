@@ -150,15 +150,16 @@ pub fn find_git_repo_root(start_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBuf> {
-    let mut skill_dirs = Vec::new();
+/// `start_dir` and its ancestors up to the git repo root (or the filesystem root when there is none).
+pub fn collect_ancestor_dirs(start_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     let resolved_start =
         clean_path(fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf()));
     let git_repo_root = find_git_repo_root(&resolved_start);
 
     let mut dir = resolved_start;
     loop {
-        skill_dirs.push(dir.join(".agents").join("skills"));
+        dirs.push(dir.clone());
         if git_repo_root.as_ref().is_some_and(|root| root == &dir) {
             break;
         }
@@ -171,7 +172,14 @@ pub fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBuf> {
         dir = parent;
     }
 
-    skill_dirs
+    dirs
+}
+
+pub fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBuf> {
+    collect_ancestor_dirs(start_dir)
+        .into_iter()
+        .map(|dir| dir.join(".agents").join("skills"))
+        .collect()
 }
 
 pub fn load_skills(
@@ -231,6 +239,34 @@ pub fn load_skills(
                     SkillDiscoveryMode::Agents,
                 ));
             }
+        }
+
+        // 5. Project .claude/skills, ancestors like .agents (D-53). Loaded after every .agent/.agents
+        // root so those win a name clash; the skipped .claude copy is reported as a collision.
+        let user_claude_skills_dir = user_home_dir().map(|h| h.join(".claude").join("skills"));
+        for dir in collect_ancestor_dirs(cwd) {
+            let claude_skills = dir.join(".claude").join("skills");
+            if user_claude_skills_dir
+                .as_ref()
+                .is_some_and(|u| paths_equal(&claude_skills, u))
+            {
+                continue;
+            }
+            results.push(load_skills_from_dir_with_mode(
+                &claude_skills,
+                "project",
+                SkillDiscoveryMode::Agents,
+            ));
+        }
+        // 6. User ~/.claude/skills (only without an isolated agent_dir, like the user roots above)
+        if agent_dir.is_none()
+            && let Some(home) = user_home_dir()
+        {
+            results.push(load_skills_from_dir_with_mode(
+                &home.join(".claude").join("skills"),
+                "user",
+                SkillDiscoveryMode::Agents,
+            ));
         }
     }
 

@@ -437,8 +437,14 @@ impl Harness {
             config.include_default_skills,
         );
         if !project_trust.trusted {
-            let gated_prompts_dir = clean_path(workspace.root().join(".agent").join("prompts"));
-            templates.retain(|t| !clean_path(t.file_path.clone()).starts_with(&gated_prompts_dir));
+            let gated_prompts_dirs = [
+                clean_path(workspace.root().join(".agent").join("prompts")),
+                clean_path(workspace.root().join(".claude").join("commands")),
+            ];
+            templates.retain(|t| {
+                let path = clean_path(t.file_path.clone());
+                !gated_prompts_dirs.iter().any(|dir| path.starts_with(dir))
+            });
         }
 
         let prompt_opts = BuildSystemPromptOptions {

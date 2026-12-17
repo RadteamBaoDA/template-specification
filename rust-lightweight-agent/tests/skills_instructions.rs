@@ -271,7 +271,7 @@ fn prompt_templates_and_system_prompt_sections() {
         "$2 def $2"
     );
 
-    let templates = load_prompt_templates(&tmp.path, None, &[], true);
+    let templates = load_prompt_templates(&tmp.path, Some(&tmp.path.join("agent-home")), &[], true);
     assert_eq!(templates.len(), 1);
     let expanded = expand_prompt_template("/review \"src/a.rs\" fast extra", &templates).unwrap();
     assert_eq!(
@@ -869,5 +869,200 @@ fn skills_description_budget_diagnostic_recorded_by_harness() {
     assert_eq!(
         budget_diags[0].message,
         "skills: 4 descriptions omitted (budget 8000 chars)"
+    );
+}
+
+fn write_dot_claude_skill(root: &std::path::Path, name: &str, body: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} description\n---\n{body}"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn skills_discovered_under_dot_claude() {
+    let tmp = TempDir::new("claude-skills");
+    let repo = tmp.path.join("repo");
+    let app = repo.join("app");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_dot_claude_skill(
+        &repo.join(".claude").join("skills"),
+        "review-x",
+        "Repo body",
+    );
+
+    let loaded = load_skills(&app, Some(&agent_dir), &[], true);
+    let skill = loaded
+        .skills
+        .iter()
+        .find(|s| s.name == "review-x")
+        .expect("ancestor .claude/skills skill is discovered");
+    assert_eq!(skill.source, "project");
+    assert!(skill.file_path.to_string_lossy().contains(".claude"));
+}
+
+#[test]
+fn agents_discovered_under_dot_claude() {
+    let tmp = TempDir::new("claude-agents");
+    let repo = tmp.path.join("repo");
+    let app = repo.join("app");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(app.join(".claude").join("agents")).unwrap();
+    fs::write(
+        app.join(".claude").join("agents").join("helper.md"),
+        "---\ndescription: Claude helper\n---\nHelp",
+    )
+    .unwrap();
+
+    let agents = load_custom_agents(&app, Some(&agent_dir), &[], true);
+    let helper = agents
+        .iter()
+        .find(|a| a.name == "helper")
+        .expect("cwd .claude/agents agent is discovered");
+    assert_eq!(helper.source, "project");
+    assert_eq!(helper.description, "Claude helper");
+}
+
+#[test]
+fn commands_discovered_under_dot_claude_as_templates() {
+    let tmp = TempDir::new("claude-commands");
+    let app = tmp.path.join("app");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(app.join(".claude").join("commands")).unwrap();
+    fs::write(
+        app.join(".claude").join("commands").join("review.md"),
+        "---\ndescription: Review\n---\nReview $1 now",
+    )
+    .unwrap();
+
+    let templates = load_prompt_templates(&app, Some(&agent_dir), &[], true);
+    let expanded = expand_prompt_template("/review x", &templates)
+        .expect("/review expands from .claude/commands");
+    assert!(expanded.contains("Review x now"), "expanded: {expanded}");
+}
+
+#[test]
+fn dot_agent_wins_over_dot_claude_on_clash() {
+    let tmp = TempDir::new("claude-clash");
+    let repo = tmp.path.join("repo");
+    let app = repo.join("app");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    write_dot_claude_skill(
+        &app.join(".agent").join("skills"),
+        "dup",
+        "AGENT SKILL BODY",
+    );
+    write_dot_claude_skill(
+        &app.join(".claude").join("skills"),
+        "dup",
+        "CLAUDE SKILL BODY",
+    );
+    let loaded = load_skills(&app, Some(&agent_dir), &[], true);
+    let dup: Vec<_> = loaded.skills.iter().filter(|s| s.name == "dup").collect();
+    assert_eq!(dup.len(), 1);
+    assert!(dup[0].file_path.to_string_lossy().contains(".agent"));
+    let body = fs::read_to_string(&dup[0].file_path).unwrap();
+    assert!(body.contains("AGENT SKILL BODY"));
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Collision
+                && d.message.contains(".claude")
+                && d.message.contains("dup")),
+        "diagnostics: {:?}",
+        loaded.diagnostics
+    );
+
+    fs::create_dir_all(app.join(".agent").join("agents")).unwrap();
+    fs::create_dir_all(app.join(".claude").join("agents")).unwrap();
+    fs::write(
+        app.join(".agent").join("agents").join("rev.md"),
+        "---\ndescription: Agent rev\n---\nAGENT INSTRUCTIONS",
+    )
+    .unwrap();
+    fs::write(
+        app.join(".claude").join("agents").join("rev.md"),
+        "---\ndescription: Claude rev\n---\nCLAUDE INSTRUCTIONS",
+    )
+    .unwrap();
+    let (agents, diags) = load_custom_agents_with_diagnostics(&app, Some(&agent_dir), &[], true);
+    let rev: Vec<_> = agents.iter().filter(|a| a.name == "rev").collect();
+    assert_eq!(rev.len(), 1);
+    assert_eq!(rev[0].instructions, "AGENT INSTRUCTIONS");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.starts_with("agent ") && d.contains(".claude") && d.contains("shadowed")),
+        "diagnostics: {diags:?}"
+    );
+}
+
+#[test]
+fn dot_claude_resources_skipped_when_untrusted() {
+    let tmp = TempDir::new("claude-trust");
+    let proj = tmp.path.join("repo");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(proj.join(".git")).unwrap();
+    write_dot_claude_skill(&proj.join(".claude").join("skills"), "cl-sk", "Body");
+    fs::create_dir_all(proj.join(".claude").join("agents")).unwrap();
+    fs::write(
+        proj.join(".claude").join("agents").join("cl-ag.md"),
+        "---\ndescription: Claude agent\n---\nHi",
+    )
+    .unwrap();
+    fs::create_dir_all(proj.join(".claude").join("commands")).unwrap();
+    fs::write(
+        proj.join(".claude").join("commands").join("cl-cmd.md"),
+        "---\ndescription: Claude command\n---\nCmd body",
+    )
+    .unwrap();
+
+    // A workspace with only .claude/ resources still counts as having project resources.
+    assert!(has_trust_requiring_project_resources(&proj));
+    let (dec, _) = resolve_project_trust(&proj, Some(&agent_dir), None, DefaultProjectTrust::Ask);
+    assert!(!dec.trusted);
+    assert!(dec.has_project_resources);
+
+    let untrusted = Harness::new(HarnessConfig {
+        cwd: proj.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!untrusted.project_trust().trusted);
+    assert!(!untrusted.skills().iter().any(|s| s.name == "cl-sk"));
+    assert!(untrusted.custom_agents().is_empty());
+    assert!(
+        !untrusted
+            .inspect()
+            .prompt_templates
+            .iter()
+            .any(|t| t.name == "cl-cmd")
+    );
+
+    let trusted = Harness::new(HarnessConfig {
+        cwd: proj,
+        agent_dir: Some(agent_dir),
+        trust_override: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(trusted.skills().iter().any(|s| s.name == "cl-sk"));
+    assert_eq!(trusted.custom_agents().len(), 1);
+    assert!(
+        trusted
+            .inspect()
+            .prompt_templates
+            .iter()
+            .any(|t| t.name == "cl-cmd")
     );
 }

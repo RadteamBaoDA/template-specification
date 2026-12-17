@@ -8,7 +8,7 @@ Lightweight, self-contained Rust coding and autonomous execution agent runtime d
 - **Fast cold start & tiny memory footprint**: `5.67 ms` median cold CLI (`--version`), `9.17 ms` JSONL-RPC ready time, `7.23 MiB` idle Working Set (`1.35 MiB` private RSS), and `13.88 MiB` peak Working Set under workload (see [benchmarks/BENCHMARK.md](benchmarks/BENCHMARK.md)).
 - **Pure-Rust built-in toolset**: works completely offline without external `rg` or `fd` binaries, supporting sequential or parallel batch tool execution (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, plus deferred tool loading and MCP tool bridging).
 - **Context & harness management**: token accounting, context breakdown (`inspect`), auto-compaction (`--auto-compact-at`, `--autocompact-buffer`), Anthropic cache retention controls, and replayable loop trace verification (`tests/fixtures/loop_traces/`).
-- **Dynamic models, skills & subagents**: configure models via CLI flags, environment variables, or `--models-json` / `AGENT_MODELS_JSON`; load workspace skills/instructions and subagents from `.agent/` and `.agents/`.
+- **Dynamic models, skills & subagents**: configure models via CLI flags, environment variables, or `--models-json` / `AGENT_MODELS_JSON`; load workspace skills/instructions and subagents from `.agent/`, `.agents/` and `.claude/`.
 - **Transports**: interactive `chat`, single-shot `run` (`--format` / `--rpc` JSONL mode), and `wss-serve` WebSocket TLS streaming server.
 
 ## Quick Start
@@ -146,6 +146,18 @@ Workspace-local configuration uses `.agent/` and `.agents/`:
 - `.agent/mcp.json` — project MCP server definitions
 - `.agent/` & `.agents/` — project skills, agent definitions (e.g. `security-reviewer`, `test-writer`), and workspace instructions
 - `~/.agent` — user-level agent home directory (overridable with `--agent-dir`)
+
+Skills, agents and prompt templates are also discovered under `.claude/`:
+
+| Resource | Project locations (cwd and ancestors up to the git root) | User location (not with `--agent-dir`) |
+|---|---|---|
+| Skills | `.agent/skills`, `.agents/skills`, then `.claude/skills` | `~/.agent/skills`, `~/.agents/skills`, then `~/.claude/skills` |
+| Agents | `.agent/agents`, `.agents/agents`, then `.claude/agents` | `~/.agent/agents`, `~/.agents/agents`, then `~/.claude/agents` |
+| Prompt templates | `.agent/prompts`, then `.claude/commands` (cwd only) | `--agent-dir/prompts`, then `~/.claude/commands` |
+
+- Precedence: on a name clash `.agent/` and `.agents/` win over `.claude/`. The shadowed `.claude` file is reported as a diagnostic (skills: collision; agents: `shadowed by`). Prompt templates have no diagnostics channel, so a shadowed `.claude/commands` template is dropped silently.
+- Trust: `.claude/` project resources follow the same untrusted-workspace gate as `.agent/` project resources (skipped unless the workspace is trusted).
+- Not read: `.claude/settings*.json`, hooks and `CLAUDE.md`.
 
 ## Docker Images
 

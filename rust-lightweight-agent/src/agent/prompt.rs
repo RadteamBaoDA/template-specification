@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::agent::frontmatter::parse_frontmatter;
 use crate::agent::instructions::ContextFile;
-use crate::agent::skills::{Skill, SkillReadTool, format_skills_for_prompt};
+use crate::agent::skills::{Skill, SkillReadTool, format_skills_for_prompt, user_home_dir};
 use crate::agent::subagents::{CustomAgent, format_custom_agents_for_prompt};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -155,6 +155,13 @@ pub fn load_prompt_templates(
             dirs.push(agent_dir.join("prompts"));
         }
         dirs.push(cwd.join(".agent").join("prompts"));
+        // D-53: .claude/commands after the .agent roots so those win a name clash.
+        dirs.push(cwd.join(".claude").join("commands"));
+        if agent_dir.is_none()
+            && let Some(home) = user_home_dir()
+        {
+            dirs.push(home.join(".claude").join("commands"));
+        }
     }
     for p in prompt_paths {
         dirs.push(if p.is_absolute() {

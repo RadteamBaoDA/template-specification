@@ -1,4 +1,4 @@
-//! Custom subagent definitions discovery (`.agent/agents`, `.agents/agents`, `~/.agent/agents`, `~/.agents/agents`).
+//! Custom subagent definitions discovery (`.agent/agents`, `.agents/agents`, `.claude/agents`, and the `~/` user equivalents).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::agent::frontmatter::parse_frontmatter;
 use crate::agent::skills::{
-    canonical_key, escape_xml, find_git_repo_root, paths_equal, user_home_dir,
+    canonical_key, collect_ancestor_dirs, escape_xml, paths_equal, user_home_dir,
 };
 use crate::tools::ALL_TOOL_NAMES;
 use crate::tools::path::clean_path;
@@ -36,26 +36,10 @@ pub struct CustomAgent {
 }
 
 fn collect_ancestor_agents_dirs(start_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let resolved_start =
-        clean_path(fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf()));
-    let git_root = find_git_repo_root(&resolved_start);
-
-    let mut dir = resolved_start;
-    loop {
-        dirs.push(dir.join(".agents").join("agents"));
-        if git_root.as_ref().is_some_and(|root| root == &dir) {
-            break;
-        }
-        let Some(parent) = dir.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        if parent == dir {
-            break;
-        }
-        dir = parent;
-    }
-    dirs
+    collect_ancestor_dirs(start_dir)
+        .into_iter()
+        .map(|dir| dir.join(".agents").join("agents"))
+        .collect()
 }
 
 pub fn load_custom_agents(
@@ -100,6 +84,25 @@ pub fn load_custom_agents_with_diagnostics(
             if let Some(ref u) = user_agents_dir {
                 candidates.push((u.clone(), "user".into()));
             }
+        }
+
+        // Project .claude/agents, ancestors like .agents (D-53). Placed after every .agent/.agents
+        // root so those win a name clash.
+        let user_claude_agents_dir = user_home_dir().map(|h| h.join(".claude").join("agents"));
+        for dir in collect_ancestor_dirs(cwd) {
+            let claude_agents = dir.join(".claude").join("agents");
+            if user_claude_agents_dir
+                .as_ref()
+                .is_some_and(|u| paths_equal(&claude_agents, u))
+            {
+                continue;
+            }
+            candidates.push((claude_agents, "project".into()));
+        }
+        if agent_dir.is_none()
+            && let Some(home) = user_home_dir()
+        {
+            candidates.push((home.join(".claude").join("agents"), "user".into()));
         }
     }
 
@@ -155,7 +158,26 @@ fn insert_agent_file(
     let Some(agent) = load_agent_from_file(file_path, source, diagnostics) else {
         return;
     };
-    map.entry(agent.name.clone()).or_insert(agent);
+    if let Some(winner) = map.get(&agent.name) {
+        if is_dot_claude_file(file_path) {
+            diagnostics.push(format!(
+                "agent {}: shadowed by {}",
+                agent.file_path.display(),
+                winner.file_path.display()
+            ));
+        }
+        return;
+    }
+    map.insert(agent.name.clone(), agent);
+}
+
+/// `<root>/agents/<file>.md` under a `.claude` directory (D-53 shadow reporting).
+fn is_dot_claude_file(file_path: &Path) -> bool {
+    file_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ".claude")
 }
 
 fn load_agent_from_file(

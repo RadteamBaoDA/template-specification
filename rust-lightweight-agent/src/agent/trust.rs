@@ -1,5 +1,5 @@
 //! Workspace project trust policy and persistent trust store (MIT, see third_party/earendil/LICENSE).
-//! Controls whether workspace-local project resources (`.agent/*`, `.mcp.json`, ancestor `.agents/*`) are loaded.
+//! Controls whether workspace-local project resources (`.agent/*`, `.mcp.json`, ancestor `.agents/*`, `.claude/*`) are loaded.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -64,6 +64,7 @@ fn normalize_dir(cwd: &Path) -> PathBuf {
 pub fn collect_trust_gated_project_resources(cwd: &Path) -> Vec<String> {
     let home = user_home_dir().map(|h| clean_path(fs::canonicalize(&h).unwrap_or(h)));
     let user_agents_dir = home.as_ref().map(|h| h.join(".agents"));
+    let user_claude_dir = home.as_ref().map(|h| h.join(".claude"));
     let start = normalize_dir(cwd);
     let mut found = Vec::new();
 
@@ -79,16 +80,26 @@ pub fn collect_trust_gated_project_resources(cwd: &Path) -> Vec<String> {
         }
     }
 
+    // D-53: .claude/commands are project prompts, gated like .agent/prompts
+    let claude_commands = start.join(".claude").join("commands");
+    if claude_commands.exists() {
+        found.push(claude_commands.to_string_lossy().replace('\\', "/"));
+    }
+
     let git_root = find_git_repo_root(&start);
     let mut dir = start;
     loop {
-        let agents_dir = dir.join(".agents");
-        let is_user_home_agents = user_agents_dir
-            .as_ref()
-            .is_some_and(|ua| paths_equal(&agents_dir, ua));
-        if !is_user_home_agents {
+        for (dot_dir, user_dir) in [
+            (".agents", user_agents_dir.as_ref()),
+            (".claude", user_claude_dir.as_ref()),
+        ] {
+            let root = dir.join(dot_dir);
+            let is_user_home_root = user_dir.is_some_and(|u| paths_equal(&root, u));
+            if is_user_home_root {
+                continue;
+            }
             for sub in ["skills", "agents"] {
-                let candidate = agents_dir.join(sub);
+                let candidate = root.join(sub);
                 if candidate.exists() {
                     found.push(candidate.to_string_lossy().replace('\\', "/"));
                 }
