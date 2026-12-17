@@ -39,7 +39,7 @@ pub fn snippet() -> &'static str {
 
 pub fn description() -> String {
     format!(
-        "Search for files by glob pattern. Returns workspace-relative file paths, sorted by name. Respects .gitignore and .git/info/exclude, skips hidden files and .git. Returns at most {DEFAULT_LIMIT} results by default (max {MAX_LIMIT})."
+        "Search for files by glob pattern. Returns workspace-relative file paths, sorted by name. Respects .gitignore and .git/info/exclude, skips hidden files and directories unless the pattern names a dot segment (e.g. `.github/**`), always skips .git. Returns at most {DEFAULT_LIMIT} results by default (max {MAX_LIMIT})."
     )
 }
 
@@ -53,6 +53,25 @@ fn text_result(text: String, details: Value) -> AgentToolResult {
         terminate: None,
         metadata: Fields::new(),
     }
+}
+
+/// `.git` is never walked. Other dot entries are walked only when the pattern names a dot segment.
+/// The search root (depth 0) is always kept.
+fn keep_entry(depth: usize, name: &str, wants_dot: bool) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    if name == ".git" {
+        return false;
+    }
+    !name.starts_with('.') || wants_dot
+}
+
+/// True when some `/`-separated segment of the pattern is a dot name such as `.github` or `.env*`.
+fn pattern_names_dot_segment(pattern: &str) -> bool {
+    pattern
+        .split('/')
+        .any(|s| s.starts_with('.') && s != "." && s != "..")
 }
 
 pub fn execute(
@@ -73,6 +92,7 @@ pub fn execute(
     let limit = input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     let glob = glob_filter(&root, &input.pattern)?;
+    let wants_dot = pattern_names_dot_segment(&input.pattern);
 
     let walker = WalkBuilder::new(&root)
         // hidden skipped via filter_entry, not `.hidden(true)`, so it also holds for whitelisted names
@@ -83,7 +103,7 @@ pub fn execute(
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(Ord::cmp)
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(move |e| keep_entry(e.depth(), &e.file_name().to_string_lossy(), wants_dot))
         .build();
 
     let mut found: Vec<String> = Vec::new();

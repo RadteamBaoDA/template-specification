@@ -1201,3 +1201,68 @@ async fn edit_accepts_top_level_replace_all() {
     .unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "y y y\n");
 }
+
+/// Runs `find` on a fresh workspace holding `files` (workspace-relative paths) and returns its text.
+async fn find_in(files: &[&str], args: Value) -> String {
+    let (tmp, reg) = lenient_registry("find-dot");
+    let ws = tmp.path.join("ws");
+    for rel in files {
+        let full = ws.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, "x\n").unwrap();
+    }
+    text_of(&run_lenient(&reg, "find", args).await.unwrap())
+}
+
+#[tokio::test]
+async fn find_includes_dot_dir_when_named() {
+    let txt = find_in(
+        &[".github/workflows/ci.yml"],
+        json!({"pattern": ".github/**/*.yml"}),
+    )
+    .await;
+    assert!(txt.contains(".github/workflows/ci.yml"), "{txt}");
+}
+
+#[tokio::test]
+async fn find_matches_dot_file_pattern() {
+    let txt = find_in(&["sub/.env.local"], json!({"pattern": "**/.env*"})).await;
+    assert!(txt.contains("sub/.env.local"), "{txt}");
+}
+
+#[tokio::test]
+async fn find_still_skips_dot_dirs_by_default() {
+    let txt = find_in(
+        &[".github/workflows/ci.yml", "a/b.yml"],
+        json!({"pattern": "**/*.yml"}),
+    )
+    .await;
+    assert!(txt.contains("a/b.yml"), "{txt}");
+    assert!(!txt.contains(".github"), "{txt}");
+}
+
+#[tokio::test]
+async fn find_never_walks_git_dir() {
+    let txt = find_in(&[".git/config.yml"], json!({"pattern": ".git/**/*.yml"})).await;
+    assert!(!txt.contains("config.yml"), "{txt}");
+    let txt = find_in(&[".git/config.yml"], json!({"pattern": "**/.*/*.yml"})).await;
+    assert!(!txt.contains("config.yml"), "{txt}");
+}
+
+#[tokio::test]
+async fn find_from_dot_dir_root() {
+    let (tmp, reg) = lenient_registry("find-dot-root");
+    let ws = tmp.path.join("ws");
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    fs::write(ws.join(".github/workflows/ci.yml"), "x\n").unwrap();
+    let txt = text_of(
+        &run_lenient(
+            &reg,
+            "find",
+            json!({"pattern": "**/*.yml", "path": ".github"}),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(txt.contains("workflows/ci.yml"), "{txt}");
+}

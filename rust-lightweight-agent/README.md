@@ -110,7 +110,7 @@ All tools bound their own output to **2000 lines / 51,200 bytes** (whole lines).
 | `read` | Default `limit` 2000 lines, each line capped at 2000 chars (`... (line truncated to 2000 chars)`). Binary files are refused (`Cannot read binary file: X`); non-UTF-8 text reads lossily. Images (png, jpeg, gif, webp) are returned as base64 up to **5 MiB**. |
 | `edit` | Fuzzy replacers (exact, line-trimmed, whitespace-normalized, indentation-flexible, trimmed-boundary); optional `edits[].replaceAll`. Refuses oversized fuzzy matches. Bytes outside the matched span (CRLF, BOM) are preserved. Rejects files changed on disk since the last `read`. |
 | `grep` | 100 matches, each line capped at 2000 chars; includes hidden files, excludes `.git`, honors `.gitignore`, skips binaries, does not follow symlinks. |
-| `find` | 100 results; hidden files excluded, honors `.gitignore`, excludes `.git`. |
+| `find` | 100 results; hidden files and dirs excluded unless the pattern names a dot segment (e.g. `.github/**`), honors `.gitignore`, always excludes `.git`. |
 | `bash` | `timeout` in seconds (default **120**, max **600**); optional `workdir`; model receives the tail of the output, full output goes to a spill file after 50 KB, capped at 32 MiB (then a marker line is appended). ANSI escape sequences are stripped from output, and children get `NO_COLOR=1` and `TERM=dumb`; a command killed by a signal exits with `128 + N` and reports `Command killed by signal N`. |
 
 Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pattern,path,glob,ignoreCase,literal,context,limit}`, ...); only `edits[].replaceAll` and `bash.workdir` are additive.
