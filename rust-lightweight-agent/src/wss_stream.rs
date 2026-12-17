@@ -2038,22 +2038,35 @@ fn checked_model_spec(
     {
         return Err("baseUrl and apiKeyEnv are server-configured".into());
     }
-    let mut spec = matched.unwrap_or_else(|| ModelSpec {
-        id: req.model_id.clone(),
-        name: req.model_id.clone(),
-        provider: current_provider.to_string(),
-        base_url: None,
-        api_key_env: None,
-        api_protocol: ApiProtocol::default(),
-        context_window: current_context_window,
-        max_tokens: None,
-        reasoning: false,
-        cost_input_per_m: 0.0,
-        cost_output_per_m: 0.0,
-        cost_cache_read_per_m: 0.0,
-        cost_cache_write_per_m: 0.0,
-        cache_retention: None,
-    });
+    // D-28: an unlisted id starts from the reference spec (current model when no catalog entry)
+    // with only id/name replaced; the literal fallback is used only when there is no reference.
+    let reference_cw = reference.as_ref().map(|m| m.context_window);
+    let mut spec = match matched {
+        Some(m) => m,
+        None => match reference {
+            Some(r) => ModelSpec {
+                id: req.model_id.clone(),
+                name: req.model_id.clone(),
+                ..r
+            },
+            None => ModelSpec {
+                id: req.model_id.clone(),
+                name: req.model_id.clone(),
+                provider: current_provider.to_string(),
+                base_url: None,
+                api_key_env: None,
+                api_protocol: ApiProtocol::default(),
+                context_window: current_context_window,
+                max_tokens: None,
+                reasoning: false,
+                cost_input_per_m: 0.0,
+                cost_output_per_m: 0.0,
+                cost_cache_read_per_m: 0.0,
+                cost_cache_write_per_m: 0.0,
+                cache_retention: None,
+            },
+        },
+    };
     if let Some(p) = req.provider {
         spec.provider = p;
     }
@@ -2061,7 +2074,9 @@ fn checked_model_spec(
         spec.api_protocol = proto;
     }
     if let Some(cw) = req.context_window {
-        spec.context_window = cw;
+        // D-28: a client may shrink the window but never raise it above the server's value
+        // (a huge window would switch auto-compaction off).
+        spec.context_window = reference_cw.map_or(cw, |max| cw.min(max));
     }
     if req.max_tokens.is_some() {
         spec.max_tokens = req.max_tokens;
@@ -2095,6 +2110,74 @@ fn send_err(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &st
         obj["id"] = Value::String(id);
     }
     let _ = tx.send(obj.to_string());
+}
+
+#[cfg(test)]
+mod set_model_spec_tests {
+    use super::{ApiProtocol, ModelSpec, SetModelRequest, checked_model_spec};
+
+    fn request(model_id: &str, base_url: Option<&str>) -> SetModelRequest {
+        SetModelRequest {
+            model_id: model_id.into(),
+            provider: None,
+            base_url: base_url.map(str::to_owned),
+            api_key_env: None,
+            api_protocol: None,
+            context_window: None,
+            max_tokens: None,
+        }
+    }
+
+    #[test]
+    fn set_model_unknown_id_keeps_protocol_and_costs() {
+        let current = ModelSpec {
+            id: "cur".into(),
+            name: "Current".into(),
+            provider: "anthropic".into(),
+            base_url: Some("https://api.anthropic.example".into()),
+            api_key_env: Some("ANTHROPIC_KEY".into()),
+            api_protocol: ApiProtocol::AnthropicMessages,
+            context_window: 200_000,
+            max_tokens: Some(4096),
+            reasoning: true,
+            cost_input_per_m: 3.0,
+            cost_output_per_m: 15.0,
+            cost_cache_read_per_m: 0.3,
+            cost_cache_write_per_m: 3.75,
+            cache_retention: None,
+        };
+        let catalog = vec![current.clone()];
+        let spec = checked_model_spec(
+            &catalog,
+            "cur",
+            "anthropic",
+            200_000,
+            request("other-id", None),
+        )
+        .unwrap();
+        assert_eq!(spec.id, "other-id");
+        assert_eq!(spec.name, "other-id");
+        assert_eq!(spec.api_protocol, ApiProtocol::AnthropicMessages);
+        assert_eq!(spec.base_url, current.base_url);
+        assert_eq!(spec.api_key_env, current.api_key_env);
+        assert_eq!(spec.cost_input_per_m, 3.0);
+        assert_eq!(spec.cost_output_per_m, 15.0);
+        assert_eq!(spec.cost_cache_read_per_m, 0.3);
+        assert_eq!(spec.cost_cache_write_per_m, 3.75);
+        assert_eq!(spec.max_tokens, Some(4096));
+        assert!(spec.reasoning);
+        // T4 lock still applies to unlisted ids: a client baseUrl is rejected.
+        assert!(
+            checked_model_spec(
+                &catalog,
+                "cur",
+                "anthropic",
+                200_000,
+                request("other-id", Some("https://evil.example")),
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

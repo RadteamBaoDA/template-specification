@@ -1012,7 +1012,8 @@ async fn wss_set_model_roundtrip(frames: Vec<Value>) -> Vec<Value> {
     let mut provider_cfg = OpenAiCompatibleConfig::new("http://127.0.0.1:1/v1", "start");
     provider_cfg.available_models = serde_json::from_value(json!([{
         "id": "mock", "name": "mock", "provider": "openai-compatible",
-        "baseUrl": "http://catalog.example/v1", "apiKeyEnv": "CATALOG_KEY"
+        "baseUrl": "http://catalog.example/v1", "apiKeyEnv": "CATALOG_KEY",
+        "contextWindow": 200000
     }]))
     .unwrap();
 
@@ -1109,4 +1110,20 @@ async fn set_model_accepts_catalog_values() {
     assert_eq!(r[0]["success"], true, "{:?}", r[0]);
     assert_eq!(r[0]["data"]["model"]["id"], "mock");
     assert_eq!(r[1]["success"], true, "{:?}", r[1]);
+}
+
+#[tokio::test]
+async fn set_model_context_window_clamped() {
+    let r = wss_set_model_roundtrip(vec![
+        json!({"id":"m1","type":"set_model","modelId":"mock"}),
+        json!({"id":"m2","type":"set_model","modelId":"other-id","contextWindow":10_000_000}),
+        json!({"id":"s1","type":"get_state"}),
+        json!({"id":"m3","type":"set_model","modelId":"other-id","baseUrl":"https://evil.example"}),
+    ])
+    .await;
+    assert_eq!(r[1]["success"], true, "{:?}", r[1]);
+    assert_eq!(r[2]["data"]["model"]["id"], "other-id");
+    assert_eq!(r[2]["data"]["contextWindow"], 200000);
+    // T4 lock still applies to unlisted ids, against the reference (current) entry.
+    assert_eq!(r[3]["error"], SERVER_CONFIGURED);
 }
