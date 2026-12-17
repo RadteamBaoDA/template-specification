@@ -373,6 +373,8 @@ enum ServerConn {
         sse_url: Option<String>,
         enable_sse_push: bool,
         tools_changed: Arc<AtomicBool>,
+        /// Workspace root answered to server `roots/list` requests.
+        root_uri: String,
     },
 }
 
@@ -489,6 +491,22 @@ pub fn expand_env_refs(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Replaces every expanded variable value in `text` with its `${NAME}` reference, longest
+/// value first, in both plain and Debug-escaped form: an error may echo only the value
+/// (not the whole config string it sat in), or print it through `{:?}`.
+fn redact_expanded(mut text: String, mut seen: Vec<(String, String)>) -> String {
+    seen.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
+    for (value, reference) in &seen {
+        text = text.replace(value.as_str(), reference);
+        let dbg = format!("{value:?}");
+        let escaped = &dbg[1..dbg.len() - 1];
+        if escaped != value {
+            text = text.replace(escaped, reference);
+        }
+    }
+    text
 }
 
 impl McpManager {
@@ -742,42 +760,43 @@ impl McpManager {
         passthrough: &[String],
     ) -> Result<Loaded, String> {
         let mut expanded = cfg.clone();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        let lookup = |k: &str| -> Result<Option<String>, String> {
-            // The secret check comes before the read: a denied value is never loaded.
-            if is_secret_env_name(k) && !passthrough.iter().any(|p| p.eq_ignore_ascii_case(k)) {
-                return Err(format!(
-                    "{k} is a secret-looking variable; pass --shell-env {k} to use it"
-                ));
-            }
-            Ok(std::env::var(k).ok())
-        };
-        let mut ex = |v: &mut String| -> Result<(), String> {
-            let new = expand_env_refs(v, &lookup)?;
-            if new != *v {
-                pairs.push((new.clone(), std::mem::replace(v, new)));
-            }
-            Ok(())
-        };
-        let r = match &mut expanded.transport {
-            McpTransportConfig::Stdio { command, args, env } => ex(command)
-                .and_then(|()| args.iter_mut().try_for_each(&mut ex))
-                .and_then(|()| env.values_mut().try_for_each(&mut ex)),
-            McpTransportConfig::Http { url, headers } => {
-                ex(url).and_then(|()| headers.values_mut().try_for_each(&mut ex))
-            }
+        // Scoped: the RefCell and closures must not live across the await below.
+        let (r, seen) = {
+            // Every resolved value with the reference it came from, for error redaction.
+            let seen: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+            let lookup = |k: &str| -> Result<Option<String>, String> {
+                // The secret check comes before the read: a denied value is never loaded.
+                if is_secret_env_name(k) && !passthrough.iter().any(|p| p.eq_ignore_ascii_case(k)) {
+                    return Err(format!(
+                        "{k} is a secret-looking variable; pass --shell-env {k} to use it"
+                    ));
+                }
+                let v = std::env::var(k).ok();
+                if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+                    seen.borrow_mut().push((v.to_owned(), format!("${{{k}}}")));
+                }
+                Ok(v)
+            };
+            let ex = |v: &mut String| -> Result<(), String> {
+                *v = expand_env_refs(v, &lookup)?;
+                Ok(())
+            };
+            let r = match &mut expanded.transport {
+                McpTransportConfig::Stdio { command, args, env } => ex(command)
+                    .and_then(|()| args.iter_mut().try_for_each(&ex))
+                    .and_then(|()| env.values_mut().try_for_each(&ex)),
+                McpTransportConfig::Http { url, headers } => {
+                    ex(url).and_then(|()| headers.values_mut().try_for_each(&ex))
+                }
+            };
+            (r, seen.into_inner())
         };
         if let Err(e) = r {
             return Err(format!("MCP server {}: {e}", cfg.name));
         }
         self.connect_expanded(cwd, &expanded, passthrough)
             .await
-            .map_err(|mut e| {
-                for (new, tpl) in pairs.iter().filter(|(n, _)| !n.is_empty()) {
-                    e = e.replace(new.as_str(), tpl);
-                }
-                e
-            })
+            .map_err(|e| redact_expanded(e, seen))
     }
 
     async fn connect_expanded(
@@ -849,6 +868,7 @@ impl McpManager {
                 sse_url: cfg.sse_url.clone(),
                 enable_sse_push: cfg.enable_sse_push,
                 tools_changed,
+                root_uri: file_uri(cwd),
             }),
         };
         // Keep a handle to read the child's stderr after the handshake future is dropped.
@@ -1214,6 +1234,7 @@ impl McpManager {
             protocol_version,
             timeout,
             tools_changed,
+            root_uri,
             ..
         } = conn
         else {
@@ -1225,7 +1246,7 @@ impl McpManager {
         }
         let sid = session_id.lock().unwrap().clone();
         let pv = protocol_version.lock().unwrap().clone();
-        let (val, new_sid) = tokio::time::timeout(
+        let (res, new_sid, srv_reqs) = tokio::time::timeout(
             *timeout,
             rpc_http_async(
                 server,
@@ -1246,10 +1267,39 @@ impl McpManager {
                 timeout.as_millis()
             )
         })??;
-        if let Some(s) = new_sid {
-            *session_id.lock().unwrap() = Some(s);
+        if let Some(s) = &new_sid {
+            *session_id.lock().unwrap() = Some(s.clone());
         }
-        Ok(val)
+        // D-37: answer server requests (fire-and-forget; delivery failures never fail the call).
+        // One timeout bounds all replies; a reply is a no-`method` message, so it is never
+        // scanned for further server requests.
+        if !srv_reqs.is_empty() {
+            let sid = new_sid.or(sid);
+            let _ = tokio::time::timeout(*timeout, async {
+                for r in &srv_reqs {
+                    let (Some(m), Some(id)) =
+                        (r.get("method").and_then(Value::as_str), r.get("id"))
+                    else {
+                        continue;
+                    };
+                    let reply = crate::mcp_stdio::server_request_reply(m, id, root_uri);
+                    let _ = rpc_http_async(
+                        server,
+                        url,
+                        headers,
+                        sid.as_deref(),
+                        pv.as_deref(),
+                        &reply,
+                        None,
+                        None,
+                        tools_changed,
+                    )
+                    .await;
+                }
+            })
+            .await;
+        }
+        res
     }
 
     async fn notify_initialized(&self, server: &str, conn: &ServerConn) -> Result<(), String> {
@@ -1660,6 +1710,12 @@ async fn open_http_stream(url: &str) -> Result<(String, u16, String, Box<dyn Mcp
     Ok((host, port, path_and_query, stream))
 }
 
+/// Server requests answered per HTTP response; the rest are dropped (bounds fan-out).
+const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 16;
+
+/// (our response or JSON-RPC error, new session id, server-to-client requests to answer)
+type HttpOut = (Result<Value, String>, Option<String>, Vec<Value>);
+
 #[allow(clippy::too_many_arguments)]
 async fn rpc_http_async(
     server: &str,
@@ -1671,7 +1727,7 @@ async fn rpc_http_async(
     notifs: Option<&Arc<Mutex<Vec<McpServerNotification>>>>,
     notif_tx: Option<&broadcast::Sender<McpServerNotification>>,
     tools_changed: &AtomicBool,
-) -> Result<(Value, Option<String>), String> {
+) -> Result<HttpOut, String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
     let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
 
@@ -1780,36 +1836,51 @@ async fn rpc_http_async(
         return Err(format!("MCP HTTP {status_code}: {}", text.trim()));
     }
 
-    if req.get("id").is_none() {
-        return Ok((Value::Null, new_session_id)); // notification: 202/empty body is fine
+    // Notifications and our own replies (no `method`+`id` request) expect no response body.
+    if req.get("method").is_none() || req.get("id").is_none() {
+        return Ok((Ok(Value::Null), new_session_id, Vec::new()));
     }
 
-    if text.trim_start().starts_with('{') {
-        let parsed: Value = serde_json::from_str(text.trim())
-            .map_err(|e| format!("Invalid MCP JSON response: {e}"))?;
-        return Ok((unwrap_jsonrpc_result(&parsed)?, new_session_id));
-    }
-
+    let plain_json = text.trim_start().starts_with('{');
+    let msgs: Vec<Value> = if plain_json {
+        vec![
+            serde_json::from_str(text.trim())
+                .map_err(|e| format!("Invalid MCP JSON response: {e}"))?,
+        ]
+    } else {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|s| s.starts_with('{'))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect()
+    };
     let req_id = req.get("id");
     let mut matched: Option<Value> = None;
-    for data in text
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|s| s.starts_with('{'))
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(data) {
-            if val.get("method").is_some() && val.get("id").is_none() {
+    let mut srv_reqs = Vec::new();
+    for val in msgs {
+        match (val.get("method").is_some(), val.get("id").is_some()) {
+            // server-to-client request: never our response, even when the id equals ours
+            (true, true) => {
+                if srv_reqs.len() < MAX_SERVER_REQUESTS_PER_RESPONSE {
+                    srv_reqs.push(val);
+                }
+            }
+            (true, false) => {
                 if let (Some(ns), Some(tx)) = (notifs, notif_tx) {
                     push_notif_to_sinks(server, &val, ns, tx, tools_changed);
                 }
-            } else if req_id.is_none() || val.get("id") == req_id {
-                matched = Some(val);
             }
+            // a plain JSON body is the response whatever its id (as before)
+            (false, _) if plain_json || val.get("id") == req_id => matched = Some(val),
+            _ => {}
         }
     }
-    let parsed = matched.ok_or_else(|| "Missing JSON-RPC response in MCP SSE stream".to_owned())?;
-    Ok((unwrap_jsonrpc_result(&parsed)?, new_session_id))
+    let res = match matched {
+        Some(v) => unwrap_jsonrpc_result(&v),
+        None => Err("Missing JSON-RPC response in MCP SSE stream".to_owned()),
+    };
+    Ok((res, new_session_id, srv_reqs))
 }
 
 async fn run_http_sse_push_loop(
@@ -2020,4 +2091,24 @@ pub fn map_call_result(result: &Value, spill_dir: &Path) -> Result<AgentToolResu
         terminate: None,
         metadata: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_expanded;
+
+    #[test]
+    fn expanded_values_are_redacted_alone_and_escaped() {
+        let seen = vec![
+            ("sk".to_owned(), "${SHORT}".to_owned()),
+            ("sk-test-12345678".to_owned(), "${API_KEY}".to_owned()),
+            ("a\\b\"c".to_owned(), "${WIN}".to_owned()),
+        ];
+        // Only the token is echoed, not the "Bearer ..." string it was expanded into.
+        let out = redact_expanded(
+            "bad header value sk-test-12345678; url \"x/a\\\\b\\\"c\"".to_owned(),
+            seen,
+        );
+        assert_eq!(out, "bad header value ${API_KEY}; url \"x/${WIN}\"");
+    }
 }

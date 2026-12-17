@@ -567,6 +567,17 @@ fn diag(state: &Mutex<State>, msg: String) {
     }
 }
 
+/// Reply to a server-to-client request (shared by stdio and HTTP): ping, roots/list, else -32601.
+pub(crate) fn server_request_reply(method: &str, id: &Value, root_uri: &str) -> Value {
+    match method {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": {
+            "roots": [{"uri": root_uri, "name": "workspace"}]}}),
+        _ => json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32601, "message": "Method not found"}}),
+    }
+}
+
 fn dispatch(
     val: Value,
     ctx: &ClientCtx,
@@ -586,13 +597,7 @@ fn dispatch(
             }
             return;
         };
-        let reply = match method {
-            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-            "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": {
-                "roots": [{"uri": ctx.root_uri, "name": "workspace"}]}}),
-            _ => json!({"jsonrpc": "2.0", "id": id, "error": {
-                "code": -32601, "message": "Method not found"}}),
-        };
+        let reply = server_request_reply(method, id, &ctx.root_uri);
         // ponytail: try_send drops the reply if 64 writes are queued; add backpressure if it ever matters
         // Weak sender: the reader must not keep the writer (and the child's stdin) alive.
         if let Some(tx) = reply_tx.upgrade() {

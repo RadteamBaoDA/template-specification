@@ -2094,3 +2094,119 @@ async fn mcp_secret_env_ref_not_leaked_in_status() {
     assert_eq!(mgr.server_statuses()[0].status, "failed");
     assert!(!shown.contains("sk-test-12345678"), "{shown}");
 }
+
+/// HTTP MCP mock: `tools/list` answers an SSE body whose first event is a server request
+/// (`srv_method`, same id as ours), then the real response. Reply POSTs (no `method`) get
+/// `reply_status`. Every request body is logged.
+async fn http_srv_req_mock(
+    srv_method: &'static str,
+    reply_status: u16,
+) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = log2.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.lock().unwrap().push(req.clone());
+                let (status, ctype, resp) = if req.get("method").is_none() {
+                    (reply_status, "application/json", String::new())
+                } else if req["method"] == "tools/list" {
+                    let srv = json!({"jsonrpc":"2.0","id":req["id"],"method":srv_method});
+                    let real = json!({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[
+                        {"name":"t1","inputSchema":{"type":"object"}}]}});
+                    (
+                        200,
+                        "text/event-stream",
+                        format!("data: {srv}\n\ndata: {real}\n\n"),
+                    )
+                } else if req.get("id").is_none() {
+                    (202, "application/json", String::new())
+                } else {
+                    let r = json!({"jsonrpc":"2.0","id":req["id"],"result":{}});
+                    (200, "application/json", r.to_string())
+                };
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/mcp"), log)
+}
+
+async fn srv_req_case(method: &'static str, reply_status: u16) -> (Vec<Value>, usize) {
+    let (url, log) = http_srv_req_mock(method, reply_status).await;
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("h", url, None)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(mgr.server_statuses()[0].status, "connected");
+    let tools = mgr.server_statuses()[0].tools.len();
+    let replies = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.get("method").is_none())
+        .cloned()
+        .collect();
+    (replies, tools)
+}
+
+#[tokio::test]
+async fn http_server_request_in_post_stream_is_answered() {
+    let (replies, tools) = srv_req_case("roots/list", 202).await;
+    assert_eq!(tools, 1);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0]["result"]["roots"][0]["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://")
+    );
+    assert!(replies[0].get("id").is_some());
+}
+
+#[tokio::test]
+async fn http_server_request_unknown_method_gets_32601() {
+    // stdio answers -32601 for anything but ping / roots/list; HTTP must match.
+    let (replies, tools) = srv_req_case("sampling/createMessage", 202).await;
+    assert_eq!(tools, 1);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn http_server_request_reply_failure_does_not_fail_call() {
+    let (replies, tools) = srv_req_case("roots/list", 500).await;
+    assert_eq!(tools, 1);
+    assert_eq!(replies.len(), 1);
+}
