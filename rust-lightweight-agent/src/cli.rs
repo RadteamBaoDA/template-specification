@@ -14,7 +14,7 @@ use crate::agent::prompt::SystemPromptModel;
 use crate::agent::skills::expand_skill_command;
 use crate::agent::tools::ToolExecutionMode;
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustStore, resolve_project_trust};
-use crate::agent::types::{AgentEvent, Block, Message};
+use crate::agent::types::{AgentEvent, Block, Fields, Message, StopReason};
 use crate::harness::{Harness, HarnessConfig};
 use crate::mcp_client::parse_mcp_servers_json_or_file;
 use crate::provider::{
@@ -159,6 +159,8 @@ PROVIDER OPTIONS (run, chat, wss-serve):
 RUN OPTIONS:
   --format <text|jsonl>        Output format for one-shot prompt (default: text)
   --rpc                        Headless JSONL RPC mode on stdin/stdout
+  exit codes: 0 ok; 1 run error or last reply ended with an error (message on stderr);
+              130 aborted; 3 stopped at --max-turns
 
 SKILLS SUBCOMMANDS:
   skills list [--json]         List discovered skills and sources
@@ -294,10 +296,35 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
             let res = h.prompt(&prompt_text, &mut p, Some(ev_tx), cancel).await;
             let _ = print_task.await;
             match res {
-                Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("run failed: {err}");
                     ExitCode::FAILURE
+                }
+                Ok(msgs) => {
+                    // D-31: the last assistant message of the run decides the exit status.
+                    let last = msgs.iter().rev().find_map(|m| match m {
+                        Message::Assistant {
+                            stop_reason,
+                            metadata,
+                            ..
+                        } => Some((*stop_reason, metadata)),
+                        _ => None,
+                    });
+                    match last {
+                        Some((StopReason::Aborted, _)) => ExitCode::from(130),
+                        Some((StopReason::Error, metadata)) => {
+                            eprintln!("error: {}", assistant_error_text(metadata));
+                            ExitCode::FAILURE
+                        }
+                        _ if h.max_turns_reached() => {
+                            eprintln!(
+                                "stopped: reached --max-turns {}",
+                                h.config().max_turns.unwrap_or(0)
+                            );
+                            ExitCode::from(3)
+                        }
+                        _ => ExitCode::SUCCESS,
+                    }
                 }
             }
         }
@@ -1214,6 +1241,14 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
         provider,
         limits,
     })
+}
+
+/// Provider error text carried on an assistant message whose stop reason is `Error`.
+fn assistant_error_text(metadata: &Fields) -> &str {
+    metadata
+        .get("errorMessage")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown error")
 }
 
 async fn stream_events_to_terminal(

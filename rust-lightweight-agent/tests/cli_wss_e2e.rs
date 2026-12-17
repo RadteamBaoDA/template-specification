@@ -696,6 +696,84 @@ async fn cli_run_accepts_piped_stdin_prompt() {
     assert!(stdout.contains("\"type\":\"agent_end\""));
 }
 
+/// Runs `rust-lightweight-agent run` against `api_url` and returns (exit code, stderr).
+async fn run_one_shot(api_url: String, extra: &[&str]) -> (Option<i32>, String) {
+    let tmp = TempDir::new("cli-exit");
+    setup_workspace(&tmp.path);
+    let cwd = tmp.path.clone();
+    let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(["run", "--cwd"])
+            .arg(&cwd)
+            .args(["--api-url", &api_url, "--model", "mock"])
+            .args(&extra)
+            .arg("Check src/lib.rs")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn run_exits_nonzero_on_provider_error() {
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"partial"}}]}),
+            json!({"error":{"message":"boom"}}),
+        ],
+    )])
+    .await;
+    let (code, stderr) = run_one_shot(base_url, &[]).await;
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("boom"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn run_exits_3_on_max_turns() {
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"src/lib.rs\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":50,"completion_tokens":10,"total_tokens":60}}),
+        ],
+    )])
+    .await;
+    let (code, stderr) = run_one_shot(base_url, &["--max-turns", "1"]).await;
+    assert_eq!(code, Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains("stopped: reached --max-turns 1"),
+        "stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn run_exits_0_on_success() {
+    let base_url = spawn_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
+        ],
+    )])
+    .await;
+    let (code, stderr) = run_one_shot(base_url, &[]).await;
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn run_exits_1_when_provider_unreachable() {
+    // Port 1 on loopback refuses connections; --no-retry keeps the test fast.
+    let (code, stderr) = run_one_shot("http://127.0.0.1:1".to_owned(), &["--no-retry"]).await;
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("run failed"), "stderr: {stderr}");
+}
+
 #[tokio::test]
 async fn cli_run_executes_bash_and_inspect_no_shell_disables_shell() {
     let tmp = TempDir::new("cli-bash");
