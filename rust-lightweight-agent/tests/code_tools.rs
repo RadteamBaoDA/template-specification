@@ -1323,3 +1323,41 @@ async fn update_plan_error_names_item() {
     assert!(err.contains("\"b\""), "{err}");
     assert!(err.contains("unknown id \"x\""), "{err}");
 }
+
+#[test]
+fn bash_guidelines_mention_background() {
+    let (_tmp, reg) = lenient_registry("bash-guidelines");
+    let guidelines = reg.guidelines();
+    let bash = guidelines.get("bash").expect("bash guidelines");
+    assert!(bash.iter().any(|g| g.contains("2>&1 &")), "{bash:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_background_process_survives_return() {
+    let (_tmp, reg) = lenient_registry("bash-background");
+    let started = std::time::Instant::now();
+    let res = run_lenient(
+        &reg,
+        "bash",
+        json!({"command": "sleep 20 > /dev/null 2>&1 & echo pid=$!"}),
+    )
+    .await
+    .unwrap();
+    // The call must not wait for the background child.
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let txt = text_of(&res);
+    let pid = txt
+        .split("pid=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("pid in output")
+        .to_owned();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .status()
+        .unwrap()
+        .success();
+    let _ = std::process::Command::new("kill").arg(&pid).status();
+    assert!(alive, "background child {pid} died when the tool returned");
+}

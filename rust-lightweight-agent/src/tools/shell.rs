@@ -135,10 +135,20 @@ pub fn snippet(kind: ShellKind) -> &'static str {
     }
 }
 
-pub fn guidelines(_kind: ShellKind) -> Vec<String> {
+pub fn guidelines(kind: ShellKind) -> Vec<String> {
+    // D-50: guidance only; there is no background-process tool.
+    let background = match kind {
+        ShellKind::Bash => {
+            "For long-running processes (dev servers, watchers) start them in the background with output redirected, e.g. `cmd > /tmp/app.log 2>&1 &`, then read the log; the call returns about 2 s after the shell exits."
+        }
+        ShellKind::PowerShell => {
+            "For long-running processes (dev servers, watchers) start them detached with output redirected, e.g. `Start-Process -NoNewWindow -RedirectStandardOutput app.log <program>`, then read the log."
+        }
+    };
     vec![
         "You can inspect AGENT_* environment variables for current model and session details."
             .into(),
+        background.into(),
     ]
 }
 
