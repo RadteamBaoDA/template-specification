@@ -1065,3 +1065,139 @@ async fn tool_search_matches_any_term() {
     let res = run_tool_search(&reg, json!({"query": "search glob"})).await;
     assert_eq!(res.details["matched"], json!(["find", "grep"]));
 }
+
+/// Runs the same path the agent loop uses: prepare -> validate -> execute.
+async fn run_lenient(
+    reg: &ToolRegistry,
+    name: &str,
+    args: Value,
+) -> Result<AgentToolResult, String> {
+    let raw = ToolCall {
+        id: "lenient".into(),
+        name: name.into(),
+        arguments: fields(args),
+        metadata: Fields::new(),
+    };
+    let prepared = reg.prepare_arguments(&raw)?;
+    let validated = reg.validate_arguments(&ToolCall {
+        arguments: prepared,
+        ..raw.clone()
+    })?;
+    reg.execute(&raw, &validated, &CancellationToken::new())
+        .await
+}
+
+fn lenient_registry(tag: &str) -> (TempDir, ToolRegistry) {
+    let tmp = TempDir::new(tag);
+    let root = tmp.path.join("ws");
+    fs::create_dir_all(&root).unwrap();
+    let ws = WorkspaceRoot::new(&root, true).unwrap();
+    let reg = ToolRegistry::coding(ws, &[], false).unwrap();
+    (tmp, reg)
+}
+
+#[tokio::test]
+async fn read_accepts_file_path_and_string_offset() {
+    let (tmp, reg) = lenient_registry("lenient-read");
+    fs::write(tmp.path.join("ws").join("a.txt"), "line1\nline2\nline3\n").unwrap();
+    let res = run_lenient(&reg, "read", json!({"file_path": "a.txt", "offset": "2"}))
+        .await
+        .unwrap();
+    let txt = text_of(&res);
+    assert!(txt.contains("line2"), "{txt}");
+    assert!(!txt.contains("line1"), "{txt}");
+}
+
+#[tokio::test]
+async fn edit_accepts_old_string_new_string() {
+    let (tmp, reg) = lenient_registry("lenient-edit");
+    let file = tmp.path.join("ws").join("a.txt");
+    fs::write(&file, "hello\n").unwrap();
+    run_lenient(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_lenient(
+        &reg,
+        "edit",
+        json!({"file_path": "a.txt", "old_string": "hello", "new_string": "world"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "world\n");
+}
+
+#[tokio::test]
+async fn bash_accepts_description_and_string_timeout() {
+    let (_tmp, reg) = lenient_registry("lenient-bash");
+    let res = run_lenient(
+        &reg,
+        "bash",
+        json!({"command": "echo lenient-ok", "description": "say hi", "timeout": "10"}),
+    )
+    .await
+    .unwrap();
+    assert!(text_of(&res).contains("lenient-ok"));
+}
+
+#[tokio::test]
+async fn grep_accepts_string_bool() {
+    let (tmp, reg) = lenient_registry("lenient-grep");
+    fs::write(tmp.path.join("ws").join("a.txt"), "ALPHA beta\n").unwrap();
+    let res = run_lenient(
+        &reg,
+        "grep",
+        json!({"pattern": "alpha", "ignoreCase": "TRUE"}),
+    )
+    .await
+    .unwrap();
+    assert!(text_of(&res).contains("ALPHA beta"), "{}", text_of(&res));
+}
+
+#[tokio::test]
+async fn unknown_key_still_rejected() {
+    let (_tmp, reg) = lenient_registry("lenient-unknown");
+    let raw = ToolCall {
+        id: "u".into(),
+        name: "ls".into(),
+        arguments: fields(json!({"path": "a", "bogus": 1})),
+        metadata: Fields::new(),
+    };
+    let prepared = reg.prepare_arguments(&raw).unwrap();
+    assert!(
+        reg.validate_arguments(&ToolCall {
+            arguments: prepared,
+            ..raw
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn alias_does_not_overwrite_real_key() {
+    let (tmp, reg) = lenient_registry("lenient-alias");
+    fs::write(tmp.path.join("ws").join("a.txt"), "x\n").unwrap();
+    fs::write(tmp.path.join("ws").join("b.txt"), "y\n").unwrap();
+    assert!(
+        run_lenient(&reg, "read", json!({"path": "a.txt", "file_path": "b.txt"}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn edit_accepts_top_level_replace_all() {
+    let (tmp, reg) = lenient_registry("lenient-edit-all");
+    let file = tmp.path.join("ws").join("a.txt");
+    fs::write(&file, "x x x\n").unwrap();
+    run_lenient(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_lenient(
+        &reg,
+        "edit",
+        json!({"file_path": "a.txt", "old_string": "x", "new_string": "y", "replace_all": "true"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "y y y\n");
+}

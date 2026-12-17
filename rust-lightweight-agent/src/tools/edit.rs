@@ -98,6 +98,10 @@ pub fn prepare_arguments(raw: &Fields) -> Fields {
         let mut obj = Map::new();
         obj.insert("oldText".into(), Value::String(old_text));
         obj.insert("newText".into(), Value::String(new_text));
+        // A top-level `replaceAll` belongs to the top-level pair it came with.
+        if let Some(all) = args.remove("replaceAll") {
+            obj.insert("replaceAll".into(), all);
+        }
         edits.push(Value::Object(obj));
         args.remove("oldText");
         args.remove("newText");

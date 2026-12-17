@@ -424,9 +424,17 @@ impl ToolRegistry {
 
     pub fn prepare_arguments(&self, call: &ToolCall) -> Result<Fields, String> {
         let call = &*self.repaired(call);
+        let mut args = call.arguments.clone();
+        let is_builtin = self
+            .tools
+            .get(&call.name)
+            .is_some_and(|m| m.origin == ToolOrigin::System);
+        if is_builtin {
+            normalize_common_args(&call.name, &mut args);
+        }
         match call.name.as_str() {
-            "edit" => Ok(edit::prepare_arguments(&call.arguments)),
-            _ => Ok(call.arguments.clone()),
+            "edit" => Ok(edit::prepare_arguments(&args)),
+            _ => Ok(args),
         }
     }
 
@@ -1185,4 +1193,69 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|err| format!("Tool task failed: {err}"))?
+}
+
+/// Lenient aliases from other agents' tool schemas (D-46). Built-in tools only.
+/// A key is never overwritten: if the target name is already present, both stay
+/// and strict validation rejects the unknown key.
+fn normalize_common_args(tool: &str, args: &mut Fields) {
+    if matches!(tool, "read" | "write" | "edit" | "ls" | "find" | "grep") {
+        rename_key(args, "file_path", "path");
+    }
+    if matches!(tool, "bash" | "powershell") {
+        // ShellInput has no `description` field, so the key is always unknown.
+        args.remove("description");
+    }
+    if tool == "edit" {
+        rename_key(args, "old_string", "oldText");
+        rename_key(args, "new_string", "newText");
+        rename_key(args, "replace_all", "replaceAll");
+        if let Some(Value::Array(items)) = args.get_mut("edits") {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                rename_key(item, "old_string", "oldText");
+                rename_key(item, "new_string", "newText");
+                rename_key(item, "replace_all", "replaceAll");
+                coerce_scalars(item);
+            }
+        }
+    }
+    coerce_scalars(args);
+}
+
+fn rename_key(map: &mut Fields, from: &str, to: &str) {
+    if !map.contains_key(to)
+        && let Some(value) = map.remove(from)
+    {
+        map.insert(to.into(), value);
+    }
+}
+
+/// Stringified numbers/booleans become JSON values; anything else is left as-is.
+fn coerce_scalars(map: &mut Fields) {
+    for key in ["offset", "limit", "context", "timeout"] {
+        if let Some(Value::String(s)) = map.get(key) {
+            let t = s.trim();
+            let digits = t.strip_prefix('-').unwrap_or(t);
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = t.parse::<i64>()
+            {
+                map.insert(key.into(), Value::from(n));
+            }
+        }
+    }
+    for key in ["ignoreCase", "literal", "replaceAll"] {
+        if let Some(Value::String(s)) = map.get(key) {
+            let parsed = if s.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(b) = parsed {
+                map.insert(key.into(), Value::Bool(b));
+            }
+        }
+    }
 }
