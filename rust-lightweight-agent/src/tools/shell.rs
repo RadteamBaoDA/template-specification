@@ -78,14 +78,22 @@ struct ResolvedShell {
     transport: CommandTransport,
 }
 
-/// Process env minus secret-looking names (see `SECRET_WORDS`), unless listed in `passthrough`.
+/// Whole `_`-separated tokens that mark a name secret (substring match would hit PATH, AUTHOR).
+const SECRET_TOKENS: [&str; 4] = ["PAT", "AUTH", "COOKIE", "PRIVATE"];
+
+/// True when an env var name looks like it holds a secret (D-16).
+pub fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_WORDS.iter().any(|w| upper.contains(w))
+        || upper.split('_').any(|t| SECRET_TOKENS.contains(&t))
+}
+
+/// Process env minus secret-looking names (see `is_secret_env_name`), unless listed in `passthrough`.
 pub fn scrubbed_env(passthrough: &[String]) -> Vec<(OsString, OsString)> {
     std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
-            let upper = name.to_ascii_uppercase();
-            !SECRET_WORDS.iter().any(|w| upper.contains(w))
-                || passthrough.iter().any(|p| p.eq_ignore_ascii_case(&name))
+            !is_secret_env_name(&name) || passthrough.iter().any(|p| p.eq_ignore_ascii_case(&name))
         })
         .collect()
 }

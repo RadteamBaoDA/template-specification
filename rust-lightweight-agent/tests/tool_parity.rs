@@ -1103,3 +1103,27 @@ async fn write_refuses_junction_to_outside_dir() {
     assert!(!real.join("x.txt").exists());
     fs::remove_dir(ws.join("e")).unwrap(); // remove the link itself, never through it
 }
+
+#[test]
+fn secret_env_filter_word_boundaries() {
+    use rust_lightweight_agent::tools::shell::is_secret_env_name;
+    for n in [
+        "GITHUB_PAT",
+        "MY_PAT_FILE",
+        "NPM_AUTH",
+        "SESSION_COOKIE",
+        "GPG_PRIVATE",
+        "OPENAI_API_KEY",
+    ] {
+        assert!(is_secret_env_name(n), "{n}");
+    }
+    for n in [
+        "PATH",
+        "PATHEXT",
+        "GIT_AUTHOR_NAME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "HOME",
+    ] {
+        assert!(!is_secret_env_name(n), "{n}");
+    }
+}

@@ -1,7 +1,8 @@
 //! Async stdio transport for MCP: one writer task, one reader task, requests matched by id.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +35,8 @@ struct State {
     pending: HashMap<u64, Reply>,
     closed: bool,
     stderr: VecDeque<u8>,
+    /// Configured env values (>= 8 chars) scrubbed from stderr text before it is reported.
+    secrets: Vec<String>,
     diagnostics: Vec<String>,
 }
 
@@ -59,10 +62,61 @@ pub struct StdioRpc {
     _child: Option<Child>,
 }
 
+/// Redact stderr text before it reaches status/diagnostics (R-10): configured env values and
+/// the token after `Bearer `.
+pub fn redact_stderr(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_owned();
+    for s in secrets.iter().filter(|s| s.len() >= 8) {
+        out = out.replace(s.as_str(), "[REDACTED]");
+    }
+    let lower = out.to_ascii_lowercase(); // ASCII-only lowering keeps byte offsets aligned
+    let (mut res, mut at) = (String::new(), 0);
+    while let Some(i) = lower[at..].find("bearer ") {
+        let tok = at + i + "bearer ".len();
+        let end = out[tok..]
+            .find(char::is_whitespace)
+            .map_or(out.len(), |e| tok + e);
+        res.push_str(&out[at..tok]);
+        res.push_str("[REDACTED]");
+        at = end;
+    }
+    res.push_str(&out[at..]);
+    res
+}
+
+fn stderr_text(state: &State) -> String {
+    let raw =
+        String::from_utf8_lossy(&state.stderr.iter().copied().collect::<Vec<_>>()).into_owned();
+    redact_stderr(&raw, &state.secrets)
+}
+
+/// `dir/command(+ext)` lookup on `path`; `None` when `command` has a path separator.
+/// Tries `command` as-is first when it already ends in a `pathext` extension, then each ext.
+pub fn resolve_on_path(command: &str, path: &OsStr, pathext: &str) -> Option<PathBuf> {
+    if command.contains('/') || command.contains('\\') {
+        return None;
+    }
+    let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+    let lower = command.to_ascii_lowercase();
+    let has_ext = exts
+        .iter()
+        .any(|e| lower.ends_with(&e.to_ascii_lowercase()));
+    for dir in std::env::split_paths(path) {
+        if has_ext && dir.join(command).is_file() {
+            return Some(dir.join(command));
+        }
+        for e in &exts {
+            let cand = dir.join(format!("{command}{e}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn closed_msg(server: &str, state: &State) -> String {
-    let tail = String::from_utf8_lossy(&state.stderr.iter().copied().collect::<Vec<_>>())
-        .trim()
-        .to_owned();
+    let tail = stderr_text(state).trim().to_owned();
     if tail.is_empty() {
         format!("MCP server {server} closed the connection")
     } else {
@@ -89,7 +143,26 @@ impl StdioRpc {
         passthrough: &[String],
         ctx: ClientCtx,
     ) -> Result<Self, String> {
-        let mut cmd = tokio::process::Command::new(command);
+        #[cfg(windows)]
+        let program: std::ffi::OsString = {
+            // Windows CreateProcess won't run `.cmd` shims (npx, uvx...) by bare name.
+            let find = |k: &str| {
+                env.iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(k))
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+                    .or_else(|| std::env::var_os(k))
+            };
+            let pathext = find("PATHEXT")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+            find("PATH")
+                .and_then(|p| resolve_on_path(command, &p, &pathext))
+                .map(PathBuf::into_os_string)
+                .unwrap_or_else(|| command.into())
+        };
+        #[cfg(not(windows))]
+        let program = command;
+        let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
@@ -109,6 +182,7 @@ impl StdioRpc {
         let stderr = child.stderr.take().ok_or("MCP child missing stderr pipe")?;
         let mut rpc = Self::build(stdout, stdin, ctx);
         let state = rpc.state.clone();
+        state.lock().unwrap().secrets = env.values().filter(|v| v.len() >= 8).cloned().collect();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buf = [0u8; 1024];
@@ -256,8 +330,7 @@ impl StdioRpc {
     }
 
     pub fn stderr_tail(&self) -> String {
-        let g = self.state.lock().unwrap();
-        String::from_utf8_lossy(&g.stderr.iter().copied().collect::<Vec<_>>()).into_owned()
+        stderr_text(&self.state.lock().unwrap())
     }
 
     pub fn diagnostics(&self) -> Vec<String> {

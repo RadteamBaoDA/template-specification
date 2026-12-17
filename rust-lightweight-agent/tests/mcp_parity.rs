@@ -1362,3 +1362,165 @@ async fn stream_rechecks_cancel_after_mcp_refresh() {
     assert_eq!(res.unwrap_err(), "Operation aborted");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "provider was called");
 }
+
+#[test]
+fn resolve_on_path_uses_pathext_order() {
+    use rust_lightweight_agent::mcp_stdio::resolve_on_path;
+    let tmp = std::env::temp_dir().join(format!("mcp-resolve-{}", std::process::id()));
+    let (a, b) = (tmp.join("a"), tmp.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("npx.cmd"), "").unwrap();
+    std::fs::write(b.join("npx.exe"), "").unwrap();
+    let path = std::env::join_paths([&a, &b]).unwrap();
+    // Case-insensitive filesystems return the pathext spelling, so compare lowercased.
+    let same = |got: Option<std::path::PathBuf>, want: std::path::PathBuf| {
+        let low = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+        assert_eq!(got.map(|p| low(&p)), Some(low(&want)));
+    };
+    same(
+        resolve_on_path("npx", &path, ".EXE;.CMD"),
+        a.join("npx.cmd"),
+    );
+    assert_eq!(
+        resolve_on_path("npx.cmd", &path, ".EXE;.CMD"),
+        Some(a.join("npx.cmd"))
+    );
+    assert_eq!(resolve_on_path("sub/npx", &path, ".EXE;.CMD"), None);
+    assert_eq!(resolve_on_path(r"sub\npx", &path, ".EXE;.CMD"), None);
+    assert_eq!(resolve_on_path("missing", &path, ".EXE;.CMD"), None);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_launches_cmd_shim() {
+    let tmp = std::env::temp_dir().join(format!("mcp-shim-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("fake-mcp.cmd"), "@echo ran> \"%~dp0ran.txt\"\r\n").unwrap();
+    let mut paths = vec![tmp.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut cfg = http_cfg("shim", String::new(), Some(2000));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "fake-mcp".into(),
+        args: Vec::new(),
+        env: BTreeMap::from([("PATH".to_owned(), path)]),
+    };
+    let mgr = McpManager::connect(&tmp, &[cfg], Vec::new(), &[]).await;
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].status, "failed");
+    let err = st[0].error.clone().unwrap();
+    assert!(!err.contains("spawn"), "{err}");
+    assert!(tmp.join("ran.txt").exists(), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn stdio_cwd_outside_workspace_rejected() {
+    let dir = std::env::temp_dir().join(format!("mcp-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let abs = std::env::temp_dir();
+    for bad in [std::path::PathBuf::from("../x"), abs] {
+        let mut cfg = http_cfg("cwdbad", String::new(), Some(500));
+        cfg.transport = McpTransportConfig::Stdio {
+            command: "definitely-not-a-real-program".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        cfg.cwd = Some(bad);
+        let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+        let st = mgr.server_statuses();
+        assert_eq!(st[0].status, "failed");
+        let err = st[0].error.clone().unwrap();
+        assert!(err.contains("inside the workspace"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_uri_percent_encodes_and_strips_verbatim_prefix() {
+    use rust_lightweight_agent::mcp_client::file_uri;
+    use std::path::Path;
+    assert_eq!(
+        file_uri(Path::new("/tmp/a b/ü")),
+        "file:///tmp/a%20b/%C3%BC"
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            file_uri(Path::new(r"\\?\C:\Work Space\x")),
+            "file:///C:/Work%20Space/x"
+        );
+        assert_eq!(
+            file_uri(Path::new(r"\\?\UNC\srv\share\x")),
+            "file://srv/share/x"
+        );
+    }
+}
+
+#[test]
+fn redact_stderr_hides_env_values_and_bearer() {
+    use rust_lightweight_agent::mcp_stdio::redact_stderr;
+    let secrets = vec!["s3cr3t-value-123".to_owned(), "short".to_owned()];
+    let out = redact_stderr(
+        "boot s3cr3t-value-123 short\nAuthorization: BEARER abc123xyz ok\nbearer tail",
+        &secrets,
+    );
+    assert!(
+        !out.contains("s3cr3t") && !out.contains("abc123xyz") && !out.contains("tail"),
+        "{out}"
+    );
+    assert!(out.contains("short") && out.contains("ok"), "{out}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_stdio_status_redacts_secrets() {
+    let mut cfg = http_cfg("redact", String::new(), Some(300));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo key=$FAKE_SECRET >&2; echo 'Authorization: Bearer abc123xyz' >&2; exec sleep 30"
+                .into(),
+        ],
+        env: BTreeMap::from([("FAKE_SECRET".to_owned(), "hunter2-hunter2".to_owned())]),
+    };
+    assert_redacted(cfg).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_stdio_status_redacts_secrets_windows() {
+    let mut cfg = http_cfg("redact", String::new(), Some(2000));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "cmd".into(),
+        args: vec![
+            "/C".into(),
+            "echo key=%FAKE_SECRET% 1>&2 & echo Authorization: Bearer abc123xyz 1>&2 & ping -n 5 127.0.0.1 >nul 2>&1".into(),
+        ],
+        env: BTreeMap::from([("FAKE_SECRET".to_owned(), "hunter2-hunter2".to_owned())]),
+    };
+    assert_redacted(cfg).await;
+}
+
+async fn assert_redacted(cfg: McpServerConfig) {
+    let dir = std::env::temp_dir().join(format!("mcp-redact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    let all = format!(
+        "{} {}",
+        mgr.server_statuses()[0].error.clone().unwrap(),
+        mgr.diagnostics().join("\n")
+    );
+    assert!(all.contains("[REDACTED]"), "{all}");
+    assert!(
+        !all.contains("hunter2") && !all.contains("abc123xyz"),
+        "{all}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

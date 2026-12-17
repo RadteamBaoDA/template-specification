@@ -706,6 +706,21 @@ impl McpManager {
                     tools_changed: tools_changed.clone(),
                 };
                 let server_cwd = match &cfg.cwd {
+                    Some(c)
+                        if c.is_absolute()
+                            || c.components().any(|p| {
+                                matches!(
+                                    p,
+                                    std::path::Component::ParentDir
+                                        | std::path::Component::Prefix(_)
+                                        | std::path::Component::RootDir
+                                )
+                            }) =>
+                    {
+                        return Err(
+                            "MCP server cwd must be a relative path inside the workspace".into(),
+                        );
+                    }
                     Some(c) => cwd.join(c),
                     None => cwd.to_path_buf(),
                 };
@@ -1396,13 +1411,27 @@ fn dedupe_tools(
     kept
 }
 
-fn file_uri(p: &Path) -> String {
-    let p = p.to_string_lossy().replace('\\', "/");
-    if p.starts_with('/') {
-        format!("file://{p}")
-    } else {
-        format!("file:///{p}")
+pub fn file_uri(p: &Path) -> String {
+    let p = crate::tools::path::clean_path(p.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (unc, p) = match p.strip_prefix("//") {
+        Some(rest) => (true, rest.to_owned()),
+        None => (false, p),
+    };
+    let mut out = String::from("file://");
+    if !unc && !p.starts_with('/') {
+        out.push('/');
     }
+    let drive = p.as_bytes().get(1) == Some(&b':') && p.as_bytes()[0].is_ascii_alphabetic();
+    for (i, b) in p.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) || (drive && i == 1) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn init_params() -> Value {
