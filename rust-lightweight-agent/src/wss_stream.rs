@@ -517,6 +517,8 @@ where
 struct ActiveTurn<P: ModelProvider> {
     cancel: CancellationToken,
     done_rx: oneshot::Receiver<(Harness, P, Result<(), String>)>,
+    /// Forwards events; withholds `agent_end` and returns its line (D-14).
+    forwarder: tokio::task::JoinHandle<Option<String>>,
 }
 
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
@@ -564,6 +566,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         emit_interaction_request(&out_tx, &req);
                     }
                     if let Ok((h, p, run_res)) = res {
+                        let end = turn.forwarder.await.ok().flatten();
                         cached_snapshot = h.state_snapshot();
                         idle = Some((h, p));
                         if let Err(err) = run_res {
@@ -577,6 +580,9 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                                 })
                                 .to_string(),
                             );
+                        }
+                        if let Some(end) = end {
+                            let _ = out_tx.send(end);
                         }
                     } else {
                         break;
@@ -1528,7 +1534,8 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let out_forward = out_tx.clone();
     let ev_cancel = turn_cancel.clone();
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
+        let mut end = None;
         while let Some(ev) = ev_rx.recv().await {
             if ev_cancel.is_cancelled()
                 && matches!(
@@ -1538,11 +1545,15 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
             {
                 continue;
             }
+            let is_end = matches!(ev, AgentEvent::AgentEnd { .. });
             let line = json!({ "type": "event", "event": ev }).to_string();
-            if out_forward.send(line).is_err() {
+            if is_end {
+                end = Some(line);
+            } else if out_forward.send(line).is_err() {
                 break;
             }
         }
+        end
     });
 
     let tc = turn_cancel.clone();
@@ -1562,6 +1573,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     ActiveTurn {
         cancel: turn_cancel,
         done_rx,
+        forwarder,
     }
 }
 

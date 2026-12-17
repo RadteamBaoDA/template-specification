@@ -1575,3 +1575,74 @@ async fn wss_save_session_rejects_path_traversal() {
         r[0]
     );
 }
+
+#[tokio::test]
+async fn get_state_after_agent_end_is_idle_and_current() {
+    const N: usize = 20;
+    let tmp = TempDir::new("agent-end-idle");
+    let ws = tmp.path.join("ws");
+    setup_workspace(&ws);
+    let turns = (0..N)
+        .map(|_| {
+            (
+                Duration::ZERO,
+                vec![
+                    json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}),
+                ],
+            )
+        })
+        .collect();
+    let base_url = spawn_mock_sse_server(turns).await;
+    let harness = rust_lightweight_agent::harness::Harness::new(HarnessConfig {
+        cwd: ws,
+        agent_dir: Some(tmp.path.join("agent-home")),
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "m"));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let session = tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx,
+        CancellationToken::new(),
+    ));
+    let mut prev_count: Option<u64> = None;
+    for i in 1..=N {
+        let prompt = json!({"id": format!("p{i}"), "type": "prompt", "message": "hi"});
+        cmd_tx
+            .send(serde_json::from_value(prompt).unwrap())
+            .await
+            .unwrap();
+        loop {
+            let line = timeout(TIMEOUT, out_rx.recv()).await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+                break;
+            }
+        }
+        let gs = json!({"id": format!("g{i}"), "type": "get_state"});
+        cmd_tx
+            .send(serde_json::from_value(gs).unwrap())
+            .await
+            .unwrap();
+        let data = loop {
+            let line = timeout(TIMEOUT, out_rx.recv()).await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["command"] == "get_state" {
+                break v["data"].clone();
+            }
+        };
+        assert_eq!(data["isStreaming"], false, "iteration {i}");
+        assert_eq!(data["usage"]["input"], 30 * i as u64, "iteration {i}");
+        let count = data["messageCount"].as_u64().unwrap();
+        if let Some(p) = prev_count {
+            assert_eq!(count, p + 2, "iteration {i}");
+        }
+        prev_count = Some(count);
+    }
+    drop(cmd_tx);
+    let _ = timeout(TIMEOUT, session).await;
+}
