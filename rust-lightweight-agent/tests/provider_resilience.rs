@@ -505,13 +505,40 @@ async fn cancel_during_retry_wait_aborts() {
 
 /// Serves `body` after the headers, then closes the connection (no `[DONE]` unless the body has it).
 async fn stream_outcome(body: String, protocol: ApiProtocol) -> (StopReason, String, Vec<Block>) {
+    serve_outcome(HEAD.as_bytes().to_vec(), body.into_bytes(), protocol).await
+}
+
+/// Serves `chunks` as an HTTP chunked body (one HTTP chunk per element, then the zero-size chunk).
+async fn chunked_outcome(chunks: &[&[u8]]) -> (StopReason, String, Vec<Block>) {
+    let mut wire = Vec::new();
+    for c in chunks {
+        wire.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+        wire.extend_from_slice(c);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    serve_outcome(
+        head.as_bytes().to_vec(),
+        wire,
+        ApiProtocol::OpenaiCompletions,
+    )
+    .await
+}
+
+async fn serve_outcome(
+    head: Vec<u8>,
+    body: Vec<u8>,
+    protocol: ApiProtocol,
+) -> (StopReason, String, Vec<Block>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut s, _) = l.accept().await.unwrap();
         read_request(&mut s).await;
-        s.write_all(HEAD.as_bytes()).await.unwrap();
-        s.write_all(body.as_bytes()).await.unwrap();
+        s.write_all(&head).await.unwrap();
+        s.write_all(&body).await.unwrap();
         let _ = s.shutdown().await;
     });
     let mut p = provider(format!("http://{addr}/v1"), |c| c.api_protocol = protocol);
@@ -581,6 +608,44 @@ async fn eof_after_finish_reason_is_ok() {
     let body = delta("a") + &finish_chunk("stop");
     let (stop, err, _) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
     assert_eq!(stop, StopReason::Stop, "{err}");
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle present")
+}
+
+#[tokio::test]
+async fn chunked_utf8_split_across_chunks() {
+    // Split inside the 3-byte "ế" and inside the 4-byte emoji: neither may be decoded alone.
+    let body = delta("Tiếng Việt 🎉").into_bytes();
+    let a = find_bytes(&body, "ế".as_bytes()) + 1;
+    let b = find_bytes(&body, "🎉".as_bytes()) + 2;
+    let body = body.as_slice();
+    let (stop, err, content) =
+        chunked_outcome(&[&body[..a], &body[a..b], &body[b..], b"data: [DONE]\n\n"]).await;
+    assert_eq!(stop, StopReason::Stop, "{err}");
+    assert!(has_text(&content, "Tiếng Việt 🎉"), "{content:?}");
+}
+
+#[tokio::test]
+async fn chunked_last_line_without_newline_is_kept() {
+    // The final SSE line has no trailing newline; it must still be applied at the zero-size chunk.
+    let last = finish_chunk("stop");
+    let last = last.trim_end();
+    let first = delta("a");
+    let (stop, err, content) = chunked_outcome(&[first.as_bytes(), last.as_bytes()]).await;
+    assert_eq!(stop, StopReason::Stop, "{err}");
+    assert!(has_text(&content, "a"), "{content:?}");
+}
+
+#[tokio::test]
+async fn unchunked_last_line_without_newline_is_kept() {
+    let body = delta("a") + finish_chunk("stop").trim_end();
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Stop, "{err}");
+    assert!(has_text(&content, "a"), "{content:?}");
 }
 
 #[tokio::test]

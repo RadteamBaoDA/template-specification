@@ -861,6 +861,9 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     let mut sse_buf = String::new();
 
     if chunked {
+        // HTTP chunks can split a multi-byte UTF-8 character, so decode only up to the
+        // last b'\n' (never inside a character); the rest waits in `pending`.
+        let mut pending: Vec<u8> = Vec::new();
         loop {
             let mut size_line = String::new();
             let read = read_line_cancellable(reader, &mut size_line, cancel, idle).await?;
@@ -879,12 +882,21 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
             read_exact_cancellable(reader, &mut buf, cancel, idle).await?;
             let mut crlf = [0u8; 2];
             let _ = read_exact_cancellable(reader, &mut crlf, cancel, idle).await;
-            let text = String::from_utf8_lossy(&buf);
-            sse_buf.push_str(&text);
+            pending.extend_from_slice(&buf);
+            if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
+                let complete: Vec<u8> = pending.drain(..=last_nl).collect();
+                sse_buf.push_str(&String::from_utf8_lossy(&complete));
+            }
             drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
             if state.finished {
                 return Ok(());
             }
+        }
+        // End of body: a final line without a trailing newline is still a line.
+        if !pending.is_empty() {
+            sse_buf.push_str(&String::from_utf8_lossy(&pending));
+            sse_buf.push('\n');
+            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
         }
     } else {
         loop {
@@ -898,6 +910,11 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
             if state.finished {
                 return Ok(());
             }
+        }
+        // Same as the chunked branch: a final line without a trailing newline is still a line.
+        if !sse_buf.is_empty() {
+            sse_buf.push('\n');
+            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
         }
     }
 
