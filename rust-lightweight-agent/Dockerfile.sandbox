@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssl \
         procps \
         python3 \
+        tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 -s /bin/bash agent \
     && mkdir -p /workspace \
@@ -27,5 +28,6 @@ COPY --from=builder /work/third_party/earendil/LICENSE /usr/share/licenses/earen
 USER agent
 WORKDIR /workspace
 EXPOSE 8443
-ENTRYPOINT ["rust-lightweight-agent"]
+# tini is PID 1: it reaps orphaned children of shell commands and forwards signals.
+ENTRYPOINT ["/usr/bin/tini", "--", "rust-lightweight-agent"]
 CMD ["wss-serve", "--help"]
