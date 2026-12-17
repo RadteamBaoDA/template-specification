@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::future::join_all;
-use rust_lightweight_agent::agent::types::{Block, Fields, ToolCall};
+use rust_lightweight_agent::agent::types::{AgentToolResult, Block, Fields, ToolCall};
 use rust_lightweight_agent::mcp_client::{McpManager, McpServerConfig, McpTransportConfig};
 use rust_lightweight_agent::tools::ToolRegistry;
 use rust_lightweight_agent::tools::file_mutation_queue::{FileMutationQueue, mutation_queue_key};
@@ -994,4 +994,74 @@ async fn mcp_resources_prompts_and_sse_server_push_roundtrip() {
             .iter()
             .any(|s| s.as_deref() == Some("sess-42"))
     );
+}
+
+fn tool_search_description(reg: &ToolRegistry) -> String {
+    reg.declarations()
+        .iter()
+        .find(|d| d["name"] == "tool_search")
+        .and_then(|d| d["description"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn run_tool_search(reg: &ToolRegistry, args: Value) -> AgentToolResult {
+    reg.execute(
+        &ToolCall {
+            id: "ts".into(),
+            name: "tool_search".into(),
+            arguments: Fields::new(),
+            metadata: Fields::new(),
+        },
+        &fields(args),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+}
+
+#[test]
+fn tool_search_declaration_lists_deferred_names() {
+    let tmp = TempDir::new("ts-decl");
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let reg = ToolRegistry::coding(ws, &[], false)
+        .unwrap()
+        .with_deferred_tools(vec!["ls".into(), "grep".into()]);
+    assert!(
+        tool_search_description(&reg).contains("Deferred tools: grep, ls"),
+        "{}",
+        tool_search_description(&reg)
+    );
+
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let none = ToolRegistry::coding(ws, &[], false).unwrap();
+    assert!(
+        !tool_search_description(&none).contains("Deferred tools:"),
+        "{}",
+        tool_search_description(&none)
+    );
+}
+
+#[tokio::test]
+async fn tool_search_matches_any_term() {
+    let tmp = TempDir::new("ts-terms");
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let deferred = vec!["grep".to_owned(), "find".into(), "ls".into()];
+
+    // "search" and "binary" both hit grep's description; ls matches neither.
+    let reg = ToolRegistry::coding(ws, &[], false)
+        .unwrap()
+        .with_deferred_tools(deferred.clone());
+    let res = run_tool_search(&reg, json!({"query": "search binary"})).await;
+    let activated = res.details["activated"].to_string();
+    assert!(activated.contains("\"grep\""), "{activated}");
+    assert!(!activated.contains("\"ls\""), "{activated}");
+
+    // find hits both terms ("search", "glob"); grep hits only "search" -> find ranks first.
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let reg = ToolRegistry::coding(ws, &[], false)
+        .unwrap()
+        .with_deferred_tools(deferred);
+    let res = run_tool_search(&reg, json!({"query": "search glob"})).await;
+    assert_eq!(res.details["matched"], json!(["find", "grep"]));
 }

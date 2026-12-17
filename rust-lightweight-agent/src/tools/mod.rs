@@ -366,11 +366,18 @@ impl ToolRegistry {
 
     pub fn declarations(&self) -> Vec<Value> {
         let def = self.deferred.lock().unwrap();
+        let listing = deferred_listing(&self.order, &def);
         self.order
             .iter()
             .filter(|name| !def.contains(name.as_str()))
             .filter_map(|name| self.tools.get(name))
-            .map(tool_declaration_json)
+            .map(|meta| {
+                let mut decl = tool_declaration_json(meta);
+                if let (Some(text), "tool_search") = (&listing, meta.name.as_str()) {
+                    decl["description"] = json!(format!("{}{text}", meta.description));
+                }
+                decl
+            })
             .collect()
     }
 
@@ -714,23 +721,40 @@ impl ToolRegistry {
         let input: ToolSearchInput = serde_json::from_value(Value::Object(args.clone()))
             .map_err(|e| format!("Invalid tool_search args: {e}"))?;
         let deferred_list = self.deferred_names();
-        let query = input.query.unwrap_or_default().trim().to_ascii_lowercase();
+        let query = input.query.unwrap_or_default().to_ascii_lowercase();
+        // Terms shorter than 2 chars are ignored. An empty query or `*` lists everything;
+        // a query made only of short terms is matched whole, as before.
+        let mut terms: Vec<&str> = query
+            .split_whitespace()
+            .filter(|t| t.chars().count() >= 2)
+            .collect();
+        let whole = query.trim();
+        if terms.is_empty() && !whole.is_empty() && whole != "*" {
+            terms.push(whole);
+        }
 
-        let matched: Vec<String> = deferred_list
+        // A tool matches if any term hits its name or description; more hits rank first (stable).
+        let mut scored: Vec<(usize, String)> = deferred_list
             .iter()
-            .filter(|name| {
-                if query.is_empty() || query == "*" {
-                    return true;
+            .filter_map(|name| {
+                if terms.is_empty() {
+                    return Some((0, name.clone()));
                 }
                 let desc = self
                     .tools
                     .get(name.as_str())
                     .map(|m| m.description.to_ascii_lowercase())
                     .unwrap_or_default();
-                name.to_ascii_lowercase().contains(&query) || desc.contains(&query)
+                let lname = name.to_ascii_lowercase();
+                let hits = terms
+                    .iter()
+                    .filter(|t| lname.contains(**t) || desc.contains(**t))
+                    .count();
+                (hits > 0).then(|| (hits, name.clone()))
             })
-            .cloned()
             .collect();
+        scored.sort_by_key(|hit| std::cmp::Reverse(hit.0));
+        let matched: Vec<String> = scored.into_iter().map(|(_, name)| name).collect();
 
         let to_activate: Vec<String> = if !input.activate.is_empty() {
             input.activate
@@ -923,6 +947,28 @@ struct ToolSearchInput {
 pub struct DelegateAgentInput {
     pub agent: String,
     pub task: String,
+}
+
+/// `\nDeferred tools: a, b, …` for the `tool_search` description, in registry order, capped at 100 names.
+fn deferred_listing(order: &[String], def: &BTreeSet<String>) -> Option<String> {
+    let names: Vec<&str> = order
+        .iter()
+        .filter(|name| def.contains(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut listed = names
+        .iter()
+        .take(100)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 100 {
+        listed.push_str(&format!(" … (+{} more)", names.len() - 100));
+    }
+    Some(format!("\nDeferred tools: {listed}"))
 }
 
 fn tool_declaration_json(meta: &ToolMetadata) -> Value {
