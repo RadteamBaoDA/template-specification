@@ -1697,7 +1697,7 @@ fn build_tool_call(idx: usize, entry: &PartialToolCall) -> ToolCall {
 }
 
 fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
-    let input = raw
+    let prompt = raw
         .get("prompt_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
@@ -1710,6 +1710,8 @@ fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // D-29: OpenAI's prompt_tokens already includes the cached prompt tokens.
+    let input = prompt.saturating_sub(cache_read);
     build_usage_value(input, output, cache_read, 0, cost_rates)
 }
 

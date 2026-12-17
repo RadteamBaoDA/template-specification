@@ -910,3 +910,63 @@ async fn provider_trusts_ca_bundle() {
     });
     assert!(run_ok(&mut p).await.contains("ok"));
 }
+
+/// Like `stream_outcome`, but returns the normalized `usage` metadata of the final message.
+async fn openai_usage_of(
+    body: String,
+    rates: impl FnOnce(&mut OpenAiCompatibleConfig),
+) -> serde_json::Value {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(HEAD.as_bytes()).await.unwrap();
+        s.write_all(body.as_bytes()).await.unwrap();
+        let _ = s.shutdown().await;
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| {
+        c.api_protocol = ApiProtocol::OpenaiCompletions;
+        rates(c);
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx = p.stream(req(), CancellationToken::new()).await.unwrap();
+        while rx.recv().await.is_some() {}
+        match rx.result().await.unwrap() {
+            Message::Assistant { metadata, .. } => {
+                metadata.get("usage").cloned().expect("usage metadata")
+            }
+            m => panic!("{m:?}"),
+        }
+    })
+    .await
+    .expect("must not hang")
+}
+
+#[tokio::test]
+async fn openai_cached_tokens_not_double_counted() {
+    // OpenAI's prompt_tokens already includes the cached prompt tokens.
+    let usage_chunk = json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10,"total_tokens":1010,"prompt_tokens_details":{"cached_tokens":800}}});
+    let body = format!(
+        "data: {usage_chunk}\n\n{}data: [DONE]\n\n",
+        finish_chunk("stop")
+    );
+    let u = openai_usage_of(body, |c| {
+        c.cost_input_per_m = 2.0;
+        c.cost_output_per_m = 8.0;
+        c.cost_cache_read_per_m = 0.5;
+    })
+    .await;
+    assert_eq!(u["input"], 200, "{u}");
+    assert_eq!(u["cacheRead"], 800, "{u}");
+    assert_eq!(u["output"], 10, "{u}");
+    assert_eq!(u["totalTokens"], 1010, "{u}");
+    // Input billed at the input rate, cached tokens at the cache-read rate.
+    let close = |v: &serde_json::Value, want: f64| {
+        let got = v.as_f64().unwrap();
+        assert!((got - want).abs() < 1e-12, "got {got}, want {want}: {u}");
+    };
+    close(&u["cost"]["input"], 200.0 * 2.0 / 1e6);
+    close(&u["cost"]["cacheRead"], 800.0 * 0.5 / 1e6);
+    close(&u["cost"]["output"], 10.0 * 8.0 / 1e6);
+}
