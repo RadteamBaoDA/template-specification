@@ -772,6 +772,13 @@ fn rpc_session_junction_refused() {
 /// Runs a 2-turn Anthropic exchange (turn 1 = `turn1` SSE `(event, data)` pairs, turn 2 = text "done")
 /// with thinking enabled; returns the harness and the recorded request bodies.
 async fn anthropic_thinking_exchange(turn1: Vec<Value>) -> (Harness, Vec<Value>, TempDir) {
+    anthropic_thinking_exchange_with_max(turn1, 8000).await
+}
+
+async fn anthropic_thinking_exchange_with_max(
+    turn1: Vec<Value>,
+    max_tokens: u32,
+) -> (Harness, Vec<Value>, TempDir) {
     let tmp = TempDir::new("anthropic-thinking");
     fs::write(tmp.path.join("a.txt"), "hi").unwrap();
     let agent_dir = tmp.path.join("agent-home");
@@ -841,7 +848,7 @@ async fn anthropic_thinking_exchange(turn1: Vec<Value>) -> (Harness, Vec<Value>,
     let mut cfg = OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "claude-mock");
     cfg.provider_name = "anthropic".into();
     cfg.api_protocol = ApiProtocol::AnthropicMessages;
-    cfg.max_tokens = Some(8000);
+    cfg.max_tokens = Some(max_tokens);
     let mut provider = OpenAiCompatibleProvider::new(cfg);
     harness
         .prompt("go", &mut provider, None, CancellationToken::new())
@@ -952,4 +959,65 @@ async fn unsigned_thinking_not_sent_to_anthropic() {
             .all(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking"),
         "{content:?}"
     );
+}
+
+#[tokio::test]
+async fn anthropic_thinking_not_replayed_when_budget_too_small() {
+    let turn1 = anthropic_tool_turn(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ],
+        1,
+    );
+    // max_tokens <= 1024 means the request omits `thinking`, so signed blocks must not be replayed.
+    let (_h, recorded, _tmp) = anthropic_thinking_exchange_with_max(turn1, 1000).await;
+    assert!(recorded[1].get("thinking").is_none(), "{}", recorded[1]);
+    let content = first_assistant_content(&recorded[1]);
+    assert!(
+        content
+            .iter()
+            .all(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking"),
+        "{content:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_first_thinking_block_wins() {
+    let turn1 = anthropic_tool_turn(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"one"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sigA"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"two"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sigB"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ],
+        2,
+    );
+    let (harness, recorded, _tmp) = anthropic_thinking_exchange(turn1).await;
+    let metadata = harness
+        .messages()
+        .iter()
+        .find_map(|m| match m {
+            Message::Assistant { content, .. } => content.iter().find_map(|b| match b {
+                Block::Thinking { thinking, metadata } => {
+                    Some((thinking.clone(), metadata.clone()))
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("thinking block kept");
+    assert_eq!(metadata.0, "one");
+    assert_eq!(metadata.1["thinkingSignature"], "sigA");
+    assert_eq!(
+        first_assistant_content(&recorded[1])[0],
+        json!({"type":"thinking","thinking":"one","signature":"sigA"})
+    );
+    assert_eq!(first_assistant_content(&recorded[1])[1]["type"], "tool_use");
 }

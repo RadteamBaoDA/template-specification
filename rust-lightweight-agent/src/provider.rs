@@ -1300,6 +1300,8 @@ impl StreamAccumulator {
                 let idx = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let cb = &chunk["content_block"];
                 match cb.get("type").and_then(Value::as_str).unwrap_or("text") {
+                    // ponytail: later thinking blocks are dropped, not merged (one per message)
+                    "thinking" | "redacted_thinking" if self.thinking_ended => {}
                     kind @ ("thinking" | "redacted_thinking") => {
                         self.anthropic_blocks
                             .insert(idx, AnthropicBlockKind::Thinking);
@@ -1371,6 +1373,7 @@ impl StreamAccumulator {
                     "thinking_delta" => {
                         if let Some(text) = delta.get("thinking").and_then(Value::as_str)
                             && !text.is_empty()
+                            && !self.thinking_ended
                         {
                             self.thinking_buf.push_str(text);
                             let partial = self.partial_message(StopReason::Pending);
@@ -1385,7 +1388,9 @@ impl StreamAccumulator {
                         }
                     }
                     "signature_delta" => {
-                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                            && !self.thinking_ended
+                        {
                             self.thinking_signature
                                 .get_or_insert_with(String::new)
                                 .push_str(sig);
@@ -1873,6 +1878,18 @@ fn build_anthropic_payload(
     let mut system_parts = Vec::new();
     let mut out_msgs = Vec::new();
     let cc = cache_control_value(cache_retention);
+    let resolved_max = max_tokens.unwrap_or(4096);
+    // Single decision: the `thinking` param and the replay gate both read this.
+    let thinking_budget = match thinking_level {
+        "minimal" => Some(1024),
+        "low" => Some(2048),
+        "medium" => Some(4096),
+        "high" | "xhigh" => Some(8192),
+        _ => None,
+    }
+    .filter(|_| resolved_max > 1024)
+    .map(|budget| budget.min(resolved_max - 256));
+    let thinking_enabled = thinking_budget.is_some();
 
     for msg in messages {
         match msg {
@@ -1909,7 +1926,7 @@ fn build_anthropic_payload(
                 let mut thinking_block = None;
                 for block in content {
                     match block {
-                        Block::Thinking { thinking, metadata } if thinking_level != "off" => {
+                        Block::Thinking { thinking, metadata } if thinking_enabled => {
                             if let Some(data) = metadata.get("redactedData").and_then(Value::as_str)
                             {
                                 thinking_block =
@@ -2017,7 +2034,6 @@ fn build_anthropic_payload(
         obj.insert("cache_control".into(), cc_val.clone());
     }
 
-    let resolved_max = max_tokens.unwrap_or(4096);
     let mut body = json!({
         "model": model,
         "max_tokens": resolved_max,
@@ -2039,19 +2055,10 @@ fn build_anthropic_payload(
     if let Some(temp) = temperature {
         body["temperature"] = json!(temp);
     }
-    let budget = match thinking_level {
-        "minimal" => Some(1024),
-        "low" => Some(2048),
-        "medium" => Some(4096),
-        "high" | "xhigh" => Some(8192),
-        _ => None,
-    };
-    if let Some(budget_tokens) = budget
-        && resolved_max > 1024
-    {
+    if let Some(budget_tokens) = thinking_budget {
         body["thinking"] = json!({
             "type": "enabled",
-            "budget_tokens": budget_tokens.min(resolved_max - 256),
+            "budget_tokens": budget_tokens,
         });
     }
     if !tools.is_empty() {
