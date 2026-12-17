@@ -625,3 +625,58 @@ fn cache_stats_detects_misses_resets_on_compaction_and_computes_hit_rate() {
     let stats_after_compact = compute_cache_stats(&msgs, &BTreeSet::from([2]), 0.3);
     assert_eq!(stats_after_compact.totals.miss_count, 0);
 }
+
+#[test]
+fn frontmatter_flow_list() {
+    let parsed =
+        parse_frontmatter("---\ntools: [read, \"a, b\", 'c, d', grep]\nname: x\n---\nBody")
+            .unwrap();
+    assert_eq!(
+        parsed.fields["tools"],
+        json!(["read", "a, b", "c, d", "grep"])
+    );
+    assert_eq!(parsed.fields["name"], "x");
+
+    let empty = parse_frontmatter("---\ntools: []\n---\nBody").unwrap();
+    assert_eq!(empty.fields["tools"], json!([]));
+}
+
+#[test]
+fn frontmatter_unindented_list() {
+    let parsed = parse_frontmatter("---\ntools:\n- read\n- grep\nname: x\n---\nBody").unwrap();
+    assert_eq!(parsed.fields["tools"], json!(["read", "grep"]));
+    assert_eq!(parsed.fields["name"], "x");
+}
+
+#[test]
+fn frontmatter_multiline_plain_value() {
+    let parsed =
+        parse_frontmatter("---\ndescription: first\n  second\nname: x\n---\nBody").unwrap();
+    assert_eq!(parsed.fields["description"], "first second");
+    assert_eq!(parsed.fields["name"], "x");
+
+    // A URL or prose colon continues the value; an indented `key: v` line does not.
+    let parsed = parse_frontmatter(
+        "---\ndescription: see\n  http://x.test/a e.g.: this\n  stray: v\ntitle: [beta] a [b]\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.fields["description"],
+        "see http://x.test/a e.g.: this"
+    );
+    assert_eq!(parsed.fields["title"], "[beta] a [b]");
+}
+
+#[test]
+fn frontmatter_nested_map_and_block_scalar_unchanged() {
+    let parsed = parse_frontmatter(
+        "---\nmeta:\n  owner: ann\n  team: core\nnote: |\n  line1\n  line2\nname: x\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.fields["meta"],
+        json!({"owner": "ann", "team": "core"})
+    );
+    assert_eq!(parsed.fields["note"], "line1\nline2");
+    assert_eq!(parsed.fields["name"], "x");
+}

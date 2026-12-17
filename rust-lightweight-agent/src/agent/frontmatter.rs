@@ -112,7 +112,11 @@ fn parse_simple_yaml_map(yaml: &str) -> Result<BTreeMap<String, Value>, String> 
                     j += 1;
                     continue;
                 }
-                if !raw_next.starts_with(' ') && !raw_next.starts_with('\t') {
+                // Unindented `- ` items are accepted under an empty-value key.
+                if !raw_next.starts_with(' ')
+                    && !raw_next.starts_with('\t')
+                    && !next.starts_with("- ")
+                {
                     break;
                 }
                 if let Some(item) = next.strip_prefix("- ") {
@@ -139,10 +143,67 @@ fn parse_simple_yaml_map(yaml: &str) -> Result<BTreeMap<String, Value>, String> 
                 continue;
             }
         }
-        map.insert(key.to_owned(), parse_yaml_scalar(val_trimmed));
-        i += 1;
+        // Plain scalar continuation: more-indented lines that are not `key: value`
+        // pairs or list items are folded into the value with single spaces.
+        // ponytail: no quoted/flow multi-line values; add when a skill needs them.
+        let mut value = val_trimmed.to_owned();
+        let mut j = i + 1;
+        if !val_trimmed.is_empty() && !val_trimmed.starts_with(['"', '\'']) {
+            while j < lines.len() {
+                let raw_next = lines[j];
+                let next = raw_next.trim();
+                let indented = raw_next.starts_with(' ') || raw_next.starts_with('\t');
+                if !indented
+                    || next.is_empty()
+                    || next.starts_with('#')
+                    || next.starts_with("- ")
+                    || looks_like_key_line(next)
+                {
+                    break;
+                }
+                value.push(' ');
+                value.push_str(next);
+                j += 1;
+            }
+        }
+        map.insert(key.to_owned(), parse_yaml_scalar(&value));
+        i = j;
     }
     Ok(map)
+}
+
+/// True for `key:` / `key: value` (a URL or `e.g.: x` inside prose is not a key line).
+fn looks_like_key_line(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(k, rest)| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && (rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
+/// Splits the inside of a flow sequence on top-level commas, honouring quotes.
+fn split_flow_items(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (idx, ch) in inner.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == ',' => {
+                items.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    items
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn parse_yaml_scalar(raw: &str) -> Value {
@@ -164,6 +225,19 @@ fn parse_yaml_scalar(raw: &str) -> Value {
         return Value::String(inner.replace("''", "'"));
     }
     let clean = strip_inline_comment(raw).trim();
+    // Prose such as `[beta] x [y]` stays a string: a flow list has no inner brackets.
+    if let Some(inner) = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| !s.contains(['[', ']']))
+    {
+        return Value::Array(
+            split_flow_items(inner)
+                .into_iter()
+                .map(parse_yaml_scalar)
+                .collect(),
+        );
+    }
     match clean {
         "true" | "True" | "TRUE" => Value::Bool(true),
         "false" | "False" | "FALSE" => Value::Bool(false),
