@@ -1720,3 +1720,91 @@ async fn truncated_tool_args_not_executed() {
         "ToolCall stored: {h:?}"
     );
 }
+
+#[tokio::test]
+async fn subagent_budget_ends_with_summary_turn() {
+    let tmp = TempDir::new("subagent-budget");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(tmp.path.join(".agents").join("agents")).unwrap();
+    fs::write(tmp.path.join("notes.txt"), "important notes").unwrap();
+    fs::write(
+        tmp.path.join(".agents").join("agents").join("budget.md"),
+        "---\nname: budget\ndescription: Budget test\ntools: read\nread-only: true\nmax-turns: 2\n---\nInspect files.",
+    )
+    .unwrap();
+
+    // 1. Main delegates to `budget`. 2-3. Child reads twice (budget 2 used up).
+    // 4. Child summary turn, no tools offered. 5. Main completes.
+    let turns = vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"budget\",\"task\":\"Read notes.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":10,"total_tokens":410}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":10,"total_tokens":130}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r2","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":130,"completion_tokens":10,"total_tokens":140}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":8,"total_tokens":158}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"Delegation complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":6,"total_tokens":606}}),
+        ],
+    ];
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider =
+        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-budget"));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    harness
+        .prompt(
+            "Ask budget to inspect notes.txt",
+            &mut provider,
+            Some(tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut delegate_result = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_name, result, ..
+        } = ev
+            && tool_name == "delegate_agent"
+        {
+            delegate_result = Some(result);
+        }
+    }
+    let result = delegate_result.expect("delegate_agent result emitted");
+    let text = serde_json::to_value(&result.content).unwrap().to_string();
+    assert!(text.contains("summary"), "delegate text: {text}");
+    assert_eq!(result.details["budgetExhausted"], json!(true));
+
+    let reqs = req_rx.await.unwrap();
+    assert!(
+        reqs[2]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "child turn 2 still offers tools"
+    );
+    assert!(
+        reqs[3]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
+        "summary turn offers no tools"
+    );
+    let last = reqs[3]["messages"].as_array().unwrap().last().unwrap();
+    assert!(
+        last.to_string()
+            .contains("Turn budget reached. Reply with your findings so far; do not call tools."),
+        "summary turn ends with budget message: {last}"
+    );
+}

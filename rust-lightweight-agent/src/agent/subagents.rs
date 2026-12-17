@@ -25,6 +25,9 @@ pub struct CustomAgent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     pub read_only: bool,
+    /// D-32: model turn budget for a delegated run (`max-turns` / `maxTurns`); None = default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
 }
 
 fn collect_ancestor_agents_dirs(start_dir: &Path) -> Vec<PathBuf> {
@@ -190,6 +193,12 @@ fn load_agent_from_file(file_path: &Path, source: &str) -> Option<CustomAgent> {
         _ => Vec::new(),
     };
     let read_only = parsed.fields.get("read-only").and_then(|v| v.as_bool()) == Some(true);
+    let max_turns = ["max-turns", "maxTurns"]
+        .iter()
+        .find_map(|k| parsed.fields.get(*k))
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
+        .and_then(|n| usize::try_from(n).ok());
 
     Some(CustomAgent {
         name,
@@ -200,6 +209,7 @@ fn load_agent_from_file(file_path: &Path, source: &str) -> Option<CustomAgent> {
         model,
         tools,
         read_only,
+        max_turns,
     })
 }
 

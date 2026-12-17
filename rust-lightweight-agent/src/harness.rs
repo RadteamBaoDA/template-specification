@@ -61,6 +61,9 @@ pub enum QueueMode {
 /// D-22: default cap on model turns per prompt (`--max-turns 0` = unlimited).
 pub const DEFAULT_MAX_TURNS: usize = 200;
 
+/// D-32: default model-turn budget for a delegated subagent (agent `max-turns` overrides it).
+pub const DEFAULT_SUBAGENT_MAX_TURNS: usize = 25;
+
 #[derive(Clone, Debug)]
 pub struct HarnessConfig {
     pub cwd: PathBuf,
@@ -1583,6 +1586,10 @@ struct SubagentHost<'a, P: ModelProvider> {
     cancel: CancellationToken,
     started: Instant,
     turns: usize,
+    /// D-32: model turns allowed before the final no-tools summary turn.
+    budget: usize,
+    /// D-32: the one extra no-tools summary turn has been requested.
+    final_summary: bool,
 }
 
 impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
@@ -1670,12 +1677,21 @@ impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
 
     async fn stream(
         &mut self,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
     ) -> Result<EventStream<Value, Message>, String> {
+        // D-32: the summary turn is outgoing-only; the loop's context never sees this message.
+        let tools = if self.final_summary {
+            messages.push(make_user_message(
+                "Turn budget reached. Reply with your findings so far; do not call tools.",
+            ));
+            vec![]
+        } else {
+            self.declarations.clone()
+        };
         let req = ProviderRequest {
             model: self.model.clone(),
             messages,
-            tools: self.declarations.clone(),
+            tools,
             thinking_level: self.thinking_level.clone(),
         };
         self.provider.stream(req, self.cancel.clone()).await
@@ -1685,9 +1701,17 @@ impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
         &mut self,
         _context: &AgentContext,
         _assistant: &Message,
-        _tools: &[Message],
+        tools: &[Message],
     ) -> Result<Decision, String> {
-        if self.cancel.is_cancelled() || self.turns + 1 >= 4 {
+        if self.cancel.is_cancelled() {
+            return Ok(Decision::End);
+        }
+        if self.turns + 1 >= self.budget {
+            // Budget spent with tool results pending: grant one no-tools turn for a summary.
+            if !tools.is_empty() && !self.final_summary {
+                self.final_summary = true;
+                return Ok(Decision::Default);
+            }
             return Ok(Decision::End);
         }
         Ok(Decision::Default)
@@ -1758,6 +1782,8 @@ async fn run_delegated_subagent<P: ModelProvider>(
         cancel: cancel.clone(),
         started: Instant::now(),
         turns: 0,
+        budget: agent.max_turns.unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS),
+        final_summary: false,
     };
     let ctx = AgentContext {
         messages: vec![sys],
@@ -1786,7 +1812,12 @@ async fn run_delegated_subagent<P: ModelProvider>(
             text: reply,
             metadata: Fields::new(),
         }],
-        details: serde_json::json!({"agent": agent.name, "model": model, "turns": host.turns}),
+        details: serde_json::json!({
+            "agent": agent.name,
+            "model": model,
+            "turns": host.turns,
+            "budgetExhausted": host.final_summary,
+        }),
         terminate: None,
         metadata: Fields::new(),
     })
