@@ -1063,6 +1063,9 @@ struct StreamAccumulator {
     thinking_started: bool,
     thinking_ended: bool,
     thinking_buf: String,
+    // ponytail: one thinking block per message; interleaved-thinking beta needs per-index buffers
+    thinking_signature: Option<String>,
+    redacted_data: Option<String>,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: Option<Value>,
     stop_reason: Option<StopReason>,
@@ -1088,6 +1091,8 @@ impl StreamAccumulator {
             thinking_started: false,
             thinking_ended: false,
             thinking_buf: String::new(),
+            thinking_signature: None,
+            redacted_data: None,
             tool_calls: BTreeMap::new(),
             usage: None,
             stop_reason: None,
@@ -1295,10 +1300,14 @@ impl StreamAccumulator {
                 let idx = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let cb = &chunk["content_block"];
                 match cb.get("type").and_then(Value::as_str).unwrap_or("text") {
-                    "thinking" => {
+                    kind @ ("thinking" | "redacted_thinking") => {
                         self.anthropic_blocks
                             .insert(idx, AnthropicBlockKind::Thinking);
                         self.thinking_started = true;
+                        if kind == "redacted_thinking" {
+                            self.redacted_data =
+                                cb.get("data").and_then(Value::as_str).map(str::to_owned);
+                        }
                         let partial = self.partial_message(StopReason::Pending);
                         let _ = tx
                             .push(json!({
@@ -1373,6 +1382,13 @@ impl StreamAccumulator {
                                     "partial": partial,
                                 }))
                                 .await;
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                            self.thinking_signature
+                                .get_or_insert_with(String::new)
+                                .push_str(sig);
                         }
                     }
                     "input_json_delta" => {
@@ -1569,9 +1585,16 @@ impl StreamAccumulator {
     fn partial_message(&self, stop_reason: StopReason) -> Message {
         let mut content = Vec::new();
         if self.thinking_started {
+            let mut metadata = Fields::new();
+            if let Some(sig) = &self.thinking_signature {
+                metadata.insert("thinkingSignature".into(), Value::String(sig.clone()));
+            }
+            if let Some(data) = &self.redacted_data {
+                metadata.insert("redactedData".into(), Value::String(data.clone()));
+            }
             content.push(Block::Thinking {
                 thinking: self.thinking_buf.clone(),
-                metadata: Fields::new(),
+                metadata,
             });
         }
         if self.text_started {
@@ -1882,8 +1905,23 @@ fn build_anthropic_payload(
             }
             Message::Assistant { content, .. } => {
                 let mut blocks = Vec::new();
+                // Anthropic requires thinking/redacted_thinking first; unsigned thinking is dropped.
+                let mut thinking_block = None;
                 for block in content {
                     match block {
+                        Block::Thinking { thinking, metadata } if thinking_level != "off" => {
+                            if let Some(data) = metadata.get("redactedData").and_then(Value::as_str)
+                            {
+                                thinking_block =
+                                    Some(json!({"type": "redacted_thinking", "data": data}));
+                            } else if let Some(sig) =
+                                metadata.get("thinkingSignature").and_then(Value::as_str)
+                            {
+                                thinking_block = Some(
+                                    json!({"type": "thinking", "thinking": thinking, "signature": sig}),
+                                );
+                            }
+                        }
                         Block::Text { text, .. } if !text.is_empty() => {
                             blocks.push(json!({"type": "text", "text": text}));
                         }
@@ -1897,6 +1935,11 @@ fn build_anthropic_payload(
                         }
                         _ => {}
                     }
+                }
+                if let Some(tb) = thinking_block
+                    && !blocks.is_empty()
+                {
+                    blocks.insert(0, tb);
                 }
                 if !blocks.is_empty() {
                     out_msgs.push(json!({"role": "assistant", "content": blocks}));

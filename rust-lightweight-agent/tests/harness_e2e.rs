@@ -768,3 +768,188 @@ fn rpc_session_junction_refused() {
     );
     fs::remove_dir(&link).unwrap();
 }
+
+/// Runs a 2-turn Anthropic exchange (turn 1 = `turn1` SSE `(event, data)` pairs, turn 2 = text "done")
+/// with thinking enabled; returns the harness and the recorded request bodies.
+async fn anthropic_thinking_exchange(turn1: Vec<Value>) -> (Harness, Vec<Value>, TempDir) {
+    let tmp = TempDir::new("anthropic-thinking");
+    fs::write(tmp.path.join("a.txt"), "hi").unwrap();
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    let turn2 = vec![
+        json!({"type":"message_start","message":{"id":"m2","model":"claude-mock","usage":{"input_tokens":1,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ];
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut recorded = Vec::new();
+        for events in [turn1, turn2] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            reader.read_exact(&mut body_buf).await.unwrap();
+            recorded.push(serde_json::from_slice::<Value>(&body_buf).unwrap());
+            let mut sse = String::new();
+            for ev in events {
+                sse.push_str(&format!(
+                    "event: {}\ndata: {ev}\n\n",
+                    ev["type"].as_str().unwrap()
+                ));
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        let _ = req_tx.send(recorded);
+    });
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        model: SystemPromptModel {
+            id: "claude-mock".into(),
+            name: "Claude Mock".into(),
+            provider: "anthropic".into(),
+        },
+        thinking_level: "medium".into(),
+        session_path: Some(tmp.path.join("s.jsonl")),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "claude-mock");
+    cfg.provider_name = "anthropic".into();
+    cfg.api_protocol = ApiProtocol::AnthropicMessages;
+    cfg.max_tokens = Some(8000);
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    harness
+        .prompt("go", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    (harness, req_rx.await.unwrap(), tmp)
+}
+
+fn anthropic_tool_turn(first_block: Vec<Value>, tool_index: usize) -> Vec<Value> {
+    let mut v = vec![
+        json!({"type":"message_start","message":{"id":"m1","model":"claude-mock","usage":{"input_tokens":1,"output_tokens":0}}}),
+    ];
+    v.extend(first_block);
+    v.extend([
+        json!({"type":"content_block_start","index":tool_index,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":tool_index,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}),
+        json!({"type":"content_block_stop","index":tool_index}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]);
+    v
+}
+
+fn first_assistant_content(body: &Value) -> &Vec<Value> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_thinking_signature_round_trips() {
+    let turn1 = anthropic_tool_turn(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ],
+        1,
+    );
+    let (mut harness, recorded, tmp) = anthropic_thinking_exchange(turn1).await;
+    let thinking = harness
+        .messages()
+        .iter()
+        .find_map(|m| match m {
+            Message::Assistant { content, .. } => content.iter().find_map(|b| match b {
+                Block::Thinking { metadata, .. } => Some(metadata.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("thinking block kept");
+    assert_eq!(thinking["thinkingSignature"], "sig-abc");
+    assert_eq!(
+        first_assistant_content(&recorded[1])[0],
+        json!({"type":"thinking","thinking":"plan","signature":"sig-abc"})
+    );
+    assert_eq!(first_assistant_content(&recorded[1])[1]["type"], "tool_use");
+
+    // Signature survives session save -> load.
+    let path = harness.save_session(None).unwrap();
+    harness.load_session_from(&path).unwrap();
+    let kept = harness.messages().iter().any(|m| match m {
+        Message::Assistant { content, .. } => content.iter().any(|b| {
+            matches!(b, Block::Thinking { metadata, .. } if metadata.get("thinkingSignature") == Some(&json!("sig-abc")))
+        }),
+        _ => false,
+    });
+    assert!(kept, "signature lost across session reload");
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn anthropic_redacted_thinking_round_trips() {
+    let turn1 = anthropic_tool_turn(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ENC"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ],
+        1,
+    );
+    let (_h, recorded, _tmp) = anthropic_thinking_exchange(turn1).await;
+    let content = first_assistant_content(&recorded[1]);
+    assert_eq!(content[0], json!({"type":"redacted_thinking","data":"ENC"}));
+    assert_eq!(content[1]["type"], "tool_use");
+}
+
+#[tokio::test]
+async fn unsigned_thinking_not_sent_to_anthropic() {
+    let turn1 = anthropic_tool_turn(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ],
+        1,
+    );
+    let (_h, recorded, _tmp) = anthropic_thinking_exchange(turn1).await;
+    let content = first_assistant_content(&recorded[1]);
+    assert!(
+        content
+            .iter()
+            .all(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking"),
+        "{content:?}"
+    );
+}
