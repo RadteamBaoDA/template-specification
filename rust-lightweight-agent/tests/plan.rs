@@ -128,3 +128,119 @@ fn accepted_revision_checks_unit_receipt_and_preserves_completed_items() {
         .unwrap();
     assert_eq!(plan.revision(), 2);
 }
+
+#[test]
+fn skipped_dependency_is_satisfied() {
+    assert!(
+        validate(&[
+            item("b", &["a"], State::Active, None),
+            item("a", &[], State::Skipped, None),
+        ])
+        .is_ok()
+    );
+    assert!(
+        validate(&[
+            item("b", &["a"], State::Done, Some("checked-b")),
+            item("a", &[], State::Skipped, None),
+        ])
+        .is_ok()
+    );
+    assert!(
+        validate(&[
+            item("b", &["a"], State::Active, None),
+            item("a", &[], State::Blocked, None),
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn validate_named_names_the_item() {
+    use rust_lightweight_agent::plan::validate_named;
+
+    let cases: Vec<(Vec<Item>, Fault, &str)> = vec![
+        (chain(21), Fault::Limit, "more than 20 items (21)"),
+        (
+            vec![item(" ", &[], State::Pending, None)],
+            Fault::Invalid,
+            "item #1: id must not be blank",
+        ),
+        (
+            vec![Item {
+                title: " ".into(),
+                ..item("a", &[], State::Pending, None)
+            }],
+            Fault::Invalid,
+            "item \"a\": title must not be blank",
+        ),
+        (
+            vec![
+                item("a", &[], State::Pending, None),
+                item("a", &[], State::Pending, None),
+            ],
+            Fault::Invalid,
+            "item \"a\": duplicate id",
+        ),
+        (
+            vec![item("a", &[], State::Done, None)],
+            Fault::Invalid,
+            "item \"a\": done item has no checked result id",
+        ),
+        (
+            vec![
+                item("a", &[], State::Active, None),
+                item("b", &[], State::Pending, None),
+                item("c", &[], State::Active, None),
+            ],
+            Fault::Invalid,
+            "more than one active item: \"a\", \"c\"",
+        ),
+        (
+            vec![item("b", &["x"], State::Pending, None)],
+            Fault::Invalid,
+            "item \"b\": depends on unknown id \"x\"",
+        ),
+        (
+            vec![item("a", &["a"], State::Pending, None)],
+            Fault::Invalid,
+            "item \"a\": depends on itself",
+        ),
+        (
+            vec![
+                item("a", &[], State::Pending, None),
+                item("b", &["a", "a"], State::Pending, None),
+            ],
+            Fault::Invalid,
+            "item \"b\": lists dependency \"a\" more than once",
+        ),
+        (
+            vec![
+                item("a", &[], State::Pending, None),
+                item("c", &["a"], State::Active, None),
+            ],
+            Fault::Invalid,
+            "item \"c\": active but dependency \"a\" is not done",
+        ),
+        (
+            vec![
+                item("a", &[], State::Pending, None),
+                item("b", &["a"], State::Done, Some("checked-b")),
+            ],
+            Fault::Invalid,
+            "item \"b\": done but dependency \"a\" is not done",
+        ),
+        (
+            cycle(),
+            Fault::Invalid,
+            "dependency cycle among: \"a\", \"b\"",
+        ),
+    ];
+    for (items, fault, message) in cases {
+        assert_eq!(
+            validate_named(&items),
+            Err((fault.clone(), message.to_owned()))
+        );
+        assert_eq!(validate(&items), Err(fault), "{message}");
+    }
+    assert_eq!(validate_named(&chain(20)), Ok(()));
+}

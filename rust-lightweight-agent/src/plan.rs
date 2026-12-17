@@ -28,25 +28,51 @@ pub struct Item {
 
 /// Validate plan shape. Use [Plan::accept] to bind done items to checked results.
 pub fn validate(items: &[Item]) -> Result<(), Fault> {
+    validate_named(items).map_err(|(fault, _)| fault)
+}
+
+/// Same rules as [validate], plus a message that names the item and the rule broken.
+pub fn validate_named(items: &[Item]) -> Result<(), (Fault, String)> {
+    let invalid = |message: String| (Fault::Invalid, message);
     if items.len() > MAX_ITEMS {
-        return Err(Fault::Limit);
+        return Err((
+            Fault::Limit,
+            format!("more than {MAX_ITEMS} items ({})", items.len()),
+        ));
     }
     let mut by_id = HashMap::with_capacity(items.len());
-    let mut active = 0;
+    let mut active = Vec::new();
     for (ordinal, item) in items.iter().enumerate() {
-        if item.id.trim().is_empty()
-            || item.title.trim().is_empty()
-            || by_id.insert(item.id.as_str(), ordinal).is_some()
-        {
-            return Err(Fault::Invalid);
+        if item.id.trim().is_empty() {
+            return Err(invalid(format!(
+                "item #{}: id must not be blank",
+                ordinal + 1
+            )));
+        }
+        if item.title.trim().is_empty() {
+            return Err(invalid(format!(
+                "item {:?}: title must not be blank",
+                item.id
+            )));
+        }
+        if by_id.insert(item.id.as_str(), ordinal).is_some() {
+            return Err(invalid(format!("item {:?}: duplicate id", item.id)));
         }
         if item.state == State::Done && !item.result_id.as_deref().is_some_and(nonblank) {
-            return Err(Fault::Invalid);
+            return Err(invalid(format!(
+                "item {:?}: done item has no checked result id",
+                item.id
+            )));
         }
-        active += usize::from(item.state == State::Active);
+        if item.state == State::Active {
+            active.push(item.id.as_str());
+        }
     }
-    if active > 1 {
-        return Err(Fault::Invalid);
+    if active.len() > 1 {
+        return Err(invalid(format!(
+            "more than one active item: {}",
+            quoted_list(&active)
+        )));
     }
 
     let mut remaining = vec![0; items.len()];
@@ -54,14 +80,29 @@ pub fn validate(items: &[Item]) -> Result<(), Fault> {
     for (ordinal, item) in items.iter().enumerate() {
         let mut seen = HashSet::new();
         for dep in &item.dependencies {
-            let &parent = by_id.get(dep.as_str()).ok_or(Fault::Invalid)?;
-            if parent == ordinal || !seen.insert(parent) {
-                return Err(Fault::Invalid);
+            let &parent = by_id.get(dep.as_str()).ok_or_else(|| {
+                invalid(format!("item {:?}: depends on unknown id {dep:?}", item.id))
+            })?;
+            if parent == ordinal {
+                return Err(invalid(format!("item {:?}: depends on itself", item.id)));
             }
-            if matches!(item.state, State::Active | State::Done)
-                && items[parent].state != State::Done
+            if !seen.insert(parent) {
+                return Err(invalid(format!(
+                    "item {:?}: lists dependency {dep:?} more than once",
+                    item.id
+                )));
+            }
+            if matches!(item.state, State::Active | State::Done) && !satisfied(items[parent].state)
             {
-                return Err(Fault::Invalid);
+                let verb = if item.state == State::Active {
+                    "active"
+                } else {
+                    "done"
+                };
+                return Err(invalid(format!(
+                    "item {:?}: {verb} but dependency {dep:?} is not done",
+                    item.id
+                )));
             }
             remaining[ordinal] += 1;
             dependents[parent].push(ordinal);
@@ -81,9 +122,29 @@ pub fn validate(items: &[Item]) -> Result<(), Fault> {
         }
     }
     if visited != items.len() {
-        return Err(Fault::Invalid);
+        // ponytail: lists every unresolved item, including ones that only depend on a cycle.
+        let unresolved: Vec<&str> = (0..items.len())
+            .filter(|&index| remaining[index] > 0)
+            .map(|index| items[index].id.as_str())
+            .collect();
+        return Err(invalid(format!(
+            "dependency cycle among: {}",
+            quoted_list(&unresolved)
+        )));
     }
     Ok(())
+}
+
+/// A dependency is satisfied once it is done or skipped.
+fn satisfied(state: State) -> bool {
+    matches!(state, State::Done | State::Skipped)
+}
+
+fn quoted_list(ids: &[&str]) -> String {
+    ids.iter()
+        .map(|id| format!("{id:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn nonblank(value: &str) -> bool {

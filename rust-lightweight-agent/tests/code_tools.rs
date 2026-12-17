@@ -1266,3 +1266,60 @@ async fn find_from_dot_dir_root() {
     );
     assert!(txt.contains("workflows/ci.yml"), "{txt}");
 }
+
+#[tokio::test]
+async fn update_plan_available_in_read_only_mode() {
+    let tmp = TempDir::new("plan-ro");
+    let root = tmp.path.join("ws");
+    fs::create_dir_all(&root).unwrap();
+    let ws = WorkspaceRoot::new(&root, true).unwrap();
+    let reg = ToolRegistry::coding(ws, &[], true).unwrap();
+    assert!(reg.has_tool("update_plan"));
+    assert!(reg.is_tool_read_only("update_plan"));
+    let res = reg
+        .execute(
+            &ToolCall {
+                id: "p1".into(),
+                name: "update_plan".into(),
+                arguments: Fields::new(),
+                metadata: Fields::new(),
+            },
+            &fields(json!({
+                "items": [{"id": "step-1", "title": "Read file", "state": "active"}]
+            })),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.details["revision"], 1);
+}
+
+#[tokio::test]
+async fn update_plan_error_names_item() {
+    let tmp = TempDir::new("plan-err");
+    let root = tmp.path.join("ws");
+    fs::create_dir_all(&root).unwrap();
+    let ws = WorkspaceRoot::new(&root, true).unwrap();
+    let reg = ToolRegistry::coding(ws, &[], false).unwrap();
+    let err = reg
+        .execute(
+            &ToolCall {
+                id: "p2".into(),
+                name: "update_plan".into(),
+                arguments: Fields::new(),
+                metadata: Fields::new(),
+            },
+            &fields(json!({
+                "items": [
+                    {"id": "a", "title": "First", "state": "pending"},
+                    {"id": "b", "title": "Second", "dependencies": ["x"], "state": "pending"}
+                ]
+            })),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Invalid plan: "), "{err}");
+    assert!(err.contains("\"b\""), "{err}");
+    assert!(err.contains("unknown id \"x\""), "{err}");
+}

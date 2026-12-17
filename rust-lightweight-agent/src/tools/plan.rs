@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::types::{AgentToolResult, Block, Fields};
-use crate::plan::{Item as WirePlanItem, State as PlanItemState, validate as validate_plan_items};
+use crate::plan::{Item as WirePlanItem, State as PlanItemState, validate_named};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -111,11 +111,7 @@ pub fn validate_input(args: &Fields) -> Result<UpdatePlanInput, String> {
             },
         })
         .collect();
-    validate_plan_items(&wire_items).map_err(|fault| {
-        format!(
-            "Invalid plan DAG ({fault:?}): ensure unique non-empty IDs/titles, max 20 items, no dependency cycles, at most 1 active item, and all dependencies of active/done items are done"
-        )
-    })?;
+    validate_named(&wire_items).map_err(|(_, message)| format!("Invalid plan: {message}"))?;
     Ok(input)
 }
 

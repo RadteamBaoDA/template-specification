@@ -39,7 +39,7 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
     "update_plan",
     "ask_user",
 ];
-pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "ask_user"];
+pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "update_plan", "ask_user"];
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "read",
     "bash",
@@ -1067,7 +1067,7 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             parameters: plan::schema(),
             prompt_snippet: plan::snippet().into(),
             prompt_guidelines: plan::guidelines(),
-            read_only: false,
+            read_only: true,
             origin: ToolOrigin::System,
         }),
         "ask_user" => Ok(ToolMetadata {
