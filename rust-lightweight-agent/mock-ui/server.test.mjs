@@ -92,13 +92,14 @@ test("mock-llm requires token as bearer or x-api-key", () =>
         return r.status;
       });
     assert.equal(await post("/mock-llm/v1/chat/completions", {}), 401);
-    assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${srv.token}` }), 200);
-    assert.equal(await post("/mock-llm/v1/messages", { "x-api-key": srv.token }), 200);
+    assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${srv.llmToken}` }), 200);
+    assert.equal(await post("/mock-llm/v1/messages", { "x-api-key": srv.llmToken }), 200);
   }));
 
-test("index embeds token meta on loopback bind", () =>
+test("index embeds token meta on loopback bind only with token", () =>
   withSrv({}, async ({ base, srv }) => {
-    const r = await fetch(`${base}/`);
+    assert.equal((await fetch(`${base}/`)).status, 401);
+    const r = await fetch(`${base}/?token=${srv.token}`);
     assert.equal(r.status, 200);
     assert.ok((await r.text()).includes(`content="${srv.token}"`));
   }));
@@ -141,4 +142,22 @@ test("x-api-key is not accepted on /api/*", () =>
 test("?token= is not accepted on /api/*", () =>
   withSrv({}, async ({ base, srv }) => {
     assert.equal((await fetch(`${base}/api/status?token=${srv.token}`)).status, 401);
+  }));
+
+test("llmToken is separate and only valid on /mock-llm/*", () =>
+  withSrv({}, async ({ base, port, srv }) => {
+    const L = srv.llmToken;
+    assert.notEqual(L, srv.token);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Authorization: `Bearer ${L}` } })).status, 401);
+    assert.equal((await fetch(`${base}/?token=${L}`)).status, 401);
+    assert.match(await upgrade(port, `?token=${L}`, `http://127.0.0.1:${port}`), /^HTTP\/1\.1 40[13]/);
+    const post = (path, headers) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], model: "m" }),
+      }).then(async (r) => (await r.text(), r.status));
+    assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${L}` }), 200);
+    assert.equal(await post("/mock-llm/v1/messages", { "x-api-key": L }), 200);
+    assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${srv.token}` }), 401);
   }));

@@ -151,7 +151,7 @@ Two Dockerfiles are included for containerized deployments:
   The agent spawns child processes (`bash`, stdio MCP servers); run the container under an init (`docker run --init` or tini) so orphaned background children are reaped.
 - [`Dockerfile`](Dockerfile): Distroless fail-closed `bridge` runtime image with third-party notices at `/usr/share/licenses/earendil/LICENSE`.
 
-Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, `docker`, and `opensandbox` modes plus live FE interaction/permission flows via `interaction_request` / `interaction_response`). The dev server binds `127.0.0.1` by default and requires a per-start token (embedded in the served page; printed in the startup URL when `BIND_HOST` is non-loopback) plus an Origin/Host allowlist on HTTP and WebSocket.
+Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, `docker`, and `opensandbox` modes plus live FE interaction/permission flows via `interaction_request` / `interaction_response`). The dev server binds `127.0.0.1` by default and requires a per-start token on every route including `/` (open the `?token=` URL printed at startup; the agent gets a separate LLM key valid only on `/mock-llm/*`) plus an Origin/Host allowlist on HTTP and WebSocket.
 
 ### Frontend Interaction & Permission Protocol (`run --rpc` / `wss-serve`)
 

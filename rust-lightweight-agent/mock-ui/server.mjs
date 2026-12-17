@@ -1320,16 +1320,18 @@ export function createSandboxServer({
   const openSockets = new Set();
   let closePromise = null;
   const uiToken = crypto.randomBytes(32).toString("hex");
+  // Separate key handed to the agent: valid only on /mock-llm/*, never grants UI/API access.
+  const llmToken = crypto.randomBytes(32).toString("hex");
   const loopback = ["127.0.0.1", "localhost", "::1"].includes(bindHost);
   const extraOrigins = (process.env.MOCK_UI_ALLOWED_ORIGINS || "")
     .split(",")
     .map((o) => o.trim())
     .filter(Boolean);
 
-  function tokenOk(candidate) {
+  function tokenOk(candidate, expected = uiToken) {
     if (typeof candidate !== "string") return false;
     const a = Buffer.from(candidate);
-    const b = Buffer.from(uiToken);
+    const b = Buffer.from(expected);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
@@ -1354,12 +1356,12 @@ export function createSandboxServer({
       if (!allowed.includes(origin)) return { ok: false, status: 403, error: "Origin not allowed" };
     }
     const p = url.pathname;
-    if (p === "/" && loopback) return { ok: true };
     const auth = String(req.headers.authorization || "");
     let cand = auth.startsWith("Bearer ") ? auth.slice(7) : undefined;
     if (cand === undefined && p.startsWith("/mock-llm/")) cand = req.headers["x-api-key"];
     if (cand === undefined && (p === "/" || p === "/ws")) cand = url.searchParams.get("token") ?? undefined;
-    if (!tokenOk(cand)) return { ok: false, status: 401, error: "Unauthorized" };
+    if (!tokenOk(cand, p.startsWith("/mock-llm/") ? llmToken : uiToken))
+      return { ok: false, status: 401, error: "Unauthorized" };
     return { ok: true };
   }
   const state = {
@@ -1594,8 +1596,8 @@ export function createSandboxServer({
     const envMap = {
       SANDBOX_TOKEN: token,
       OPENAI_BASE_URL: apiUrl,
-      // The built-in mock LLM is gated by the UI token (D-1).
-      OPENAI_API_KEY: apiUrl === defaultMockBase ? uiToken : rawApiKey,
+      // The agent only ever gets llmToken (valid on /mock-llm/* alone), never the UI token.
+      OPENAI_API_KEY: apiUrl === defaultMockBase ? llmToken : rawApiKey,
       AGENT_MODEL: modelId,
       AGENT_PROVIDER: provider,
       AGENT_API_PROTOCOL: protocol,
@@ -2020,6 +2022,7 @@ export function createSandboxServer({
   return {
     httpServer,
     token: uiToken,
+    llmToken,
     startSandbox,
     stopSandbox,
     getStatusPayload,
@@ -2077,10 +2080,7 @@ export function createSandboxServer({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const srv = createSandboxServer();
   srv.listen().then(({ port, host }) => {
-    const loop = ["127.0.0.1", "localhost", "::1"].includes(host);
-    console.log(
-      `Mock UI + OpenSandbox/Docker BE listening on http://${host}:${port}/${loop ? "" : `?token=${srv.token}`}`,
-    );
+    console.log(`Mock UI + OpenSandbox/Docker BE listening on http://${host}:${port}/?token=${srv.token}`);
     console.log(`Sandbox mode: ${DEFAULT_SANDBOX_MODE}, image: ${DEFAULT_SANDBOX_IMAGE}`);
   });
   let shuttingDown = false;
