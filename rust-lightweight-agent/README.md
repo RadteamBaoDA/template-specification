@@ -136,6 +136,7 @@ Model-facing parameter names are unchanged (`read{path,offset,limit}`, `grep{pat
 - `cwd`: native `mcpServers` shape (or the JSON array form) only. Working directory of a local (stdio) server, relative to the workspace. The opencode shape does not read `cwd`, so use the native shape to set it.
 - Protocol: requests `2025-11-25`, accepts `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. All servers connect in parallel; list calls paginate by cursor.
 - Tool names are sanitized and capped at 64 characters; `tools/list_changed` notifications refresh the tool list.
+- RPC sessions connect MCP servers in the background. The `mcp_ready` event (payload `{servers, diagnostics}`) is emitted when the connect finishes, and again after `set_project_trust` or a bypass-mode rebuild; clients should re-query `get_mcp_status` / `get_mcp_resources` (and `get_commands`) on it. A `prompt` sent earlier waits for the connect; `abort` and `get_state` are answered while it waits.
 - Results: `isError` becomes a tool error; image content is mapped to image blocks (up to 5 MiB). `ping` and `roots/list` server requests are answered; unknown ones get `-32601`. A dying stdio server fails pending calls immediately.
 
 ## Workspace Directory Convention

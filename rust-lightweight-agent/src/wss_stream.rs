@@ -1,6 +1,6 @@
 //! Live WSS streaming server & headless JSONL RPC session runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -568,6 +568,67 @@ fn attach_ready(
     );
 }
 
+const MCP_WAIT_REPLAY_CAP: usize = 64;
+
+#[allow(clippy::large_enum_variant)] // transient, never stored
+enum McpWait {
+    Ready(Result<McpManager, tokio::task::JoinError>),
+    /// `abort` arrived: the waiting prompt is dropped and the abort already answered.
+    Aborted,
+    /// Session cancelled or command channel closed.
+    Closed,
+}
+
+/// Next command: replayed ones first, then the channel.
+async fn next_cmd(
+    replay: &mut VecDeque<RpcCommand>,
+    cmd_rx: &mut mpsc::Receiver<RpcCommand>,
+) -> Option<RpcCommand> {
+    match replay.pop_front() {
+        Some(c) => Some(c),
+        None => cmd_rx.recv().await,
+    }
+}
+
+/// Wait for the pending MCP connect while a prompt is parked on it. `abort` and `get_state`
+/// are answered immediately; other commands are queued in `replay` (capped) and handled
+/// once the wait ends.
+async fn wait_mcp_ready(
+    pending: &mut Option<PendingMcp>,
+    cmd_rx: &mut mpsc::Receiver<RpcCommand>,
+    replay: &mut VecDeque<RpcCommand>,
+    cancel: &CancellationToken,
+    out_tx: &mpsc::UnboundedSender<String>,
+    snapshot: &HarnessStateSnapshot,
+    interactions: &InteractionBroker,
+) -> McpWait {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return McpWait::Closed,
+            res = await_mcp(pending) => {
+                *pending = None;
+                return McpWait::Ready(res);
+            }
+            cmd = cmd_rx.recv() => match cmd {
+                None => return McpWait::Closed,
+                Some(RpcCommand::Abort { id }) => {
+                    send_ok(out_tx, id, "abort", Value::Null);
+                    return McpWait::Aborted;
+                }
+                Some(RpcCommand::GetState { id }) => {
+                    let mut snap = snapshot.clone();
+                    snap.is_streaming = false;
+                    apply_live_permissions(&mut snap, interactions);
+                    send_ok(out_tx, id, "get_state", serde_json::to_value(snap).unwrap());
+                }
+                Some(other) if replay.len() < MCP_WAIT_REPLAY_CAP => replay.push_back(other),
+                Some(_) => send_err(out_tx, None, "rpc", "busy: waiting for MCP connect"),
+            }
+        }
+    }
+}
+
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     harness: Harness,
     provider: P,
@@ -587,6 +648,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
         .map(|m| m.tools().to_vec())
         .unwrap_or_default();
     let mut mcp_pending = start_mcp(&harness);
+    let mut replay: VecDeque<RpcCommand> = VecDeque::new();
     let mut idle = Some((harness, provider));
     let mut active: Option<ActiveTurn<P>> = None;
     let mut trust_prompted = false;
@@ -647,7 +709,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         break;
                     }
                 }
-                cmd = cmd_rx.recv() => {
+                cmd = next_cmd(&mut replay, &mut cmd_rx) => {
                     let Some(cmd) = cmd else {
                         cancel_all_interactions(&interactions, &out_tx);
                         turn.cancel.cancel();
@@ -909,7 +971,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 }
                 continue;
             }
-            maybe = cmd_rx.recv() => match maybe {
+            maybe = next_cmd(&mut replay, &mut cmd_rx) => match maybe {
                 Some(c) => c,
                 None => break,
             }
@@ -922,14 +984,27 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
         match cmd {
             RpcCommand::Prompt { id, message } => {
                 if mcp_pending.is_some() {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        res = await_mcp(&mut mcp_pending) => {
-                            mcp_pending = None;
+                    match wait_mcp_ready(
+                        &mut mcp_pending,
+                        &mut cmd_rx,
+                        &mut replay,
+                        &cancel,
+                        &out_tx,
+                        &cached_snapshot,
+                        &interactions,
+                    )
+                    .await
+                    {
+                        McpWait::Ready(res) => {
                             attach_ready(&mut harness, res, &out_tx);
                             refresh_caches!(harness);
                         }
+                        McpWait::Aborted => {
+                            send_err(&out_tx, id, "prompt", "Aborted before MCP was ready");
+                            idle = Some((harness, provider));
+                            continue;
+                        }
+                        McpWait::Closed => break,
                     }
                 }
                 if pending_trust.is_some() {
@@ -1525,14 +1600,22 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                             harness = rebuilt.with_interaction_broker(interactions.clone());
                         }
                         // The deferred prompt runs now: it needs the MCP tools.
+                        let mut deferred_aborted = false;
                         if mcp_pending.is_some() {
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => break,
-                                res = await_mcp(&mut mcp_pending) => {
-                                    mcp_pending = None;
-                                    attach_ready(&mut harness, res, &out_tx);
-                                }
+                            match wait_mcp_ready(
+                                &mut mcp_pending,
+                                &mut cmd_rx,
+                                &mut replay,
+                                &cancel,
+                                &out_tx,
+                                &cached_snapshot,
+                                &interactions,
+                            )
+                            .await
+                            {
+                                McpWait::Ready(res) => attach_ready(&mut harness, res, &out_tx),
+                                McpWait::Aborted => deferred_aborted = true,
+                                McpWait::Closed => break,
                             }
                         }
                         emit_interaction_resolved(
@@ -1553,13 +1636,17 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                             "set_permission_mode",
                             serde_json::to_value(interactions.snapshot()).unwrap(),
                         );
-                        active = Some(start_prompt_turn(
-                            harness,
-                            provider,
-                            deferred_msg,
-                            &out_tx,
-                            &cancel,
-                        ));
+                        if deferred_aborted {
+                            idle = Some((harness, provider));
+                        } else {
+                            active = Some(start_prompt_turn(
+                                harness,
+                                provider,
+                                deferred_msg,
+                                &out_tx,
+                                &cancel,
+                            ));
+                        }
                     } else {
                         cached_snapshot = harness.state_snapshot();
                         idle = Some((harness, provider));

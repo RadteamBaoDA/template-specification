@@ -1115,6 +1115,75 @@ async fn rpc_prompt_waits_for_pending_mcp_connect() {
     cancel.cancel();
 }
 
+async fn next_line(out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, ms: u64) -> Value {
+    let line = tokio::time::timeout(Duration::from_millis(ms), out_rx.recv())
+        .await
+        .expect("timed out")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn rpc_abort_during_mcp_wait_cancels_prompt() {
+    let (cmd_tx, mut out_rx, bodies, cancel) = rpc_with_slow_mcp().await;
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"p1","type":"prompt","message":"hi"})).unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t0 = Instant::now();
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"a1","type":"abort"})).unwrap())
+        .await
+        .unwrap();
+    let mut abort_ok = false;
+    while !abort_ok {
+        let v = next_line(&mut out_rx, 300).await;
+        if v["id"] == "a1" {
+            assert_eq!(v["success"], true, "{v}");
+            abort_ok = true;
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    loop {
+        let v = next_line(&mut out_rx, 5000).await;
+        if v["type"] == "event" && v["event"]["type"] == "mcp_ready" {
+            break;
+        }
+    }
+    assert!(bodies.lock().unwrap().is_empty(), "LLM was called");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn rpc_get_state_during_mcp_wait_answers() {
+    let (cmd_tx, mut out_rx, bodies, cancel) = rpc_with_slow_mcp().await;
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"p1","type":"prompt","message":"hi"})).unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"g1","type":"get_state"})).unwrap())
+        .await
+        .unwrap();
+    loop {
+        let v = next_line(&mut out_rx, 300).await;
+        if v["id"] == "g1" {
+            assert_eq!(v["data"]["isStreaming"], false, "{v}");
+            break;
+        }
+    }
+    loop {
+        let v = next_line(&mut out_rx, 10_000).await;
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn stream_rechecks_cancel_after_mcp_refresh() {
     use rust_lightweight_agent::harness::{Harness, HarnessConfig};

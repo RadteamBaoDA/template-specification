@@ -503,6 +503,12 @@
 
       if (msg.type !== "event" || !msg.event) return;
       const ev = msg.event;
+      if (ev.type === "mcp_ready") {
+        sendRpc({ type: "get_mcp_status" });
+        sendRpc({ type: "get_commands" });
+        sendRpc({ type: "get_state" });
+        return;
+      }
       if (ev.type === "message_start" && ev.message?.role === "assistant") {
         activeAssistantEl = appendMessage("assistant", `Assistant (${ev.message.model || "model"})`, "");
       } else if (ev.type === "message_update") {
