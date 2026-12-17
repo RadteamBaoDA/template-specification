@@ -747,7 +747,7 @@ impl McpManager {
             method,
             params,
         };
-        self.notifications.lock().unwrap().push(notif.clone());
+        push_capped(&self.notifications, notif.clone());
         let _ = self.notif_tx.send(notif);
     }
 
@@ -845,7 +845,7 @@ impl McpManager {
                     loop {
                         match rx.recv().await {
                             Ok(n) => {
-                                store.lock().unwrap().push(n.clone());
+                                push_capped(&store, n.clone());
                                 let _ = tx.send(n);
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -912,6 +912,13 @@ impl McpManager {
             )
             .await?;
         let negotiated = negotiate_version(&init_resp)?;
+        let caps = init_resp.get("capabilities");
+        let has_resources = caps
+            .and_then(|c| c.get("resources"))
+            .is_some_and(Value::is_object);
+        let has_prompts = caps
+            .and_then(|c| c.get("prompts"))
+            .is_some_and(Value::is_object);
         if let ServerConn::Http {
             protocol_version, ..
         } = conn.as_ref()
@@ -950,16 +957,17 @@ impl McpManager {
             .await?;
         let loaded_tools = parse_tools(&cfg.name, cfg.defer_tools, &cfg.active_tools, &raw_tools);
 
-        // 3. Best-effort resources/list, resources/templates/list, prompts/list
-        if let Ok(arr) = self
-            .list_all_conn(
-                &cfg.name,
-                &conn,
-                "resources/list",
-                "resources",
-                &CancellationToken::new(),
-            )
-            .await
+        // 3. Best-effort, only when the server advertises the capability (D-38).
+        if has_resources
+            && let Ok(arr) = self
+                .list_all_conn(
+                    &cfg.name,
+                    &conn,
+                    "resources/list",
+                    "resources",
+                    &CancellationToken::new(),
+                )
+                .await
         {
             for raw in &arr {
                 let Some(uri) = raw.get("uri").and_then(Value::as_str) else {
@@ -986,15 +994,16 @@ impl McpManager {
             }
         }
 
-        if let Ok(arr) = self
-            .list_all_conn(
-                &cfg.name,
-                &conn,
-                "resources/templates/list",
-                "resourceTemplates",
-                &CancellationToken::new(),
-            )
-            .await
+        if has_resources
+            && let Ok(arr) = self
+                .list_all_conn(
+                    &cfg.name,
+                    &conn,
+                    "resources/templates/list",
+                    "resourceTemplates",
+                    &CancellationToken::new(),
+                )
+                .await
         {
             for raw in &arr {
                 let Some(uri_template) = raw.get("uriTemplate").and_then(Value::as_str) else {
@@ -1021,15 +1030,16 @@ impl McpManager {
             }
         }
 
-        if let Ok(arr) = self
-            .list_all_conn(
-                &cfg.name,
-                &conn,
-                "prompts/list",
-                "prompts",
-                &CancellationToken::new(),
-            )
-            .await
+        if has_prompts
+            && let Ok(arr) = self
+                .list_all_conn(
+                    &cfg.name,
+                    &conn,
+                    "prompts/list",
+                    "prompts",
+                    &CancellationToken::new(),
+                )
+                .await
         {
             for raw in &arr {
                 let Some(name) = raw.get("name").and_then(Value::as_str) else {
@@ -1623,6 +1633,19 @@ fn sanitize_ident(raw: &str) -> String {
         .collect()
 }
 
+/// Newest notifications kept in the store; older ones are dropped (D-38).
+const MAX_STORED_NOTIFICATIONS: usize = 256;
+
+fn push_capped(store: &Mutex<Vec<McpServerNotification>>, n: McpServerNotification) {
+    let mut v = store.lock().unwrap();
+    v.push(n);
+    if v.len() > MAX_STORED_NOTIFICATIONS {
+        // ponytail: O(n) front-drain per push, fine at 256; VecDeque if this grows.
+        let excess = v.len() - MAX_STORED_NOTIFICATIONS;
+        v.drain(..excess);
+    }
+}
+
 fn push_notif_to_sinks(
     server: &str,
     val: &Value,
@@ -1642,7 +1665,7 @@ fn push_notif_to_sinks(
             method: method.to_owned(),
             params: val.get("params").cloned().unwrap_or(Value::Null),
         };
-        notifs.lock().unwrap().push(notif.clone());
+        push_capped(notifs, notif.clone());
         let _ = tx.send(notif);
     }
 }

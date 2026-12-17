@@ -281,11 +281,22 @@ async fn http_mcp(delay: Option<Duration>) -> String {
 }
 
 async fn http_mcp_tools(delay: Option<Duration>, tools: Value) -> String {
+    http_mcp_full(delay, tools, json!({}), None).await
+}
+
+/// `init` is the initialize result; `hang_on` never answers that method.
+async fn http_mcp_full(
+    delay: Option<Duration>,
+    tools: Value,
+    init: Value,
+    hang_on: Option<&'static str>,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let tools = tools.clone();
+            let init = init.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(&mut sock);
                 let mut len = 0usize;
@@ -310,10 +321,13 @@ async fn http_mcp_tools(delay: Option<Duration>, tools: Value) -> String {
                         None => std::future::pending::<()>().await,
                     }
                 }
-                let result = if method == "tools/list" {
-                    json!({"tools": tools})
-                } else {
-                    json!({})
+                if hang_on == Some(method) {
+                    std::future::pending::<()>().await;
+                }
+                let result = match method {
+                    "initialize" => init,
+                    "tools/list" => json!({"tools": tools}),
+                    _ => json!({}),
                 };
                 let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
                 let _ = sock
@@ -371,6 +385,40 @@ async fn connect_is_concurrent_and_bounded() {
     assert_eq!(st[2].status, "failed");
     assert!(!st[2].connected);
     assert!(st[2].error.as_deref().unwrap().contains("timed out"));
+}
+
+#[test]
+fn notification_store_is_capped() {
+    let mgr = McpManager::default();
+    for i in 1..=300u64 {
+        mgr.push_notification_for_test("s", "notifications/message", json!({"n": i}));
+    }
+    let got = mgr.drain_notifications();
+    assert_eq!(got.len(), 256);
+    assert_eq!(got[0].params["n"], 45);
+    assert_eq!(got[255].params["n"], 300);
+}
+
+#[tokio::test]
+async fn handshake_skips_unadvertised_lists() {
+    // initialize advertises tools only; a resources/list sent anyway would hang.
+    let url = http_mcp_full(
+        Some(Duration::ZERO),
+        json!([]),
+        json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}),
+        Some("resources/list"),
+    )
+    .await;
+    let cfg = http_cfg("quiet", url, Some(5000));
+    let start = Instant::now();
+    let mgr = McpManager::connect(&std::env::temp_dir(), &[cfg], Vec::new(), &[]).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(mgr.server_statuses()[0].status, "connected");
+    assert!(mgr.resources().is_empty());
 }
 
 #[tokio::test]
