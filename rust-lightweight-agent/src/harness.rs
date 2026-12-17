@@ -520,26 +520,40 @@ impl Harness {
         &self.custom_agents
     }
 
-    /// Connect configured MCP servers (concurrently, bounded by per-server timeouts).
-    /// No-op if already connected or nothing is configured. Bridge mode never calls this.
-    pub async fn connect_mcp(&mut self) -> Result<(), String> {
+    /// Start connecting configured MCP servers in the background (concurrently, bounded by
+    /// per-server timeouts). `None` when already connected or nothing is configured.
+    /// Aborting the handle drops the connect future; stdio children are `kill_on_drop`.
+    pub fn mcp_connect_task(&self) -> Option<tokio::task::JoinHandle<McpManager>> {
         if self.mcp_manager.is_some() || self.mcp_configs.is_empty() {
-            return Ok(());
+            return None;
         }
-        let mgr = Arc::new(
-            McpManager::connect(
-                self.workspace.root(),
-                &self.mcp_configs,
-                self.mcp_diagnostics.clone(),
-                &self.config.shell_env_passthrough,
-            )
-            .await,
-        );
+        let root = self.workspace.root().to_path_buf();
+        let configs = self.mcp_configs.clone();
+        let diagnostics = self.mcp_diagnostics.clone();
+        let passthrough = self.config.shell_env_passthrough.clone();
+        Some(tokio::spawn(async move {
+            McpManager::connect(&root, &configs, diagnostics, &passthrough).await
+        }))
+    }
+
+    /// Adopt a connected manager: instructions, diagnostics, tools, system message.
+    pub fn attach_mcp(&mut self, mgr: McpManager) -> Result<(), String> {
+        let mgr = Arc::new(mgr);
         self.mcp_instructions = mgr.instructions().to_vec();
         self.mcp_diagnostics = mgr.diagnostics().to_vec();
         self.registry.attach_mcp(mgr.clone());
         self.mcp_manager = Some(mgr);
         self.rebuild_system_message()
+    }
+
+    /// Connect configured MCP servers and wait. No-op if already connected or nothing is
+    /// configured. Bridge mode never calls this.
+    pub async fn connect_mcp(&mut self) -> Result<(), String> {
+        let Some(task) = self.mcp_connect_task() else {
+            return Ok(());
+        };
+        let mgr = task.await.map_err(|e| format!("mcp connect failed: {e}"))?;
+        self.attach_mcp(mgr)
     }
 
     pub fn mcp_manager(&self) -> Option<&Arc<McpManager>> {
@@ -2183,6 +2197,9 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         {
             self.registry.sync_mcp_tools();
             self.declarations = self.registry.declarations();
+        }
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
         }
         let req = ProviderRequest {
             model: self.config.model.id.clone(),

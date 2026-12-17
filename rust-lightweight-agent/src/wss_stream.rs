@@ -27,6 +27,7 @@ use crate::agent::interactions::{
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustStore};
 use crate::agent::types::AgentEvent;
 use crate::harness::{Harness, HarnessConfig, HarnessStateSnapshot};
+use crate::mcp_client::McpManager;
 use crate::provider::{ApiProtocol, ModelProvider, ModelSpec};
 use crate::wire::Fault;
 
@@ -405,7 +406,7 @@ where
                     return;
                 }
             };
-            let mut harness = match Harness::new(harness_cfg) {
+            let harness = match Harness::new(harness_cfg) {
                 Ok(h) => h,
                 Err(err) => {
                     eprintln!("wss-serve: session init failed: {err:?}");
@@ -413,11 +414,6 @@ where
                     return;
                 }
             };
-            if let Err(err) = harness.connect_mcp().await {
-                eprintln!("wss-serve: session init failed: {err:?}");
-                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
-                return;
-            }
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
@@ -521,6 +517,57 @@ struct ActiveTurn<P: ModelProvider> {
     forwarder: tokio::task::JoinHandle<Option<String>>,
 }
 
+/// A background MCP connect; dropping it aborts the connect (stdio children are `kill_on_drop`).
+struct PendingMcp(tokio::task::JoinHandle<McpManager>);
+
+impl Drop for PendingMcp {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn start_mcp(harness: &Harness) -> Option<PendingMcp> {
+    harness.mcp_connect_task().map(PendingMcp)
+}
+
+async fn await_mcp(p: &mut Option<PendingMcp>) -> Result<McpManager, tokio::task::JoinError> {
+    match p {
+        Some(p) => (&mut p.0).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Attach a finished connect to `harness` and emit `mcp_ready` (D-15). A failed connect
+/// leaves the session running without MCP.
+fn attach_ready(
+    harness: &mut Harness,
+    res: Result<McpManager, tokio::task::JoinError>,
+    out_tx: &mpsc::UnboundedSender<String>,
+) {
+    let mut extra = Vec::new();
+    match res {
+        Ok(mgr) => {
+            if let Err(err) = harness.attach_mcp(mgr) {
+                extra.push(format!("mcp attach failed: {err}"));
+            }
+        }
+        Err(err) => extra.push(format!("mcp connect failed: {err}")),
+    }
+    let mut diagnostics = harness.mcp_diagnostics().to_vec();
+    diagnostics.extend(extra);
+    let _ = out_tx.send(
+        json!({
+            "type": "event",
+            "event": {
+                "type": "mcp_ready",
+                "servers": harness.mcp_servers(),
+                "diagnostics": diagnostics,
+            }
+        })
+        .to_string(),
+    );
+}
+
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     harness: Harness,
     provider: P,
@@ -539,6 +586,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
         .mcp_manager()
         .map(|m| m.tools().to_vec())
         .unwrap_or_default();
+    let mut mcp_pending = start_mcp(&harness);
     let mut idle = Some((harness, provider));
     let mut active: Option<ActiveTurn<P>> = None;
     let mut trust_prompted = false;
@@ -546,6 +594,17 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     let permissions_locked = idle
         .as_ref()
         .is_some_and(|(h, _)| h.config().lock_permissions);
+
+    macro_rules! refresh_caches {
+        ($h:expr) => {
+            cached_snapshot = $h.state_snapshot();
+            cached_commands = $h.commands();
+            cached_mcp_tools = $h
+                .mcp_manager()
+                .map(|m| m.tools().to_vec())
+                .unwrap_or_default();
+        };
+    }
 
     loop {
         if let Some(mut turn) = active.take() {
@@ -842,6 +901,14 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 emit_interaction_request(&out_tx, &req);
                 continue;
             }
+            res = await_mcp(&mut mcp_pending), if mcp_pending.is_some() => {
+                mcp_pending = None;
+                if let Some((h, _)) = idle.as_mut() {
+                    attach_ready(h, res, &out_tx);
+                    refresh_caches!(h);
+                }
+                continue;
+            }
             maybe = cmd_rx.recv() => match maybe {
                 Some(c) => c,
                 None => break,
@@ -854,6 +921,17 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
 
         match cmd {
             RpcCommand::Prompt { id, message } => {
+                if mcp_pending.is_some() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = await_mcp(&mut mcp_pending) => {
+                            mcp_pending = None;
+                            attach_ready(&mut harness, res, &out_tx);
+                            refresh_caches!(harness);
+                        }
+                    }
+                }
                 if pending_trust.is_some() {
                     idle = Some((harness, provider));
                     send_err(
@@ -1027,16 +1105,11 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     let mut cfg = harness.config().clone();
                     cfg.trust_override = Some(trusted);
                     match Harness::new(cfg) {
-                        Ok(mut new_harness) => {
-                            let _ = new_harness.connect_mcp().await;
+                        Ok(new_harness) => {
+                            mcp_pending = start_mcp(&new_harness);
                             let new_harness =
                                 new_harness.with_interaction_broker(interactions.clone());
-                            cached_snapshot = new_harness.state_snapshot();
-                            cached_commands = new_harness.commands();
-                            cached_mcp_tools = new_harness
-                                .mcp_manager()
-                                .map(|m| m.tools().to_vec())
-                                .unwrap_or_default();
+                            refresh_caches!(new_harness);
                             idle = Some((new_harness, provider));
                             send_ok(
                                 &out_tx,
@@ -1337,14 +1410,9 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         let mut cfg = harness.config().clone();
                         cfg.trust_override = Some(true);
                         match Harness::new(cfg) {
-                            Ok(mut rebuilt) => {
-                                let _ = rebuilt.connect_mcp().await;
-                                cached_snapshot = rebuilt.state_snapshot();
-                                cached_commands = rebuilt.commands();
-                                cached_mcp_tools = rebuilt
-                                    .mcp_manager()
-                                    .map(|m| m.tools().to_vec())
-                                    .unwrap_or_default();
+                            Ok(rebuilt) => {
+                                mcp_pending = start_mcp(&rebuilt);
+                                refresh_caches!(rebuilt);
                                 harness = rebuilt.with_interaction_broker(interactions.clone());
                             }
                             Err(err) => {
@@ -1452,9 +1520,20 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         trust_prompted = true;
                         let mut cfg = harness.config().clone();
                         cfg.trust_override = Some(true);
-                        if let Ok(mut rebuilt) = Harness::new(cfg) {
-                            let _ = rebuilt.connect_mcp().await;
+                        if let Ok(rebuilt) = Harness::new(cfg) {
+                            mcp_pending = start_mcp(&rebuilt);
                             harness = rebuilt.with_interaction_broker(interactions.clone());
+                        }
+                        // The deferred prompt runs now: it needs the MCP tools.
+                        if mcp_pending.is_some() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                res = await_mcp(&mut mcp_pending) => {
+                                    mcp_pending = None;
+                                    attach_ready(&mut harness, res, &out_tx);
+                                }
+                            }
                         }
                         emit_interaction_resolved(
                             &out_tx,

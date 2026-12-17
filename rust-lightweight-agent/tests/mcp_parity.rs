@@ -277,10 +277,15 @@ use tokio::net::TcpListener;
 
 /// Minimal HTTP MCP server. `delay` before answering `initialize`; `None` = never answer.
 async fn http_mcp(delay: Option<Duration>) -> String {
+    http_mcp_tools(delay, json!([])).await
+}
+
+async fn http_mcp_tools(delay: Option<Duration>, tools: Value) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let tools = tools.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(&mut sock);
                 let mut len = 0usize;
@@ -306,7 +311,7 @@ async fn http_mcp(delay: Option<Duration>) -> String {
                     }
                 }
                 let result = if method == "tools/list" {
-                    json!({"tools": []})
+                    json!({"tools": tools})
                 } else {
                     json!({})
                 };
@@ -964,4 +969,227 @@ async fn cancelled_refresh_returns_promptly_and_rearms_flag() {
     );
     // Identical failure text is recorded once, not once per turn.
     assert_eq!(mgr.diagnostics().len(), diags, "duplicate diagnostic");
+}
+
+// ---- background MCP connect in RPC sessions (Task 15) ----
+
+/// Mock SSE LLM: records each request body, answers "ok". Returns (url, bodies).
+async fn llm_recorder() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b2 = bodies.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let b3 = b2.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                b3.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                let data = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+                );
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                            data.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+async fn rpc_with_slow_mcp() -> (
+    tokio::sync::mpsc::Sender<rust_lightweight_agent::wss_stream::RpcCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    CancellationToken,
+) {
+    use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+    use rust_lightweight_agent::provider::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+    let url = http_mcp_tools(Some(Duration::from_millis(800)), json!([{"name":"echo"}])).await;
+    let dir = std::env::temp_dir().join(format!("rla-bgmcp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (llm, bodies) = llm_recorder().await;
+    let harness = Harness::new(HarnessConfig {
+        cwd: dir.clone(),
+        agent_dir: Some(dir.join("agent-home")),
+        auto_discover_mcp: false,
+        mcp_servers: vec![http_cfg("slow", url, None)],
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(llm, "m"));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel = CancellationToken::new();
+    tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx,
+        cancel.clone(),
+    ));
+    (cmd_tx, out_rx, bodies, cancel)
+}
+
+#[tokio::test]
+async fn rpc_get_state_answers_while_mcp_connects() {
+    let (cmd_tx, mut out_rx, _bodies, cancel) = rpc_with_slow_mcp().await;
+    let t0 = Instant::now();
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"g1","type":"get_state"})).unwrap())
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["id"], "g1");
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t0.elapsed()
+    );
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == "event" && v["event"]["type"] == "mcp_ready" {
+            assert_eq!(v["event"]["servers"][0]["connected"], true);
+            break;
+        }
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn rpc_prompt_waits_for_pending_mcp_connect() {
+    let (cmd_tx, mut out_rx, bodies, cancel) = rpc_with_slow_mcp().await;
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"p1","type":"prompt","message":"hi"})).unwrap())
+        .await
+        .unwrap();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    let first = bodies.lock().unwrap()[0].clone();
+    let req: Value = serde_json::from_str(&first).unwrap();
+    assert!(
+        req["tools"].to_string().contains("mcp__slow__echo"),
+        "{}",
+        req["tools"]
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn stream_rechecks_cancel_after_mcp_refresh() {
+    use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = split(c);
+    let (sr, mut sw) = split(s);
+    let (go_tx, mut go_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let hang = Arc::new(AtomicBool::new(false));
+    let h2 = hang.clone();
+    tokio::spawn(async move {
+        let mut sr = BufReader::new(sr);
+        loop {
+            tokio::select! {
+                Some(()) = go_rx.recv() => {
+                    h2.store(true, Ordering::SeqCst);
+                    send(&mut sw, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})).await;
+                }
+                line = read_json_opt(&mut sr) => {
+                    let Some(r) = line else { break };
+                    let result = match r["method"].as_str() {
+                        Some("initialize") => json!({"protocolVersion":"2025-11-25","capabilities":{}}),
+                        Some("tools/list") if h2.load(Ordering::SeqCst) => continue,
+                        Some("tools/list") => json!({"tools":[{"name":"a"}]}),
+                        Some("resources/list") => json!({"resources":[]}),
+                        Some("resources/templates/list") => json!({"resourceTemplates":[]}),
+                        Some("prompts/list") => json!({"prompts":[]}),
+                        _ => continue,
+                    };
+                    if r.get("id").is_some() {
+                        send(&mut sw, json!({"jsonrpc":"2.0","id":r["id"],"result":result})).await;
+                    }
+                }
+            }
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("rla-mcp-streamcancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = McpManager::connect_io("fake", cr, cw, &dir).await;
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+    impl rust_lightweight_agent::provider::ModelProvider for Counting {
+        async fn stream(
+            &mut self,
+            _req: rust_lightweight_agent::provider::ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> Result<
+            rust_lightweight_agent::agent::events::EventStream<
+                Value,
+                rust_lightweight_agent::agent::types::Message,
+            >,
+            String,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("provider reached".into())
+        }
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: dir.clone(),
+        agent_dir: Some(dir.join("agent-home")),
+        auto_discover_mcp: false,
+        ..Default::default()
+    })
+    .unwrap();
+    harness.attach_mcp(mgr).unwrap();
+    go_tx.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut provider = Counting(calls.clone());
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    let res = harness.prompt("hi", &mut provider, None, cancel).await;
+    assert_eq!(res.unwrap_err(), "Operation aborted");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "provider was called");
 }

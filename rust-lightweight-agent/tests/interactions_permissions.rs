@@ -965,6 +965,9 @@ async fn mcp_server_statuses_and_get_mcp_status_rpc() {
         &[],
     );
 
+    // MCP connects in the background; wait for it to attach before querying status.
+    rpc.wait_matching(|m| m["type"] == "event" && m["event"]["type"] == "mcp_ready")
+        .await;
     rpc.send(json!({"id": "ms1", "type": "get_mcp_status"}));
     let ms = rpc
         .wait_matching(|m| m["type"] == "response" && m["id"] == "ms1")

@@ -278,14 +278,15 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let mut p = OpenAiCompatibleProvider::new(provider);
+            if rpc {
+                // MCP connects in the background of the session.
+                run_stdin_rpc(h, p, cancel).await;
+                return ExitCode::SUCCESS;
+            }
             if let Err(err) = h.connect_mcp().await {
                 eprintln!("mcp init failed: {err}");
                 return ExitCode::FAILURE;
-            }
-            let mut p = OpenAiCompatibleProvider::new(provider);
-            if rpc {
-                run_stdin_rpc(h, p, cancel).await;
-                return ExitCode::SUCCESS;
             }
             let prompt_text = match prompt {
                 Some(text) => text,
