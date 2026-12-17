@@ -685,3 +685,110 @@ async fn anthropic_refusal_maps_to_error() {
     assert_eq!(stop, StopReason::Error);
     assert_eq!(err, "Provider stopped: refusal");
 }
+
+/// Reads one HTTP request (headers + Content-Length body) and returns the body text.
+async fn read_full_body(sock: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                return String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Sends one Anthropic request through the public provider; returns the JSON body the mock received.
+async fn anthropic_request_body(
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    thinking_level: &str,
+) -> serde_json::Value {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let body = read_full_body(&mut s).await;
+        let _ = tx.send(body);
+        let sse = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let resp = format!("{HEAD}{sse}");
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| {
+        c.api_protocol = ApiProtocol::AnthropicMessages;
+        c.max_tokens = max_tokens;
+        c.temperature = temperature;
+    });
+    let mut r = req();
+    r.thinking_level = thinking_level.into();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx_ev = p.stream(r, CancellationToken::new()).await.unwrap();
+        while rx_ev.recv().await.is_some() {}
+    })
+    .await
+    .expect("must not hang");
+    let raw = rx.await.expect("request recorded");
+    serde_json::from_str(&raw).expect("request body is JSON")
+}
+
+#[tokio::test]
+async fn anthropic_thinking_omits_temperature() {
+    let body = anthropic_request_body(None, Some(0.2), "medium").await;
+    assert!(body.get("thinking").is_some(), "{body}");
+    assert!(body.get("temperature").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_default_max_tokens() {
+    let body = anthropic_request_body(None, None, "off").await;
+    assert_eq!(body["max_tokens"], json!(8192), "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_default_max_tokens_leaves_answer_room_with_thinking() {
+    // No configured limit: the thinking budget is added on top of the 8192 default.
+    let body = anthropic_request_body(None, None, "high").await;
+    assert_eq!(body["thinking"]["budget_tokens"], json!(8192), "{body}");
+    assert_eq!(body["max_tokens"], json!(16384), "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_temperature_kept_without_thinking() {
+    let body = anthropic_request_body(None, Some(0.2), "off").await;
+    assert!(body.get("thinking").is_none(), "{body}");
+    let t = body["temperature"].as_f64().expect("temperature present");
+    assert!((t - 0.2).abs() < 1e-6, "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_thinking_budget_stays_within_bounds() {
+    // Anthropic: 1024 <= budget_tokens < max_tokens whenever `thinking` is sent.
+    for max in [None, Some(8192), Some(2000), Some(1280), Some(1100)] {
+        for level in ["minimal", "low", "medium", "high", "xhigh"] {
+            let body = anthropic_request_body(max, None, level).await;
+            let max_sent = body["max_tokens"].as_u64().unwrap();
+            if let Some(t) = body.get("thinking") {
+                let b = t["budget_tokens"].as_u64().unwrap();
+                assert!(
+                    b >= 1024 && b < max_sent,
+                    "level {level} max {max_sent}: {body}"
+                );
+            }
+        }
+    }
+}

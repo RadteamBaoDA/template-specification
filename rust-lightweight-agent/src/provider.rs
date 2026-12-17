@@ -1918,6 +1918,9 @@ fn build_openai_payload(
     body
 }
 
+/// Default `max_tokens` for Anthropic requests when the model spec has none (D-26).
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8192;
+
 fn build_anthropic_payload(
     model: &str,
     messages: &[Message],
@@ -1930,17 +1933,22 @@ fn build_anthropic_payload(
     let mut system_parts = Vec::new();
     let mut out_msgs = Vec::new();
     let cc = cache_control_value(cache_retention);
-    let resolved_max = max_tokens.unwrap_or(4096);
-    // Single decision: the `thinking` param and the replay gate both read this.
-    let thinking_budget = match thinking_level {
+    let level_budget: Option<u32> = match thinking_level {
         "minimal" => Some(1024),
         "low" => Some(2048),
         "medium" => Some(4096),
         "high" | "xhigh" => Some(8192),
         _ => None,
-    }
-    .filter(|_| resolved_max > 1024)
-    .map(|budget| budget.min(resolved_max - 256));
+    };
+    // `max_tokens` covers thinking plus the answer: with no configured limit the thinking
+    // budget is added on top of the default so the answer keeps its full room.
+    let resolved_max =
+        max_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS + level_budget.unwrap_or(0));
+    // Single decision: the `thinking` param and the replay gate both read this.
+    // Budget = min(level, max - 256) must be >= 1024 (Anthropic minimum), so require max >= 1280.
+    let thinking_budget = level_budget
+        .filter(|_| resolved_max >= 1280)
+        .map(|budget| budget.min(resolved_max - 256));
     let thinking_enabled = thinking_budget.is_some();
 
     for msg in messages {
@@ -2104,7 +2112,8 @@ fn build_anthropic_payload(
             body["system"] = json!(joined);
         }
     }
-    if let Some(temp) = temperature {
+    // Anthropic rejects `temperature` alongside extended thinking.
+    if let Some(temp) = temperature.filter(|_| !thinking_enabled) {
         body["temperature"] = json!(temp);
     }
     if let Some(budget_tokens) = thinking_budget {
