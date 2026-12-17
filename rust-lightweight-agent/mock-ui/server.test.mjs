@@ -1,0 +1,121 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import { createSandboxServer } from "./server.mjs";
+
+async function withSrv(opts, fn) {
+  const srv = createSandboxServer({ port: 0, sandboxMode: "local", ...opts });
+  const { port, host } = await srv.listen();
+  try {
+    await fn({ srv, port, host, base: `http://127.0.0.1:${port}`, auth: { headers: { Authorization: `Bearer ${srv.token}` } } });
+  } finally {
+    await srv.close();
+  }
+}
+
+function rawGet(port, headers) {
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port, path: "/api/status", headers }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    r.on("error", reject);
+    r.end();
+  });
+}
+
+function upgrade(port, query, origin) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, "127.0.0.1", () => {
+      s.write(
+        [
+          `GET /ws${query} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          ...(origin ? [`Origin: ${origin}`] : []),
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+    s.once("data", (d) => {
+      s.destroy();
+      resolve(d.toString().split("\r\n")[0]);
+    });
+    s.on("close", () => resolve(""));
+  });
+}
+
+test("binds loopback by default", () =>
+  withSrv({}, async ({ host }) => assert.equal(host, "127.0.0.1")));
+
+test("api requires token", () =>
+  withSrv({}, async ({ base, auth }) => {
+    assert.equal((await fetch(`${base}/api/status`)).status, 401);
+    assert.equal((await fetch(`${base}/api/status`, auth)).status, 200);
+  }));
+
+test("token compare rejects wrong token of equal length", () =>
+  withSrv({}, async ({ base, srv }) => {
+    const bad = "0".repeat(srv.token.length);
+    const r = await fetch(`${base}/api/status`, { headers: { Authorization: `Bearer ${bad}` } });
+    assert.equal(r.status, 401);
+  }));
+
+test("rejects foreign Origin even with token", () =>
+  withSrv({}, async ({ base, srv }) => {
+    const r = await fetch(`${base}/api/status`, {
+      headers: { Authorization: `Bearer ${srv.token}`, Origin: "http://evil.example" },
+    });
+    assert.equal(r.status, 403);
+  }));
+
+test("rejects foreign Host (DNS rebinding)", () =>
+  withSrv({}, async ({ port, srv }) => {
+    const st = await rawGet(port, { Host: `evil.example:${port}`, Authorization: `Bearer ${srv.token}` });
+    assert.equal(st, 403);
+  }));
+
+test("mock-llm requires token as bearer or x-api-key", () =>
+  withSrv({}, async ({ base, srv }) => {
+    const post = (path, headers) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }], model: "m" }),
+      }).then(async (r) => {
+        await r.text();
+        return r.status;
+      });
+    assert.equal(await post("/mock-llm/v1/chat/completions", {}), 401);
+    assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${srv.token}` }), 200);
+    assert.equal(await post("/mock-llm/v1/messages", { "x-api-key": srv.token }), 200);
+  }));
+
+test("index embeds token meta on loopback bind", () =>
+  withSrv({}, async ({ base, srv }) => {
+    const r = await fetch(`${base}/`);
+    assert.equal(r.status, 200);
+    assert.ok((await r.text()).includes(`content="${srv.token}"`));
+  }));
+
+test("ws upgrade needs token and allowed origin", () =>
+  withSrv({}, async ({ port, srv }) => {
+    assert.match(await upgrade(port, ""), /^HTTP\/1\.1 401/);
+    assert.match(await upgrade(port, `?token=${srv.token}`, `http://127.0.0.1:${port}`), /^HTTP\/1\.1 101/);
+  }));
+
+test("ws_rejects_other_localhost_origin", () =>
+  withSrv({}, async ({ port, srv }) => {
+    assert.match(await upgrade(port, `?token=${srv.token}`, "http://localhost:9999"), /^HTTP\/1\.1 403/);
+  }));
+
+test("non-loopback bind requires token for index", () =>
+  withSrv({ bindHost: "0.0.0.0" }, async ({ base, srv }) => {
+    assert.equal((await fetch(`${base}/`)).status, 401);
+    assert.equal((await fetch(`${base}/?token=${srv.token}`)).status, 200);
+  }));

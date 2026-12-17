@@ -6,7 +6,8 @@ import crypto from "node:crypto";
 import { createSandboxServer } from "./server.mjs";
 
 class TestWsClient {
-  constructor(port, host = "127.0.0.1") {
+  constructor(port, host = "127.0.0.1", token = "") {
+    this.token = token;
     this.port = port;
     this.host = host;
     this.queue = [];
@@ -21,7 +22,7 @@ class TestWsClient {
       const sock = net.createConnection({ host: this.host, port: this.port }, () => {
         sock.write(
           [
-            "GET /ws HTTP/1.1",
+            `GET /ws?token=${this.token} HTTP/1.1`,
             `Host: ${this.host}:${this.port}`,
             "Upgrade: websocket",
             "Connection: Upgrade",
@@ -173,11 +174,13 @@ async function run() {
   const srv = createSandboxServer({ port: 0, bindHost: "127.0.0.1", sandboxMode: mode });
   const { port } = await srv.listen();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const ws = new TestWsClient(port);
+  const afetch = (u, o = {}) =>
+    fetch(u, { ...o, headers: { ...o.headers, Authorization: `Bearer ${srv.token}` } });
+  const ws = new TestWsClient(port, "127.0.0.1", srv.token);
 
   try {
     // 1. HTML FE exposes Permission Mode selector, Interaction Panel & test controls
-    const htmlResp = await fetch(`${baseUrl}/`);
+    const htmlResp = await afetch(`${baseUrl}/`);
     assert.equal(htmlResp.status, 200);
     const html = await htmlResp.text();
     assert.ok(html.includes("id=\"permissionMode\""));
@@ -186,7 +189,7 @@ async function run() {
     assert.ok(html.includes("Test Ask User"));
 
     // 2. Bypass mode: runs write + bash with ZERO interaction_request prompts
-    const start1 = await fetch(`${baseUrl}/api/sandbox/start`, {
+    const start1 = await afetch(`${baseUrl}/api/sandbox/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode, permissionMode: "bypass", projectTrust: "always", noMcp: true }),
@@ -291,7 +294,7 @@ async function run() {
 
     // 6. Restart in permissionMode=ask + projectTrust=ask -> verify FE trust prompt & approval flow
     ws.drainQueue();
-    const start2 = await fetch(`${baseUrl}/api/sandbox/start`, {
+    const start2 = await afetch(`${baseUrl}/api/sandbox/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode, permissionMode: "ask", projectTrust: "ask", noMcp: true }),

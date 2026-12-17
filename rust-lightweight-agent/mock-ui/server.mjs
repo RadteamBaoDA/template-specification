@@ -78,7 +78,7 @@ export function getRuntimeConfig() {
 }
 
 const PORT = Number(process.env.PORT ?? 3456);
-const HOST = process.env.BIND_HOST ?? "0.0.0.0";
+const HOST = process.env.BIND_HOST ?? "127.0.0.1";
 const DEFAULT_SANDBOX_MODE = process.env.SANDBOX_MODE ?? "local";
 const DEFAULT_SANDBOX_IMAGE = process.env.SANDBOX_IMAGE ?? "rust-lightweight-agent:sandbox";
 const OPENSANDBOX_URL = (process.env.OPENSANDBOX_URL ?? "http://127.0.0.1:8080/v1").replace(/\/+$/, "");
@@ -1319,6 +1319,41 @@ export function createSandboxServer({
   const browserClients = new Set();
   const openSockets = new Set();
   let closePromise = null;
+  const uiToken = crypto.randomBytes(32).toString("hex");
+  const loopback = ["127.0.0.1", "localhost", "::1"].includes(bindHost);
+  const extraOrigins = (process.env.MOCK_UI_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  function tokenOk(candidate) {
+    if (typeof candidate !== "string") return false;
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(uiToken);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  // The only request gate: called first by the HTTP handler and by `upgrade`.
+  function authorize(req, url) {
+    const port = httpServer.address()?.port;
+    const hosts = [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
+    if (loopback && !hosts.includes(String(req.headers.host || "").toLowerCase())) {
+      return { ok: false, status: 403, error: "Host not allowed" };
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      const allowed = hosts.map((h) => `http://${h}`).concat(extraOrigins);
+      if (!allowed.includes(origin)) return { ok: false, status: 403, error: "Origin not allowed" };
+    }
+    const p = url.pathname;
+    if (p === "/" && loopback) return { ok: true };
+    const auth = String(req.headers.authorization || "");
+    let cand = auth.startsWith("Bearer ") ? auth.slice(7) : undefined;
+    if (cand === undefined && p.startsWith("/mock-llm/")) cand = req.headers["x-api-key"];
+    if (cand === undefined && (p === "/" || p === "/ws")) cand = url.searchParams.get("token") ?? undefined;
+    if (!tokenOk(cand)) return { ok: false, status: 401, error: "Unauthorized" };
+    return { ok: true };
+  }
   const state = {
     active: false,
     mode: sandboxMode,
@@ -1551,7 +1586,8 @@ export function createSandboxServer({
     const envMap = {
       SANDBOX_TOKEN: token,
       OPENAI_BASE_URL: apiUrl,
-      OPENAI_API_KEY: rawApiKey,
+      // The built-in mock LLM is gated by the UI token (D-1).
+      OPENAI_API_KEY: apiUrl === defaultMockBase ? uiToken : rawApiKey,
       AGENT_MODEL: modelId,
       AGENT_PROVIDER: provider,
       AGENT_API_PROTOCOL: protocol,
@@ -1825,8 +1861,15 @@ export function createSandboxServer({
   const httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     try {
+      const gate = authorize(req, url);
+      if (!gate.ok) {
+        jsonRes(res, gate.status, { error: gate.error });
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/") {
-        const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+        const html = fs
+          .readFileSync(INDEX_HTML_PATH, "utf8")
+          .replace("</head>", () => `<meta name="mock-ui-token" content="${uiToken}">\n</head>`);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
         return;
@@ -1926,6 +1969,12 @@ export function createSandboxServer({
       socket.destroy();
       return;
     }
+    const gate = authorize(req, url);
+    if (!gate.ok) {
+      socket.write(`HTTP/1.1 ${gate.status} ${gate.error}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
     const ws = acceptServerWs(req, socket);
     if (!ws) return;
     browserClients.add(ws);
@@ -1953,6 +2002,7 @@ export function createSandboxServer({
 
   return {
     httpServer,
+    token: uiToken,
     startSandbox,
     stopSandbox,
     getStatusPayload,
@@ -2009,8 +2059,11 @@ export function createSandboxServer({
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const srv = createSandboxServer();
-  srv.listen().then(({ port }) => {
-    console.log(`Mock UI + OpenSandbox/Docker BE listening on http://127.0.0.1:${port}`);
+  srv.listen().then(({ port, host }) => {
+    const loop = ["127.0.0.1", "localhost", "::1"].includes(host);
+    console.log(
+      `Mock UI + OpenSandbox/Docker BE listening on http://${host}:${port}/${loop ? "" : `?token=${srv.token}`}`,
+    );
     console.log(`Sandbox mode: ${DEFAULT_SANDBOX_MODE}, image: ${DEFAULT_SANDBOX_IMAGE}`);
   });
   let shuttingDown = false;

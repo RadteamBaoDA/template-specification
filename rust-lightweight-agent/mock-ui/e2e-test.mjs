@@ -4,7 +4,8 @@ import crypto from "node:crypto";
 import { createSandboxServer } from "./server.mjs";
 
 class TestWsClient {
-  constructor(port, host = "127.0.0.1") {
+  constructor(port, host = "127.0.0.1", token = "") {
+    this.token = token;
     this.port = port;
     this.host = host;
     this.queue = [];
@@ -19,7 +20,7 @@ class TestWsClient {
       const sock = net.createConnection({ host: this.host, port: this.port }, () => {
         sock.write(
           [
-            "GET /ws HTTP/1.1",
+            `GET /ws?token=${this.token} HTTP/1.1`,
             `Host: ${this.host}:${this.port}`,
             "Upgrade: websocket",
             "Connection: Upgrade",
@@ -158,18 +159,20 @@ async function run() {
   const srv = createSandboxServer({ port: 0, bindHost: "0.0.0.0", sandboxMode: "docker" });
   const { port } = await srv.listen();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const ws = new TestWsClient(port);
+  const afetch = (u, o = {}) =>
+    fetch(u, { ...o, headers: { ...o.headers, Authorization: `Bearer ${srv.token}` } });
+  const ws = new TestWsClient(port, "127.0.0.1", srv.token);
 
   try {
     // 1. HTML FE serves with Context Inspector panel
-    const htmlResp = await fetch(`${baseUrl}/`);
+    const htmlResp = await afetch(`${baseUrl}/`);
     assert.equal(htmlResp.status, 200);
     const html = await htmlResp.text();
     assert.ok(html.includes("Auto-compact at"));
     assert.ok(html.includes("Custom agents"));
 
     // 2. Start Linux Docker sandbox container running rust-lightweight-agent wss-serve
-    const startResp = await fetch(`${baseUrl}/api/sandbox/start`, {
+    const startResp = await afetch(`${baseUrl}/api/sandbox/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "docker" }),
@@ -265,7 +268,7 @@ async function run() {
     assert.equal(planResp.payload.data.items.length, 3);
     assert.ok(planResp.payload.data.items.every((it) => it.state === "done"));
 
-    const appResp = await fetch(`${baseUrl}/api/workspace/file?path=app.py`);
+    const appResp = await afetch(`${baseUrl}/api/workspace/file?path=app.py`);
     const appData = await appResp.json();
     assert.ok(appData.content.includes("if n > 0:"));
 

@@ -387,9 +387,13 @@
     const toolCards = new Map();
     const pendingInteractions = new Map();
 
+    const TOKEN = document.querySelector('meta[name="mock-ui-token"]')?.content || "";
+    const api = (url, opts = {}) =>
+      fetch(url, { ...opts, headers: { ...opts.headers, Authorization: `Bearer ${TOKEN}` } });
+
     function connectUiWs() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === "sandbox_status") {
@@ -812,14 +816,14 @@
     };
 
     async function refreshFiles() {
-      const resp = await fetch("/api/workspace/files");
+      const resp = await api("/api/workspace/files");
       const data = await resp.json();
       $("fileList").innerHTML = "";
       for (const f of data.files || []) {
         const b = document.createElement("button");
         b.textContent = f;
         b.onclick = async () => {
-          const r = await fetch(`/api/workspace/file?path=${encodeURIComponent(f)}`);
+          const r = await api(`/api/workspace/file?path=${encodeURIComponent(f)}`);
           const d = await r.json();
           $("fileContent").textContent = d.content || d.error || "";
         };
@@ -830,7 +834,7 @@
     $("btnStart").onclick = async () => {
       $("btnStart").disabled = true;
       try {
-        const resp = await fetch("/api/sandbox/start", {
+        const resp = await api("/api/sandbox/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -866,7 +870,7 @@
       $("graphifyBadge").className = "badge warn";
       $("graphifyStatus").textContent = "Cloning repo & indexing Graphify graph...";
       try {
-        const resp = await fetch("/api/repo/prepare", {
+        const resp = await api("/api/repo/prepare", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -903,7 +907,7 @@
     };
     $("btnApplyPermMode").onclick = () => sendRpc({ type: "set_permission_mode", mode: $("permissionMode").value });
     $("btnClearGrants").onclick = () => sendRpc({ type: "clear_permission_grants" });
-    $("btnStop").onclick = () => fetch("/api/sandbox/stop", { method: "POST" });
+    $("btnStop").onclick = () => api("/api/sandbox/stop", { method: "POST" });
     $("btnCompact").onclick = () => sendRpc({ type: "compact" });
     $("btnReset").onclick = () => sendRpc({ type: "reset" });
     $("btnRefreshFiles").onclick = refreshFiles;
@@ -970,7 +974,7 @@
 
     async function loadRuntimeDefaults() {
       try {
-        const resp = await fetch("/api/config");
+        const resp = await api("/api/config");
         if (!resp.ok) return;
         const cfg = await resp.json();
         if (cfg.sandboxMode) $("sandboxMode").value = cfg.sandboxMode;
