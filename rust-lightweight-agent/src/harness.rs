@@ -1690,7 +1690,10 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
         if tool_call.name == "ask_user" {
             return execute_ask_user_tool(&self.interactions, tool_call, args, &self.cancel).await;
         }
-        self.registry.execute(tool_call, args, &self.cancel).await
+        let res = self.registry.execute(tool_call, args, &self.cancel).await;
+        // `tool_search` may have activated deferred tools for the next request.
+        self.declarations = self.registry.declarations();
+        res
     }
 }
 
@@ -1822,6 +1825,16 @@ async fn run_delegated_subagent<P: ModelProvider>(
     )?
     .with_shell_env(shell_env.clone())
     .with_file_times(parent_registry.file_times());
+    if agent.tools_declared {
+        let allow = agent
+            .tools
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| t.starts_with("mcp__"))
+            .map(str::to_owned)
+            .collect();
+        sub_reg = sub_reg.with_mcp_allowlist(allow);
+    }
     if mcp_only {
         sub_reg.clear_builtin_tools();
     }

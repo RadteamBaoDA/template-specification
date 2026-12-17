@@ -88,6 +88,8 @@ pub struct ToolRegistry {
     deferred: Arc<Mutex<BTreeSet<String>>>,
     mcp: Option<Arc<McpManager>>,
     mcp_remote: BTreeMap<String, (String, String)>,
+    /// D-33: `None` = every MCP tool; `Some` = only names matching a pattern (exact or trailing `*`).
+    mcp_allow: Option<Vec<String>>,
     mutation_queue: file_mutation_queue::FileMutationQueue,
     file_times: FileTimes,
 }
@@ -138,6 +140,7 @@ impl ToolRegistry {
             deferred: Arc::new(Mutex::new(BTreeSet::new())),
             mcp: None,
             mcp_remote: BTreeMap::new(),
+            mcp_allow: None,
             mutation_queue: file_mutation_queue::FileMutationQueue::new(),
             file_times: FileTimes::default(),
         })
@@ -179,8 +182,26 @@ impl ToolRegistry {
         self
     }
 
+    /// Limit MCP tools to names equal to a pattern or prefixed by a pattern's text before a trailing `*`.
+    /// Set before `attach_mcp`. Resource tools are not auto-added under an allowlist.
+    pub fn with_mcp_allowlist(mut self, patterns: Vec<String>) -> Self {
+        self.mcp_allow = Some(patterns);
+        self
+    }
+
+    fn mcp_allowed(&self, name: &str) -> bool {
+        self.mcp_allow.as_ref().is_none_or(|ps| {
+            ps.iter().any(|p| match p.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => p == name,
+            })
+        })
+    }
+
     pub fn attach_mcp(&mut self, manager: Arc<McpManager>) {
-        if !manager.resources().is_empty() || !manager.resource_templates().is_empty() {
+        if self.mcp_allow.is_none()
+            && (!manager.resources().is_empty() || !manager.resource_templates().is_empty())
+        {
             for rtool in [
                 "list_mcp_resources",
                 "list_mcp_resource_templates",
@@ -222,6 +243,9 @@ impl ToolRegistry {
         self.order.retain(|n| !stale.contains(n));
         let mut any_deferred = false;
         for info in &infos {
+            if !self.mcp_allowed(&info.qualified_name) {
+                continue;
+            }
             let known = self.mcp_remote.contains_key(&info.qualified_name);
             if !known && self.tools.contains_key(&info.qualified_name) {
                 continue;

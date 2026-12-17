@@ -1685,3 +1685,256 @@ async fn stdio_drop_kills_grandchild_unix() {
     assert!(!alive, "grandchild survived");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Task 22: subagent MCP allowlist (D-33) ----
+
+/// HTTP MCP stub with tools `a` and `b`; records the name of each `tools/call`.
+async fn allowlist_mcp() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c2 = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls = c2.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}}})
+                    }
+                    "tools/list" => json!({"tools":[
+                        {"name":"a","description":"tool a","inputSchema":{"type":"object","properties":{}}},
+                        {"name":"b","description":"tool b","inputSchema":{"type":"object","properties":{}}}]}),
+                    "tools/call" => {
+                        let n = req["params"]["name"].as_str().unwrap_or("").to_owned();
+                        calls.lock().unwrap().push(n.clone());
+                        json!({"content":[{"type":"text","text":format!("called:{n}")}],"isError":false})
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/mcp"), calls)
+}
+
+/// Scripted OpenAI-style SSE mock: answers request i with turns[i]; records every request body.
+async fn scripted_llm(turns: Vec<Vec<Value>>) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let r2 = reqs.clone();
+    tokio::spawn(async move {
+        for turn in turns {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut reader = BufReader::new(&mut sock);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+            r2.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            let mut data = String::new();
+            for c in turn {
+                data.push_str(&format!("data: {c}\n\n"));
+            }
+            data.push_str("data: [DONE]\n\n");
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                        data.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), reqs)
+}
+
+fn tool_call_turn(id: &str, name: &str, args: &str) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]},"finish_reason":"tool_calls"}]}),
+    ]
+}
+
+fn text_turn(t: &str) -> Vec<Value> {
+    vec![json!({"choices":[{"delta":{"content":t},"finish_reason":"stop"}]})]
+}
+
+/// Parent delegates to agent `ag` (frontmatter `tools_line`), then the scripted child turns run.
+/// Returns (all requests, MCP tools/call names). Request 0 is the parent's, 1.. are the child's.
+async fn delegate_with_mcp(
+    tools_line: &str,
+    child: Vec<Vec<Value>>,
+    defer: bool,
+) -> (Vec<Value>, Vec<String>) {
+    use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+    use rust_lightweight_agent::provider::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+    let (mcp_url, calls) = allowlist_mcp().await;
+    let dir = std::env::temp_dir().join(format!(
+        "rla-allow-{}-{}",
+        std::process::id(),
+        tools_line.len() + child.len() + usize::from(defer)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".agents").join("agents")).unwrap();
+    std::fs::write(
+        dir.join(".agents").join("agents").join("ag.md"),
+        format!("---\nname: ag\ndescription: d\n{tools_line}\n---\nGo."),
+    )
+    .unwrap();
+    let mut turns = vec![tool_call_turn(
+        "d1",
+        "delegate_agent",
+        r#"{"agent":"ag","task":"t"}"#,
+    )];
+    turns.extend(child);
+    turns.push(text_turn("done"));
+    let (llm, reqs) = scripted_llm(turns).await;
+    let mut cfg = http_cfg("srv", mcp_url, None);
+    cfg.defer_tools = defer;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: dir.clone(),
+        agent_dir: Some(dir.join("agent-home")),
+        auto_discover_mcp: false,
+        mcp_servers: vec![cfg],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut oc = OpenAiCompatibleConfig::new(llm, "m");
+    oc.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(oc);
+    harness.connect_mcp().await.unwrap();
+    harness
+        .prompt("go", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let reqs = reqs.lock().unwrap().clone();
+    let calls = calls.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    (reqs, calls)
+}
+
+fn declared(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn subagent_mcp_tools_follow_allowlist() {
+    let (reqs, _) = delegate_with_mcp(
+        "tools: read, mcp__srv__a",
+        vec![text_turn("child done")],
+        false,
+    )
+    .await;
+    let d = declared(&reqs[1]);
+    assert!(d.contains(&"mcp__srv__a".into()), "{d:?}");
+    assert!(!d.contains(&"mcp__srv__b".into()), "{d:?}");
+}
+
+#[tokio::test]
+async fn subagent_declared_tools_without_mcp_gets_no_mcp() {
+    let (reqs, _) = delegate_with_mcp("tools: read", vec![text_turn("child done")], false).await;
+    let d = declared(&reqs[1]);
+    assert!(d.contains(&"read".into()), "{d:?}");
+    assert!(!d.iter().any(|n| n.starts_with("mcp__")), "{d:?}");
+}
+
+#[tokio::test]
+async fn subagent_mcp_prefix_pattern() {
+    let (reqs, _) =
+        delegate_with_mcp("tools: mcp__srv__*", vec![text_turn("child done")], false).await;
+    let mut d = declared(&reqs[1]);
+    d.sort();
+    assert_eq!(d, vec!["mcp__srv__a", "mcp__srv__b"]);
+}
+
+#[tokio::test]
+async fn subagent_cannot_call_unlisted_mcp_tool() {
+    let (reqs, calls) = delegate_with_mcp(
+        "tools: read, mcp__srv__a",
+        vec![
+            tool_call_turn("c1", "mcp__srv__b", "{}"),
+            text_turn("child done"),
+        ],
+        false,
+    )
+    .await;
+    assert!(
+        calls.is_empty(),
+        "unlisted tool reached the server: {calls:?}"
+    );
+    let follow = reqs[2].to_string();
+    assert!(follow.contains("not found"), "{follow}");
+}
+
+#[tokio::test]
+async fn subagent_tool_search_activates_next_turn() {
+    // Both server tools start deferred; only `a` is allowed.
+    let (reqs, calls) = delegate_with_mcp(
+        "tools: read, mcp__srv__a",
+        vec![
+            tool_call_turn("c1", "tool_search", r#"{"query":"*"}"#),
+            tool_call_turn("c2", "mcp__srv__a", "{}"),
+            text_turn("child done"),
+        ],
+        true,
+    )
+    .await;
+    let first = declared(&reqs[1]);
+    assert!(!first.contains(&"mcp__srv__a".into()), "{first:?}");
+    let second = declared(&reqs[2]);
+    assert!(second.contains(&"mcp__srv__a".into()), "{second:?}");
+    assert!(!second.contains(&"mcp__srv__b".into()), "{second:?}");
+    assert_eq!(calls, vec!["a"]);
+}
