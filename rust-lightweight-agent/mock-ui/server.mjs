@@ -91,7 +91,7 @@ function execFileAsync(cmd, args, opts = {}) {
     execFile(
       cmd,
       args,
-      { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, ...opts },
+      { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, ...opts, shell: false },
       (err, stdout, stderr) => {
         if (err) {
           const msg = `${cmd} ${args.join(" ")} failed: ${stderr || stdout || err.message}`;
@@ -109,6 +109,62 @@ function repoSlugFromUrl(repoUrl) {
   const parts = cleaned.split(/[/:]/).filter(Boolean);
   const tail = parts.slice(-2).join("-") || "repo";
   return tail.replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+function badRequest(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+const START_KEYS = new Set(
+  "mode workspaceSource repoUrl branch indexWithGraphify forceReindex apiProtocol apiUrl apiKey modelId provider thinkingLevel temperature maxTokens contextWindow modelsJson permissionMode projectTrust deferTools nonInteractive noMcp maxTurns".split(" "),
+);
+const REPO_KEYS = new Set(["repoUrl", "branch", "indexWithGraphify", "forceReindex"]);
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+const CHILD_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function validateRepoRequest(body = {}) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("body must be an object");
+  for (const k of Object.keys(body)) if (!REPO_KEYS.has(k)) throw badRequest(`unknown field: ${k}`);
+  const cfg = getRuntimeConfig();
+  const repoUrl = String(body.repoUrl || cfg.targetRepoUrl || "").trim();
+  let u;
+  try {
+    u = new URL(repoUrl);
+  } catch {
+    throw badRequest("repoUrl must be an https:// URL");
+  }
+  if (u.protocol !== "https:" || !u.hostname || u.username || u.password || /\s/.test(repoUrl))
+    throw badRequest("repoUrl must be an https:// URL without credentials");
+  const branch = String(body.branch ?? cfg.targetRepoBranch ?? "").trim();
+  if (branch && (!BRANCH_RE.test(branch) || branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock")))
+    throw badRequest("invalid branch");
+  const flag = (v, d) => {
+    if (v === undefined || v === null) return d;
+    if (typeof v !== "boolean") throw badRequest("indexWithGraphify and forceReindex must be booleans");
+    return v;
+  };
+  return {
+    repoUrl,
+    branch,
+    indexWithGraphify: flag(body.indexWithGraphify, true),
+    forceReindex: flag(body.forceReindex, false),
+  };
+}
+
+// Absolute path of `name` directly under rootDir; refuses traversal and symlinks that leave rootDir.
+export function confinedChild(rootDir, name) {
+  if (typeof name !== "string" || !CHILD_RE.test(name) || name.includes("..")) throw badRequest("invalid workspace name");
+  const realRoot = fs.realpathSync(rootDir);
+  const child = path.join(realRoot, name);
+  if (fs.existsSync(child) || fs.lstatSync(child, { throwIfNoEntry: false })) {
+    if (path.dirname(fs.realpathSync(child)) !== realRoot) throw badRequest("workspace escapes root");
+  }
+  return child;
+}
+
+function isInside(base, target) {
+  const r = path.relative(base, target);
+  return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
 }
 
 function readGraphifyStats(graphPath) {
@@ -130,24 +186,12 @@ function readGraphifyStats(graphPath) {
   };
 }
 
-export async function prepareRepoWorkspace({
-  repoUrl,
-  branch = "",
-  workspacesDir,
-  indexWithGraphify = true,
-  forceReindex = false,
-  uvxCmd,
-  graphifyPackage,
-} = {}) {
+export async function prepareRepoWorkspace(req = {}) {
+  const { repoUrl: targetUrl, branch: b, indexWithGraphify, forceReindex } = validateRepoRequest(req);
   const cfg = getRuntimeConfig();
-  const targetUrl = String(repoUrl || cfg.targetRepoUrl || "").trim();
-  if (!targetUrl) {
-    throw new Error("Repository URL is required");
-  }
-  const rootDir = path.resolve(workspacesDir || cfg.workspacesDir);
+  const rootDir = path.resolve(cfg.workspacesDir);
   fs.mkdirSync(rootDir, { recursive: true });
-  const slug = repoSlugFromUrl(targetUrl);
-  const repoDir = path.join(rootDir, slug);
+  const repoDir = confinedChild(rootDir, repoSlugFromUrl(targetUrl));
   let reusedClone = false;
 
   if (fs.existsSync(path.join(repoDir, ".git"))) {
@@ -156,11 +200,7 @@ export async function prepareRepoWorkspace({
     if (fs.existsSync(repoDir)) {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }
-    const cloneArgs = ["clone", "--depth", "1"];
-    const b = String(branch || cfg.targetRepoBranch || "").trim();
-    if (b) cloneArgs.push("--branch", b);
-    cloneArgs.push(targetUrl, repoDir);
-    await execFileAsync("git", cloneArgs);
+    await execFileAsync("git", ["clone", "--depth", "1", ...(b ? ["--branch", b] : []), "--", targetUrl, repoDir]);
   }
 
   let graphify = {
@@ -176,9 +216,7 @@ export async function prepareRepoWorkspace({
     const graphPath = path.join(repoDir, "graphify-out", "graph.json");
     const t0 = Date.now();
     if (!fs.existsSync(graphPath) || forceReindex) {
-      const uvx = uvxCmd || cfg.graphifyUvxCmd;
-      const pkg = graphifyPackage || cfg.graphifyPackage;
-      await execFileAsync(uvx, ["--from", pkg, "graphify", "update", repoDir, "--force"], {
+      await execFileAsync(cfg.graphifyUvxCmd, ["--from", cfg.graphifyPackage, "graphify", "update", repoDir, "--force"], {
         cwd: repoDir,
         env: {
           ...process.env,
@@ -200,7 +238,7 @@ export async function prepareRepoWorkspace({
 
   return {
     repoUrl: targetUrl,
-    branch: String(branch || cfg.targetRepoBranch || "").trim(),
+    branch: b,
     workspaceDir: repoDir,
     reusedClone,
     graphify,
@@ -1914,6 +1952,8 @@ export function createSandboxServer({
 
       if (req.method === "POST" && url.pathname === "/api/sandbox/start") {
         const body = await readJsonBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("body must be an object");
+        for (const k of Object.keys(body)) if (!START_KEYS.has(k)) throw badRequest(`unknown field: ${k}`);
         const status = await startSandbox(body);
         jsonRes(res, 200, status);
         return;
@@ -1934,13 +1974,24 @@ export function createSandboxServer({
 
       if (req.method === "GET" && url.pathname === "/api/workspace/file") {
         const rel = url.searchParams.get("path") || "";
-        const base = path.resolve(state.workspaceDir || DEMO_WORKSPACE_DIR);
-        const target = path.resolve(base, rel);
-        if (!target.startsWith(base + path.sep) && target !== base) {
+        const base = fs.realpathSync(path.resolve(state.workspaceDir || DEMO_WORKSPACE_DIR));
+        const lexical = path.resolve(base, rel);
+        if (!isInside(base, lexical)) {
           jsonRes(res, 403, { error: "Path outside workspace" });
           return;
         }
-        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        let target;
+        try {
+          target = fs.realpathSync(lexical);
+        } catch {
+          jsonRes(res, 404, { error: "File not found" });
+          return;
+        }
+        if (!isInside(base, target)) {
+          jsonRes(res, 403, { error: "Path outside workspace" });
+          return;
+        }
+        if (!fs.statSync(target).isFile()) {
           jsonRes(res, 404, { error: "File not found" });
           return;
         }
@@ -1968,7 +2019,7 @@ export function createSandboxServer({
 
       jsonRes(res, 404, { error: "Not found" });
     } catch (err) {
-      jsonRes(res, 500, { error: err.message });
+      jsonRes(res, err.status || 500, { error: err.message });
     }
   });
 

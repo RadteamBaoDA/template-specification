@@ -161,3 +161,62 @@ test("llmToken is separate and only valid on /mock-llm/*", () =>
     assert.equal(await post("/mock-llm/v1/messages", { "x-api-key": L }), 200);
     assert.equal(await post("/mock-llm/v1/chat/completions", { Authorization: `Bearer ${srv.token}` }), 401);
   }));
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { validateRepoRequest, confinedChild } from "./server.mjs";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "rla-confine-"));
+const postJson = (base, p, auth, body) =>
+  fetch(`${base}${p}`, { method: "POST", headers: { ...auth.headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+test("validateRepoRequest rejects option and non-https urls", () => {
+  for (const repoUrl of ["--upload-pack=touch /tmp/x", "file:///etc", "ext::sh -c id", "git@github.com:a/b", "https://"])
+    assert.throws(() => validateRepoRequest({ repoUrl }), { status: 400 });
+});
+test("validateRepoRequest rejects bad branch", () => {
+  for (const branch of ["-x", "a..b", "a b", "x;rm"]) assert.throws(() => validateRepoRequest({ repoUrl: "https://h/o/r", branch }), { status: 400 });
+});
+test("validateRepoRequest rejects unknown keys", () => {
+  for (const k of ["uvxCmd", "graphifyPackage", "workspacesDir"]) assert.throws(() => validateRepoRequest({ repoUrl: "https://h/o/r", [k]: "x" }), /unknown field/);
+});
+test("validateRepoRequest accepts a good request", () => {
+  assert.deepEqual(validateRepoRequest({ repoUrl: "https://h/o/r", branch: "feat/x-1", indexWithGraphify: false }), {
+    repoUrl: "https://h/o/r", branch: "feat/x-1", indexWithGraphify: false, forceReindex: false,
+  });
+});
+test("confinedChild refuses traversal", () => {
+  for (const n of ["..", ".", "../x", "a/b", ".git"]) assert.throws(() => confinedChild(root, n), { status: 400 });
+  assert.equal(confinedChild(root, "o-r"), path.join(fs.realpathSync(root), "o-r"));
+});
+test("confinedChild refuses symlink leaving root", { skip: process.platform === "win32" }, () => {
+  fs.symlinkSync(os.tmpdir(), path.join(root, "evil"));
+  assert.throws(() => confinedChild(root, "evil"), { status: 400 });
+});
+test("POST /api/repo/prepare with injected url returns 400", () =>
+  withSrv({}, async ({ base, auth }) => {
+    assert.equal((await postJson(base, "/api/repo/prepare", auth, { repoUrl: "--upload-pack=x" })).status, 400);
+    assert.equal((await postJson(base, "/api/repo/prepare", auth, { repoUrl: "https://h/o/r", uvxCmd: "calc" })).status, 400);
+  }));
+test("POST /api/sandbox/start rejects unknown keys", () =>
+  withSrv({}, async ({ base, auth }) => {
+    assert.equal((await postJson(base, "/api/sandbox/start", auth, { workspacesDir: "/" })).status, 400);
+  }));
+test("workspace file read: allowed, traversal and symlink escape", () =>
+  withSrv({}, async ({ base, auth }) => {
+    const get = (p) => fetch(`${base}/api/workspace/file?path=${encodeURIComponent(p)}`, auth);
+    const files = await (await fetch(`${base}/api/workspace/files`, auth)).json();
+    const first = (files.files[0]?.path ?? files.files[0]);
+    assert.equal((await get(first)).status, 200);
+    assert.equal((await get("../server.mjs")).status, 403);
+    if (process.platform !== "win32") {
+      const link = path.join(import.meta.dirname, "demo-workspace", "zz-link");
+      fs.symlinkSync(process.execPath, link);
+      try {
+        assert.equal((await get("zz-link")).status, 403);
+      } finally {
+        fs.unlinkSync(link);
+      }
+    }
+  }));
