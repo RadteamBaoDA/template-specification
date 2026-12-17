@@ -93,6 +93,12 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// Drops every built-in tool: an agent whose `tools:` names MCP tools only.
+    pub fn clear_builtin_tools(&mut self) {
+        self.tools.clear();
+        self.order.clear();
+    }
+
     pub fn coding(
         workspace: WorkspaceRoot,
         selected: &[String],

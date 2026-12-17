@@ -23,8 +23,12 @@ use crate::agent::prompt::{
     BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
     build_system_prompt_state, expand_prompt_template, load_prompt_templates,
 };
-use crate::agent::skills::{ResourceDiagnostic, Skill, expand_skill_command, load_skills};
-use crate::agent::subagents::{CustomAgent, load_custom_agents};
+use crate::agent::skills::{
+    DiagnosticKind, ResourceDiagnostic, Skill, expand_skill_command, load_skills,
+};
+use crate::agent::subagents::{
+    CustomAgent, load_custom_agents_with_diagnostics, normalize_agent_tool,
+};
 use crate::agent::tools::{ToolBlock, ToolExecutionMode, Tools};
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
 use crate::agent::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
@@ -362,7 +366,7 @@ impl Harness {
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
 
-        let mut custom_agents = load_custom_agents(
+        let (mut custom_agents, agent_load_diags) = load_custom_agents_with_diagnostics(
             workspace.root(),
             config.agent_dir.as_deref(),
             &config.custom_agent_paths,
@@ -371,6 +375,27 @@ impl Harness {
         if !project_trust.trusted {
             custom_agents.retain(|a| a.source != "project");
         }
+        let mut agent_diags: Vec<ResourceDiagnostic> = agent_load_diags
+            .into_iter()
+            .map(|message| ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
+                message,
+                path: PathBuf::new(),
+            })
+            .collect();
+        for agent in &custom_agents {
+            for tool in &agent.tools {
+                if normalize_agent_tool(tool).is_none() {
+                    agent_diags.push(ResourceDiagnostic {
+                        kind: DiagnosticKind::Warning,
+                        message: format!("agent {}: unknown tool {tool} skipped", agent.name),
+                        path: agent.file_path.clone(),
+                    });
+                }
+            }
+        }
+        let mut diagnostics = skill_res.diagnostics;
+        diagnostics.extend(agent_diags);
         if !custom_agents.is_empty() {
             registry.enable_delegate_agent();
         }
@@ -449,7 +474,7 @@ impl Harness {
             mcp_configs,
             mcp_instructions: Vec::new(),
             mcp_diagnostics: init_mcp_diags,
-            diagnostics: skill_res.diagnostics,
+            diagnostics,
             templates,
             system_prompt,
             system_sections,
@@ -1740,13 +1765,31 @@ async fn run_delegated_subagent<P: ModelProvider>(
     provider: &mut P,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let sub_tools: Vec<String> = if !agent.tools.is_empty() {
-        agent
-            .tools
-            .iter()
-            .filter(|t| t.as_str() != "delegate_agent")
-            .cloned()
-            .collect()
+    let mut skipped_tools: Vec<String> = Vec::new();
+    // MCP entries are not built-ins; `mcp_only` = the declared list names MCP tools alone.
+    let mut mcp_only = false;
+    let sub_tools: Vec<String> = if agent.tools_declared {
+        let mut tools: Vec<String> = Vec::new();
+        for raw in &agent.tools {
+            match normalize_agent_tool(raw) {
+                Some(t) if t.starts_with("mcp__") => mcp_only = true,
+                Some(t) if t != "delegate_agent" && !tools.contains(&t) => tools.push(t),
+                Some(_) => {}
+                None => skipped_tools.push(raw.clone()),
+            }
+        }
+        mcp_only &= tools.is_empty();
+        // ToolRegistry::coding treats an empty list as "default tools", so a declared list
+        // with nothing usable must fail here instead of getting bash/edit/write.
+        if tools.is_empty() && !mcp_only {
+            return Err(format!(
+                "agent {}: no usable tools (declared: {}; skipped: {})",
+                agent.name,
+                agent.tools.join(", "),
+                skipped_tools.join(", ")
+            ));
+        }
+        tools
     } else if agent.read_only {
         vec!["read".into(), "grep".into(), "find".into(), "ls".into()]
     } else {
@@ -1767,6 +1810,9 @@ async fn run_delegated_subagent<P: ModelProvider>(
     )?
     .with_shell_env(shell_env.clone())
     .with_file_times(parent_registry.file_times());
+    if mcp_only {
+        sub_reg.clear_builtin_tools();
+    }
     if let Some(mgr) = mcp_manager {
         sub_reg.attach_mcp(mgr.clone());
     }
@@ -1827,6 +1873,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
             "model": model,
             "turns": host.turns,
             "budgetExhausted": host.final_summary,
+            "skippedTools": skipped_tools,
         }),
         terminate: None,
         metadata: Fields::new(),

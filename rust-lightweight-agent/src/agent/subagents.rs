@@ -10,6 +10,7 @@ use crate::agent::frontmatter::parse_frontmatter;
 use crate::agent::skills::{
     canonical_key, escape_xml, find_git_repo_root, paths_equal, user_home_dir,
 };
+use crate::tools::ALL_TOOL_NAMES;
 use crate::tools::path::clean_path;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -24,6 +25,10 @@ pub struct CustomAgent {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// The file has a `tools:` key. A declared list that ends up empty means "no tools",
+    /// never "the default tools".
+    #[serde(skip)]
+    pub tools_declared: bool,
     pub read_only: bool,
     /// D-32: model turn budget for a delegated run (`max-turns` / `maxTurns`); None = default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,9 +64,20 @@ pub fn load_custom_agents(
     extra_paths: &[PathBuf],
     include_defaults: bool,
 ) -> Vec<CustomAgent> {
+    load_custom_agents_with_diagnostics(cwd, agent_dir, extra_paths, include_defaults).0
+}
+
+/// Like `load_custom_agents`, also returning diagnostics for agent files that failed to parse.
+pub fn load_custom_agents_with_diagnostics(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    extra_paths: &[PathBuf],
+    include_defaults: bool,
+) -> (Vec<CustomAgent>, Vec<String>) {
     let mut map: BTreeMap<String, CustomAgent> = BTreeMap::new();
     let mut seen_paths = HashSet::new();
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
 
     if include_defaults {
         let user_agents_dir = user_home_dir().map(|h| h.join(".agents").join("agents"));
@@ -106,17 +122,23 @@ pub fn load_custom_agents(
             files.sort();
             for file in files {
                 if file.is_file() && file.extension().and_then(|e| e.to_str()) == Some("md") {
-                    insert_agent_file(&file, &source, &mut seen_paths, &mut map);
+                    insert_agent_file(&file, &source, &mut seen_paths, &mut map, &mut diagnostics);
                 }
             }
         } else if entry_path.is_file()
             && entry_path.extension().and_then(|e| e.to_str()) == Some("md")
         {
-            insert_agent_file(&entry_path, &source, &mut seen_paths, &mut map);
+            insert_agent_file(
+                &entry_path,
+                &source,
+                &mut seen_paths,
+                &mut map,
+                &mut diagnostics,
+            );
         }
     }
 
-    map.into_values().collect()
+    (map.into_values().collect(), diagnostics)
 }
 
 fn insert_agent_file(
@@ -124,20 +146,31 @@ fn insert_agent_file(
     source: &str,
     seen_paths: &mut HashSet<String>,
     map: &mut BTreeMap<String, CustomAgent>,
+    diagnostics: &mut Vec<String>,
 ) {
     let key = canonical_key(file_path);
     if !seen_paths.insert(key) {
         return;
     }
-    let Some(agent) = load_agent_from_file(file_path, source) else {
+    let Some(agent) = load_agent_from_file(file_path, source, diagnostics) else {
         return;
     };
     map.entry(agent.name.clone()).or_insert(agent);
 }
 
-fn load_agent_from_file(file_path: &Path, source: &str) -> Option<CustomAgent> {
+fn load_agent_from_file(
+    file_path: &Path,
+    source: &str,
+    diagnostics: &mut Vec<String>,
+) -> Option<CustomAgent> {
     let raw = fs::read_to_string(file_path).ok()?;
-    let parsed = parse_frontmatter(&raw).ok()?;
+    let parsed = match parse_frontmatter(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            diagnostics.push(format!("agent {}: {err}", file_path.display()));
+            return None;
+        }
+    };
     let clean_file =
         clean_path(fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf()));
     let fallback_name = clean_file
@@ -184,14 +217,29 @@ fn load_agent_from_file(file_path: &Path, source: &str) -> Option<CustomAgent> {
             .filter(|t| !t.is_empty())
             .map(ToOwned::to_owned)
             .collect(),
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|t| !t.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            for v in arr.iter().filter(|v| !v.is_string()) {
+                diagnostics.push(format!(
+                    "agent {}: tools entry {v} is not a tool name, ignored",
+                    file_path.display()
+                ));
+            }
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        }
+        Some(other) => {
+            diagnostics.push(format!(
+                "agent {}: tools must be a list of tool names, got {other}",
+                file_path.display()
+            ));
+            Vec::new()
+        }
+        None => Vec::new(),
     };
+    let tools_declared = parsed.fields.contains_key("tools");
     let read_only = parsed.fields.get("read-only").and_then(|v| v.as_bool()) == Some(true);
     let max_turns = ["max-turns", "maxTurns"]
         .iter()
@@ -208,9 +256,26 @@ fn load_agent_from_file(file_path: &Path, source: &str) -> Option<CustomAgent> {
         source: source.to_owned(),
         model,
         tools,
+        tools_declared,
         read_only,
         max_turns,
     })
+}
+
+/// Maps an agent `tools:` entry to a built-in tool name (D-33). `None` = skip and report.
+pub fn normalize_agent_tool(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.starts_with("mcp__") {
+        return Some(name.to_owned());
+    }
+    let lower = name.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "multiedit" => "edit",
+        "glob" => "find",
+        "todowrite" => "update_plan",
+        other => other,
+    };
+    ALL_TOOL_NAMES.contains(&mapped).then(|| mapped.to_owned())
 }
 
 pub fn format_custom_agents_for_prompt(agents: &[CustomAgent]) -> String {

@@ -1808,3 +1808,141 @@ async fn subagent_budget_ends_with_summary_turn() {
         "summary turn ends with budget message: {last}"
     );
 }
+
+/// Tool names offered in one provider request (OpenAI-style `tools[].function.name`).
+fn offered_tool_names(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Main session delegates to `agent_name` once, then answers. Returns the delegate
+/// result's details, its text, its is_error flag and every recorded provider request.
+async fn run_delegate_case(
+    agent_name: &str,
+    agent_md: &str,
+    child_turns: Vec<Vec<Value>>,
+) -> (Value, String, bool, Vec<Value>) {
+    let tmp = TempDir::new("delegate-tools");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(tmp.path.join(".agents").join("agents")).unwrap();
+    fs::write(
+        tmp.path
+            .join(".agents")
+            .join("agents")
+            .join(format!("{agent_name}.md")),
+        agent_md,
+    )
+    .unwrap();
+
+    let mut turns = vec![vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_agent","arguments":format!("{{\"agent\":\"{agent_name}\",\"task\":\"Do it\"}}")}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":10,"total_tokens":410}}),
+    ]];
+    turns.extend(child_turns);
+    turns.push(vec![
+        json!({"choices":[{"delta":{"content":"Delegation complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":6,"total_tokens":606}}),
+    ]);
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider =
+        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-tools"));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    harness
+        .prompt(
+            "Delegate the task",
+            &mut provider,
+            Some(tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut delegate = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_name,
+            result,
+            is_error,
+            ..
+        } = ev
+            && tool_name == "delegate_agent"
+        {
+            delegate = Some((result, is_error));
+        }
+    }
+    let (result, is_error) = delegate.expect("delegate_agent result emitted");
+    let text = serde_json::to_value(&result.content).unwrap().to_string();
+    // Bounded: if the run stops early the mock never sees all its turns and would hang.
+    let reqs = tokio::time::timeout(std::time::Duration::from_secs(5), req_rx)
+        .await
+        .expect("mock server saw fewer requests than scripted turns")
+        .unwrap();
+    (result.details, text, is_error, reqs)
+}
+
+#[tokio::test]
+async fn delegate_with_capitalised_tools_runs() {
+    let child = vec![vec![
+        json!({"choices":[{"delta":{"content":"child done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":5,"total_tokens":125}}),
+    ]];
+    let (details, text, is_error, reqs) = run_delegate_case(
+        "scout",
+        "---\nname: scout\ndescription: Capitalised tools\ntools: Read, Grep\n---\nLook around.",
+        child,
+    )
+    .await;
+
+    assert!(!is_error, "delegate failed: {text}");
+    assert!(text.contains("child done"), "delegate text: {text}");
+    assert_eq!(details["skippedTools"], json!([]));
+    let child_tools = offered_tool_names(&reqs[1]);
+    assert!(child_tools.contains(&"read".to_owned()), "{child_tools:?}");
+    assert!(child_tools.contains(&"grep".to_owned()), "{child_tools:?}");
+    assert!(!child_tools.contains(&"bash".to_owned()), "{child_tools:?}");
+}
+
+#[tokio::test]
+async fn delegate_with_only_unknown_tools_gets_no_default_tools() {
+    // Chosen behaviour: the delegate call fails with an error; no child run starts.
+    let (_details, text, is_error, reqs) = run_delegate_case(
+        "fetcher",
+        "---\nname: fetcher\ndescription: Only unknown tools\ntools: WebFetch\n---\nFetch things.",
+        Vec::new(),
+    )
+    .await;
+
+    assert!(is_error, "expected delegate error, got: {text}");
+    assert!(text.contains("no usable tools"), "error text: {text}");
+    assert!(text.contains("WebFetch"), "error text: {text}");
+    assert_eq!(reqs.len(), 2, "child must not call the provider");
+}
+
+#[tokio::test]
+async fn delegate_with_empty_tools_list_gets_no_default_tools() {
+    // `tools: []` is a declared, empty list: it must not fall back to bash/edit/write.
+    let (_details, text, is_error, reqs) = run_delegate_case(
+        "bare",
+        "---\nname: bare\ndescription: Declares no tools\ntools: []\n---\nAnswer only.",
+        Vec::new(),
+    )
+    .await;
+
+    assert!(is_error, "expected delegate error, got: {text}");
+    assert!(text.contains("no usable tools"), "error text: {text}");
+    assert_eq!(reqs.len(), 2, "child must not call the provider");
+}

@@ -15,7 +15,9 @@ use rust_lightweight_agent::agent::skills::{
     DiagnosticKind, SkillReadTool, expand_skill_command, format_skills_for_prompt, load_skills,
     validate_skill_name,
 };
-use rust_lightweight_agent::agent::subagents::load_custom_agents;
+use rust_lightweight_agent::agent::subagents::{
+    load_custom_agents, load_custom_agents_with_diagnostics, normalize_agent_tool,
+};
 use rust_lightweight_agent::agent::trust::{
     DefaultProjectTrust, ProjectTrustStore, has_trust_requiring_project_resources,
     resolve_project_trust,
@@ -503,6 +505,56 @@ fn custom_agents_discovery_precedence_and_system_prompt() {
     assert!(rendered.contains("App overrides repo"));
     assert!(rendered.contains("<mcp_instructions>"));
     assert!(rendered.contains("Use srv carefully."));
+}
+
+#[test]
+fn agent_tool_aliases_normalize() {
+    let cases: [(&str, Option<&str>); 8] = [
+        ("Read", Some("read")),
+        ("Glob", Some("find")),
+        ("TodoWrite", Some("update_plan")),
+        ("WebFetch", None),
+        ("mcp__srv__tool", Some("mcp__srv__tool")),
+        ("GREP", Some("grep")),
+        ("MultiEdit", Some("edit")),
+        ("  LS ", Some("ls")),
+    ];
+    for (input, want) in cases {
+        assert_eq!(
+            normalize_agent_tool(input).as_deref(),
+            want,
+            "normalize_agent_tool({input:?})"
+        );
+    }
+}
+
+#[test]
+fn invalid_agent_file_reports_diagnostic() {
+    let tmp = TempDir::new("agent-diag");
+    let agents_dir = tmp.path.join("agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("broken.md"),
+        "---\nnot a key value line\n---\nBody",
+    )
+    .unwrap();
+    fs::write(
+        agents_dir.join("good.md"),
+        "---\ndescription: Good one\n---\nHelp",
+    )
+    .unwrap();
+
+    let (agents, diags) = load_custom_agents_with_diagnostics(
+        &tmp.path,
+        None,
+        std::slice::from_ref(&agents_dir),
+        false,
+    );
+    assert_eq!(agents.len(), 1, "valid sibling still loads");
+    assert_eq!(agents[0].name, "good");
+    assert_eq!(diags.len(), 1, "diagnostics: {diags:?}");
+    assert!(diags[0].starts_with("agent "), "diagnostic: {}", diags[0]);
+    assert!(diags[0].contains("broken.md"), "diagnostic: {}", diags[0]);
 }
 
 #[test]
