@@ -1147,3 +1147,121 @@ async fn anthropic_first_thinking_block_wins() {
     );
     assert_eq!(first_assistant_content(&recorded[1])[1]["type"], "tool_use");
 }
+
+fn read_call_turn(id: &str, path: &str) -> Vec<Value> {
+    let args = json!({ "path": path }).to_string();
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"read","arguments":args}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+}
+
+/// Four turns, each reading a ~2 KB file; returns (requests, harness).
+async fn long_run_with_big_reads(auto_compaction: bool) -> (Vec<Value>, Harness) {
+    let tmp = TempDir::new(if auto_compaction {
+        "midcompact"
+    } else {
+        "midnocompact"
+    });
+    for (i, c) in ['A', 'B', 'C'].iter().enumerate() {
+        fs::write(
+            tmp.path.join(format!("f{i}.txt")),
+            format!("{}\n", c.to_string().repeat(80)).repeat(125),
+        )
+        .unwrap();
+    }
+    let turns = vec![
+        read_call_turn("c0", "f0.txt"),
+        read_call_turn("c1", "f1.txt"),
+        read_call_turn("c2", "f2.txt"),
+        vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})],
+    ];
+    let (base_url, rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        context_window: 20_000,
+        auto_compaction,
+        auto_compact_threshold: Some(13_500),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    harness
+        .prompt("read them", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    (rx.await.unwrap(), harness)
+}
+
+#[tokio::test]
+async fn auto_compaction_runs_between_turns_of_one_run() {
+    let (reqs, harness) = long_run_with_big_reads(true).await;
+    let text = |i: usize| reqs[i].to_string();
+    assert!(
+        !text(2).contains("<compaction_summary"),
+        "no early compaction"
+    );
+    assert!(
+        text(3).contains("<compaction_summary"),
+        "request 4 compacted"
+    );
+    assert!(text(2).contains(&"A".repeat(80)));
+    assert!(
+        !text(3).contains(&"A".repeat(80)),
+        "oldest read summarized away"
+    );
+    assert!(text(3).contains(&"C".repeat(80)), "recent read kept");
+    // Invariant: no orphan tool result / unanswered call in the request.
+    let msgs = reqs[3]["messages"].as_array().unwrap();
+    let ids = |role: &str, key: &str| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m["role"] == role)
+            .flat_map(|m| match key {
+                "tool_call_id" => vec![m["tool_call_id"].as_str().unwrap().to_owned()],
+                _ => m["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c["id"].as_str().unwrap().to_owned())
+                    .collect(),
+            })
+            .collect()
+    };
+    let mut calls = ids("assistant", "tool_calls");
+    let mut results = ids("tool", "tool_call_id");
+    calls.sort();
+    results.sort();
+    assert_eq!(calls, results);
+    // History: summary present, run's final message appended once, compacted state persisted.
+    let h = harness.messages();
+    assert!(
+        h.iter().any(|m| matches!(m, Message::User { .. })
+            && format!("{m:?}").contains("<compaction_summary"))
+    );
+    assert_eq!(
+        h.iter()
+            .filter(|m| matches!(m, Message::Assistant { content, .. }
+                if content.iter().any(|b| matches!(b, Block::Text { text, .. } if text == "done"))))
+            .count(),
+        1
+    );
+    assert!(!format!("{h:?}").contains(&"A".repeat(80)));
+    let decls = h
+        .iter()
+        .filter(|m| matches!(m, Message::System { metadata, .. } if metadata.contains_key("toolsAdded")))
+        .count();
+    assert!(
+        decls <= 1,
+        "tools re-declared by mid-run compaction: {decls}"
+    );
+}
+
+#[tokio::test]
+async fn no_mid_run_compaction_when_disabled() {
+    let (reqs, harness) = long_run_with_big_reads(false).await;
+    assert!(
+        reqs.iter()
+            .all(|r| !r.to_string().contains("<compaction_summary"))
+    );
+    assert!(!format!("{:?}", harness.messages()).contains("<compaction_summary"));
+}

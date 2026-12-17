@@ -1180,6 +1180,11 @@ impl Harness {
         };
         let baseline_raw_tokens =
             raw_active_token_estimate(&self.system_sections, &self.registry, &self.messages);
+        let compact_at = self
+            .config
+            .auto_compaction
+            .then(|| self.effective_auto_compact_at());
+        let keep_recent_tokens = self.compaction_keep_recent_tokens();
         let mut host = HarnessLoopHost {
             config: &self.config,
             shell_env: &self.shell_env,
@@ -1203,6 +1208,9 @@ impl Harness {
             baseline_raw_tokens,
             messages_out: Vec::new(),
             new_messages: Vec::new(),
+            compact_at,
+            keep_recent_tokens,
+            compacted_mid_run: false,
         };
 
         let result = match entry {
@@ -1210,12 +1218,17 @@ impl Harness {
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
         };
         let messages_out = std::mem::take(&mut host.messages_out);
+        let compacted_mid_run = host.compacted_mid_run;
         sse_cancel.cancel();
         self.is_streaming = false;
         self.pending_tool_calls.clear();
         match result {
             Ok(new_msgs) => {
                 self.messages.extend(new_msgs.clone());
+                if compacted_mid_run {
+                    // D-12: persisted history agrees with the compacted context.
+                    self.compact(None);
+                }
                 if let Some(ref session_file) = self.config.session_path {
                     let _ = self.save_session(Some(session_file));
                 }
@@ -1225,6 +1238,9 @@ impl Harness {
                 // D-11: keep the completed prefix of this run so `continue` works.
                 let keep = complete_prefix_len(&messages_out);
                 self.messages.extend(messages_out.into_iter().take(keep));
+                if compacted_mid_run {
+                    self.compact(None);
+                }
                 self.error_message = Some(err.clone());
                 if let Some(ref session_file) = self.config.session_path {
                     let _ = self.save_session(Some(session_file));
@@ -1263,6 +1279,10 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     baseline_raw_tokens: u64,
     messages_out: Vec<Message>,
     new_messages: Vec<Message>,
+    /// `None` when auto-compaction is off.
+    compact_at: Option<u64>,
+    keep_recent_tokens: u64,
+    compacted_mid_run: bool,
 }
 
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
@@ -2117,6 +2137,37 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
 
     async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
         Ok(self.queues.drain_follow_up(self.config.follow_up_mode))
+    }
+
+    async fn prepare_next_turn(
+        &mut self,
+        context: &mut AgentContext,
+    ) -> Result<Vec<Message>, String> {
+        // D-12: deterministic summarizer (no model call in the loop). `messages_out`
+        // keeps the full run output; the harness re-compacts its history after the run.
+        if let Some(at) = self.compact_at
+            && estimate_messages_tokens(&context.messages) >= at
+        {
+            let plan = self.registry.plan_snapshot();
+            let old = std::mem::take(&mut context.messages);
+            let old_len = old.len();
+            let mut kept = old.clone();
+            let res = compact_messages(&mut kept, &plan, self.keep_recent_tokens, None);
+            if res.compacted {
+                // Tool-declaration System messages summarized away would be re-declared by
+                // the loop (duplicate history entry); keep the dropped ones after the summary.
+                let start = usize::from(matches!(old.first(), Some(Message::System { .. })));
+                let boundary = old_len - (kept.len() - start - 1);
+                let decls = old[start..boundary].iter().filter(|m| {
+                    matches!(m, Message::System { metadata, .. }
+                        if metadata.contains_key("toolsAdded") || metadata.contains_key("toolsRemoved"))
+                });
+                kept.splice(start + 1..start + 1, decls.cloned());
+                self.compacted_mid_run = true;
+            }
+            context.messages = kept;
+        }
+        Ok(vec![])
     }
 
     async fn stream(
