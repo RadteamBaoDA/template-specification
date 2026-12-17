@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::ServerName};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{
@@ -762,15 +762,14 @@ async fn connect_and_send(
     let mut stream: Box<dyn AsyncReadWrite> = if endpoint.is_tls {
         let mut roots = RootCertStore::empty();
         if let Some(ca_path) = config.ca_file.as_ref() {
-            let raw_ca = std::fs::read(ca_path).map_err(|err| {
-                (
-                    false,
-                    format!("Failed to read CA file {}: {err}", ca_path.display()),
-                )
-            })?;
-            roots
-                .add(CertificateDer::from(raw_ca))
-                .map_err(|err| (false, format!("Invalid CA certificate: {err}")))?;
+            for cert in crate::wss_stream::load_ca_certs(ca_path).map_err(|err| (false, err))? {
+                roots.add(cert).map_err(|err| {
+                    (
+                        false,
+                        format!("Invalid CA certificate in {}: {err}", ca_path.display()),
+                    )
+                })?;
+            }
         } else {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }

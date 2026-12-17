@@ -242,27 +242,70 @@ pub fn load_cert_or_key_der(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn decode_pem_first_block(pem: &str) -> Result<Vec<u8>, String> {
-    let mut in_block = false;
-    let mut b64 = String::new();
-    for line in pem.lines() {
+    decode_pem_blocks(pem)?
+        .into_iter()
+        .next()
+        .map(|(_, der)| der)
+        .ok_or_else(|| "PEM file contained no encoded block".to_owned())
+}
+
+/// Every PEM block as `(label, DER)`, in file order.
+fn decode_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    let finish = |label: String, b64: String, out: &mut Vec<(String, Vec<u8>)>| {
+        if b64.is_empty() {
+            return Err("PEM file contained no encoded block".to_owned());
+        }
+        let der = BASE64_STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|err| format!("Invalid PEM base64: {err}"))?;
+        out.push((label, der));
+        Ok(())
+    };
+    for line in pem.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("-----BEGIN ") {
-            in_block = true;
-            continue;
-        }
-        if trimmed.starts_with("-----END ") {
-            break;
-        }
-        if in_block {
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ") {
+            let label = rest.trim_end_matches('-').to_owned();
+            current = Some((label, String::new()));
+        } else if trimmed.starts_with("-----END ") {
+            if let Some((label, b64)) = current.take() {
+                finish(label, b64, &mut blocks)?;
+            }
+        } else if let Some((_, b64)) = current.as_mut() {
             b64.push_str(trimmed);
         }
     }
-    if b64.is_empty() {
-        return Err("PEM file contained no encoded block".into());
+    if let Some((label, b64)) = current {
+        finish(label, b64, &mut blocks)?;
     }
-    BASE64_STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|err| format!("Invalid PEM base64: {err}"))
+    Ok(blocks)
+}
+
+/// CA trust anchors from `path` (D-27): a PEM file yields every `CERTIFICATE`
+/// block; anything else is one raw DER certificate.
+pub fn load_ca_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let raw = std::fs::read(path)
+        .map_err(|err| format!("Failed to read CA file {}: {err}", path.display()))?;
+    // Text containing a PEM header anywhere (openssl output may put attribute lines first).
+    let is_pem = std::str::from_utf8(&raw).is_ok_and(|t| t.contains("-----BEGIN "));
+    if !is_pem {
+        return Ok(vec![CertificateDer::from(raw)]);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let certs: Vec<_> = decode_pem_blocks(&text)
+        .map_err(|err| format!("CA file {}: {err}", path.display()))?
+        .into_iter()
+        .filter(|(label, _)| label == "CERTIFICATE")
+        .map(|(_, der)| CertificateDer::from(der))
+        .collect();
+    if certs.is_empty() {
+        return Err(format!(
+            "CA file {} has PEM blocks but no CERTIFICATE block",
+            path.display()
+        ));
+    }
+    Ok(certs)
 }
 
 #[allow(deprecated)]

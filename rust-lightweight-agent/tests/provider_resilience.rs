@@ -792,3 +792,121 @@ async fn anthropic_thinking_budget_stays_within_bounds() {
         }
     }
 }
+
+// ---- CA bundles (D-27) ----
+
+fn make_ca() -> (rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    (cert, rcgen::Issuer::new(params, key))
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    use base64::prelude::*;
+    let b64 = BASE64_STANDARD.encode(der);
+    let body: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        body.join("\n")
+    )
+}
+
+fn ca_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("ca-{}-{name}", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+#[test]
+fn load_ca_certs_reads_every_pem_block() {
+    let (a, _) = make_ca();
+    let (b, _) = make_ca();
+    // CRLF line endings and a leading BOM/whitespace must be tolerated.
+    let pem = format!(
+        "\u{feff}\r\n{}\r\n{}\r\n",
+        pem("CERTIFICATE", a.der()),
+        pem("CERTIFICATE", b.der())
+    )
+    .replace('\n', "\r\n");
+    let path = ca_tmp("bundle.pem", pem.as_bytes());
+    let certs = rust_lightweight_agent::wss_stream::load_ca_certs(&path).unwrap();
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), a.der().as_ref());
+    assert_eq!(certs[1].as_ref(), b.der().as_ref());
+}
+
+#[test]
+fn load_ca_certs_accepts_der() {
+    let (a, _) = make_ca();
+    let path = ca_tmp("one.der", a.der());
+    let certs = rust_lightweight_agent::wss_stream::load_ca_certs(&path).unwrap();
+    assert_eq!(certs.len(), 1);
+    assert_eq!(certs[0].as_ref(), a.der().as_ref());
+}
+
+#[test]
+fn load_ca_certs_rejects_pem_without_cert() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let path = ca_tmp(
+        "key.pem",
+        pem("PRIVATE KEY", &key.serialize_der()).as_bytes(),
+    );
+    let err = rust_lightweight_agent::wss_stream::load_ca_certs(&path).unwrap_err();
+    assert!(err.contains("CERTIFICATE"), "{err}");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn provider_trusts_ca_bundle() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let (ca1, _) = make_ca();
+    let (ca2, issuer2) = make_ca();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer2)
+        .unwrap();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(leaf.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (s, _) = l.accept().await.unwrap();
+        let Ok(mut tls) = acceptor.accept(s).await else {
+            return;
+        };
+        let mut buf = vec![0u8; 8192];
+        let _ = tls.read(&mut buf).await;
+        let _ = tls.write_all(ok_resp().as_bytes()).await;
+        let _ = tls.shutdown().await;
+    });
+    let path = ca_tmp(
+        "trust.pem",
+        format!(
+            "{}{}",
+            pem("CERTIFICATE", ca1.der()),
+            pem("CERTIFICATE", ca2.der())
+        )
+        .as_bytes(),
+    );
+    let mut p = provider(format!("https://127.0.0.1:{}/v1", addr.port()), |c| {
+        c.ca_file = Some(path)
+    });
+    assert!(run_ok(&mut p).await.contains("ok"));
+}
