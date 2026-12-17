@@ -1206,9 +1206,16 @@ mod session_scope {
     #[test]
     fn command_rule_rules() {
         assert_eq!(command_rule("git status"), p("git status"));
-        assert_eq!(command_rule("cargo test -p x"), p("cargo test"));
+        assert_eq!(command_rule("cargo test mytest"), p("cargo test"));
         assert_eq!(command_rule("git   status"), p("git status"));
         for c in [
+            "cargo test -p x",
+            "git log --output=f",
+            "make deploy",
+            "npm run build",
+            "docker exec c sh",
+            "git config core.sshCommand evil",
+            "gh api repos",
             "ls -la",
             "ls",
             "a && b",
@@ -1229,12 +1236,24 @@ mod session_scope {
     #[tokio::test]
     async fn allow_session_bash_scopes_to_prefix() {
         let b = broker();
-        answer(&b, "bash", "cargo test -p x", None, "allow_session").await;
+        answer(&b, "bash", "cargo test one", Some("/w"), "allow_session").await;
         assert_eq!(
-            ev(&b, "bash", "cargo test --release", None),
+            ev(&b, "bash", "cargo test two", Some("/w")),
             PermissionDecision::Allow
         );
+        // Same prefix elsewhere, or with an option token, is a new question.
+        assert_eq!(
+            ev(&b, "bash", "cargo test two", Some("/other")),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            ev(&b, "bash", "cargo test two", None),
+            PermissionDecision::Ask
+        );
         for c in [
+            "cargo test --release",
+            "cargo test two --config evil.toml",
+            "cargo test -Zunstable-options",
             "cargo testx",
             "cargo build",
             "rm -rf /",
@@ -1244,7 +1263,11 @@ mod session_scope {
             "cargo test\nrm -rf /",
             "cargo test 'a;b'",
         ] {
-            assert_eq!(ev(&b, "bash", c, None), PermissionDecision::Ask, "{c}");
+            assert_eq!(
+                ev(&b, "bash", c, Some("/w")),
+                PermissionDecision::Ask,
+                "{c}"
+            );
         }
         assert_eq!(
             b.evaluate_tool("bash", false, None, None),
@@ -1307,7 +1330,7 @@ mod session_scope {
         answer(&b, "powershell", "git status", None, "allow_session").await;
         assert_eq!(ev(&b, "bash", "git status", None), PermissionDecision::Ask);
         assert_eq!(
-            ev(&b, "powershell", "git status -s", None),
+            ev(&b, "powershell", "git status src", None),
             PermissionDecision::Allow
         );
     }
@@ -1342,7 +1365,7 @@ mod session_scope {
 
     #[test]
     fn interaction_request_shows_session_scope() {
-        let (tc, a) = call("bash", "cargo test -p x", None);
+        let (tc, a) = call("bash", "cargo test mytest", None);
         let r = build_permission_request(&tc, &a);
         assert_eq!(r.payload["allowSessionScope"], "cargo test …");
         let (tc, a) = call("powershell", "rm -rf build", None);

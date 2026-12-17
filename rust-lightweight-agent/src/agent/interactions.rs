@@ -179,7 +179,6 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
     "bun",
     "deno",
     "go",
-    "make",
     "pip",
     "pip3",
     "uv",
@@ -193,6 +192,19 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
     "terraform",
     "gh",
 ];
+
+/// Subcommands that run or install caller-chosen code, or rewrite tool configuration
+/// (`npm run x`, `docker exec`, `git config core.sshCommand ...`): exact approval only.
+const EXEC_SUBCOMMANDS: &[&str] = &[
+    "run", "exec", "x", "dlx", "start", "script", "install", "add", "config", "api", "apply",
+    "alias", "tool", "debug", "cp",
+];
+
+/// Option tokens are never covered by a prefix rule: a flag can redirect output, load
+/// config or run a program (`git log --output=f`, `git grep --open-files-in-pager=cmd`).
+fn has_option_token(toks: &[&str]) -> bool {
+    toks.iter().any(|t| t.starts_with('-'))
+}
 
 fn is_subcommand_tool(tok: &str) -> bool {
     let base = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
@@ -208,9 +220,10 @@ pub fn command_rule(cmd: &str) -> CommandRule {
     let toks: Vec<&str> = t.split_ascii_whitespace().collect();
     if has_unsafe_char(t)
         || toks.len() < 2
-        || toks[1].starts_with('-')
+        || has_option_token(&toks)
         || toks[0].contains('=')
         || !is_subcommand_tool(toks[0])
+        || EXEC_SUBCOMMANDS.contains(&toks[1].to_ascii_lowercase().as_str())
     {
         CommandRule::Exact(t.to_string())
     } else {
@@ -225,7 +238,8 @@ fn rule_matches(rule: &CommandRule, cmd: &str) -> bool {
         CommandRule::Prefix(p) => {
             !has_unsafe_char(t)
                 && t.strip_prefix(p.as_str()).is_some_and(|rest| {
-                    rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace())
+                    (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()))
+                        && !has_option_token(&rest.split_ascii_whitespace().collect::<Vec<_>>())
                 })
         }
     }
@@ -244,7 +258,7 @@ struct BrokerInner {
     non_interactive: bool,
     locked: bool,
     allowed_tools: BTreeSet<String>,
-    /// (tool, workdir, rule); workdir is "" for prefix rules, which ignore it.
+    /// (tool, workdir, rule); a rule only matches calls with the same `workdir` argument.
     allowed_commands: Vec<(String, String, CommandRule)>,
     denied_tools: BTreeSet<String>,
     outbound_tx: Option<mpsc::UnboundedSender<InteractionRequest>>,
@@ -383,11 +397,10 @@ impl InteractionBroker {
         let session_allowed = if is_shell_tool(tool_name) {
             command.is_some_and(|cmd| {
                 let wd = workdir.unwrap_or("");
-                guard.allowed_commands.iter().any(|(t, w, rule)| {
-                    t == tool_name
-                        && rule_matches(rule, cmd)
-                        && (matches!(rule, CommandRule::Prefix(_)) || w == wd)
-                })
+                guard
+                    .allowed_commands
+                    .iter()
+                    .any(|(t, w, rule)| t == tool_name && w == wd && rule_matches(rule, cmd))
             })
         } else {
             guard.allowed_tools.contains(tool_name)
@@ -518,10 +531,7 @@ impl InteractionBroker {
                             let arg = |k: &str| args.and_then(|a| a.get(k)).and_then(Value::as_str);
                             if let Some(cmd) = arg("command") {
                                 let rule = command_rule(cmd);
-                                let wd = match rule {
-                                    CommandRule::Exact(_) => arg("workdir").unwrap_or(""),
-                                    CommandRule::Prefix(_) => "",
-                                };
+                                let wd = arg("workdir").unwrap_or("");
                                 guard.allowed_commands.push((tool.clone(), wd.into(), rule));
                             }
                         } else {
