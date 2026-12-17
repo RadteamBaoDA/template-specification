@@ -164,66 +164,74 @@ fn has_unsafe_char(s: &str) -> bool {
     })
 }
 
-/// Programs whose second token is a subcommand, so a two-token prefix names one action
-/// (`git status`, `cargo test`). For anything else the second token is an operand and a
-/// prefix would grant far more than the user saw (`rm build` must not allow
-/// `rm build -rf /`), so every other program is approved by exact command only. This also
-/// covers wrappers and interpreters (`sudo`, `env`, `sh`, `xargs`, ...): none is listed.
-const SUBCOMMAND_TOOLS: &[&str] = &[
-    "git",
-    "cargo",
-    "rustup",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "deno",
-    "go",
-    "pip",
-    "pip3",
-    "uv",
-    "poetry",
-    "dotnet",
-    "mvn",
-    "gradle",
-    "docker",
-    "kubectl",
-    "helm",
-    "terraform",
-    "gh",
+/// (program, subcommand) pairs that name one leaf action, so a two-token prefix grants
+/// what the user saw (`git status`, `cargo test`). Everything else is approved by exact
+/// command only: operand-style programs (`rm build` must not allow `rm build -rf /`),
+/// wrappers and interpreters (`sudo`, `env`, `sh`), and command groups or subcommands
+/// that run caller-chosen code (`git submodule foreach`, `docker compose run`, `npm run`).
+const PREFIX_ACTIONS: &[(&str, &[&str])] = &[
+    (
+        "git",
+        &[
+            "status",
+            "diff",
+            "log",
+            "show",
+            "blame",
+            "add",
+            "fetch",
+            "ls-files",
+            "rev-parse",
+        ],
+    ),
+    (
+        "cargo",
+        &[
+            "build", "check", "test", "clippy", "fmt", "doc", "tree", "metadata",
+        ],
+    ),
+    ("go", &["build", "test", "vet"]),
+    ("npm", &["test", "ls"]),
+    ("pnpm", &["test", "ls"]),
+    ("yarn", &["test"]),
+    ("dotnet", &["build", "test"]),
+    ("kubectl", &["get", "describe"]),
+    ("docker", &["ps", "images"]),
+    ("helm", &["list"]),
+    ("terraform", &["plan", "validate"]),
 ];
 
-/// Subcommands that run or install caller-chosen code, or rewrite tool configuration
-/// (`npm run x`, `docker exec`, `git config core.sshCommand ...`): exact approval only.
-const EXEC_SUBCOMMANDS: &[&str] = &[
-    "run", "exec", "x", "dlx", "start", "script", "install", "add", "config", "api", "apply",
-    "alias", "tool", "debug", "cp",
-];
-
-/// Option tokens are never covered by a prefix rule: a flag can redirect output, load
-/// config or run a program (`git log --output=f`, `git grep --open-files-in-pager=cmd`).
-fn has_option_token(toks: &[&str]) -> bool {
-    toks.iter().any(|t| t.starts_with('-'))
+/// Tokens a prefix rule may cover: plain operands only. Option tokens are out because a
+/// flag can redirect output, load config or run a program (`git log --output=f`). Any
+/// character outside this set is out because the shell may expand it into an option
+/// after this check (`{--output=f,x}`, `*`, `~`, `!`).
+fn plain_operands(toks: &[&str]) -> bool {
+    toks.iter().all(|t| {
+        !t.starts_with('-')
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/:@+=-".contains(c))
+    })
 }
 
-fn is_subcommand_tool(tok: &str) -> bool {
-    let base = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
+fn is_prefix_action(prog: &str, sub: &str) -> bool {
+    let base = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
-    SUBCOMMAND_TOOLS.contains(&base)
+    PREFIX_ACTIONS
+        .iter()
+        .any(|(p, subs)| *p == base && subs.contains(&sub))
 }
 
 /// Rule stored when the user approves `cmd` for the session (D-51). Stricter than the
-/// decision: only known subcommand-style programs get a prefix; env assignments and quoting
+/// decision: only listed leaf actions get a prefix; env assignments and quoting
 /// force `Exact`.
 pub fn command_rule(cmd: &str) -> CommandRule {
     let t = cmd.trim();
     let toks: Vec<&str> = t.split_ascii_whitespace().collect();
     if has_unsafe_char(t)
         || toks.len() < 2
-        || has_option_token(&toks)
+        || !plain_operands(&toks)
         || toks[0].contains('=')
-        || !is_subcommand_tool(toks[0])
-        || EXEC_SUBCOMMANDS.contains(&toks[1].to_ascii_lowercase().as_str())
+        || !is_prefix_action(toks[0], toks[1])
     {
         CommandRule::Exact(t.to_string())
     } else {
@@ -239,7 +247,7 @@ fn rule_matches(rule: &CommandRule, cmd: &str) -> bool {
             !has_unsafe_char(t)
                 && t.strip_prefix(p.as_str()).is_some_and(|rest| {
                     (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()))
-                        && !has_option_token(&rest.split_ascii_whitespace().collect::<Vec<_>>())
+                        && plain_operands(&rest.split_ascii_whitespace().collect::<Vec<_>>())
                 })
         }
     }
