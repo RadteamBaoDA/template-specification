@@ -124,7 +124,8 @@ COMMON HARNESS OPTIONS:
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
   --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust; the prompt's bypass option is disabled (or AGENT_LOCK_PERMISSIONS=1)
   --max-connections <N>        wss-serve only: concurrent authenticated session cap (default: 8)
-  --idle-timeout-secs <N>      wss-serve only: close a connection after N seconds without frames (default: 900)
+  --idle-timeout-secs <N>      wss-serve only: close a connection idle for N seconds while no prompt turn runs (default: 900)
+  --ping-interval-secs <N>     wss-serve only: ping every N seconds; close a peer silent for 2xN seconds (default: 30)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls
@@ -1187,6 +1188,15 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
                     .filter(|n| *n > 0)
                     .ok_or("--idle-timeout-secs must be a positive integer")?;
                 limits.idle_timeout = std::time::Duration::from_secs(secs);
+                i += 2;
+            }
+            "--ping-interval-secs" => {
+                let secs = next(i)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--ping-interval-secs must be a positive integer")?;
+                limits.ping_interval = std::time::Duration::from_secs(secs);
                 i += 2;
             }
             other => return Err(format!("Unknown wss-serve argument: {other}")),

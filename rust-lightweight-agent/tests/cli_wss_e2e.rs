@@ -1826,3 +1826,178 @@ async fn wss_session_file_per_connection() {
     cancel.cancel();
     let _ = timeout(TIMEOUT, srv).await;
 }
+
+/// Server in Ask mode whose mock model calls `bash` once, then answers "done".
+async fn spawn_ask_server(
+    limits: WssLimits,
+) -> (
+    std::net::SocketAddr,
+    Arc<ClientConfig>,
+    CancellationToken,
+    TempDir,
+) {
+    let tmp = TempDir::new("wss-ask");
+    let mock = spawn_mock_sse_server(vec![
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":35,"completion_tokens":6,"total_tokens":41}}),
+            ],
+        ),
+    ])
+    .await;
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(mock, "m");
+    tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "limits-token".into(),
+            limits,
+            harness: HarnessConfig {
+                cwd: tmp.path.clone(),
+                agent_dir: Some(tmp.path.join("agent-home")),
+                permission_mode: PermissionMode::Ask,
+                ..Default::default()
+            },
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    (addr_rx.await.unwrap(), client_tls, cancel, tmp)
+}
+
+#[tokio::test]
+async fn wss_ping_drops_unresponsive_peer() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        ping_interval: Duration::from_millis(200),
+        idle_timeout: Duration::from_secs(60),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    // Not reading: the client cannot answer pings. The server must drop it on its own.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let mut pings = 0;
+    let end = timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMessage::Ping(_))) => pings += 1,
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "unresponsive peer was not closed");
+    assert!(pings >= 1, "no ping received");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_idle_paused_while_turn_runs() {
+    let (addr, tls, cancel, _tmp) = spawn_ask_server(WssLimits {
+        idle_timeout: Duration::from_millis(300),
+        ping_interval: Duration::from_millis(100),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let mut pending: Option<(Value, tokio::time::Instant)> = None;
+    let mut answered = false;
+    let res = timeout(Duration::from_secs(5), async {
+        loop {
+            // Keep reading so tungstenite auto-answers the server's pings.
+            let msg = tokio::select! {
+                m = ws.next() => m,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if let Some((id, since)) = &pending
+                        && since.elapsed() >= Duration::from_secs(1)
+                    {
+                        // Well past idle_timeout and still connected: answer now.
+                        let reply = json!({"id":"r1","type":"interaction_response",
+                            "requestId": id, "decision":"allow_once"});
+                        ws.send(WsMessage::text(reply.to_string())).await.unwrap();
+                        pending = None;
+                        answered = true;
+                    }
+                    continue;
+                }
+            };
+            let text = match msg {
+                Some(Ok(WsMessage::Text(t))) => t,
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return false,
+                _ => continue,
+            };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["type"] == "interaction_request" {
+                pending = Some((
+                    v["request"]["requestId"].clone(),
+                    tokio::time::Instant::now(),
+                ));
+            }
+            if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+                return answered;
+            }
+        }
+    })
+    .await;
+    assert_eq!(res, Ok(true), "turn did not survive idle_timeout");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn unanswered_interaction_times_out_as_denied() {
+    let (addr, tls, cancel, _tmp) = spawn_ask_server(WssLimits {
+        interaction_timeout: Duration::from_millis(300),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let mut tool_text = String::new();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(Ok(WsMessage::Text(text))) = ws.next().await else {
+                continue;
+            };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["type"] == "event" && v["event"]["type"] == "tool_execution_end" {
+                tool_text = v["event"]["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("run did not finish");
+    assert!(tool_text.contains("No answer within"), "{tool_text:?}");
+    // Connection stays open.
+    let st = sess_call(&mut ws, json!({"id":"g1","type":"get_state"})).await;
+    assert_eq!(st["success"], true, "{st}");
+    cancel.cancel();
+}

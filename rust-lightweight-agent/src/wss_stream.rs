@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -204,8 +205,12 @@ pub struct WssLimits {
     pub max_pending_handshakes: usize,
     /// TLS accept plus WebSocket upgrade.
     pub handshake_timeout: Duration,
-    /// Reset by any inbound or outbound frame.
+    /// Reset by any inbound or outbound frame; only fires while no prompt turn runs (D-20).
     pub idle_timeout: Duration,
+    /// Server ping period; the peer is dropped after 2 x this with no inbound frame (D-20).
+    pub ping_interval: Duration,
+    /// A permission / ask_user prompt unanswered this long resolves as denied (D-20).
+    pub interaction_timeout: Duration,
     pub max_message_size: usize,
     pub max_frame_size: usize,
 }
@@ -217,6 +222,8 @@ impl Default for WssLimits {
             max_pending_handshakes: 32,
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15 * 60),
+            ping_interval: Duration::from_secs(30),
+            interaction_timeout: Duration::from_secs(120 * 60),
             max_message_size: 8 << 20,
             max_frame_size: 8 << 20,
         }
@@ -452,17 +459,27 @@ where
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
+            harness
+                .interaction_broker()
+                .set_timeout(Some(limits.interaction_timeout));
             let rpc_cancel = conn_cancel.clone();
-            let session_task = tokio::spawn(drive_rpc_session(
+            let busy = Arc::new(AtomicBool::new(false));
+            let session_task = tokio::spawn(drive_rpc_session_observed(
                 harness,
                 provider,
                 cmd_rx,
                 out_tx.clone(),
                 rpc_cancel,
+                busy.clone(),
             ));
 
             let idle_sleep = tokio::time::sleep(limits.idle_timeout);
             tokio::pin!(idle_sleep);
+            let mut last_inbound = Instant::now();
+            let mut ping = tokio::time::interval_at(
+                Instant::now() + limits.ping_interval,
+                limits.ping_interval,
+            );
             loop {
                 tokio::select! {
                     biased;
@@ -471,9 +488,27 @@ where
                         break;
                     }
                     _ = &mut idle_sleep => {
+                        if busy.load(Ordering::Relaxed) {
+                            idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
+                            continue;
+                        }
                         conn_cancel.cancel();
                         let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
                         break;
+                    }
+                    _ = ping.tick() => {
+                        if last_inbound.elapsed() > 2 * limits.ping_interval {
+                            conn_cancel.cancel();
+                            let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                            break;
+                        }
+                        if !matches!(
+                            tokio::time::timeout(io_bound, ws_write.send(WsMessage::Ping(vec![].into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            conn_cancel.cancel();
+                            break;
+                        }
                     }
                     out_line = out_rx.recv() => {
                         idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
@@ -494,6 +529,7 @@ where
                         }
                     }
                     inbound = ws_read.next() => {
+                        last_inbound = Instant::now();
                         idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
                         match inbound {
                             Some(Ok(WsMessage::Text(text))) => {
@@ -702,9 +738,29 @@ async fn wait_and_attach(
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     harness: Harness,
     provider: P,
+    cmd_rx: mpsc::Receiver<RpcCommand>,
+    out_tx: mpsc::UnboundedSender<String>,
+    cancel: CancellationToken,
+) {
+    drive_rpc_session_observed(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx,
+        cancel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+/// `busy` is true exactly while a prompt turn is active (read by the idle timer, D-20).
+pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
+    harness: Harness,
+    provider: P,
     mut cmd_rx: mpsc::Receiver<RpcCommand>,
     out_tx: mpsc::UnboundedSender<String>,
     cancel: CancellationToken,
+    busy: Arc<AtomicBool>,
 ) {
     let interactions = harness.interaction_broker();
     let mut interaction_rx = interactions.attach_outbound();
@@ -739,6 +795,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     }
 
     loop {
+        busy.store(active.is_some(), Ordering::Relaxed);
         if let Some(mut turn) = active.take() {
             tokio::select! {
                 biased;

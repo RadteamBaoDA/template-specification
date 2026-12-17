@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,6 +139,7 @@ struct BrokerInner {
     allowed_tools: BTreeSet<String>,
     denied_tools: BTreeSet<String>,
     outbound_tx: Option<mpsc::UnboundedSender<InteractionRequest>>,
+    timeout: Option<Duration>,
     pending: BTreeMap<String, (InteractionRequest, oneshot::Sender<InteractionResponse>)>,
 }
 
@@ -158,6 +159,7 @@ impl InteractionBroker {
                 allowed_tools: BTreeSet::new(),
                 denied_tools: BTreeSet::new(),
                 outbound_tx: None,
+                timeout: None,
                 pending: BTreeMap::new(),
             })),
             seq: Arc::new(AtomicU64::new(1)),
@@ -168,6 +170,11 @@ impl InteractionBroker {
         let (tx, rx) = mpsc::unbounded_channel();
         self.inner.lock().unwrap().outbound_tx = Some(tx);
         rx
+    }
+
+    /// Unanswered requests older than this fail with `No answer within {n} min` (D-20); `None` waits forever.
+    pub fn set_timeout(&self, timeout: Option<Duration>) {
+        self.inner.lock().unwrap().timeout = timeout;
     }
 
     pub fn has_responder(&self) -> bool {
@@ -313,11 +320,22 @@ impl InteractionBroker {
             }
         }
 
+        let timeout = self.inner.lock().unwrap().timeout;
+        let expired = async {
+            match timeout {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 self.inner.lock().unwrap().pending.remove(&request_id);
                 Err("Interaction aborted".into())
+            }
+            _ = expired => {
+                self.inner.lock().unwrap().pending.remove(&request_id);
+                Err(format!("No answer within {} min", timeout.unwrap_or_default().as_secs() / 60))
             }
             res = rx => match res {
                 Ok(resp) => Ok(resp),

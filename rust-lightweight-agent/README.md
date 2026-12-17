@@ -43,7 +43,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `trust status \| allow \| deny \| reset` | Manage project trust policy for workspace configs, hooks, and MCP servers |
 | `chat` | Interactive terminal agent session |
 | `run` | Execute a single prompt or start persistent JSONL-RPC mode (`--rpc` / `--format`) |
-| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust; the prompt's bypass option is disabled when locked; `--max-connections N` (authenticated sessions, default 8; extra upgrades get HTTP 503; pre-auth handshakes are capped separately at 32) and `--idle-timeout-secs N` (default 900) bound sessions and idle time) |
+| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust; the prompt's bypass option is disabled when locked; `--max-connections N` (authenticated sessions, default 8; extra upgrades get HTTP 503; pre-auth handshakes are capped separately at 32) `--idle-timeout-secs N` (default 900; paused while a prompt turn runs) and `--ping-interval-secs N` (default 30; a peer silent for 2xN is dropped) bound sessions and idle time; a permission or ask_user prompt unanswered for 120 min is denied) |
 
 ## Common CLI Flags & Environment Variables
 
