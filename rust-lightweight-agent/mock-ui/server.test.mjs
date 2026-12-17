@@ -14,9 +14,9 @@ async function withSrv(opts, fn) {
   }
 }
 
-function rawGet(port, headers) {
+function rawGet(port, headers, path = "/api/status") {
   return new Promise((resolve, reject) => {
-    const r = http.request({ host: "127.0.0.1", port, path: "/api/status", headers }, (res) => {
+    const r = http.request({ host: "127.0.0.1", port, path, headers }, (res) => {
       res.resume();
       resolve(res.statusCode);
     });
@@ -25,13 +25,13 @@ function rawGet(port, headers) {
   });
 }
 
-function upgrade(port, query, origin) {
+function upgrade(port, query, origin, host = `127.0.0.1:${port}`) {
   return new Promise((resolve) => {
     const s = net.connect(port, "127.0.0.1", () => {
       s.write(
         [
           `GET /ws${query} HTTP/1.1`,
-          `Host: 127.0.0.1:${port}`,
+          `Host: ${host}`,
           ...(origin ? [`Origin: ${origin}`] : []),
           "Upgrade: websocket",
           "Connection: Upgrade",
@@ -118,4 +118,27 @@ test("non-loopback bind requires token for index", () =>
   withSrv({ bindHost: "0.0.0.0" }, async ({ base, srv }) => {
     assert.equal((await fetch(`${base}/`)).status, 401);
     assert.equal((await fetch(`${base}/?token=${srv.token}`)).status, 200);
+  }));
+
+test("malformed Host does not crash: http answers and server stays up", () =>
+  withSrv({}, async ({ base, port, auth }) => {
+    const st = await rawGet(port, { Host: "a b", Authorization: auth.headers.Authorization });
+    assert.ok(st >= 400 && st < 500, `expected 4xx, got ${st}`);
+    assert.equal((await fetch(`${base}/api/status`, auth)).status, 200);
+  }));
+
+test("malformed Host does not crash: ws upgrade answers and server stays up", () =>
+  withSrv({}, async ({ port, base, srv, auth }) => {
+    assert.match(await upgrade(port, `?token=${srv.token}`, undefined, "a b"), /^HTTP\/1\.1 (400|403)/);
+    assert.equal((await fetch(`${base}/api/status`, auth)).status, 200);
+  }));
+
+test("x-api-key is not accepted on /api/*", () =>
+  withSrv({}, async ({ base, srv }) => {
+    assert.equal((await fetch(`${base}/api/status`, { headers: { "x-api-key": srv.token } })).status, 401);
+  }));
+
+test("?token= is not accepted on /api/*", () =>
+  withSrv({}, async ({ base, srv }) => {
+    assert.equal((await fetch(`${base}/api/status?token=${srv.token}`)).status, 401);
   }));

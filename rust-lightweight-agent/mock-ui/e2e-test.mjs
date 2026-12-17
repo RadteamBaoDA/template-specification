@@ -20,7 +20,7 @@ class TestWsClient {
       const sock = net.createConnection({ host: this.host, port: this.port }, () => {
         sock.write(
           [
-            `GET /ws?token=${this.token} HTTP/1.1`,
+            `GET /ws?token=${encodeURIComponent(this.token)} HTTP/1.1`,
             `Host: ${this.host}:${this.port}`,
             "Upgrade: websocket",
             "Connection: Upgrade",

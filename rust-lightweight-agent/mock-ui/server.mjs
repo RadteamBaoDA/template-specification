@@ -1333,6 +1333,14 @@ export function createSandboxServer({
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
+  // Host is not used for routing; a constant base keeps malformed Host headers from throwing.
+  function parseRequestUrl(req) {
+    try {
+      return new URL(req.url || "/", "http://x");
+    } catch {
+      return null;
+    }
+  }
   // The only request gate: called first by the HTTP handler and by `upgrade`.
   function authorize(req, url) {
     const port = httpServer.address()?.port;
@@ -1859,8 +1867,12 @@ export function createSandboxServer({
   }
 
   const httpServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = parseRequestUrl(req);
     try {
+      if (!url) {
+        jsonRes(res, 400, { error: "Bad request" });
+        return;
+      }
       const gate = authorize(req, url);
       if (!gate.ok) {
         jsonRes(res, gate.status, { error: gate.error });
@@ -1964,7 +1976,12 @@ export function createSandboxServer({
   });
 
   httpServer.on("upgrade", (req, socket) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = parseRequestUrl(req);
+    if (!url) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== "/ws") {
       socket.destroy();
       return;
