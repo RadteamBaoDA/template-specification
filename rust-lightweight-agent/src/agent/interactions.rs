@@ -128,8 +128,115 @@ pub struct PermissionStateSnapshot {
     pub bypass_permissions: bool,
     pub non_interactive: bool,
     pub allowed_tools: Vec<String>,
+    /// Session-approved shell command rules (D-51): `{tool, kind: "prefix"|"exact", value}`.
+    pub allowed_commands: Vec<AllowedCommand>,
     pub denied_tools: Vec<String>,
     pub pending_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedCommand {
+    pub tool: String,
+    pub kind: String,
+    pub value: String,
+}
+
+/// What a session approval of a shell command grants (D-51).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandRule {
+    /// Two-token prefix such as `git status`.
+    Prefix(String),
+    /// The exact trimmed command string.
+    Exact(String),
+}
+
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "bash" | "powershell")
+}
+
+/// Characters that can chain, redirect, expand or escape; also control chars and `%`/`^` (cmd.exe).
+fn has_unsafe_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&' | '|' | '`' | '>' | '<' | '"' | '\'' | '\\' | '$' | '%' | '^' | '(' | ')'
+        ) || (c.is_control() && c != '\t')
+    })
+}
+
+/// Programs whose second token is a subcommand, so a two-token prefix names one action
+/// (`git status`, `cargo test`). For anything else the second token is an operand and a
+/// prefix would grant far more than the user saw (`rm build` must not allow
+/// `rm build -rf /`), so every other program is approved by exact command only. This also
+/// covers wrappers and interpreters (`sudo`, `env`, `sh`, `xargs`, ...): none is listed.
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "git",
+    "cargo",
+    "rustup",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "go",
+    "make",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "dotnet",
+    "mvn",
+    "gradle",
+    "docker",
+    "kubectl",
+    "helm",
+    "terraform",
+    "gh",
+];
+
+fn is_subcommand_tool(tok: &str) -> bool {
+    let base = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    SUBCOMMAND_TOOLS.contains(&base)
+}
+
+/// Rule stored when the user approves `cmd` for the session (D-51). Stricter than the
+/// decision: only known subcommand-style programs get a prefix; env assignments and quoting
+/// force `Exact`.
+pub fn command_rule(cmd: &str) -> CommandRule {
+    let t = cmd.trim();
+    let toks: Vec<&str> = t.split_ascii_whitespace().collect();
+    if has_unsafe_char(t)
+        || toks.len() < 2
+        || toks[1].starts_with('-')
+        || toks[0].contains('=')
+        || !is_subcommand_tool(toks[0])
+    {
+        CommandRule::Exact(t.to_string())
+    } else {
+        CommandRule::Prefix(format!("{} {}", toks[0], toks[1]))
+    }
+}
+
+fn rule_matches(rule: &CommandRule, cmd: &str) -> bool {
+    let t = cmd.trim();
+    match rule {
+        CommandRule::Exact(s) => t == s,
+        CommandRule::Prefix(p) => {
+            !has_unsafe_char(t)
+                && t.strip_prefix(p.as_str()).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace())
+                })
+        }
+    }
+}
+
+/// Text shown to the user for what "allow for session" grants.
+pub fn session_scope_label(cmd: &str) -> String {
+    match command_rule(cmd) {
+        CommandRule::Prefix(p) => format!("{p} \u{2026}"),
+        CommandRule::Exact(s) => s,
+    }
 }
 
 struct BrokerInner {
@@ -137,6 +244,8 @@ struct BrokerInner {
     non_interactive: bool,
     locked: bool,
     allowed_tools: BTreeSet<String>,
+    /// (tool, workdir, rule); workdir is "" for prefix rules, which ignore it.
+    allowed_commands: Vec<(String, String, CommandRule)>,
     denied_tools: BTreeSet<String>,
     outbound_tx: Option<mpsc::UnboundedSender<InteractionRequest>>,
     timeout: Option<Duration>,
@@ -157,6 +266,7 @@ impl InteractionBroker {
                 non_interactive,
                 locked: false,
                 allowed_tools: BTreeSet::new(),
+                allowed_commands: Vec::new(),
                 denied_tools: BTreeSet::new(),
                 outbound_tx: None,
                 timeout: None,
@@ -211,6 +321,7 @@ impl InteractionBroker {
     pub fn clear_grants(&self) {
         let mut guard = self.inner.lock().unwrap();
         guard.allowed_tools.clear();
+        guard.allowed_commands.clear();
         guard.denied_tools.clear();
     }
 
@@ -221,6 +332,21 @@ impl InteractionBroker {
             bypass_permissions: guard.mode.is_bypass(),
             non_interactive: guard.non_interactive,
             allowed_tools: guard.allowed_tools.iter().cloned().collect(),
+            allowed_commands: guard
+                .allowed_commands
+                .iter()
+                .map(|(tool, _, rule)| AllowedCommand {
+                    tool: tool.clone(),
+                    kind: match rule {
+                        CommandRule::Prefix(_) => "prefix",
+                        CommandRule::Exact(_) => "exact",
+                    }
+                    .into(),
+                    value: match rule {
+                        CommandRule::Prefix(v) | CommandRule::Exact(v) => v.clone(),
+                    },
+                })
+                .collect(),
             denied_tools: guard.denied_tools.iter().cloned().collect(),
             pending_count: guard.pending.len(),
         }
@@ -241,11 +367,31 @@ impl InteractionBroker {
         format!("int-{id}")
     }
 
-    pub fn evaluate_tool(&self, tool_name: &str, is_read_only: bool) -> PermissionDecision {
+    /// `command`/`workdir` are the shell tool's arguments (None for other tools).
+    pub fn evaluate_tool(
+        &self,
+        tool_name: &str,
+        is_read_only: bool,
+        command: Option<&str>,
+        workdir: Option<&str>,
+    ) -> PermissionDecision {
         if matches!(tool_name, "ask_user" | "update_plan") {
             return PermissionDecision::Allow;
         }
         let guard = self.inner.lock().unwrap();
+        // Shell tools are never allowed by tool name, only by a matching command rule (D-51).
+        let session_allowed = if is_shell_tool(tool_name) {
+            command.is_some_and(|cmd| {
+                let wd = workdir.unwrap_or("");
+                guard.allowed_commands.iter().any(|(t, w, rule)| {
+                    t == tool_name
+                        && rule_matches(rule, cmd)
+                        && (matches!(rule, CommandRule::Prefix(_)) || w == wd)
+                })
+            })
+        } else {
+            guard.allowed_tools.contains(tool_name)
+        };
         match guard.mode {
             PermissionMode::Bypass => PermissionDecision::Allow,
             PermissionMode::AutoEdit => {
@@ -253,10 +399,7 @@ impl InteractionBroker {
                     PermissionDecision::Deny(format!(
                         "Permission denied for tool '{tool_name}' for this session."
                     ))
-                } else if guard.allowed_tools.contains(tool_name)
-                    || is_read_only
-                    || matches!(tool_name, "edit" | "write")
-                {
+                } else if session_allowed || is_read_only || matches!(tool_name, "edit" | "write") {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
@@ -267,7 +410,7 @@ impl InteractionBroker {
                     PermissionDecision::Deny(format!(
                         "Permission denied for tool '{tool_name}' for this session."
                     ))
-                } else if guard.allowed_tools.contains(tool_name) || is_read_only {
+                } else if session_allowed || is_read_only {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
@@ -278,7 +421,7 @@ impl InteractionBroker {
                     PermissionDecision::Deny(format!(
                         "Permission denied for tool '{tool_name}' for this session."
                     ))
-                } else if guard.allowed_tools.contains(tool_name) {
+                } else if session_allowed {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
@@ -369,7 +512,21 @@ impl InteractionBroker {
                 "allow_session" => {
                     if let Some(ref tool) = req.tool_name {
                         guard.denied_tools.remove(tool);
-                        guard.allowed_tools.insert(tool.clone());
+                        if is_shell_tool(tool) {
+                            // Scope to the approved command; no command => allow this call only.
+                            let args = req.payload.get("args");
+                            let arg = |k: &str| args.and_then(|a| a.get(k)).and_then(Value::as_str);
+                            if let Some(cmd) = arg("command") {
+                                let rule = command_rule(cmd);
+                                let wd = match rule {
+                                    CommandRule::Exact(_) => arg("workdir").unwrap_or(""),
+                                    CommandRule::Prefix(_) => "",
+                                };
+                                guard.allowed_commands.push((tool.clone(), wd.into(), rule));
+                            }
+                        } else {
+                            guard.allowed_tools.insert(tool.clone());
+                        }
                     }
                 }
                 "allow_all" | "bypass" => {
@@ -380,6 +537,7 @@ impl InteractionBroker {
                 "deny_session" => {
                     if let Some(ref tool) = req.tool_name {
                         guard.allowed_tools.remove(tool);
+                        guard.allowed_commands.retain(|(t, _, _)| t != tool);
                         guard.denied_tools.insert(tool.clone());
                     }
                 }
@@ -452,10 +610,11 @@ pub fn build_permission_request(tool_call: &ToolCall, args: &Fields) -> Interact
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or("<command>");
-            (
-                format!("Run shell command:\n{cmd}"),
-                json!({ "command": cmd, "args": args }),
-            )
+            let mut payload = json!({ "command": cmd, "args": args });
+            if let Some(real) = args.get("command").and_then(Value::as_str) {
+                payload["allowSessionScope"] = json!(session_scope_label(real));
+            }
+            (format!("Run shell command:\n{cmd}"), payload)
         }
         "edit" | "write" | "read" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("<path>");
@@ -484,6 +643,10 @@ pub fn build_permission_request(tool_call: &ToolCall, args: &Fields) -> Interact
         }
     };
 
+    let scope = payload
+        .get("allowSessionScope")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     InteractionRequest {
         request_id: String::new(),
         kind: InteractionKind::Permission,
@@ -502,8 +665,14 @@ pub fn build_permission_request(tool_call: &ToolCall, args: &Fields) -> Interact
             },
             InteractionOption {
                 id: "allow_session".into(),
-                label: format!("Always allow '{}' this session", tool_call.name),
-                description: Some("Auto-approve future calls to this tool".into()),
+                label: match scope {
+                    Some(ref s) => format!("Always allow '{s}' this session"),
+                    None => format!("Always allow '{}' this session", tool_call.name),
+                },
+                description: Some(match scope {
+                    Some(_) => "Auto-approve future matching shell commands".into(),
+                    None => "Auto-approve future calls to this tool".into(),
+                }),
                 style: Some("default".into()),
             },
             InteractionOption {

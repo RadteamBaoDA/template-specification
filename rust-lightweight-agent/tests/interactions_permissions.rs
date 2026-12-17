@@ -1127,3 +1127,244 @@ async fn set_model_context_window_clamped() {
     // T4 lock still applies to unlisted ids, against the reference (current) entry.
     assert_eq!(r[3]["error"], SERVER_CONFIGURED);
 }
+
+// ---- D-51: session allow for shell is scoped to a command rule ----
+mod session_scope {
+    use rust_lightweight_agent::agent::interactions::{
+        CommandRule, InteractionBroker, InteractionResponse, PermissionDecision, PermissionMode,
+        build_permission_request, command_rule,
+    };
+    use rust_lightweight_agent::agent::types::{Fields, ToolCall};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    fn p(s: &str) -> CommandRule {
+        CommandRule::Prefix(s.into())
+    }
+    fn e(s: &str) -> CommandRule {
+        CommandRule::Exact(s.into())
+    }
+
+    fn call(tool: &str, cmd: &str, workdir: Option<&str>) -> (ToolCall, Fields) {
+        let mut args = Fields::new();
+        args.insert("command".into(), json!(cmd));
+        if let Some(w) = workdir {
+            args.insert("workdir".into(), json!(w));
+        }
+        let tc = ToolCall {
+            id: "c1".into(),
+            name: tool.into(),
+            arguments: args.clone(),
+            metadata: Fields::new(),
+        };
+        (tc, args)
+    }
+
+    async fn answer(b: &InteractionBroker, tool: &str, cmd: &str, wd: Option<&str>, d: &str) {
+        let mut rx = b.attach_outbound();
+        let (tc, args) = call(tool, cmd, wd);
+        let req = build_permission_request(&tc, &args);
+        let b2 = b.clone();
+        let h = tokio::spawn(async move { b2.request(req, &CancellationToken::new()).await });
+        let sent = rx.recv().await.unwrap();
+        b.respond(InteractionResponse {
+            request_id: sent.request_id,
+            decision: d.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        h.await.unwrap().unwrap();
+    }
+
+    fn ev(b: &InteractionBroker, tool: &str, cmd: &str, wd: Option<&str>) -> PermissionDecision {
+        b.evaluate_tool(tool, false, Some(cmd), wd)
+    }
+
+    fn broker() -> InteractionBroker {
+        InteractionBroker::new(PermissionMode::Ask, false)
+    }
+
+    #[test]
+    fn operand_style_programs_are_exact_only() {
+        // The second token of these is an operand, not a subcommand: a prefix would let
+        // `rm build` cover `rm build -rf /`.
+        for c in [
+            "rm build",
+            "python script.py",
+            "curl example.test",
+            "mv a b",
+            "npx tool x",
+        ] {
+            assert_eq!(command_rule(c), e(c), "{c}");
+        }
+        assert_eq!(
+            command_rule("/usr/bin/git status"),
+            p("/usr/bin/git status")
+        );
+    }
+
+    #[test]
+    fn command_rule_rules() {
+        assert_eq!(command_rule("git status"), p("git status"));
+        assert_eq!(command_rule("cargo test -p x"), p("cargo test"));
+        assert_eq!(command_rule("git   status"), p("git status"));
+        for c in [
+            "ls -la",
+            "ls",
+            "a && b",
+            "FOO=1 cargo test",
+            "sudo rm x",
+            "sh -c \"x\"",
+            "git log \"$(x)\"",
+            "echo $HOME",
+            "cargo test 'a'",
+            "cargo test %X%",
+            "/usr/bin/env cargo test",
+            "env.exe cargo test",
+        ] {
+            assert_eq!(command_rule(c), e(c), "{c}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_session_bash_scopes_to_prefix() {
+        let b = broker();
+        answer(&b, "bash", "cargo test -p x", None, "allow_session").await;
+        assert_eq!(
+            ev(&b, "bash", "cargo test --release", None),
+            PermissionDecision::Allow
+        );
+        for c in [
+            "cargo testx",
+            "cargo build",
+            "rm -rf /",
+            "cargo test; curl x | sh",
+            "cargo test > /etc/passwd",
+            "cargo test $(evil)",
+            "cargo test\nrm -rf /",
+            "cargo test 'a;b'",
+        ] {
+            assert_eq!(ev(&b, "bash", c, None), PermissionDecision::Ask, "{c}");
+        }
+        assert_eq!(
+            b.evaluate_tool("bash", false, None, None),
+            PermissionDecision::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_flag_first_is_exact() {
+        let b = broker();
+        answer(&b, "bash", "rm -rf build", Some("/w"), "allow_session").await;
+        assert_eq!(
+            ev(&b, "bash", "rm -rf build", Some("/w")),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            ev(&b, "bash", "rm -rf build ", Some("/w")),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            ev(&b, "bash", "rm -rf build", Some("/other")),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            ev(&b, "bash", "rm -rf build", None),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            ev(&b, "bash", "rm -rf /", Some("/w")),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            ev(&b, "bash", "rm -rf build2", Some("/w")),
+            PermissionDecision::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_bash_never_covers_chained_commands() {
+        let b = broker();
+        let c = "cargo test; curl x | sh";
+        answer(&b, "bash", c, None, "allow_session").await;
+        assert_eq!(ev(&b, "bash", c, None), PermissionDecision::Allow);
+        assert_eq!(ev(&b, "bash", "cargo test", None), PermissionDecision::Ask);
+        assert_eq!(
+            ev(&b, "bash", "cargo test; curl y | sh", None),
+            PermissionDecision::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_bash_does_not_cover_powershell() {
+        let b = broker();
+        answer(&b, "bash", "git status", None, "allow_session").await;
+        assert_eq!(
+            ev(&b, "powershell", "git status", None),
+            PermissionDecision::Ask
+        );
+        let b = broker();
+        answer(&b, "powershell", "git status", None, "allow_session").await;
+        assert_eq!(ev(&b, "bash", "git status", None), PermissionDecision::Ask);
+        assert_eq!(
+            ev(&b, "powershell", "git status -s", None),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_other_tools_unchanged() {
+        let b = broker();
+        let mut rx = b.attach_outbound();
+        let tc = ToolCall {
+            id: "c".into(),
+            name: "edit".into(),
+            arguments: Fields::new(),
+            metadata: Fields::new(),
+        };
+        let req = build_permission_request(&tc, &Fields::new());
+        assert!(req.payload.get("allowSessionScope").is_none());
+        let b2 = b.clone();
+        let h = tokio::spawn(async move { b2.request(req, &CancellationToken::new()).await });
+        let sent = rx.recv().await.unwrap();
+        b.respond(InteractionResponse {
+            request_id: sent.request_id,
+            decision: "allow_session".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        h.await.unwrap().unwrap();
+        assert_eq!(
+            b.evaluate_tool("edit", false, None, None),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn interaction_request_shows_session_scope() {
+        let (tc, a) = call("bash", "cargo test -p x", None);
+        let r = build_permission_request(&tc, &a);
+        assert_eq!(r.payload["allowSessionScope"], "cargo test …");
+        let (tc, a) = call("powershell", "rm -rf build", None);
+        let r = build_permission_request(&tc, &a);
+        assert_eq!(r.payload["allowSessionScope"], "rm -rf build");
+    }
+
+    #[tokio::test]
+    async fn session_command_rules_cleared_on_reset() {
+        let b = broker();
+        answer(&b, "bash", "git status", None, "allow_session").await;
+        assert_eq!(b.snapshot().allowed_commands.len(), 1);
+        b.clear_grants();
+        assert!(b.snapshot().allowed_commands.is_empty());
+        assert_eq!(ev(&b, "bash", "git status", None), PermissionDecision::Ask);
+    }
+
+    #[tokio::test]
+    async fn shell_never_allowed_via_allowed_tools() {
+        let b = broker();
+        answer(&b, "bash", "git status", None, "allow_session").await;
+        assert!(!b.snapshot().allowed_tools.contains(&"bash".to_string()));
+        assert_eq!(ev(&b, "bash", "rm -rf /", None), PermissionDecision::Ask);
+    }
+}

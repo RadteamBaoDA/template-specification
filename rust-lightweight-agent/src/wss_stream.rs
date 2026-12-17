@@ -1967,6 +1967,7 @@ fn apply_live_permissions(snap: &mut HarnessStateSnapshot, interactions: &Intera
     snap.permission_mode = perm.mode;
     snap.bypass_permissions = perm.bypass_permissions;
     snap.allowed_tools = perm.allowed_tools;
+    snap.allowed_commands = perm.allowed_commands;
     snap.pending_interactions = perm.pending_count;
 }
 

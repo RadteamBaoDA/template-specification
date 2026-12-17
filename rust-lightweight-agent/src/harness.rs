@@ -195,6 +195,7 @@ pub struct HarnessStateSnapshot {
     pub permission_mode: PermissionMode,
     pub bypass_permissions: bool,
     pub allowed_tools: Vec<String>,
+    pub allowed_commands: Vec<crate::agent::interactions::AllowedCommand>,
     pub pending_interactions: usize,
     pub mcp_resources_count: usize,
     pub mcp_prompts_count: usize,
@@ -1063,6 +1064,7 @@ impl Harness {
             permission_mode: perm.mode,
             bypass_permissions: perm.bypass_permissions,
             allowed_tools: perm.allowed_tools,
+            allowed_commands: perm.allowed_commands,
             pending_interactions: perm.pending_count,
             max_turns_reached: self.max_turns_reached,
             mcp_resources_count: self
@@ -1989,7 +1991,9 @@ async fn authorize_tool_call(
     cancel: &CancellationToken,
 ) -> Result<Option<ToolBlock>, String> {
     let is_ro = registry.is_tool_read_only(&tool_call.name);
-    match interactions.evaluate_tool(&tool_call.name, is_ro) {
+    let command = args.get("command").and_then(|v| v.as_str());
+    let workdir = args.get("workdir").and_then(|v| v.as_str());
+    match interactions.evaluate_tool(&tool_call.name, is_ro, command, workdir) {
         PermissionDecision::Allow => Ok(None),
         PermissionDecision::Deny(reason) => Ok(Some(ToolBlock {
             reason: Some(reason),
