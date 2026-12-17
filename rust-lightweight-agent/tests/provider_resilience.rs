@@ -64,6 +64,36 @@ async fn header_wait_times_out() {
 }
 
 #[tokio::test]
+async fn header_timeout_not_retried() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(s);
+        }
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| {
+        c.timeout = Duration::from_millis(300);
+        c.max_retries = 3;
+    });
+    let t = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        p.stream(req(), CancellationToken::new()),
+    )
+    .await
+    .expect("must not hang");
+    let err = res.err().expect("expected error");
+    assert!(err.contains("Provider response timed out"), "{err}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(t.elapsed() < Duration::from_millis(1000));
+}
+
+#[tokio::test]
 async fn idle_stream_times_out() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

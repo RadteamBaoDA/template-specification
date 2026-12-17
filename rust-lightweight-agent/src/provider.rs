@@ -692,7 +692,7 @@ async fn try_open_once(
         .await
         .map_err(|e| {
             (
-                !cancel.is_cancelled(),
+                e != READ_TIMED_OUT && !cancel.is_cancelled(),
                 header_timeout_msg(e, config.timeout),
             )
         })?;
@@ -718,7 +718,7 @@ async fn try_open_once(
             .await
             .map_err(|e| {
                 (
-                    !cancel.is_cancelled(),
+                    e != READ_TIMED_OUT && !cancel.is_cancelled(),
                     header_timeout_msg(e, config.timeout),
                 )
             })?;
