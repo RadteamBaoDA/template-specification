@@ -72,14 +72,29 @@ pub fn parse_command_args(args_str: &str) -> Vec<String> {
     args
 }
 
+/// Shared by substitution and placeholder detection so they cannot drift.
+/// Forms: `${N:-default}`, `${@:N[:L]}`, `$ARGUMENTS`, `$@`, `$N`.
+fn placeholder_regex() -> Regex {
+    Regex::new(r"\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)")
+        .expect("valid template placeholder regex")
+}
+
+/// A bare `$NN` (two or more digits) is literal text such as money, not a placeholder.
+fn is_placeholder(caps: &regex::Captures<'_>) -> bool {
+    match caps.get(5) {
+        Some(m) => !(m.as_str().len() > 1 && m.as_str().bytes().all(|b| b.is_ascii_digit())),
+        None => true,
+    }
+}
+
 pub fn substitute_args(content: &str, args: &[String]) -> String {
     let all_args = args.join(" ");
-    let re = Regex::new(
-        r"\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)",
-    )
-    .expect("valid template placeholder regex");
+    let re = placeholder_regex();
 
     re.replace_all(content, |caps: &regex::Captures<'_>| {
+        if !is_placeholder(caps) {
+            return caps[0].to_owned();
+        }
         if let (Some(target), Some(default_val)) = (caps.get(1), caps.get(2)) {
             let value = match target.as_str() {
                 "@" | "ARGUMENTS" => Some(all_args.as_str()),
@@ -219,7 +234,15 @@ pub fn expand_prompt_template(text: &str, templates: &[PromptTemplate]) -> Optio
     };
     let template = templates.iter().find(|t| t.name == name)?;
     let args = parse_command_args(args_str);
-    Some(substitute_args(&template.content, &args))
+    let expanded = substitute_args(&template.content, &args);
+    let raw_args = args_str.trim();
+    let has_placeholder = placeholder_regex()
+        .captures_iter(&template.content)
+        .any(|caps| is_placeholder(&caps));
+    if !has_placeholder && !raw_args.is_empty() {
+        return Some(format!("{}\n\nARGUMENTS: {raw_args}", expanded.trim_end()));
+    }
+    Some(expanded)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

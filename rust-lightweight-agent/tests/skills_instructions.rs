@@ -8,8 +8,9 @@ use rust_lightweight_agent::agent::diff::{EditOp, apply_edits_to_original_conten
 use rust_lightweight_agent::agent::frontmatter::{parse_frontmatter, strip_frontmatter};
 use rust_lightweight_agent::agent::instructions::load_project_context_files;
 use rust_lightweight_agent::agent::prompt::{
-    BuildSystemPromptOptions, SystemPromptModel, build_system_prompt, diff_system_prompt_sections,
-    expand_prompt_template, load_prompt_templates, parse_command_args, substitute_args,
+    BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
+    diff_system_prompt_sections, expand_prompt_template, load_prompt_templates, parse_command_args,
+    substitute_args,
 };
 use rust_lightweight_agent::agent::skills::{
     DiagnosticKind, SkillReadTool, expand_skill_command, format_skills_for_prompt, load_skills,
@@ -185,6 +186,69 @@ fn skills_discovery_validation_prompt_xml_and_expansion() {
     assert!(expanded.contains("<skill name=\"secret-skill\""));
     assert!(expanded.contains("Secret steps"));
     assert!(expanded.ends_with("focus auth"));
+}
+
+fn template(content: &str) -> PromptTemplate {
+    PromptTemplate {
+        name: "review".into(),
+        description: String::new(),
+        argument_hint: None,
+        content: content.into(),
+        file_path: PathBuf::from("review.md"),
+    }
+}
+
+#[test]
+fn template_without_placeholder_appends_arguments() {
+    let tpls = vec![template("Review the code.")];
+    assert_eq!(
+        expand_prompt_template("/review src/a.rs", &tpls).unwrap(),
+        "Review the code.\n\nARGUMENTS: src/a.rs"
+    );
+    // Raw argument string as typed, trimmed: quotes and spacing are kept.
+    assert_eq!(
+        expand_prompt_template(r#"/review  "src/a b.rs"  fast  "#, &tpls).unwrap(),
+        "Review the code.\n\nARGUMENTS: \"src/a b.rs\"  fast"
+    );
+    // No args, or whitespace-only args: template unchanged.
+    assert_eq!(
+        expand_prompt_template("/review", &tpls).unwrap(),
+        "Review the code."
+    );
+    assert_eq!(
+        expand_prompt_template("/review    ", &tpls).unwrap(),
+        "Review the code."
+    );
+}
+
+#[test]
+fn template_keeps_multi_digit_dollar() {
+    assert_eq!(
+        substitute_args("costs $100 for $1", &["x".into()]),
+        "costs $100 for x"
+    );
+    assert_eq!(substitute_args("$1. $1, $1", &["x".into()]), "x. x, x");
+    let tpls = vec![template("costs $100 for $1")];
+    // $1 is a placeholder, so no ARGUMENTS line is appended.
+    assert_eq!(
+        expand_prompt_template("/review x", &tpls).unwrap(),
+        "costs $100 for x"
+    );
+    // $100 alone is not a placeholder: it is literal and ARGUMENTS is appended.
+    let money = vec![template("Price is $100.")];
+    assert_eq!(
+        expand_prompt_template("/review x", &money).unwrap(),
+        "Price is $100.\n\nARGUMENTS: x"
+    );
+}
+
+#[test]
+fn template_all_args_placeholders_unchanged() {
+    let tpls = vec![template("All=$ARGUMENTS and $@")];
+    assert_eq!(
+        expand_prompt_template("/review a b", &tpls).unwrap(),
+        "All=a b and a b"
+    );
 }
 
 #[test]
