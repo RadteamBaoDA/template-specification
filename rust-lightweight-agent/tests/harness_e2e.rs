@@ -1823,6 +1823,15 @@ fn offered_tool_names(req: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Outcome of one `run_delegate_turns` run.
+struct DelegateRun {
+    details: Value,
+    text: String,
+    is_error: bool,
+    reqs: Vec<Value>,
+    usage: rust_lightweight_agent::agent::usage::UsageTotals,
+}
+
 /// Main session delegates to `agent_name` once, then answers. Returns the delegate
 /// result's details, its text, its is_error flag and every recorded provider request.
 async fn run_delegate_case(
@@ -1830,6 +1839,24 @@ async fn run_delegate_case(
     agent_md: &str,
     child_turns: Vec<Vec<Value>>,
 ) -> (Value, String, bool, Vec<Value>) {
+    let run = run_delegate_turns(
+        agent_name,
+        agent_md,
+        child_turns.into_iter().map(Ok).collect(),
+        None,
+    )
+    .await;
+    (run.details, run.text, run.is_error, run.reqs)
+}
+
+/// Like `run_delegate_case`, with child turns that may be HTTP errors (`Err(body)`), an
+/// optional main-session model id, and the main session's usage totals after the run.
+async fn run_delegate_turns(
+    agent_name: &str,
+    agent_md: &str,
+    child_turns: Vec<Result<Vec<Value>, String>>,
+    parent_model: Option<&str>,
+) -> DelegateRun {
     let tmp = TempDir::new("delegate-tools");
     let agent_dir = tmp.path.join("agent-home");
     fs::create_dir_all(&agent_dir).unwrap();
@@ -1843,23 +1870,31 @@ async fn run_delegate_case(
     )
     .unwrap();
 
-    let mut turns = vec![vec![
+    let mut turns = vec![Ok(vec![
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_agent","arguments":format!("{{\"agent\":\"{agent_name}\",\"task\":\"Do it\"}}")}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":10,"total_tokens":410}}),
-    ]];
+    ])];
     turns.extend(child_turns);
-    turns.push(vec![
+    turns.push(Ok(vec![
         json!({"choices":[{"delta":{"content":"Delegation complete."},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":6,"total_tokens":606}}),
-    ]);
-    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+    ]));
+    let (base_url, req_rx) = start_mock_openai_server_with(turns).await;
 
-    let mut harness = Harness::new(HarnessConfig {
+    let mut config = HarnessConfig {
         cwd: tmp.path.clone(),
         agent_dir: Some(agent_dir),
         ..Default::default()
-    })
-    .unwrap();
-    let mut provider =
-        OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-tools"));
+    };
+    if let Some(id) = parent_model {
+        config.model = SystemPromptModel {
+            id: id.into(),
+            name: id.into(),
+            provider: "openai-compatible".into(),
+        };
+    }
+    let mut harness = Harness::new(config).unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock-tools");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     harness
@@ -1892,7 +1927,97 @@ async fn run_delegate_case(
         .await
         .expect("mock server saw fewer requests than scripted turns")
         .unwrap();
-    (result.details, text, is_error, reqs)
+    DelegateRun {
+        details: result.details,
+        text,
+        is_error,
+        reqs,
+        usage: harness.usage().clone(),
+    }
+}
+
+#[tokio::test]
+async fn subagent_error_is_tool_error() {
+    // The child's provider request fails (HTTP 400): the delegate result must be an error.
+    let run = run_delegate_turns(
+        "flaky",
+        "---\nname: flaky\ndescription: Fails\ntools: read\nread-only: true\n---\nTry it.",
+        vec![Err(r#"{"error":"child boom"}"#.to_owned())],
+        None,
+    )
+    .await;
+
+    assert!(run.is_error, "expected delegate error, got: {}", run.text);
+    assert!(run.text.contains("failed"), "delegate text: {}", run.text);
+}
+
+#[tokio::test]
+async fn subagent_usage_added_to_parent() {
+    let child = vec![Ok(vec![
+        json!({"choices":[{"delta":{"content":"child done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55}}),
+    ])];
+    let run = run_delegate_turns(
+        "counter",
+        "---\nname: counter\ndescription: Usage\ntools: read\nread-only: true\n---\nCount.",
+        child,
+        None,
+    )
+    .await;
+
+    assert!(!run.is_error, "delegate failed: {}", run.text);
+    // Main turns report 400 and 600 prompt tokens; the child adds 50 on top.
+    assert_eq!(run.usage.input, 400 + 600 + 50, "usage: {:?}", run.usage);
+    assert_eq!(run.details["usage"]["input"], json!(50));
+}
+
+#[tokio::test]
+async fn subagent_inherit_model_uses_parent() {
+    let child = vec![Ok(vec![
+        json!({"choices":[{"delta":{"content":"child done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":5,"total_tokens":125}}),
+    ])];
+    let run = run_delegate_turns(
+        "inheritor",
+        "---\nname: inheritor\ndescription: Inherit\ntools: read\nread-only: true\nmodel: inherit\n---\nAnswer.",
+        child,
+        Some("parent-model"),
+    )
+    .await;
+
+    assert!(!run.is_error, "delegate failed: {}", run.text);
+    assert_eq!(run.reqs[1]["model"], json!("parent-model"));
+    assert!(
+        run.details["modelNote"].is_string(),
+        "details: {}",
+        run.details
+    );
+}
+
+#[tokio::test]
+async fn subagent_reply_truncated() {
+    // ~60 KB of multi-line reply text: must come back capped with the truncation notice.
+    let big: String = (0..1_000)
+        .map(|i| format!("line {i:04} {}\n", "x".repeat(50)))
+        .collect();
+    assert!(big.len() > 60_000);
+    let child = vec![Ok(vec![
+        json!({"choices":[{"delta":{"content":big},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":5,"total_tokens":125}}),
+    ])];
+    let run = run_delegate_turns(
+        "chatty",
+        "---\nname: chatty\ndescription: Long reply\ntools: read\nread-only: true\n---\nTalk a lot.",
+        child,
+        None,
+    )
+    .await;
+
+    assert!(!run.is_error, "delegate failed");
+    assert!(run.text.contains("truncated"), "no truncation notice");
+    // Cap is DEFAULT_MAX_BYTES (50 KiB) plus the notice and the JSON envelope of `text`.
+    assert!(
+        run.text.len() < 55_000,
+        "reply not capped: {}",
+        run.text.len()
+    );
 }
 
 #[tokio::test]

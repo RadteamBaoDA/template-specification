@@ -33,7 +33,8 @@ use crate::agent::tools::{ToolBlock, ToolExecutionMode, Tools};
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
 use crate::agent::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
 use crate::agent::types::{
-    AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, ToolCall, UserContent,
+    AgentContext, AgentEvent, AgentToolResult, Block, Fields, Message, StopReason, ToolCall,
+    UserContent,
 };
 use crate::agent::usage::{Usage, UsageTotals, add_usage_to_totals, create_usage_totals};
 use crate::mcp_client::{
@@ -51,6 +52,7 @@ use crate::tools::ask_user;
 use crate::tools::path::{WorkspaceRoot, clean_path};
 use crate::tools::plan::CodingPlanState;
 use crate::tools::shell::ShellSessionEnv;
+use crate::tools::truncate::{Keep, spill_dir, truncate_output};
 use crate::tools::{DelegateAgentInput, ToolOrigin, ToolRegistry};
 
 static SHELL_OUT_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -1570,6 +1572,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 &self.interactions,
                 self.provider,
                 &self.cancel,
+                self.usage,
             )
             .await;
         }
@@ -1615,12 +1618,20 @@ struct SubagentHost<'a, P: ModelProvider> {
     budget: usize,
     /// D-32: the one extra no-tools summary turn has been requested.
     final_summary: bool,
+    /// Provider usage of this child's turns; added to the parent's totals by the caller.
+    usage: UsageTotals,
 }
 
 impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
     fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
-        if let AgentEvent::TurnEnd { .. } = event {
+        if let AgentEvent::TurnEnd { message, .. } = &event {
             self.turns += 1;
+            if let Message::Assistant { metadata, .. } = message
+                && let Some(raw_usage) = metadata.get("usage")
+                && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
+            {
+                let _ = add_usage_to_totals(&mut self.usage, &parsed);
+            }
         }
         Ok(())
     }
@@ -1764,6 +1775,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
     interactions: &InteractionBroker,
     provider: &mut P,
     cancel: &CancellationToken,
+    parent_usage: &mut UsageTotals,
 ) -> Result<AgentToolResult, String> {
     let mut skipped_tools: Vec<String> = Vec::new();
     // MCP entries are not built-ins; `mcp_only` = the declared list names MCP tools alone.
@@ -1817,10 +1829,22 @@ async fn run_delegated_subagent<P: ModelProvider>(
         sub_reg.attach_mcp(mgr.clone());
     }
 
-    let model = agent
-        .model
-        .clone()
-        .unwrap_or_else(|| config.model.id.clone());
+    // D-34: `inherit`, or an id the provider does not list, runs on the parent's model.
+    // An empty catalog cannot validate an explicit id, so that id is kept as declared.
+    let parent_model = config.model.id.clone();
+    let catalog = provider.available_models();
+    let (model, model_note) = match agent.model.as_deref() {
+        None => (parent_model.clone(), None),
+        Some(m) if m.trim().eq_ignore_ascii_case("inherit") => (
+            parent_model.clone(),
+            Some(format!("inherit → parent model '{parent_model}'")),
+        ),
+        Some(m) if !catalog.is_empty() && !catalog.iter().any(|s| s.id == m) => (
+            parent_model.clone(),
+            Some(format!("unknown model '{m}', using parent model")),
+        ),
+        Some(m) => (m.to_owned(), None),
+    };
     let sys = Message::System {
         content: UserContent::Text(format!(
             "You are subagent '{}': {}\n\n{}",
@@ -1840,11 +1864,45 @@ async fn run_delegated_subagent<P: ModelProvider>(
         turns: 0,
         budget: subagent_budget(agent.max_turns, config.max_turns),
         final_summary: false,
+        usage: create_usage_totals(),
     };
     let ctx = AgentContext {
         messages: vec![sys],
     };
-    let out = run_agent_loop(&mut host, ctx, vec![make_user_message(task)]).await?;
+    let outcome = run_agent_loop(&mut host, ctx, vec![make_user_message(task)]).await;
+    // Child spend counts toward the session, whether the child succeeded or failed.
+    let child_usage = host.usage.clone();
+    parent_usage.input = parent_usage.input.saturating_add(child_usage.input);
+    parent_usage.output = parent_usage.output.saturating_add(child_usage.output);
+    parent_usage.cache_read = parent_usage
+        .cache_read
+        .saturating_add(child_usage.cache_read);
+    parent_usage.cache_write = parent_usage
+        .cache_write
+        .saturating_add(child_usage.cache_write);
+    parent_usage.cost += child_usage.cost;
+    let out = outcome.map_err(|e| format!("Subagent '{}' failed: {e}", agent.name))?;
+    // D-34: a child whose last turn errored or was aborted is a failed delegation.
+    if let Some((stop, meta)) = out.iter().rev().find_map(|m| match m {
+        Message::Assistant {
+            stop_reason,
+            metadata,
+            ..
+        } => Some((stop_reason, metadata)),
+        _ => None,
+    }) && matches!(stop, StopReason::Error | StopReason::Aborted)
+    {
+        let fallback = if *stop == StopReason::Aborted {
+            "aborted"
+        } else {
+            "unknown error"
+        };
+        let msg = meta
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback);
+        return Err(format!("Subagent '{}' failed: {msg}", agent.name));
+    }
     let reply = out
         .iter()
         .rev()
@@ -1862,19 +1920,32 @@ async fn run_delegated_subagent<P: ModelProvider>(
             _ => None,
         })
         .unwrap_or_else(|| "(subagent returned no text)".to_owned());
+    let reply = truncate_output(&reply, Keep::Head, &spill_dir(shell_env)).text;
+
+    let mut details = serde_json::json!({
+        "agent": agent.name,
+        "model": model,
+        "turns": host.turns,
+        "budgetExhausted": host.final_summary,
+        "skippedTools": skipped_tools,
+        "usage": {
+            "input": child_usage.input,
+            "output": child_usage.output,
+            "cacheRead": child_usage.cache_read,
+            "cacheWrite": child_usage.cache_write,
+            "cost": child_usage.cost,
+        },
+    });
+    if let Some(note) = model_note {
+        details["modelNote"] = Value::String(note);
+    }
 
     Ok(AgentToolResult {
         content: vec![Block::Text {
             text: reply,
             metadata: Fields::new(),
         }],
-        details: serde_json::json!({
-            "agent": agent.name,
-            "model": model,
-            "turns": host.turns,
-            "budgetExhausted": host.final_summary,
-            "skippedTools": skipped_tools,
-        }),
+        details,
         terminate: None,
         metadata: Fields::new(),
     })
