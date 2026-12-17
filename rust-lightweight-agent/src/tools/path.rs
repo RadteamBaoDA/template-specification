@@ -84,19 +84,24 @@ impl WorkspaceRoot {
         let normalized = lexical_normalize(&candidate)?;
         self.ensure_inside(&normalized)?;
         let mut probe = normalized.as_path();
-        while !probe.exists() {
+        // lstat (does not follow links): a dangling symlink counts as existing.
+        while fs::symlink_metadata(probe).is_err() {
             let Some(parent) = probe.parent() else {
                 break;
             };
             probe = parent;
         }
-        if probe.exists() {
-            let canonical_ancestor =
-                clean_path(fs::canonicalize(probe).map_err(|err| {
-                    format!("failed to inspect parent {}: {err}", probe.display())
-                })?);
+        if fs::symlink_metadata(probe).is_ok() {
+            // Existing by lstat but unresolvable => dangling link; writing would create its target.
+            let canonical_ancestor = clean_path(fs::canonicalize(probe).map_err(|_| {
+                format!(
+                    "Access denied: {} is a symlink whose target cannot be resolved",
+                    probe.display()
+                )
+            })?);
             self.ensure_inside(&canonical_ancestor)?;
         }
+        // ponytail: check-then-write TOCTOU remains; openat2/O_NOFOLLOW if the sandbox shares the workspace with hostile processes
         Ok(normalized)
     }
 

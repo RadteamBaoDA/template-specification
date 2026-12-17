@@ -974,3 +974,75 @@ fn invalid_args_message_format() {
         "{err}"
     );
 }
+
+// Symlink-jail tests: `link(src, dst)` / `link_dir` create a link or return false (skip) when unsupported.
+#[cfg(unix)]
+fn link(target: &std::path::Path, at: &std::path::Path) -> bool {
+    std::os::unix::fs::symlink(target, at).is_ok()
+}
+#[cfg(windows)]
+fn link(target: &std::path::Path, at: &std::path::Path) -> bool {
+    let r = if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, at)
+    } else {
+        std::os::windows::fs::symlink_file(target, at)
+    };
+    if r.is_err() {
+        eprintln!("skip: cannot create symlink (needs Developer Mode/privilege)");
+    }
+    r.is_ok()
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test(flavor = "current_thread")]
+async fn write_refuses_dangling_symlink_to_outside() {
+    let tmp = TempDir::new("write-dangling");
+    let (ws, outside) = (tmp.path.join("ws"), tmp.path.join("outside"));
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    if !link(&outside.join("new.txt"), &ws.join("link")) {
+        return;
+    }
+    let reg = guard_registry(&ws);
+    let err = run_tool(&reg, "write", json!({"path": "link", "content": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!outside.join("new.txt").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test(flavor = "current_thread")]
+async fn write_refuses_dangling_dir_symlink_component() {
+    let tmp = TempDir::new("write-dangling-dir");
+    let (ws, outside) = (tmp.path.join("ws"), tmp.path.join("outside"));
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    if !link(&outside.join("missing_dir"), &ws.join("d")) {
+        return;
+    }
+    let reg = guard_registry(&ws);
+    run_tool(&reg, "write", json!({"path": "d/x.txt", "content": "x"}))
+        .await
+        .unwrap_err();
+    assert!(!outside.join("missing_dir").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test(flavor = "current_thread")]
+async fn write_through_inside_symlink_still_works() {
+    let tmp = TempDir::new("write-inside-link");
+    fs::write(tmp.path.join("real.txt"), "old\n").unwrap();
+    if !link(&tmp.path.join("real.txt"), &tmp.path.join("l")) {
+        return;
+    }
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "l"})).await.unwrap();
+    run_tool(&reg, "write", json!({"path": "l", "content": "new\n"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("real.txt")).unwrap(),
+        "new\n"
+    );
+}
