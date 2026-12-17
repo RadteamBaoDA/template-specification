@@ -1011,6 +1011,7 @@ fn build_provider_config(common: &CommonOptions) -> Result<OpenAiCompatibleConfi
     cfg.max_tokens = common.max_tokens;
     cfg.context_window = common.harness.context_window;
     cfg.timeout = std::time::Duration::from_secs(common.timeout_secs);
+    cfg.apply_timeout_env()?;
     cfg.max_retries = common.max_retries;
     cfg.auto_retry = common.auto_retry;
     cfg.extra_headers = common.extra_headers.clone();

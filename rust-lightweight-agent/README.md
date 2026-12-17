@@ -63,6 +63,9 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `--max-tokens` | `AGENT_MAX_TOKENS` | Max output tokens per completion |
 | `--context-window` | `AGENT_CONTEXT_WINDOW` | Override context window size |
 | `--cache-retention` | `AGENT_CACHE_RETENTION` | Prompt cache retention policy |
+| `--timeout-secs` | `AGENT_TIMEOUT_SECS` | Provider request timeout, also bounds the wait for response headers (default 120 s) |
+| (env only) | `AGENT_CONNECT_TIMEOUT_SECS` | Provider TCP connect + TLS handshake timeout (default 15 s) |
+| (env only) | `AGENT_STREAM_IDLE_TIMEOUT_SECS` | Max gap between streamed body reads before the turn errors (default 300 s) |
 
 ### Workspace, Tools, Security & Context
 

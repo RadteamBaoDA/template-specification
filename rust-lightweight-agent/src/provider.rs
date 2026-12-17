@@ -138,6 +138,17 @@ pub trait ModelProvider: Send {
     fn set_auto_retry(&mut self, _enabled: bool) {}
 }
 
+fn env_secs(name: &str) -> Result<Option<Duration>, String> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map(|n| Some(Duration::from_secs(n.max(1))))
+            .map_err(|_| format!("Invalid {name} {raw:?}")),
+        _ => Ok(None),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenAiCompatibleConfig {
     pub base_url: String,
@@ -149,7 +160,12 @@ pub struct OpenAiCompatibleConfig {
     pub max_tokens: Option<u32>,
     pub context_window: u64,
     pub ca_file: Option<PathBuf>,
+    /// Bounds the wait for the response status line and headers (and request write).
     pub timeout: Duration,
+    /// TCP connect + TLS handshake bound.
+    pub connect_timeout: Duration,
+    /// Max gap between body reads of a streaming response.
+    pub stream_idle_timeout: Duration,
     pub extra_headers: BTreeMap<String, String>,
     pub max_retries: usize,
     pub auto_retry: bool,
@@ -174,6 +190,8 @@ impl OpenAiCompatibleConfig {
             context_window: default_context_window(),
             ca_file: None,
             timeout: Duration::from_secs(120),
+            connect_timeout: Duration::from_secs(15),
+            stream_idle_timeout: Duration::from_secs(300),
             extra_headers: BTreeMap::new(),
             max_retries: 3,
             auto_retry: true,
@@ -184,6 +202,17 @@ impl OpenAiCompatibleConfig {
             cache_retention: CacheRetention::Short,
             available_models: Vec::new(),
         }
+    }
+
+    /// Apply `AGENT_CONNECT_TIMEOUT_SECS` / `AGENT_STREAM_IDLE_TIMEOUT_SECS` overrides.
+    pub fn apply_timeout_env(&mut self) -> Result<(), String> {
+        if let Some(d) = env_secs("AGENT_CONNECT_TIMEOUT_SECS")? {
+            self.connect_timeout = d;
+        }
+        if let Some(d) = env_secs("AGENT_STREAM_IDLE_TIMEOUT_SECS")? {
+            self.stream_idle_timeout = d;
+        }
+        Ok(())
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -242,15 +271,10 @@ impl OpenAiCompatibleConfig {
                 .parse::<u64>()
                 .map_err(|_| format!("Invalid AGENT_CONTEXT_WINDOW {cw:?}"))?;
         }
-        if let Ok(secs) = std::env::var("AGENT_TIMEOUT_SECS")
-            && !secs.trim().is_empty()
-        {
-            let parsed = secs
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid AGENT_TIMEOUT_SECS {secs:?}"))?;
-            cfg.timeout = Duration::from_secs(parsed.max(1));
+        if let Some(d) = env_secs("AGENT_TIMEOUT_SECS")? {
+            cfg.timeout = d;
         }
+        cfg.apply_timeout_env()?;
         if let Ok(retries) = std::env::var("AGENT_MAX_RETRIES")
             && !retries.trim().is_empty()
         {
@@ -387,6 +411,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             cache_write: self.config.cost_cache_write_per_m,
         };
         let provider_name = self.config.provider_name.clone();
+        let idle = self.config.stream_idle_timeout;
         let (mut tx, rx) = event_stream(NonZeroUsize::new(64).unwrap(), terminal_from_event);
         tokio::spawn(async move {
             if let Err(err) = pump_sse_body(
@@ -398,6 +423,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 &mut tx,
                 &cancel,
                 &model,
+                idle,
             )
             .await
             {
@@ -408,6 +434,11 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 };
                 let mut metadata = Fields::new();
                 metadata.insert("model".into(), Value::String(model));
+                let err = if err == READ_TIMED_OUT {
+                    format!("Provider stream idle for {}s", idle.as_secs())
+                } else {
+                    err
+                };
                 metadata.insert("errorMessage".into(), Value::String(err));
                 let msg = Message::Assistant {
                     content: Vec::new(),
@@ -608,9 +639,14 @@ async fn try_open_once(
     let mut reader = BufReader::new(stream);
 
     let mut status_line = String::new();
-    let n = read_line_cancellable(&mut reader, &mut status_line, cancel)
+    let n = read_line_cancellable(&mut reader, &mut status_line, cancel, config.timeout)
         .await
-        .map_err(|e| (!cancel.is_cancelled(), e))?;
+        .map_err(|e| {
+            (
+                !cancel.is_cancelled(),
+                header_timeout_msg(e, config.timeout),
+            )
+        })?;
     if n == 0 {
         return Err((true, "Empty HTTP response from provider".into()));
     }
@@ -628,9 +664,14 @@ async fn try_open_once(
     let mut chunked = false;
     loop {
         let mut header_line = String::new();
-        let read = read_line_cancellable(&mut reader, &mut header_line, cancel)
+        let read = read_line_cancellable(&mut reader, &mut header_line, cancel, config.timeout)
             .await
-            .map_err(|e| (!cancel.is_cancelled(), e))?;
+            .map_err(|e| {
+                (
+                    !cancel.is_cancelled(),
+                    header_timeout_msg(e, config.timeout),
+                )
+            })?;
         if read == 0 || header_line == "\r\n" || header_line == "\n" {
             break;
         }
@@ -657,7 +698,7 @@ async fn connect_and_send(
     let tcp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
-        res = tokio::time::timeout(config.timeout, connect_fut) => {
+        res = tokio::time::timeout(config.connect_timeout, connect_fut) => {
             res.map_err(|_| (true, "Provider connect timed out".to_owned()))?
                 .map_err(|err| (true, format!("Provider connect error: {err}")))?
         }
@@ -690,7 +731,7 @@ async fn connect_and_send(
         let tls = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
-            res = tokio::time::timeout(config.timeout, connector.connect(server_name, tcp)) => {
+            res = tokio::time::timeout(config.connect_timeout, connector.connect(server_name, tcp)) => {
                 res.map_err(|_| (true, "Provider TLS handshake timed out".to_owned()))?
                     .map_err(|err| (true, format!("Provider TLS error: {err}")))?
             }
@@ -763,6 +804,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     tx: &mut crate::agent::events::EventSink<Value, Message>,
     cancel: &CancellationToken,
     model: &str,
+    idle: Duration,
 ) -> Result<(), String> {
     let mut state = StreamAccumulator::new(model, provider_name, protocol, cost_rates);
     let mut sse_buf = String::new();
@@ -770,7 +812,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     if chunked {
         loop {
             let mut size_line = String::new();
-            let read = read_line_cancellable(reader, &mut size_line, cancel).await?;
+            let read = read_line_cancellable(reader, &mut size_line, cancel, idle).await?;
             if read == 0 {
                 break;
             }
@@ -779,13 +821,13 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
                 .map_err(|err| format!("Invalid HTTP chunk size {hex_part:?}: {err}"))?;
             if chunk_size == 0 {
                 let mut trailer = String::new();
-                let _ = read_line_cancellable(reader, &mut trailer, cancel).await;
+                let _ = read_line_cancellable(reader, &mut trailer, cancel, idle).await;
                 break;
             }
             let mut buf = vec![0u8; chunk_size];
-            read_exact_cancellable(reader, &mut buf, cancel).await?;
+            read_exact_cancellable(reader, &mut buf, cancel, idle).await?;
             let mut crlf = [0u8; 2];
-            let _ = read_exact_cancellable(reader, &mut crlf, cancel).await;
+            let _ = read_exact_cancellable(reader, &mut crlf, cancel, idle).await;
             let text = String::from_utf8_lossy(&buf);
             sse_buf.push_str(&text);
             drain_sse_lines(&mut sse_buf, &mut state, tx, cancel).await?;
@@ -796,7 +838,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     } else {
         loop {
             let mut line = String::new();
-            let read = read_line_cancellable(reader, &mut line, cancel).await?;
+            let read = read_line_cancellable(reader, &mut line, cancel, idle).await?;
             if read == 0 {
                 break;
             }
@@ -815,15 +857,30 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     Ok(())
 }
 
+/// Sentinel from the `*_cancellable` readers; callers map it to a phase-specific message.
+const READ_TIMED_OUT: &str = "\0read-timed-out";
+
+fn header_timeout_msg(e: String, limit: Duration) -> String {
+    if e == READ_TIMED_OUT {
+        format!("Provider response timed out after {}s", limit.as_secs())
+    } else {
+        e
+    }
+}
+
 async fn read_line_cancellable<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut String,
     cancel: &CancellationToken,
+    limit: Duration,
 ) -> Result<usize, String> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("Operation aborted".into()),
-        res = reader.read_line(out) => res.map_err(|err| format!("Provider read error: {err}")),
+        res = tokio::time::timeout(limit, reader.read_line(out)) => match res {
+            Ok(r) => r.map_err(|err| format!("Provider read error: {err}")),
+            Err(_) => Err(READ_TIMED_OUT.into()),
+        },
     }
 }
 
@@ -831,11 +888,15 @@ async fn read_exact_cancellable<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
     cancel: &CancellationToken,
+    limit: Duration,
 ) -> Result<(), String> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("Operation aborted".into()),
-        res = reader.read_exact(buf) => res.map(|_| ()).map_err(|err| format!("Provider read error: {err}")),
+        res = tokio::time::timeout(limit, reader.read_exact(buf)) => match res {
+            Ok(r) => r.map(|_| ()).map_err(|err| format!("Provider read error: {err}")),
+            Err(_) => Err(READ_TIMED_OUT.into()),
+        },
     }
 }
 
