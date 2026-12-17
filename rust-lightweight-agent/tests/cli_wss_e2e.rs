@@ -1660,3 +1660,169 @@ fn bridge_subcommand_is_unknown() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown subcommand \"bridge\""));
 }
+
+async fn sess_connect(addr: std::net::SocketAddr, tls: &Arc<ClientConfig>) -> LimitedWs {
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer session-token"),
+    );
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (ws, _) = timeout(
+        TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(tls.clone()))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ws
+}
+
+/// Sends one request and returns the matching `response` frame.
+async fn sess_call(ws: &mut LimitedWs, req: Value) -> Value {
+    let id = req["id"].clone();
+    ws.send(WsMessage::text(req.to_string())).await.unwrap();
+    loop {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        if v["type"] == "response" && v["id"] == id {
+            return v;
+        }
+    }
+}
+
+async fn sess_prompt(ws: &mut LimitedWs, id: &str, message: &str) {
+    let req = json!({"id": id, "type": "prompt", "message": message});
+    ws.send(WsMessage::text(req.to_string())).await.unwrap();
+    loop {
+        let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+        let WsMessage::Text(text) = msg else { continue };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wss_session_file_per_connection() {
+    use rust_lightweight_agent::agent::types::{Fields, Message, UserContent};
+    use rust_lightweight_agent::session::{SessionHeader, save_session};
+    use rust_lightweight_agent::tools::plan::CodingPlanState;
+
+    let tmp = TempDir::new("wss-sess-per-conn");
+    let ws_dir = tmp.path.join("ws");
+    setup_workspace(&ws_dir);
+    let sess_dir = tmp.path.join("sess");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let base = sess_dir.join("s.jsonl");
+    save_session(
+        &base,
+        &SessionHeader {
+            version: 1,
+            cwd: ws_dir.clone(),
+            model_id: "m".into(),
+            provider: "openai".into(),
+            thinking_level: "off".into(),
+        },
+        &[Message::User {
+            content: UserContent::Text("OLD".into()),
+            metadata: Fields::new(),
+        }],
+        &CodingPlanState::default(),
+    )
+    .unwrap();
+    let old_bytes = fs::read(&base).unwrap();
+
+    let ok = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}});
+    let mock = spawn_mock_sse_server(vec![
+        (Duration::ZERO, vec![ok.clone()]),
+        (Duration::ZERO, vec![ok]),
+    ])
+    .await;
+
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(mock, "m");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "session-token".into(),
+            limits: WssLimits::default(),
+            harness: HarnessConfig {
+                cwd: ws_dir.clone(),
+                agent_dir: Some(tmp.path.join("agent-home")),
+                session_path: Some(base.clone()),
+                ..Default::default()
+            },
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    let addr = addr_rx.await.unwrap();
+
+    // Connection A prompts "alpha"; its own file is named by get_state.
+    let mut a = sess_connect(addr, &client_tls).await;
+    sess_prompt(&mut a, "a1", "alpha").await;
+    let a_state = sess_call(&mut a, json!({"id": "a2", "type": "get_state"})).await;
+    let a_file = a_state["data"]["sessionFile"].as_str().unwrap().to_owned();
+
+    // Connection B starts empty: it must not load the shared file's history.
+    let mut b = sess_connect(addr, &client_tls).await;
+    let b_state = sess_call(&mut b, json!({"id": "b1", "type": "get_state"})).await;
+    assert_eq!(b_state["data"]["messageCount"], 1, "{b_state}");
+    sess_prompt(&mut b, "b2", "beta").await;
+    let b_state = sess_call(&mut b, json!({"id": "b3", "type": "get_state"})).await;
+    let b_file = b_state["data"]["sessionFile"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        fs::read(&base).unwrap(),
+        old_bytes,
+        "shared file was rewritten"
+    );
+    let mut created: Vec<String> = fs::read_dir(&sess_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "s.jsonl")
+        .collect();
+    created.sort();
+    let mut expected = vec![a_file.clone(), b_file.clone()];
+    expected.sort();
+    assert_eq!(created, expected);
+    assert!(
+        a_file.ends_with(".jsonl") && a_file.starts_with("s-"),
+        "{a_file}"
+    );
+
+    let a_text = fs::read_to_string(sess_dir.join(&a_file)).unwrap();
+    let b_text = fs::read_to_string(sess_dir.join(&b_file)).unwrap();
+    let user = |t: &str| format!(r#""role":"user","content":"{t}""#);
+    assert!(a_text.contains(&user("alpha")) && !a_text.contains(&user("beta")));
+    assert!(!a_text.contains(&user("OLD")));
+    assert!(b_text.contains(&user("beta")) && !b_text.contains(&user("alpha")));
+    assert!(!b_text.contains(&user("OLD")));
+
+    // A third connection resumes A's history by name.
+    let mut c = sess_connect(addr, &client_tls).await;
+    let loaded = sess_call(
+        &mut c,
+        json!({"id": "c1", "type": "load_session", "path": a_file}),
+    )
+    .await;
+    assert_eq!(loaded["success"], true, "{loaded}");
+    assert_eq!(loaded["data"]["messageCount"], 3, "{loaded}");
+
+    drop((a, b, c));
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+}

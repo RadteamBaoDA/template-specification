@@ -189,6 +189,8 @@ pub struct HarnessStateSnapshot {
     pub mcp_diagnostics: Vec<String>,
     pub plan: CodingPlanState,
     pub context: ContextBreakdown,
+    /// Bare file name of `config.session_path` (D-19); `None` when no session is configured.
+    pub session_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1016,6 +1018,12 @@ impl Harness {
             mcp_diagnostics: self.mcp_diagnostics.clone(),
             plan: self.plan(),
             context: breakdown,
+            session_file: self
+                .config
+                .session_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned()),
         }
     }
 

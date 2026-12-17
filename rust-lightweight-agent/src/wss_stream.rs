@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -272,6 +272,33 @@ fn build_server_tls(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<TlsAcceptor, 
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+/// `dirname(base)/<stem>-<unix_ms>-<seq>.jsonl` (D-19). The name always passes
+/// `Harness::resolve_rpc_session_path`, so a client can `load_session` it.
+fn connection_session_path(base: &Path, seq: u64) -> PathBuf {
+    let mut stem: String = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if !stem.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        stem.insert(0, 's');
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    base.with_file_name(format!("{stem}-{ms}-{seq}.jsonl"))
+}
+
 /// Constant-time byte comparison (length is not secret).
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -305,6 +332,7 @@ where
     let slots = Arc::new(Semaphore::new(config.limits.max_connections));
     let pending = Arc::new(Semaphore::new(config.limits.max_pending_handshakes));
     let limits = config.limits.clone();
+    let mut conn_seq: u64 = 0;
     loop {
         let accepted = tokio::select! {
             biased;
@@ -324,7 +352,14 @@ where
 
         // Nothing (provider, harness, MCP children) is built before the client authenticates.
         let make_provider = make_provider.clone();
-        let harness_cfg = config.harness.clone();
+        let mut harness_cfg = config.harness.clone();
+        // D-19: each connection gets its own session file, never the shared `--session` one.
+        harness_cfg.session_path = config
+            .harness
+            .session_path
+            .as_deref()
+            .map(|base| connection_session_path(base, conn_seq));
+        conn_seq += 1;
         let acceptor = acceptor.clone();
         let expected_token = config.token.trim().to_owned();
         let conn_cancel = cancel.child_token();
@@ -1948,4 +1983,27 @@ fn send_err(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &st
         obj["id"] = Value::String(id);
     }
     let _ = tx.send(obj.to_string());
+}
+
+#[cfg(test)]
+mod session_name_tests {
+    use super::connection_session_path;
+    use std::path::Path;
+
+    #[test]
+    fn generated_names_are_loadable_bare_jsonl() {
+        for base in ["d/s.jsonl", "d/my session.v2.json", "d/.hidden", "d/x"] {
+            let p = connection_session_path(Path::new(base), 3);
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert_eq!(p.parent(), Path::new(base).parent());
+            assert!(name.ends_with("-3.jsonl"), "{name}");
+            assert!(name.as_bytes()[0].is_ascii_alphanumeric(), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(
+                name.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+                "{name}"
+            );
+        }
+    }
 }

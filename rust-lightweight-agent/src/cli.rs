@@ -134,6 +134,7 @@ COMMON HARNESS OPTIONS:
   --auto-compact-at <N>        Trigger auto-compaction at N tokens (or AGENT_AUTO_COMPACT_AT)
   --autocompact-buffer <N>     Reserved compaction buffer tokens (or AGENT_AUTOCOMPACT_BUFFER)
   --session <PATH>             JSONL session file to load & persist conversation + plan
+                               (wss-serve: each connection writes its own <stem>-<ms>-<n>.jsonl)
   --max-turns <N>              Maximum model turns per prompt
 
 PROVIDER OPTIONS (run, chat, wss-serve):

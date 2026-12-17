@@ -85,7 +85,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode: `bypass`, `auto-edit`, `ask`, `ask-all` (`run`/`chat` default to `bypass`; `wss-serve` defaults to `ask` with an untrusted workspace) |
 | `--non-interactive` | `AGENT_NON_INTERACTIVE` | Never wait on FE question/permission prompts |
 | `--no-auto-compaction`, `--auto-compact-at`, `--autocompact-buffer` | `AGENT_AUTO_COMPACT_AT`, `AGENT_AUTOCOMPACT_BUFFER` | Context auto-compaction controls |
-| `--session`, `--max-turns` | — | Session persistence file and turn limit |
+| `--session`, `--max-turns` | — | Session persistence file and turn limit. `wss-serve` writes one file per connection next to it (`<stem>-<unix_ms>-<n>.jsonl`); a client resumes with `load_session` and reads its own name from `sessionFile` in state |
 
 ### Shell Tool Runtime Environment
 
