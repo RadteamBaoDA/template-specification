@@ -43,7 +43,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `trust status \| allow \| deny \| reset` | Manage project trust policy for workspace configs, hooks, and MCP servers |
 | `chat` | Interactive terminal agent session |
 | `run` | Execute a single prompt or start persistent JSONL-RPC mode (`--rpc` / `--format`) |
-| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust) |
+| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust; the prompt's bypass option is disabled when locked) |
 | `bridge` | Run allocation-scoped bridge transport (`--url`, `--allocation-id`, `--generation`, `--ca-file`) |
 
 ## Common CLI Flags & Environment Variables

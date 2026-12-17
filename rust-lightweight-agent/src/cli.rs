@@ -127,7 +127,7 @@ COMMON HARNESS OPTIONS:
   --project-trust <POLICY>     always | ask | never (default: always; wss-serve: ask; or AGENT_PROJECT_TRUST)
   --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass; wss-serve: ask; or AGENT_PERMISSION_MODE)
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
-  --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust (or AGENT_LOCK_PERMISSIONS=1)
+  --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust; the prompt's bypass option is disabled (or AGENT_LOCK_PERMISSIONS=1)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls

@@ -302,6 +302,7 @@ impl Harness {
             config.default_project_trust,
         );
         let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
+        interactions.set_locked(config.lock_permissions);
 
         let context_files = if config.load_instructions {
             load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
@@ -477,6 +478,7 @@ impl Harness {
     pub fn with_interaction_broker(mut self, broker: InteractionBroker) -> Self {
         self.config.permission_mode = broker.permission_mode();
         self.config.non_interactive = broker.is_non_interactive();
+        broker.set_locked(self.config.lock_permissions);
         self.interactions = broker;
         self
     }

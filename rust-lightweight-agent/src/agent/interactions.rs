@@ -135,6 +135,7 @@ pub struct PermissionStateSnapshot {
 struct BrokerInner {
     mode: PermissionMode,
     non_interactive: bool,
+    locked: bool,
     allowed_tools: BTreeSet<String>,
     denied_tools: BTreeSet<String>,
     outbound_tx: Option<mpsc::UnboundedSender<InteractionRequest>>,
@@ -153,6 +154,7 @@ impl InteractionBroker {
             inner: Arc::new(Mutex::new(BrokerInner {
                 mode,
                 non_interactive,
+                locked: false,
                 allowed_tools: BTreeSet::new(),
                 denied_tools: BTreeSet::new(),
                 outbound_tx: None,
@@ -191,6 +193,12 @@ impl InteractionBroker {
         } else {
             Vec::new()
         }
+    }
+
+    /// Operator ceiling: when locked, the prompt never offers `allow_all` and `respond`
+    /// downgrades `allow_all`/`bypass` to `allow_once`, so a client cannot reach Bypass.
+    pub fn set_locked(&self, locked: bool) {
+        self.inner.lock().unwrap().locked = locked;
     }
 
     pub fn clear_grants(&self) {
@@ -295,6 +303,9 @@ impl InteractionBroker {
             if outbound.is_closed() {
                 return Err("Interactive frontend channel is closed".into());
             }
+            if guard.locked {
+                req.options.retain(|o| o.id != "allow_all");
+            }
             guard.pending.insert(request_id.clone(), (req.clone(), tx));
             if outbound.send(req).is_err() {
                 guard.pending.remove(&request_id);
@@ -327,7 +338,13 @@ impl InteractionBroker {
             ));
         };
 
-        let normalized = normalize_decision(&req, &resp);
+        let mut normalized = normalize_decision(&req, &resp);
+        if guard.locked
+            && req.kind == InteractionKind::Permission
+            && matches!(normalized.as_str(), "allow_all" | "bypass")
+        {
+            normalized = "allow_once".into();
+        }
         let mut extra_resolved = Vec::new();
         if req.kind == InteractionKind::Permission {
             match normalized.as_str() {
@@ -547,4 +564,42 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn locked_broker_never_reaches_bypass() {
+        let broker = InteractionBroker::new(PermissionMode::Ask, false);
+        broker.set_locked(true);
+        let mut rx = broker.attach_outbound();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: Fields::default(),
+            metadata: Fields::default(),
+        };
+        for decision in ["allow_all", "bypass"] {
+            let cancel = CancellationToken::new();
+            let req = build_permission_request(&call, &call.arguments);
+            let (resp, seen) = tokio::join!(broker.request(req, &cancel), async {
+                let sent = rx.recv().await.unwrap();
+                assert!(sent.options.iter().all(|o| o.id != "allow_all"));
+                broker
+                    .respond(InteractionResponse {
+                        request_id: sent.request_id.clone(),
+                        decision: decision.into(),
+                        selected: vec![],
+                        text: None,
+                        remember: false,
+                    })
+                    .unwrap()
+            });
+            assert_eq!(seen.1, "allow_once");
+            assert_eq!(resp.unwrap().decision, "allow_once");
+            assert_eq!(broker.permission_mode(), PermissionMode::Ask);
+        }
+    }
 }
