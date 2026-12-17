@@ -1938,3 +1938,159 @@ async fn subagent_tool_search_activates_next_turn() {
     assert!(!second.contains(&"mcp__srv__b".into()), "{second:?}");
     assert_eq!(calls, vec!["a"]);
 }
+
+// ---- D-36: ${VAR} / ${VAR:-default} expansion in MCP config at connect time ----
+
+#[test]
+fn expand_env_refs_rules() {
+    use rust_lightweight_agent::mcp_client::expand_env_refs;
+    let look = |k: &str| -> Result<Option<String>, String> {
+        Ok(match k {
+            "A" => Some("a1".to_owned()),
+            "B_2" => Some("b2".to_owned()),
+            "EMPTY" => Some(String::new()),
+            "NESTED" => Some("${A}".to_owned()),
+            _ => None,
+        })
+    };
+    let x = |s: &str| expand_env_refs(s, &look);
+    assert_eq!(x("x-${A}-y").unwrap(), "x-a1-y");
+    assert_eq!(x("${UNSET:-dflt}").unwrap(), "dflt");
+    assert_eq!(x("${A:-dflt}").unwrap(), "a1");
+    // set-but-empty counts as set
+    assert_eq!(x("[${EMPTY}]").unwrap(), "[]");
+    assert_eq!(x("[${EMPTY:-d}]").unwrap(), "[]");
+    assert_eq!(
+        x("${UNSET}").unwrap_err(),
+        "environment variable UNSET is not set"
+    );
+    // literals
+    assert_eq!(x("$A").unwrap(), "$A");
+    assert_eq!(x("${}").unwrap(), "${}");
+    assert_eq!(x("${1X}").unwrap(), "${1X}");
+    assert_eq!(x("${A").unwrap(), "${A");
+    assert_eq!(x("${A:dflt}").unwrap(), "${A:dflt}");
+    assert_eq!(x("plain").unwrap(), "plain");
+    // two refs, no recursion into expanded values or defaults
+    assert_eq!(x("${A}/${B_2}").unwrap(), "a1/b2");
+    assert_eq!(x("${NESTED}").unwrap(), "${A}");
+    assert_eq!(x("${UNSET:-${A}").unwrap(), "${A");
+    // default with ':' and '-'
+    assert_eq!(x("${UNSET:-http://h:80/a-b}").unwrap(), "http://h:80/a-b");
+    // lookup errors pass through
+    let bad = |_: &str| -> Result<Option<String>, String> { Err("nope".into()) };
+    assert_eq!(expand_env_refs("${A:-d}", &bad).unwrap_err(), "nope");
+}
+
+fn http_cfg_headers(name: &str, url: String, headers: &[(&str, &str)]) -> McpServerConfig {
+    let mut cfg = http_cfg(name, url, None);
+    cfg.transport = McpTransportConfig::Http {
+        url: match &cfg.transport {
+            McpTransportConfig::Http { url, .. } => url.clone(),
+            _ => unreachable!(),
+        },
+        headers: headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+    cfg
+}
+
+#[tokio::test]
+async fn mcp_unset_env_ref_fails_server() {
+    let cfg = http_cfg(
+        "u",
+        "http://127.0.0.1:1/${MCP_TEST_UNSET_9F3}".into(),
+        Some(2000),
+    );
+    let mgr = McpManager::connect(&std::env::temp_dir(), &[cfg], Vec::new(), &[]).await;
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].status, "failed");
+    assert_eq!(
+        st[0].error.as_deref().unwrap(),
+        "MCP server u: environment variable MCP_TEST_UNSET_9F3 is not set"
+    );
+    // the status shows the template, not an expansion
+    assert!(st[0].target.contains("${MCP_TEST_UNSET_9F3}"));
+}
+
+#[tokio::test]
+async fn mcp_secret_env_ref_needs_passthrough() {
+    // SAFETY: unique var name, set once before any reader in this test; no other test touches it.
+    unsafe { std::env::set_var("MCP_TEST_API_KEY", "sk-test-12345678") };
+    let (url, log) = http_script(|r, _| match method_of(r) {
+        "initialize" => (200, json!({"protocolVersion":"2025-11-25"}), None),
+        _ => (200, json!({"tools":[]}), None),
+    })
+    .await;
+    let hdr = [("Authorization", "Bearer ${MCP_TEST_API_KEY}")];
+    let tmp = std::env::temp_dir();
+
+    let denied = McpManager::connect(
+        &tmp,
+        &[http_cfg_headers("s", url.clone(), &hdr)],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    let st = denied.server_statuses();
+    assert_eq!(st[0].status, "failed");
+    let err = st[0].error.clone().unwrap();
+    assert_eq!(
+        err,
+        "MCP server s: MCP_TEST_API_KEY is a secret-looking variable; pass --shell-env MCP_TEST_API_KEY to use it"
+    );
+    assert!(!err.contains("sk-test"));
+    assert!(!format!("{:?}", denied.diagnostics()).contains("sk-test"));
+    assert!(log.lock().unwrap().is_empty(), "no request may be sent");
+
+    // passthrough names compare case-insensitively (same as the stdio child env)
+    let allowed = McpManager::connect(
+        &tmp,
+        &[http_cfg_headers("s", url, &hdr)],
+        Vec::new(),
+        &["mcp_test_api_key".to_owned()],
+    )
+    .await;
+    assert_eq!(allowed.server_statuses()[0].status, "connected");
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|(_, h)| h.contains("authorization: bearer sk-test-12345678")),
+    );
+    // the secret never reaches status, diagnostics or the stored config listing
+    let shown = format!(
+        "{}{:?}",
+        serde_json::to_string(&allowed.server_statuses()).unwrap(),
+        allowed.diagnostics()
+    );
+    assert!(!shown.contains("sk-test-12345678"), "{shown}");
+}
+
+#[tokio::test]
+async fn mcp_secret_env_ref_not_leaked_in_status() {
+    // SAFETY: unique var name, set once before any reader in this test; no other test touches it.
+    unsafe { std::env::set_var("MCP_TEST_SECRET_URL_KEY", "sk-test-12345678") };
+    // Invalid port so the connect fails and echoes the URL it was given.
+    let cfg = http_cfg(
+        "l",
+        "http://127.0.0.1:1/${MCP_TEST_SECRET_URL_KEY}".into(),
+        Some(2000),
+    );
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[cfg],
+        Vec::new(),
+        &["MCP_TEST_SECRET_URL_KEY".to_owned()],
+    )
+    .await;
+    let shown = format!(
+        "{}{:?}",
+        serde_json::to_string(&mgr.server_statuses()).unwrap(),
+        mgr.diagnostics()
+    );
+    assert_eq!(mgr.server_statuses()[0].status, "failed");
+    assert!(!shown.contains("sk-test-12345678"), "{shown}");
+}

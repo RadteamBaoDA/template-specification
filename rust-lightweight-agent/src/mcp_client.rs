@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::types::{AgentToolResult, Block};
 use crate::mcp_stdio::{ClientCtx, StdioRpc};
+use crate::tools::shell::is_secret_env_name;
 use crate::tools::truncate::{Keep, truncate_output};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
@@ -443,6 +444,53 @@ impl std::fmt::Debug for McpManager {
     }
 }
 
+/// Expands `${NAME}` and `${NAME:-default}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`) in `s`.
+/// The default is literal text up to the first `}`; neither it nor an expanded value is
+/// expanded again. A set-but-empty variable counts as set. Anything else stays literal.
+/// `lookup` returns `Ok(None)` for unset; its `Err` is passed through unchanged.
+pub fn expand_env_refs(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let body = &rest[i + 2..];
+        let name_len = body
+            .bytes()
+            .enumerate()
+            .take_while(|(j, b)| {
+                b.is_ascii_alphabetic() || *b == b'_' || (*j > 0 && b.is_ascii_digit())
+            })
+            .count();
+        let (name, after) = body.split_at(name_len);
+        // (default, bytes consumed after the name) for a well-formed ref.
+        let form = if name.is_empty() {
+            None
+        } else if after.starts_with('}') {
+            Some((None, 1))
+        } else if let Some(d) = after.strip_prefix(":-") {
+            d.find('}').map(|e| (Some(&d[..e]), 2 + e + 1))
+        } else {
+            None
+        };
+        let Some((default, used)) = form else {
+            out.push_str("${");
+            rest = body;
+            continue;
+        };
+        match (lookup(name)?, default) {
+            (Some(v), _) => out.push_str(&v),
+            (None, Some(d)) => out.push_str(d),
+            (None, None) => return Err(format!("environment variable {name} is not set")),
+        }
+        rest = &after[used..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 impl McpManager {
     pub async fn connect(
         cwd: &Path,
@@ -685,7 +733,54 @@ impl McpManager {
         let _ = self.notif_tx.send(notif);
     }
 
+    /// Expands `${VAR}` refs (D-36) on a local copy, connects it, and maps any expanded
+    /// value in the error text back to its template so a secret is never echoed.
     async fn connect_one(
+        &self,
+        cwd: &Path,
+        cfg: &McpServerConfig,
+        passthrough: &[String],
+    ) -> Result<Loaded, String> {
+        let mut expanded = cfg.clone();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let lookup = |k: &str| -> Result<Option<String>, String> {
+            // The secret check comes before the read: a denied value is never loaded.
+            if is_secret_env_name(k) && !passthrough.iter().any(|p| p.eq_ignore_ascii_case(k)) {
+                return Err(format!(
+                    "{k} is a secret-looking variable; pass --shell-env {k} to use it"
+                ));
+            }
+            Ok(std::env::var(k).ok())
+        };
+        let mut ex = |v: &mut String| -> Result<(), String> {
+            let new = expand_env_refs(v, &lookup)?;
+            if new != *v {
+                pairs.push((new.clone(), std::mem::replace(v, new)));
+            }
+            Ok(())
+        };
+        let r = match &mut expanded.transport {
+            McpTransportConfig::Stdio { command, args, env } => ex(command)
+                .and_then(|()| args.iter_mut().try_for_each(&mut ex))
+                .and_then(|()| env.values_mut().try_for_each(&mut ex)),
+            McpTransportConfig::Http { url, headers } => {
+                ex(url).and_then(|()| headers.values_mut().try_for_each(&mut ex))
+            }
+        };
+        if let Err(e) = r {
+            return Err(format!("MCP server {}: {e}", cfg.name));
+        }
+        self.connect_expanded(cwd, &expanded, passthrough)
+            .await
+            .map_err(|mut e| {
+                for (new, tpl) in pairs.iter().filter(|(n, _)| !n.is_empty()) {
+                    e = e.replace(new.as_str(), tpl);
+                }
+                e
+            })
+    }
+
+    async fn connect_expanded(
         &self,
         cwd: &Path,
         cfg: &McpServerConfig,
