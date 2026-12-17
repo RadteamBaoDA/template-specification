@@ -115,9 +115,26 @@ function badRequest(message) {
   return Object.assign(new Error(message), { status: 400 });
 }
 
-const START_KEYS = new Set(
-  "mode workspaceSource repoUrl branch indexWithGraphify forceReindex apiProtocol apiUrl apiKey modelId provider thinkingLevel temperature maxTokens contextWindow modelsJson permissionMode projectTrust deferTools nonInteractive noMcp maxTurns".split(" "),
-);
+// /api/sandbox/start allowlist with the expected JSON type of each field.
+const START_FIELDS = {
+  ...Object.fromEntries(
+    "mode workspaceSource repoUrl branch apiProtocol apiUrl apiKey modelId provider thinkingLevel modelsJson permissionMode projectTrust".split(" ").map((k) => [k, "string"]),
+  ),
+  ...Object.fromEntries("temperature maxTokens contextWindow maxTurns".split(" ").map((k) => [k, "string|number"])),
+  ...Object.fromEntries("indexWithGraphify forceReindex deferTools nonInteractive noMcp".split(" ").map((k) => [k, "boolean"])),
+};
+
+function validateStartBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("body must be an object");
+  for (const [k, v] of Object.entries(body)) {
+    if (!Object.hasOwn(START_FIELDS, k)) throw badRequest(`unknown field: ${k}`);
+    if (v === undefined || v === null) continue;
+    const want = START_FIELDS[k];
+    const ok = want === "string|number" ? typeof v === "string" || typeof v === "number" : typeof v === want;
+    if (!ok) throw badRequest(`invalid type for ${k}`);
+  }
+  return body;
+}
 const REPO_KEYS = new Set(["repoUrl", "branch", "indexWithGraphify", "forceReindex"]);
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const CHILD_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -136,7 +153,15 @@ export function validateRepoRequest(body = {}) {
   if (u.protocol !== "https:" || !u.hostname || u.username || u.password || /\s/.test(repoUrl))
     throw badRequest("repoUrl must be an https:// URL without credentials");
   const branch = String(body.branch ?? cfg.targetRepoBranch ?? "").trim();
-  if (branch && (!BRANCH_RE.test(branch) || branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock")))
+  if (
+    branch &&
+    (!BRANCH_RE.test(branch) ||
+      branch.includes("..") ||
+      branch.includes("//") ||
+      branch.includes("/.") ||
+      branch.endsWith("/") ||
+      branch.endsWith(".lock"))
+  )
     throw badRequest("invalid branch");
   const flag = (v, d) => {
     if (v === undefined || v === null) return d;
@@ -144,7 +169,7 @@ export function validateRepoRequest(body = {}) {
     return v;
   };
   return {
-    repoUrl,
+    repoUrl: u.href,
     branch,
     indexWithGraphify: flag(body.indexWithGraphify, true),
     forceReindex: flag(body.forceReindex, false),
@@ -156,15 +181,22 @@ export function confinedChild(rootDir, name) {
   if (typeof name !== "string" || !CHILD_RE.test(name) || name.includes("..")) throw badRequest("invalid workspace name");
   const realRoot = fs.realpathSync(rootDir);
   const child = path.join(realRoot, name);
-  if (fs.existsSync(child) || fs.lstatSync(child, { throwIfNoEntry: false })) {
-    if (path.dirname(fs.realpathSync(child)) !== realRoot) throw badRequest("workspace escapes root");
+  // lstat sees dangling links too; a link whose target is missing cannot be proven confined, so it is refused.
+  if (fs.lstatSync(child, { throwIfNoEntry: false })) {
+    let real;
+    try {
+      real = fs.realpathSync(child);
+    } catch {
+      throw badRequest("workspace escapes root");
+    }
+    if (path.dirname(real) !== realRoot) throw badRequest("workspace escapes root");
   }
   return child;
 }
 
 function isInside(base, target) {
   const r = path.relative(base, target);
-  return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+  return r === "" || (r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r));
 }
 
 function readGraphifyStats(graphPath) {
@@ -1353,6 +1385,7 @@ export function createSandboxServer({
   bindHost = HOST,
   sandboxMode = DEFAULT_SANDBOX_MODE,
   sandboxImage = DEFAULT_SANDBOX_IMAGE,
+  fallbackWorkspaceDir = DEMO_WORKSPACE_DIR,
 } = {}) {
   const browserClients = new Set();
   const openSockets = new Set();
@@ -1878,14 +1911,25 @@ export function createSandboxServer({
     return getStatusPayload();
   }
 
+  const MAX_BODY_BYTES = 5 * 1024 * 1024;
   function readJsonBody(req) {
     return new Promise((resolve, reject) => {
-      let data = "";
+      const chunks = [];
+      let size = 0;
       req.on("data", (chunk) => {
-        data += chunk;
-        if (data.length > 5 * 1024 * 1024) reject(new Error("Request body too large"));
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) {
+          // Stop accumulating; the handler answers 413 and then drops the connection.
+          req.removeAllListeners("data");
+          req.removeAllListeners("end");
+          req.pause();
+          reject(Object.assign(new Error("Request body too large"), { status: 413 }));
+          return;
+        }
+        chunks.push(chunk);
       });
       req.on("end", () => {
+        const data = Buffer.concat(chunks).toString("utf8");
         if (!data.trim()) {
           resolve({});
           return;
@@ -1893,7 +1937,7 @@ export function createSandboxServer({
         try {
           resolve(JSON.parse(data));
         } catch (err) {
-          reject(err);
+          reject(Object.assign(err, { status: 400 }));
         }
       });
       req.on("error", reject);
@@ -1951,9 +1995,7 @@ export function createSandboxServer({
       }
 
       if (req.method === "POST" && url.pathname === "/api/sandbox/start") {
-        const body = await readJsonBody(req);
-        if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("body must be an object");
-        for (const k of Object.keys(body)) if (!START_KEYS.has(k)) throw badRequest(`unknown field: ${k}`);
+        const body = validateStartBody(await readJsonBody(req));
         const status = await startSandbox(body);
         jsonRes(res, 200, status);
         return;
@@ -1967,14 +2009,20 @@ export function createSandboxServer({
 
       if (req.method === "GET" && url.pathname === "/api/workspace/files") {
         jsonRes(res, 200, {
-          files: listWorkspaceFiles(state.workspaceDir || DEMO_WORKSPACE_DIR),
+          files: listWorkspaceFiles(state.workspaceDir || fallbackWorkspaceDir),
         });
         return;
       }
 
       if (req.method === "GET" && url.pathname === "/api/workspace/file") {
         const rel = url.searchParams.get("path") || "";
-        const base = fs.realpathSync(path.resolve(state.workspaceDir || DEMO_WORKSPACE_DIR));
+        let base;
+        try {
+          base = fs.realpathSync(path.resolve(state.workspaceDir || fallbackWorkspaceDir));
+        } catch {
+          jsonRes(res, 404, { error: "Workspace not found" });
+          return;
+        }
         const lexical = path.resolve(base, rel);
         if (!isInside(base, lexical)) {
           jsonRes(res, 403, { error: "Path outside workspace" });
@@ -2019,6 +2067,13 @@ export function createSandboxServer({
 
       jsonRes(res, 404, { error: "Not found" });
     } catch (err) {
+      if (err.status === 413) {
+        // Oversize body: answer, close this connection, and never read the rest of it.
+        res.setHeader("Connection", "close");
+        jsonRes(res, 413, { error: err.message });
+        res.once("finish", () => req.destroy());
+        return;
+      }
       jsonRes(res, err.status || 500, { error: err.message });
     }
   });
