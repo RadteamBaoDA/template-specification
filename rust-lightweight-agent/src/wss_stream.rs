@@ -178,6 +178,8 @@ pub enum RpcCommand {
     },
 }
 
+const PERMISSIONS_LOCKED: &str = "permissions are locked by the server operator";
+
 #[derive(Clone)]
 pub struct WssServerConfig {
     pub listen: SocketAddr,
@@ -454,6 +456,9 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     let mut active: Option<ActiveTurn<P>> = None;
     let mut trust_prompted = false;
     let mut pending_trust: Option<(InteractionRequest, String)> = None;
+    let permissions_locked = idle
+        .as_ref()
+        .is_some_and(|(h, _)| h.config().lock_permissions);
 
     loop {
         if let Some(mut turn) = active.take() {
@@ -661,6 +666,9 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                                 serde_json::to_value(interactions.snapshot()).unwrap(),
                             );
                         }
+                        RpcCommand::SetPermissionMode { id, .. } if permissions_locked => {
+                            send_err(&out_tx, id, "set_permission_mode", PERMISSIONS_LOCKED);
+                        }
                         RpcCommand::SetPermissionMode { id, mode } => {
                             match PermissionMode::parse_str(&mode) {
                                 Ok(parsed) => {
@@ -765,7 +773,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     );
                     continue;
                 }
-                let trust_needs_ask = !interactions.permission_mode().is_bypass()
+                let trust_needs_ask = !harness.config().lock_permissions
+                    && !interactions.permission_mode().is_bypass()
                     && harness.config().default_project_trust == DefaultProjectTrust::Ask
                     && !harness.project_trust().trusted
                     && harness.project_trust().has_project_resources
@@ -897,6 +906,10 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     "get_project_trust",
                     serde_json::to_value(trust).unwrap(),
                 );
+            }
+            RpcCommand::SetProjectTrust { id, .. } if harness.config().lock_permissions => {
+                idle = Some((harness, provider));
+                send_err(&out_tx, id, "set_project_trust", PERMISSIONS_LOCKED);
             }
             RpcCommand::SetProjectTrust {
                 id,
@@ -1332,6 +1345,10 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     "get_permission_state",
                     serde_json::to_value(interactions.snapshot()).unwrap(),
                 );
+            }
+            RpcCommand::SetPermissionMode { id, .. } if harness.config().lock_permissions => {
+                idle = Some((harness, provider));
+                send_err(&out_tx, id, "set_permission_mode", PERMISSIONS_LOCKED);
             }
             RpcCommand::SetPermissionMode { id, mode } => match PermissionMode::parse_str(&mode) {
                 Ok(parsed) => {

@@ -127,6 +127,7 @@ COMMON HARNESS OPTIONS:
   --project-trust <POLICY>     always | ask | never (default: always; wss-serve: ask; or AGENT_PROJECT_TRUST)
   --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass; wss-serve: ask; or AGENT_PERMISSION_MODE)
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
+  --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust (or AGENT_LOCK_PERMISSIONS=1)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls
@@ -1173,6 +1174,14 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
     let mut cert_file = None;
     let mut key_file = None;
     let mut token_file = None;
+    if std::env::var("AGENT_LOCK_PERMISSIONS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) {
+        common.harness.lock_permissions = true;
+    }
     let mut i = 0;
     while i < common.rest.len() {
         let arg = common.rest[i].as_str();
@@ -1201,6 +1210,10 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
             "--token-file" => {
                 token_file = Some(PathBuf::from(next(i)?));
                 i += 2;
+            }
+            "--lock-permissions" => {
+                common.harness.lock_permissions = true;
+                i += 1;
             }
             other => return Err(format!("Unknown wss-serve argument: {other}")),
         }

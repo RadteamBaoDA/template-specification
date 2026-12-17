@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::agent::interactions::PermissionMode;
+use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::agent::trust::DefaultProjectTrust;
 use rust_lightweight_agent::cli::{Command as CliCommand, parse_args};
 use rust_lightweight_agent::harness::HarnessConfig;
@@ -1129,9 +1129,23 @@ fn pargs(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn assert_env_clean() {
+    for k in [
+        "AGENT_PERMISSION_MODE",
+        "AGENT_PROJECT_TRUST",
+        "AGENT_BYPASS_PERMISSIONS",
+        "AGENT_TRUST_PROJECT",
+        "AGENT_LOCK_PERMISSIONS",
+    ] {
+        assert!(std::env::var_os(k).is_none(), "{k} set");
+    }
+}
+
 fn wss_harness(s: &str) -> HarnessConfig {
-    assert!(std::env::var_os("AGENT_PERMISSION_MODE").is_none());
-    assert!(std::env::var_os("AGENT_PROJECT_TRUST").is_none());
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_env_clean();
     let line = format!("{s} --api-url http://x --tls-cert c --tls-key k --token-file t");
     match parse_args(&pargs(&line)).unwrap() {
         CliCommand::WssServe { harness, .. } => harness,
@@ -1140,7 +1154,8 @@ fn wss_harness(s: &str) -> HarnessConfig {
 }
 
 fn run_harness(s: &str) -> HarnessConfig {
-    assert!(std::env::var_os("AGENT_PERMISSION_MODE").is_none());
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_env_clean();
     match parse_args(&pargs(&format!("run --api-url http://x {s}"))).unwrap() {
         CliCommand::Run { harness, .. } => harness,
         _ => panic!("expected Run"),
@@ -1176,4 +1191,129 @@ fn run_keeps_bypass_and_auto_trust_defaults() {
         run_harness("--bypass-permissions").trust_override,
         Some(true)
     );
+}
+
+#[test]
+fn wss_serve_lock_permissions_flag_and_env() {
+    assert!(!wss_harness("wss-serve").lock_permissions);
+    assert!(wss_harness("wss-serve --lock-permissions").lock_permissions);
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_env_clean();
+    // SAFETY: ENV_LOCK serialises every test that reads these env vars.
+    unsafe { std::env::set_var("AGENT_LOCK_PERMISSIONS", "1") };
+    let line = "wss-serve --api-url http://x --tls-cert c --tls-key k --token-file t";
+    let parsed = parse_args(&pargs(line));
+    unsafe { std::env::remove_var("AGENT_LOCK_PERMISSIONS") };
+    match parsed.unwrap() {
+        CliCommand::WssServe { harness, .. } => assert!(harness.lock_permissions),
+        _ => panic!("expected WssServe"),
+    }
+}
+
+/// Starts a wss server with `lock`, sends each request, returns the response for each.
+async fn wss_rpc(lock: bool, reqs: Vec<Value>) -> Vec<Value> {
+    let tmp = TempDir::new("wss-lock");
+    setup_workspace(&tmp.path);
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let h_cfg = HarnessConfig {
+        cwd: tmp.path.clone(),
+        permission_mode: PermissionMode::Ask,
+        default_project_trust: DefaultProjectTrust::Ask,
+        lock_permissions: lock,
+        ..Default::default()
+    };
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new("http://127.0.0.1:1", "m");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "lock-token".into(),
+            harness: h_cfg,
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    let addr = addr_rx.await.unwrap();
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer lock-token"),
+    );
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (mut ws, _) = timeout(
+        TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(client_tls))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut out = Vec::new();
+    for r in reqs {
+        let id = r["id"].clone();
+        ws.send(WsMessage::text(r.to_string())).await.unwrap();
+        loop {
+            let msg = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+            let WsMessage::Text(text) = msg else { continue };
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["type"] == "response" && v["id"] == id {
+                out.push(v);
+                break;
+            }
+        }
+    }
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+    out
+}
+
+const LOCKED_MSG: &str = "permissions are locked by the server operator";
+
+#[tokio::test]
+async fn wss_lock_permissions_rejects_set_permission_mode() {
+    let r = wss_rpc(
+        true,
+        vec![
+            json!({"id":"1","type":"set_permission_mode","mode":"bypass"}),
+            json!({"id":"2","type":"get_permission_state"}),
+        ],
+    )
+    .await;
+    assert_eq!(r[0]["success"], false);
+    assert_eq!(r[0]["error"], LOCKED_MSG);
+    assert_eq!(r[1]["success"], true);
+    assert_eq!(r[1]["data"]["mode"], "ask", "{}", r[1]);
+}
+
+#[tokio::test]
+async fn wss_lock_permissions_rejects_set_project_trust() {
+    let r = wss_rpc(
+        true,
+        vec![
+            json!({"id":"1","type":"set_project_trust","trusted":true}),
+            json!({"id":"2","type":"get_project_trust"}),
+        ],
+    )
+    .await;
+    assert_eq!(r[0]["success"], false);
+    assert_eq!(r[0]["error"], LOCKED_MSG);
+    assert_eq!(r[1]["data"]["trusted"], false, "{}", r[1]);
+}
+
+#[tokio::test]
+async fn wss_unlocked_allows_set_permission_mode() {
+    let r = wss_rpc(
+        false,
+        vec![json!({"id":"1","type":"set_permission_mode","mode":"bypass"})],
+    )
+    .await;
+    assert_eq!(r[0]["success"], true, "{}", r[0]);
 }

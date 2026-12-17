@@ -43,7 +43,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `trust status \| allow \| deny \| reset` | Manage project trust policy for workspace configs, hooks, and MCP servers |
 | `chat` | Interactive terminal agent session |
 | `run` | Execute a single prompt or start persistent JSONL-RPC mode (`--rpc` / `--format`) |
-| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`) |
+| `wss-serve` | Start WebSocket TLS streaming server (`--listen`, `--tls-cert`, `--tls-key`, `--token-file`, `--lock-permissions` / `AGENT_LOCK_PERMISSIONS=1` to stop clients changing permission mode or workspace trust) |
 | `bridge` | Run allocation-scoped bridge transport (`--url`, `--allocation-id`, `--generation`, `--ca-file`) |
 
 ## Common CLI Flags & Environment Variables
@@ -80,7 +80,7 @@ cargo test --release --locked --test trace_manifest -- --nocapture
 | `--shell-env` | — | Let `bash` children inherit a named secret-looking env var (repeatable) |
 | `--tool-execution` | `AGENT_TOOL_EXECUTION` | Tool execution policy (sequential / parallel batching) |
 | `--trust`, `--untrusted`, `--project-trust` | `AGENT_TRUST_PROJECT`, `AGENT_PROJECT_TRUST` | Project trust override (`wss-serve` defaults to `ask`; bypass does not imply trust there) |
-| `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode (`bypass` default; `wss-serve` defaults to `ask`, `auto-edit`, `ask`, `ask-all`) |
+| `--permission-mode`, `--bypass-permissions`, `--dangerously-skip-permissions` | `AGENT_PERMISSION_MODE`, `AGENT_BYPASS_PERMISSIONS` | Sandbox permission mode: `bypass`, `auto-edit`, `ask`, `ask-all` (`run`/`chat` default to `bypass`; `wss-serve` defaults to `ask` with an untrusted workspace) |
 | `--non-interactive` | `AGENT_NON_INTERACTIVE` | Never wait on FE question/permission prompts |
 | `--no-auto-compaction`, `--auto-compact-at`, `--autocompact-buffer` | `AGENT_AUTO_COMPACT_AT`, `AGENT_AUTOCOMPACT_BUFFER` | Context auto-compaction controls |
 | `--session`, `--max-turns` | — | Session persistence file and turn limit |

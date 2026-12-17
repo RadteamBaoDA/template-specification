@@ -90,6 +90,8 @@ pub struct HarnessConfig {
     pub trust_override: Option<bool>,
     pub permission_mode: PermissionMode,
     pub non_interactive: bool,
+    /// Operator ceiling (wss-serve `--lock-permissions`): remote clients cannot change permission mode or workspace trust.
+    pub lock_permissions: bool,
     pub cost_cache_read_per_m: f64,
     /// Secret-looking env var names bash children may still inherit (`--shell-env NAME`).
     pub shell_env_passthrough: Vec<String>,
@@ -132,6 +134,7 @@ impl Default for HarnessConfig {
             trust_override: None,
             permission_mode: PermissionMode::Bypass,
             non_interactive: false,
+            lock_permissions: false,
             cost_cache_read_per_m: 0.0,
             shell_env_passthrough: Vec::new(),
         }
