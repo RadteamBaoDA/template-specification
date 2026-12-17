@@ -208,6 +208,7 @@ pub async fn run(config: Config, cancel: CancellationToken) -> Result<(), Fault>
                     let mut p_cfg = crate::provider::OpenAiCompatibleConfig::new(api_url, model_id);
                     p_cfg.api_key = api_key;
                     p_cfg.ca_file = ca_file;
+                    p_cfg.apply_all_timeout_env().map_err(|_| Fault::Invalid)?;
                     let mut provider = crate::provider::OpenAiCompatibleProvider::new(p_cfg);
                     let prompt = format!("Execute unit {job_id}");
                     let rt = tokio::runtime::Builder::new_current_thread()

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,14 @@ impl OpenAiCompatibleConfig {
         Ok(())
     }
 
+    /// `AGENT_TIMEOUT_SECS` plus the connect/idle overrides (for callers without CLI flags).
+    pub fn apply_all_timeout_env(&mut self) -> Result<(), String> {
+        if let Some(d) = env_secs("AGENT_TIMEOUT_SECS")? {
+            self.timeout = d;
+        }
+        self.apply_timeout_env()
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let base_url = std::env::var("OPENAI_BASE_URL")
             .ok()
@@ -271,10 +279,7 @@ impl OpenAiCompatibleConfig {
                 .parse::<u64>()
                 .map_err(|_| format!("Invalid AGENT_CONTEXT_WINDOW {cw:?}"))?;
         }
-        if let Some(d) = env_secs("AGENT_TIMEOUT_SECS")? {
-            cfg.timeout = d;
-        }
-        cfg.apply_timeout_env()?;
+        cfg.apply_all_timeout_env()?;
         if let Ok(retries) = std::env::var("AGENT_MAX_RETRIES")
             && !retries.trim().is_empty()
         {
@@ -595,8 +600,10 @@ async fn open_sse_stream_with_retry(
                 if (200..300).contains(&status_code) {
                     return Ok((chunked, reader));
                 }
-                let mut err_body = String::new();
-                let _ = (&mut reader).take(2048).read_to_string(&mut err_body).await;
+                let Some(err_body) = read_error_body(&mut reader, config.timeout, cancel).await
+                else {
+                    return Err("Operation aborted".into());
+                };
                 let err_msg = format!("Provider HTTP {status_code}: {}", err_body.trim());
                 let retryable = matches!(status_code, 429 | 500 | 502 | 503 | 504);
                 if !retryable || attempt + 1 >= attempts {
@@ -638,8 +645,10 @@ async fn try_open_once(
     let stream = connect_and_send(endpoint, config, protocol, body, cancel).await?;
     let mut reader = BufReader::new(stream);
 
+    let deadline = Instant::now() + config.timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut status_line = String::new();
-    let n = read_line_cancellable(&mut reader, &mut status_line, cancel, config.timeout)
+    let n = read_line_cancellable(&mut reader, &mut status_line, cancel, left())
         .await
         .map_err(|e| {
             (
@@ -664,7 +673,7 @@ async fn try_open_once(
     let mut chunked = false;
     loop {
         let mut header_line = String::new();
-        let read = read_line_cancellable(&mut reader, &mut header_line, cancel, config.timeout)
+        let read = read_line_cancellable(&mut reader, &mut header_line, cancel, left())
             .await
             .map_err(|e| {
                 (
@@ -884,20 +893,54 @@ async fn read_line_cancellable<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Fills `buf`; `limit` applies to each individual read, so a slow but steady chunk is not cut.
 async fn read_exact_cancellable<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
     cancel: &CancellationToken,
     limit: Duration,
 ) -> Result<(), String> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err("Operation aborted".into()),
-        res = tokio::time::timeout(limit, reader.read_exact(buf)) => match res {
-            Ok(r) => r.map(|_| ()).map_err(|err| format!("Provider read error: {err}")),
-            Err(_) => Err(READ_TIMED_OUT.into()),
-        },
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Operation aborted".into()),
+            res = tokio::time::timeout(limit, reader.read(&mut buf[filled..])) => match res {
+                Ok(r) => r.map_err(|err| format!("Provider read error: {err}"))?,
+                Err(_) => return Err(READ_TIMED_OUT.into()),
+            },
+        };
+        if n == 0 {
+            return Err("Provider read error: unexpected end of stream".into());
+        }
+        filled += n;
     }
+    Ok(())
+}
+
+/// Reads up to 2 KiB of a non-2xx body within `limit` in total; keeps partial bytes on timeout.
+/// `None` means the call was cancelled.
+async fn read_error_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut body = Vec::new();
+    let mut tmp = [0u8; 512];
+    while body.len() < 2048 {
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = tokio::time::timeout_at(deadline, reader.read(&mut tmp)) => match res {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break,
+            },
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(2048);
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 async fn drain_sse_lines(
