@@ -888,6 +888,47 @@ async fn bash_huge_output_bounded_and_spilled() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn bash_spill_file_is_capped() {
+    use rust_lightweight_agent::tools::shell::MAX_SPILL_BYTES;
+    let tmp = TempDir::new("bash-spillcap");
+    let reg = bash_registry(&tmp.path, &[]);
+    let started = Instant::now();
+    let text = bash_text(
+        &reg,
+        json!({"command": "head -c 40000000 /dev/zero | tr '\\0' x"}),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let spilled: Vec<PathBuf> = fs::read_dir(tmp.path.join(".out"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(spilled.len(), 1, "{spilled:?}");
+    let path = &spilled[0];
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        text.contains("Full output saved to:"),
+        "{}",
+        &text[..200.min(text.len())]
+    );
+    assert!(text.contains(&name), "{text}");
+    let len = fs::metadata(path).unwrap().len();
+    let content = fs::read(path).unwrap();
+    let marker = format!("\n[agent: output beyond {MAX_SPILL_BYTES} bytes not saved]\n");
+    fs::remove_file(path).unwrap();
+    assert!(len <= MAX_SPILL_BYTES + 128, "spill file is {len} bytes");
+    assert!(
+        content.ends_with(marker.as_bytes()),
+        "tail: {:?}",
+        &content[content.len().saturating_sub(120)..]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bash_background_child_does_not_hang() {
     let tmp = TempDir::new("bash-bg");
     let reg = bash_registry(&tmp.path, &[]);

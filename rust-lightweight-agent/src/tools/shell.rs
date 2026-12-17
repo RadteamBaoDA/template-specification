@@ -40,6 +40,9 @@ const POWERSHELL_ARGS: &[&str] = &[
 
 static OUTPUT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Upper bound on bytes written to a command's spill file (D-44).
+pub const MAX_SPILL_BYTES: u64 = 32 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
     Bash,
@@ -166,6 +169,10 @@ struct OutState {
     ring: Vec<u8>,
     total: usize,
     spill: Option<(fs::File, PathBuf)>,
+    /// Bytes written to the spill file so far (the capped quantity).
+    spill_bytes: u64,
+    /// Set once the cap was hit and the marker written: the file takes no further writes.
+    spill_full: bool,
     spill_dir: PathBuf,
     kind: ShellKind,
     /// Bytes appended since the last progress tick (None when nobody listens).
@@ -185,8 +192,8 @@ impl OutState {
         // The ring still holds all output when `total` first crosses the cap (CAP > MAX).
         if self.spill.is_none() && self.total > DEFAULT_MAX_BYTES {
             self.open_spill();
-        } else if let Some((file, _)) = self.spill.as_mut() {
-            let _ = file.write_all(chunk);
+        } else if self.spill.is_some() {
+            self.write_spill(chunk);
         }
         if self.ring.len() > CAP {
             self.ring.drain(..self.ring.len() - CAP);
@@ -209,12 +216,36 @@ impl OutState {
             self.spill_dir
                 .join(format!("{prefix}-{}-{seq}.log", std::process::id())),
         );
-        let opened = fs::create_dir_all(&self.spill_dir)
-            .and_then(|()| fs::File::create(&path))
-            .and_then(|mut f| f.write_all(&self.ring).map(|()| f));
+        let opened = fs::create_dir_all(&self.spill_dir).and_then(|()| fs::File::create(&path));
         if let Ok(file) = opened {
             self.spill = Some((file, path));
+            let ring = std::mem::take(&mut self.ring);
+            self.write_spill(&ring);
+            self.ring = ring;
         }
+    }
+
+    /// Appends to the spill file, stopping at `MAX_SPILL_BYTES`: the part that fits is written,
+    /// then one marker line, and nothing afterwards. The pipe is still drained by the caller.
+    fn write_spill(&mut self, bytes: &[u8]) {
+        if self.spill_full {
+            return;
+        }
+        let Some((file, _)) = self.spill.as_mut() else {
+            return;
+        };
+        let room = MAX_SPILL_BYTES - self.spill_bytes;
+        if (bytes.len() as u64) <= room {
+            let _ = file.write_all(bytes);
+            self.spill_bytes += bytes.len() as u64;
+            return;
+        }
+        let _ = file.write_all(&bytes[..room as usize]);
+        let _ = file.write_all(
+            format!("\n[agent: output beyond {MAX_SPILL_BYTES} bytes not saved]\n").as_bytes(),
+        );
+        self.spill_bytes = MAX_SPILL_BYTES;
+        self.spill_full = true;
     }
 }
 
@@ -382,6 +413,8 @@ pub async fn execute_with_progress(
                 ring: Vec::new(),
                 total: 0,
                 spill: None,
+                spill_bytes: 0,
+                spill_full: false,
                 spill_dir: out_dir,
                 kind,
                 pending: progress_tx.as_ref().map(|_| Vec::new()),
