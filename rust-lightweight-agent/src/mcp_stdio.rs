@@ -65,9 +65,17 @@ pub struct StdioRpc {
 /// Redact stderr text before it reaches status/diagnostics (R-10): configured env values and
 /// the token after `Bearer `.
 pub fn redact_stderr(text: &str, secrets: &[String]) -> String {
+    // Longest first, so a secret that contains another is fully replaced before its prefix.
+    let mut sorted: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.len() >= 8)
+        .collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    sorted.dedup();
     let mut out = text.to_owned();
-    for s in secrets.iter().filter(|s| s.len() >= 8) {
-        out = out.replace(s.as_str(), "[REDACTED]");
+    for s in sorted {
+        out = out.replace(s, "[REDACTED]");
     }
     let lower = out.to_ascii_lowercase(); // ASCII-only lowering keeps byte offsets aligned
     let (mut res, mut at) = (String::new(), 0);

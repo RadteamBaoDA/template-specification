@@ -1373,22 +1373,18 @@ fn resolve_on_path_uses_pathext_order() {
     std::fs::write(a.join("npx.cmd"), "").unwrap();
     std::fs::write(b.join("npx.exe"), "").unwrap();
     let path = std::env::join_paths([&a, &b]).unwrap();
-    // Case-insensitive filesystems return the pathext spelling, so compare lowercased.
-    let same = |got: Option<std::path::PathBuf>, want: std::path::PathBuf| {
-        let low = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
-        assert_eq!(got.map(|p| low(&p)), Some(low(&want)));
-    };
-    same(
-        resolve_on_path("npx", &path, ".EXE;.CMD"),
-        a.join("npx.cmd"),
-    );
+    // Pathext spelling matches the file names, so this is case-safe on every filesystem.
     assert_eq!(
-        resolve_on_path("npx.cmd", &path, ".EXE;.CMD"),
+        resolve_on_path("npx", &path, ".exe;.cmd"),
         Some(a.join("npx.cmd"))
     );
-    assert_eq!(resolve_on_path("sub/npx", &path, ".EXE;.CMD"), None);
-    assert_eq!(resolve_on_path(r"sub\npx", &path, ".EXE;.CMD"), None);
-    assert_eq!(resolve_on_path("missing", &path, ".EXE;.CMD"), None);
+    assert_eq!(
+        resolve_on_path("npx.cmd", &path, ".exe;.cmd"),
+        Some(a.join("npx.cmd"))
+    );
+    assert_eq!(resolve_on_path("sub/npx", &path, ".exe;.cmd"), None);
+    assert_eq!(resolve_on_path(r"sub\npx", &path, ".exe;.cmd"), None);
+    assert_eq!(resolve_on_path("missing", &path, ".exe;.cmd"), None);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1475,6 +1471,21 @@ fn redact_stderr_hides_env_values_and_bearer() {
         "{out}"
     );
     assert!(out.contains("short") && out.contains("ok"), "{out}");
+}
+
+#[test]
+fn redact_stderr_is_order_independent_for_nested_secrets() {
+    use rust_lightweight_agent::mcp_stdio::redact_stderr;
+    let text = "token abcdefgh-extra end";
+    for secrets in [
+        vec!["abcdefgh".to_owned(), "abcdefgh-extra".to_owned()],
+        vec!["abcdefgh-extra".to_owned(), "abcdefgh".to_owned()],
+    ] {
+        let out = redact_stderr(text, &secrets);
+        assert!(!out.contains("-extra"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert_eq!(out, "token [REDACTED] end");
+    }
 }
 
 #[cfg(unix)]
