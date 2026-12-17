@@ -567,7 +567,7 @@ impl Harness {
     pub fn mcp_servers(&self) -> Vec<McpServerStatus> {
         self.mcp_manager
             .as_ref()
-            .map(|m| m.server_statuses().to_vec())
+            .map(|m| m.server_statuses())
             .unwrap_or_default()
     }
 

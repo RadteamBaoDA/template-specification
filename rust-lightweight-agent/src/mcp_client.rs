@@ -462,16 +462,20 @@ impl McpManager {
                 if !cfg.enabled {
                     return None;
                 }
+                // connect_one enforces the connect timeout itself (and reads stderr on
+                // failure); this outer bound is only a backstop, one second later.
                 let limit =
                     Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS));
+                let backstop = limit + Duration::from_secs(1);
                 Some(
-                    match tokio::time::timeout(limit, mgr.connect_one(cwd, cfg, passthrough)).await
+                    match tokio::time::timeout(backstop, mgr.connect_one(cwd, cfg, passthrough))
+                        .await
                     {
                         Ok(r) => r,
                         Err(_) => Err(format!(
                             "MCP server {:?} timed out after {} ms while connecting",
                             cfg.name,
-                            limit.as_millis()
+                            backstop.as_millis()
                         )),
                     },
                 )
@@ -689,6 +693,8 @@ impl McpManager {
     ) -> Result<Loaded, String> {
         let request_timeout =
             Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS));
+        let connect_limit =
+            Duration::from_millis(cfg.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS));
         let tools_changed = Arc::new(AtomicBool::new(false));
         let conn = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
@@ -735,7 +741,23 @@ impl McpManager {
                 tools_changed,
             }),
         };
-        self.handshake(cfg, conn).await
+        // Keep a handle to read the child's stderr after the handshake future is dropped.
+        let watch = conn.clone();
+        let result = match tokio::time::timeout(connect_limit, self.handshake(cfg, conn)).await {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "MCP server {:?} timed out after {} ms while connecting",
+                cfg.name,
+                connect_limit.as_millis()
+            )),
+        };
+        match result {
+            Err(err) => match watch.as_ref() {
+                ServerConn::Stdio { rpc, .. } => Err(with_stderr_tail(err, &rpc.stderr_tail())),
+                ServerConn::Http { .. } => Err(err),
+            },
+            ok => ok,
+        }
     }
 
     /// initialize + list tools/resources/prompts over an already-built connection.
@@ -940,8 +962,22 @@ impl McpManager {
         self.tools.read().unwrap().clone()
     }
 
-    pub fn server_statuses(&self) -> &[McpServerStatus] {
-        &self.server_statuses
+    /// Statuses with each connected server's tool lists read live from `self.tools`,
+    /// so a `list_changed` refresh shows up here.
+    pub fn server_statuses(&self) -> Vec<McpServerStatus> {
+        let tools = self.tools.read().unwrap();
+        self.server_statuses
+            .iter()
+            .map(|st| {
+                let mut st = st.clone();
+                if st.connected {
+                    let mine = || tools.iter().filter(|t| t.server == st.name);
+                    st.tools = mine().map(|t| t.qualified_name.clone()).collect();
+                    st.remote_tools = mine().map(|t| t.remote_name.clone()).collect();
+                }
+                st
+            })
+            .collect()
     }
 
     pub fn resources(&self) -> &[McpResourceInfo] {
@@ -1278,6 +1314,24 @@ impl McpManager {
 
     pub fn push_notification_for_test(&self, server: &str, method: &str, params: Value) {
         self.record_notification(server, method.to_owned(), params);
+    }
+}
+
+/// Stderr shown to operators is capped to its last 2 KB (cut on a char boundary).
+const STDERR_DIAG_BYTES: usize = 2 * 1024;
+
+/// Append the child's stderr tail to a connect error, unless the error already carries it.
+fn with_stderr_tail(err: String, stderr: &str) -> String {
+    let t = stderr.trim();
+    let mut start = t.len().saturating_sub(STDERR_DIAG_BYTES);
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = t[start..].trim();
+    if tail.is_empty() || err.contains(tail) {
+        err
+    } else {
+        format!("{err}; stderr: {tail}")
     }
 }
 

@@ -887,6 +887,106 @@ async fn list_changed_adds_new_tool_next_turn() {
     );
 }
 
+#[tokio::test]
+async fn server_status_tools_follow_list_changed() {
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = split(c);
+    let (sr, mut sw) = split(s);
+    let names = Arc::new(std::sync::Mutex::new(vec!["a"]));
+    let n2 = names.clone();
+    let (go_tx, mut go_rx) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        let mut sr = BufReader::new(sr);
+        loop {
+            tokio::select! {
+                Some(()) = go_rx.recv() => {
+                    n2.lock().unwrap().push("b");
+                    send(&mut sw, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})).await;
+                }
+                line = read_json_opt(&mut sr) => {
+                    let Some(r) = line else { break };
+                    let result = match r["method"].as_str() {
+                        Some("initialize") => json!({"protocolVersion":"2025-11-25","capabilities":{}}),
+                        Some("tools/list") => {
+                            let t: Vec<Value> = n2.lock().unwrap().iter().map(|n| json!({"name":n})).collect();
+                            json!({"tools":t})
+                        }
+                        Some("resources/list") => json!({"resources":[]}),
+                        Some("resources/templates/list") => json!({"resourceTemplates":[]}),
+                        Some("prompts/list") => json!({"prompts":[]}),
+                        _ => continue,
+                    };
+                    if r.get("id").is_some() {
+                        send(&mut sw, json!({"jsonrpc":"2.0","id":r["id"],"result":result})).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join("rla-mcp-status-listchanged");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = Arc::new(McpManager::connect_io("fake", cr, cw, &dir).await);
+    assert_eq!(mgr.server_statuses()[0].tools, vec!["mcp__fake__a"]);
+
+    go_tx.send(()).await.unwrap();
+    let deadline = Instant::now() + T;
+    while !mgr.refresh_changed_tools(&Default::default()).await {
+        assert!(Instant::now() < deadline, "list_changed never refreshed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].tools, vec!["mcp__fake__a", "mcp__fake__b"]);
+    assert_eq!(st[0].remote_tools, vec!["a", "b"]);
+}
+
+/// Shared body: a stdio server that writes `boom-diag` to stderr and never answers the handshake.
+async fn assert_failed_stdio_reports_stderr(cfg: McpServerConfig) {
+    let dir = std::env::temp_dir().join(format!("mcp-stderr-diag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    let st = mgr.server_statuses();
+    assert_eq!(st[0].status, "failed");
+    let err = st[0].error.clone().unwrap();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(err.contains("boom-diag"), "{err}");
+    let diags = mgr.diagnostics().join("\n");
+    assert!(
+        diags.contains("timed out") && diags.contains("boom-diag"),
+        "{diags}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_stdio_handshake_reports_stderr_tail() {
+    let mut cfg = http_cfg("diag", String::new(), Some(300));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "sh".into(),
+        // `exec` so kill-on-drop reaches the sleeper and it cannot hold the stderr pipe open.
+        args: vec!["-c".into(), "echo boom-diag >&2; exec sleep 30".into()],
+        env: BTreeMap::new(),
+    };
+    assert_failed_stdio_reports_stderr(cfg).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_stdio_handshake_reports_stderr_tail_windows() {
+    let mut cfg = http_cfg("diag", String::new(), Some(2000));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "cmd".into(),
+        args: vec![
+            "/C".into(),
+            // ping's stderr must not inherit the pipe, or the reader waits for it to exit.
+            "echo boom-diag 1>&2 & ping -n 5 127.0.0.1 >nul 2>&1".into(),
+        ],
+        env: BTreeMap::new(),
+    };
+    assert_failed_stdio_reports_stderr(cfg).await;
+}
+
 async fn read_json_opt(r: &mut ServerRead) -> Option<Value> {
     let mut line = String::new();
     if r.read_line(&mut line).await.ok()? == 0 {
