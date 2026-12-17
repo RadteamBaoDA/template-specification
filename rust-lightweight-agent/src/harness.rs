@@ -1209,6 +1209,7 @@ impl Harness {
             LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
         };
+        let messages_out = std::mem::take(&mut host.messages_out);
         sse_cancel.cancel();
         self.is_streaming = false;
         self.pending_tool_calls.clear();
@@ -1221,6 +1222,9 @@ impl Harness {
                 Ok(new_msgs)
             }
             Err(err) => {
+                // D-11: keep the completed prefix of this run so `continue` works.
+                let keep = complete_prefix_len(&messages_out);
+                self.messages.extend(messages_out.into_iter().take(keep));
                 self.error_message = Some(err.clone());
                 if let Some(ref session_file) = self.config.session_path {
                     let _ = self.save_session(Some(session_file));
@@ -2165,6 +2169,32 @@ fn drain_queue(queue: &mut VecDeque<String>, mode: QueueMode) -> Vec<Message> {
             .into_iter()
             .collect(),
     }
+}
+
+/// Length of the longest prefix in which every assistant `ToolCall` has its
+/// `ToolResult` inside the prefix (D-11).
+pub fn complete_prefix_len(messages: &[Message]) -> usize {
+    let mut pending = BTreeSet::new();
+    let mut best = 0;
+    for (i, m) in messages.iter().enumerate() {
+        match m {
+            Message::Assistant { content, .. } => {
+                for b in content {
+                    if let Block::ToolCall(tc) = b {
+                        pending.insert(tc.id.as_str());
+                    }
+                }
+            }
+            Message::ToolResult { tool_call_id, .. } => {
+                pending.remove(tool_call_id.as_str());
+            }
+            _ => {}
+        }
+        if pending.is_empty() {
+            best = i + 1;
+        }
+    }
+    best
 }
 
 fn make_user_message(text: &str) -> Message {

@@ -90,6 +90,132 @@ async fn start_mock_openai_server(
     (format!("http://{addr}"), req_rx)
 }
 
+/// Serves each entry verbatim as a full HTTP response, one connection per entry.
+async fn start_mock_server_raw(responses: Vec<String>) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for resp in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            reader.read_exact(&mut body_buf).await.unwrap();
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn complete_prefix_drops_unanswered_tool_call() {
+    use rust_lightweight_agent::harness::complete_prefix_len;
+    let user = Message::User {
+        content: rust_lightweight_agent::agent::types::UserContent::Text("go".into()),
+        metadata: Default::default(),
+    };
+    let call = |id: &str| Message::Assistant {
+        content: vec![Block::ToolCall(
+            rust_lightweight_agent::agent::types::ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: Default::default(),
+                metadata: Default::default(),
+            },
+        )],
+        stop_reason: rust_lightweight_agent::agent::types::StopReason::ToolUse,
+        metadata: Default::default(),
+    };
+    let result = |id: &str| Message::ToolResult {
+        tool_call_id: id.into(),
+        tool_name: "read".into(),
+        content: vec![],
+        is_error: false,
+        metadata: Default::default(),
+    };
+    let msgs = vec![user.clone(), call("tc1"), result("tc1"), call("tc2")];
+    assert_eq!(complete_prefix_len(&msgs), 3);
+    assert_eq!(complete_prefix_len(&[user]), 1);
+    assert_eq!(complete_prefix_len(&[]), 0);
+}
+
+#[tokio::test]
+async fn harness_keeps_completed_turns_when_provider_fails_mid_run() {
+    let tmp = TempDir::new("midfail");
+    fs::write(tmp.path.join("a.txt"), "hello").unwrap();
+    let session_file = tmp.path.join("session.jsonl");
+    let sse = [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+    .iter()
+    .map(|c| format!("data: {c}\n\n"))
+    .collect::<String>()
+        + "data: [DONE]\n\n";
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sse.len(),
+        sse
+    );
+    let bad =
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+    let base_url = start_mock_server_raw(vec![ok, bad]).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        session_path: Some(session_file.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    let err = harness
+        .prompt("go", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("400"), "{err}");
+
+    let shape = |msgs: &[Message]| -> Vec<&'static str> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                Message::User { .. } => Some("user"),
+                Message::Assistant { .. } => Some("assistant"),
+                Message::ToolResult { .. } => Some("toolResult"),
+                Message::System { .. } => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        shape(harness.messages()),
+        ["user", "assistant", "toolResult"]
+    );
+
+    let reloaded = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        session_path: Some(session_file),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        shape(reloaded.messages()),
+        ["user", "assistant", "toolResult"]
+    );
+}
+
 #[tokio::test]
 async fn harness_loads_instructions_skills_and_executes_multi_turn_code_edits() {
     let tmp = TempDir::new("e2e");
