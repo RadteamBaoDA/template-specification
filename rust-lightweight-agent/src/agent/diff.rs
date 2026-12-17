@@ -232,26 +232,56 @@ fn is_disproportionate(span: &str, old: &str) -> bool {
     span.trim().chars().count() > (old_len + 500).max(old_len * 4)
 }
 
+/// Group `(candidate_index, start, end)` hits into sites: overlapping spans are one place.
+/// Each site yields its span from the lowest candidate index (earliest start on ties).
+fn site_spans(mut hits: Vec<(usize, usize, usize)>) -> Vec<(usize, usize)> {
+    hits.sort_by_key(|&(_, s, e)| (s, e));
+    // (representative span, its candidate index, site end)
+    let mut sites: Vec<((usize, usize), usize, usize)> = Vec::new();
+    for (c, s, e) in hits {
+        match sites.last_mut() {
+            Some((rep, rep_c, end)) if s < *end => {
+                if c < *rep_c {
+                    *rep = (s, e);
+                    *rep_c = c;
+                }
+                *end = (*end).max(e);
+            }
+            _ => sites.push(((s, e), c, e)),
+        }
+    }
+    sites.into_iter().map(|(rep, _, _)| rep).collect()
+}
+
 /// Resolve one edit to byte spans of `body` (all occurrences when `replace_all`).
+/// Within a replacer, candidates that overlap form one site; several sites are ambiguous
+/// (`replace_all` edits every site).
 fn locate(body: &str, old: &str, replace_all: bool) -> Result<Vec<(usize, usize)>, &'static str> {
     let mut found = false;
     for replacer in REPLACERS {
-        for cand in replacer(body, old) {
-            let spans: Vec<(usize, usize)> = body
-                .match_indices(cand)
-                .map(|(i, m)| (i, i + m.len()))
-                .collect();
-            if spans.is_empty() {
+        let mut hits = Vec::new();
+        for (cand_idx, cand) in replacer(body, old).into_iter().enumerate() {
+            let mut any = false;
+            for (i, m) in body.match_indices(cand) {
+                any = true;
+                hits.push((cand_idx, i, i + m.len()));
+            }
+            if !any {
                 continue;
             }
             found = true;
             if is_disproportionate(cand, old) {
                 return Err(ERR_DISPROPORTIONATE);
             }
-            if replace_all || spans.len() == 1 {
-                return Ok(spans);
-            }
         }
+        if hits.is_empty() {
+            continue;
+        }
+        let sites = site_spans(hits);
+        if sites.len() == 1 || replace_all {
+            return Ok(sites);
+        }
+        return Err(ERR_MULTIPLE);
     }
     Err(if found { ERR_MULTIPLE } else { ERR_NOT_FOUND })
 }

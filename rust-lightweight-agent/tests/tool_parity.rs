@@ -507,6 +507,33 @@ fn edit_fuzzy_linetrimmed_preserves_crlf_and_untouched() {
     assert!(applied.updated.contains("\u{201C}q\u{201D}"));
 }
 
+const ERR_MULTIPLE_TEXT: &str = "Found multiple matches for oldText. Provide more surrounding context to make the match unique, or set replaceAll.";
+
+#[test]
+fn fuzzy_edit_rejects_two_distinct_trimmed_matches() {
+    // Both lines equal "foo()" after trimming: two different places, must be ambiguous.
+    let err =
+        apply_edits_to_original_content("  foo()\n\tfoo()\n", &[op("foo() ", "bar()", false)])
+            .unwrap_err();
+    assert_eq!(err, ERR_MULTIPLE_TEXT);
+}
+
+#[test]
+fn fuzzy_edit_single_site_with_nested_candidates_still_applies() {
+    // One place, reachable through nested candidates (whole line and trimmed text).
+    let applied =
+        apply_edits_to_original_content("    foo()\n", &[op("foo() ", "bar()", false)]).unwrap();
+    assert_eq!(applied.updated, "bar()\n");
+}
+
+#[test]
+fn fuzzy_edit_replace_all_edits_every_site() {
+    let applied =
+        apply_edits_to_original_content("  foo()\n\tfoo()\n", &[op("foo() ", "  bar()", true)])
+            .unwrap();
+    assert_eq!(applied.updated, "  bar()\n  bar()\n");
+}
+
 #[test]
 fn edit_indentation_flexible() {
     let body = "fn a() {\n        if x {\n            y();\n        }\n}\n";
