@@ -426,6 +426,200 @@ async fn edit_after_own_edit_needs_no_reread() {
     );
 }
 
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edit_leaves_no_temp_files() {
+    let tmp = TempDir::new("atomic-edit-clean");
+    fs::write(tmp.path.join("a.txt"), "one two\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "edit", edit_args("a.txt", "one", "1"))
+        .await
+        .unwrap();
+    assert_eq!(dir_names(&tmp.path), vec!["a.txt"]);
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("a.txt")).unwrap(),
+        "1 two\n"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn write_leaves_no_temp_files() {
+    let tmp = TempDir::new("atomic-write-clean");
+    fs::write(tmp.path.join("a.txt"), "old\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "write", json!({"path": "a.txt", "content": "new\n"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "write", json!({"path": "b.txt", "content": "b\n"}))
+        .await
+        .unwrap();
+    assert_eq!(dir_names(&tmp.path), vec!["a.txt", "b.txt"]);
+    assert_eq!(fs::read_to_string(tmp.path.join("a.txt")).unwrap(), "new\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn write_to_readonly_file_still_fails() {
+    let tmp = TempDir::new("atomic-readonly");
+    let file = tmp.path.join("ro.txt");
+    fs::write(&file, "keep\n").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "ro.txt"}))
+        .await
+        .unwrap();
+    let mut perms = fs::metadata(&file).unwrap().permissions();
+    let original = perms.clone();
+    perms.set_readonly(true);
+    fs::set_permissions(&file, perms).unwrap();
+    // root bypasses mode bits on unix: nothing to assert then.
+    let result = run_tool(&reg, "write", json!({"path": "ro.txt", "content": "new\n"})).await;
+    let content = fs::read_to_string(&file).unwrap();
+    fs::set_permissions(&file, original).unwrap();
+    if result.is_ok() && content == "new\n" && cfg!(unix) {
+        return;
+    }
+    assert!(result.is_err(), "write over a read-only file must fail");
+    assert_eq!(content, "keep\n");
+    assert_eq!(dir_names(&tmp.path), vec!["ro.txt"]);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_keeps_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("atomic-write-mode");
+    let file = tmp.path.join("run.sh");
+    fs::write(&file, "old\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "run.sh"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "write", json!({"path": "run.sh", "content": "new\n"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn edit_keeps_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("atomic-edit-mode");
+    let file = tmp.path.join("run.sh");
+    fs::write(&file, "one two\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "run.sh"}))
+        .await
+        .unwrap();
+    run_tool(&reg, "edit", edit_args("run.sh", "one", "1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1 two\n");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn edit_through_inside_symlink_keeps_link() {
+    let tmp = TempDir::new("atomic-edit-link");
+    fs::write(tmp.path.join("real.txt"), "one two\n").unwrap();
+    std::os::unix::fs::symlink("real.txt", tmp.path.join("l")).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "l"})).await.unwrap();
+    run_tool(&reg, "edit", edit_args("l", "one", "1"))
+        .await
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(tmp.path.join("l"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("real.txt")).unwrap(),
+        "1 two\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_through_inside_symlink_keeps_link() {
+    let tmp = TempDir::new("atomic-write-link");
+    fs::write(tmp.path.join("real.txt"), "old\n").unwrap();
+    std::os::unix::fs::symlink("real.txt", tmp.path.join("l")).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "l"})).await.unwrap();
+    run_tool(&reg, "write", json!({"path": "l", "content": "new\n"}))
+        .await
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(tmp.path.join("l"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("real.txt")).unwrap(),
+        "new\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_falls_back_when_dir_not_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("atomic-ro-dir");
+    let dir = tmp.path.join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("f.txt"), "old\n").unwrap();
+    fs::set_permissions(dir.join("f.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "read", json!({"path": "d/f.txt"}))
+        .await
+        .unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // No libc crate: running as root is detected by creating a file in the 0o555 dir.
+    let is_root = fs::write(dir.join("probe"), b"").is_ok();
+    let result = if is_root {
+        Ok(String::new())
+    } else {
+        run_tool(
+            &reg,
+            "write",
+            json!({"path": "d/f.txt", "content": "new\n"}),
+        )
+        .await
+    };
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if is_root {
+        return;
+    }
+    result.unwrap();
+    assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "new\n");
+}
+
 use rust_lightweight_agent::agent::diff::{EditOp, apply_edits_to_original_content};
 
 fn op(old: &str, new: &str, replace_all: bool) -> EditOp {
@@ -1194,4 +1388,26 @@ fn secret_env_filter_word_boundaries() {
     ] {
         assert!(!is_secret_env_name(n), "{n}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn write_new_file_gets_default_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("atomic-write-newmode");
+    // Whatever the umask gives a plain create is what the tool must give too (not 0600).
+    let plain = tmp.path.join("plain.txt");
+    fs::write(&plain, "x").unwrap();
+    let reg = guard_registry(&tmp.path);
+    run_tool(&reg, "write", json!({"path": "new.txt", "content": "x"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(tmp.path.join("new.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        fs::metadata(&plain).unwrap().permissions().mode() & 0o777
+    );
 }

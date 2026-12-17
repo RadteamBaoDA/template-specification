@@ -104,8 +104,7 @@ pub struct CompactionResult {
     pub summary: Option<String>,
 }
 
-/// Atomic save to a unique temp file next to `path`. A temp name that already exists
-/// (stale file, planted link) is never reused: take the next counter value, up to 16 tries.
+/// Atomic save (see `write_file_atomic`); never falls back to an in-place write.
 pub fn save_session(
     path: &Path,
     header: &SessionHeader,
@@ -113,18 +112,32 @@ pub fn save_session(
     plan: &CodingPlanState,
 ) -> Result<(), String> {
     let content = prepare_save(path, header, messages, plan)?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+/// Atomic write to a unique temp file next to `path`. A temp name that already exists
+/// (stale file, planted link) is never reused: take the next counter value, up to 16 tries.
+/// `perms` (when Some) is applied to the temp file before the rename (unix only; on Windows the
+/// read-only bit is deliberately not copied). On any failure the temp file is removed and
+/// `path` is untouched.
+pub(crate) fn write_file_atomic(
+    path: &Path,
+    bytes: &[u8],
+    perms: Option<fs::Permissions>,
+) -> std::io::Result<()> {
     let mut last_err = None;
     for _ in 0..16 {
-        match publish(path, &temp_path_for(path), &content) {
+        match publish(path, &temp_path_for(path), bytes, perms.as_ref()) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(err),
-            Err(err) => return Err(save_err(path, err)),
-            Ok(()) => return Ok(()),
+            other => return other,
         }
     }
-    Err(format!(
-        "Failed to write session {}: no free temp name after 16 attempts ({})",
-        path.display(),
-        last_err.map(|e| e.to_string()).unwrap_or_default()
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "no free temp name after 16 attempts ({})",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ),
     ))
 }
 
@@ -154,7 +167,7 @@ pub fn save_session_with_temp(
     plan: &CodingPlanState,
 ) -> Result<(), String> {
     let content = prepare_save(path, header, messages, plan)?;
-    publish(path, tmp_path, &content).map_err(|err| save_err(path, err))
+    publish(path, tmp_path, content.as_bytes(), None).map_err(|err| save_err(path, err))
 }
 
 fn prepare_save(
@@ -193,7 +206,12 @@ fn prepare_save(
 
 /// Exclusively create `tmp_path` (owner-only on unix), write, fsync, rename over `path`.
 /// The temp file is removed on failure only if this call created it.
-fn publish(path: &Path, tmp_path: &Path, content: &str) -> std::io::Result<()> {
+fn publish(
+    path: &Path,
+    tmp_path: &Path,
+    content: &[u8],
+    perms: Option<&fs::Permissions>,
+) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -203,9 +221,15 @@ fn publish(path: &Path, tmp_path: &Path, content: &str) -> std::io::Result<()> {
     }
     // Open failure means we created nothing: leave whatever sits at tmp_path alone.
     let mut file = opts.open(tmp_path)?;
-    let written = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut written = file.write_all(content);
+    #[cfg(unix)]
+    if let (Ok(()), Some(p)) = (&written, perms) {
+        written = file.set_permissions(p.clone());
+    }
+    #[cfg(not(unix))]
+    let _ = perms;
+    let written = written.and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written.and_then(|()| fs::rename(tmp_path, path)) {
         let _ = fs::remove_file(tmp_path);

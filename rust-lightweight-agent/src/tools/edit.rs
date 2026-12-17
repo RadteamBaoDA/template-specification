@@ -141,7 +141,7 @@ pub fn execute(workspace: &WorkspaceRoot, args: &Fields) -> Result<AgentToolResu
         })
         .collect();
     let applied = apply_edits_to_original_content(&raw, &ops)?;
-    fs::write(&abs, applied.updated.as_bytes())
+    crate::tools::write::write_preserving(&abs, applied.updated.as_bytes())
         .map_err(|err| format!("Failed to write {}: {err}", input.path))?;
 
     let rel = workspace.rel_posix(&abs);
