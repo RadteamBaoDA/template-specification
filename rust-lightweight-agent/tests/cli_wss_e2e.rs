@@ -1548,3 +1548,21 @@ async fn wss_second_authenticated_session_rejected_with_503() {
     assert!(ok, "session slot not released");
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn wss_save_session_rejects_path_traversal() {
+    let r = wss_rpc(
+        false,
+        vec![json!({"id":"1","type":"save_session","path":"../x"})],
+    )
+    .await;
+    assert_eq!(r[0]["success"], false, "{}", r[0]);
+    assert!(
+        r[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("use a bare file name"),
+        "{}",
+        r[0]
+    );
+}

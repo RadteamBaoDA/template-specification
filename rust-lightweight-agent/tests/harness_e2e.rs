@@ -644,3 +644,63 @@ async fn harness_canonicalises_tool_call_names_before_dispatch() {
         .collect();
     assert_eq!(stored, vec!["read"]);
 }
+
+fn rpc_session_harness(tmp: &TempDir) -> Harness {
+    Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
+        session_path: Some(tmp.path.join("sessions").join("main.jsonl")),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn rpc_session_names_are_confined() {
+    let tmp = TempDir::new("rpcsess");
+    let harness = rpc_session_harness(&tmp);
+    for bad in [
+        "..",
+        "../x",
+        "/etc/passwd",
+        r"C:\x",
+        "a/b",
+        ".hidden",
+        "",
+        "CON",
+        "nul.txt",
+        "com1",
+        "LPT9.jsonl",
+        "a..b",
+    ] {
+        let err = harness.resolve_rpc_session_path(Some(bad)).unwrap_err();
+        assert!(err.contains("use a bare file name"), "{bad}: {err}");
+    }
+    assert_eq!(
+        harness.resolve_rpc_session_path(Some("s1.jsonl")).unwrap(),
+        tmp.path.join("sessions").join("s1.jsonl")
+    );
+    assert_eq!(
+        harness.resolve_rpc_session_path(None).unwrap(),
+        tmp.path.join("sessions/main.jsonl")
+    );
+}
+
+#[test]
+fn rpc_session_symlink_out_of_dir_refused() {
+    let tmp = TempDir::new("rpcsess-link");
+    let harness = rpc_session_harness(&tmp);
+    let dir = tmp.path.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let outside = tmp.path.join("outside.txt");
+    fs::write(&outside, "x").unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, dir.join("evil")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&outside, dir.join("evil")).is_ok();
+    if !linked {
+        eprintln!("symlink creation denied; skipping");
+        return;
+    }
+    assert!(harness.resolve_rpc_session_path(Some("evil")).is_err());
+}

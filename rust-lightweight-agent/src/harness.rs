@@ -834,6 +834,67 @@ impl Harness {
         Ok(target)
     }
 
+    /// Directory RPC session names resolve under: `dirname(--session)`, else
+    /// `<agent_dir | ~/.agent>/sessions`.
+    pub fn sessions_dir(&self) -> Option<PathBuf> {
+        if let Some(parent) = self.config.session_path.as_deref().and_then(Path::parent) {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            return Some(parent.to_path_buf());
+        }
+        let base = self
+            .config
+            .agent_dir
+            .clone()
+            .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")))?;
+        Some(base.join("sessions"))
+    }
+
+    /// Resolve an RPC-supplied session name. `None` -> the operator's
+    /// `--session`; `Some` must be a bare file name inside `sessions_dir()`.
+    pub fn resolve_rpc_session_path(&self, name: Option<&str>) -> Result<PathBuf, String> {
+        let Some(n) = name else {
+            return self
+                .config
+                .session_path
+                .clone()
+                .ok_or_else(|| "No session path configured".to_owned());
+        };
+        let bad = || format!("Invalid session name {n:?}: use a bare file name");
+        let b = n.as_bytes();
+        let stem = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if b.is_empty()
+            || b.len() > 128
+            || !b[0].is_ascii_alphanumeric()
+            || !b
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            || n.contains("..")
+            || reserved
+        {
+            return Err(bad());
+        }
+        let dir = self
+            .sessions_dir()
+            .ok_or_else(|| "No sessions directory available".to_owned())?;
+        let target = dir.join(n);
+        if target.exists() {
+            let canon_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+            let canon = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
+            if !clean_path(canon).starts_with(clean_path(canon_dir)) {
+                return Err(bad());
+            }
+        }
+        Ok(target)
+    }
+
     pub fn load_session_from(&mut self, path: &Path) -> Result<(), String> {
         let loaded = load_session(path)?;
         let non_sys: Vec<Message> = loaded

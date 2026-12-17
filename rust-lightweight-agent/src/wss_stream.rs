@@ -1244,8 +1244,15 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 send_ok(&out_tx, id, "set_auto_retry", json!({"enabled": enabled}));
             }
             RpcCommand::SaveSession { id, path } => {
-                let p = path.map(std::path::PathBuf::from);
-                match harness.save_session(p.as_deref()) {
+                let res = harness
+                    .resolve_rpc_session_path(path.as_deref())
+                    .and_then(|p| {
+                        if let Some(dir) = p.parent() {
+                            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                        }
+                        harness.save_session(Some(&p))
+                    });
+                match res {
                     Ok(saved) => {
                         idle = Some((harness, provider));
                         send_ok(&out_tx, id, "save_session", json!({"path": saved}));
@@ -1257,7 +1264,10 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 }
             }
             RpcCommand::LoadSession { id, path } => {
-                match harness.load_session_from(Path::new(&path)) {
+                let res = harness
+                    .resolve_rpc_session_path(Some(&path))
+                    .and_then(|p| harness.load_session_from(&p));
+                match res {
                     Ok(()) => {
                         cached_snapshot = harness.state_snapshot();
                         idle = Some((harness, provider));
