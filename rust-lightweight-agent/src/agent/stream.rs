@@ -57,6 +57,10 @@ pub(super) async fn stream_assistant_response(
     if *stop_reason == StopReason::Pending {
         return Err("pending is not terminal".into());
     }
+    // A stopped response may carry half-streamed tool calls that will never get a result.
+    if matches!(*stop_reason, StopReason::Error | StopReason::Aborted) {
+        content.retain(|b| !matches!(b, Block::ToolCall(_)));
+    }
     for block in content.iter_mut() {
         if let Block::ToolCall(call) = block
             && let Some(name) = host.canonical_tool_name(&call.name)

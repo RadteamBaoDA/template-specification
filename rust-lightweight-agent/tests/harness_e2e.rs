@@ -1284,3 +1284,58 @@ async fn no_mid_run_compaction_when_disabled() {
     );
     assert!(!format!("{:?}", harness.messages()).contains("<compaction_summary"));
 }
+
+struct ErroringToolCallProvider;
+
+impl rust_lightweight_agent::provider::ModelProvider for ErroringToolCallProvider {
+    async fn stream(
+        &mut self,
+        _request: rust_lightweight_agent::provider::ProviderRequest,
+        _cancel: CancellationToken,
+    ) -> Result<rust_lightweight_agent::agent::events::EventStream<Value, Message>, String> {
+        let (mut sink, stream) = rust_lightweight_agent::agent::events::event_stream(
+            std::num::NonZeroUsize::new(4).unwrap(),
+            |e: &Value| serde_json::from_value(e["error"].clone()).ok(),
+        );
+        let msg = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "partial"},
+                {"type": "toolCall", "id": "dangling", "name": "read", "arguments": {"path": "x"}}
+            ],
+            "stopReason": "error",
+            "errorMessage": "boom"
+        });
+        tokio::spawn(async move {
+            sink.push(json!({"type": "error", "reason": "error", "error": msg}))
+                .await;
+            sink.end(None);
+        });
+        Ok(stream)
+    }
+}
+
+#[tokio::test]
+async fn stopped_response_does_not_store_dangling_tool_calls() {
+    let tmp = TempDir::new("dangling-toolcall");
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = ErroringToolCallProvider;
+    let _ = harness
+        .prompt("hi", &mut provider, None, CancellationToken::new())
+        .await;
+    let h = harness.messages();
+    assert!(
+        h.iter().any(|m| matches!(m, Message::Assistant { .. })),
+        "assistant message kept: {h:?}"
+    );
+    assert!(
+        !h.iter()
+            .any(|m| matches!(m, Message::Assistant { content, .. }
+            if content.iter().any(|b| matches!(b, Block::ToolCall(_))))),
+        "dangling ToolCall stored"
+    );
+}
