@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -108,6 +110,31 @@ pub fn save_session(
     messages: &[Message],
     plan: &CodingPlanState,
 ) -> Result<(), String> {
+    save_session_with_temp(path, &temp_path_for(path), header, messages, plan)
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique per save within the process: `<file>.tmp-<pid>-<n>` in the same directory.
+fn temp_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".into());
+    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{name}.tmp-{}-{n}", std::process::id()))
+}
+
+/// Atomic save: the content goes to `tmp_path` first, then replaces `path` by rename.
+/// Readers see either the old file or the new one, never a partial write.
+#[doc(hidden)]
+pub fn save_session_with_temp(
+    path: &Path,
+    tmp_path: &Path,
+    header: &SessionHeader,
+    messages: &[Message],
+    plan: &CodingPlanState,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -134,8 +161,31 @@ pub fn save_session(
         );
     }
     let content = format!("{}\n", lines.join("\n"));
-    fs::write(path, content)
-        .map_err(|err| format!("Failed to write session {}: {err}", path.display()))
+
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp_path, path)
+    };
+    if let Err(err) = write() {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("Failed to write session {}: {err}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        // Persist the rename itself; a failure here cannot undo the completed save.
+        if let Ok(dir_handle) = fs::File::open(dir) {
+            let _ = dir_handle.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
@@ -144,14 +194,26 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
     let mut header = None;
     let mut messages = Vec::new();
     let mut plan = CodingPlanState::default();
+    // A crash mid-write can leave a partial final line with no trailing newline.
+    let last_nonempty = raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .last()
+        .map(|(idx, _)| idx);
 
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let rec: SessionRecord = serde_json::from_str(trimmed)
-            .map_err(|err| format!("Invalid session JSONL line {}: {err}", idx + 1))?;
+        let rec: SessionRecord = match serde_json::from_str(trimmed) {
+            Ok(rec) => rec,
+            Err(_) if Some(idx) == last_nonempty && !raw.ends_with('\n') => continue,
+            Err(err) => {
+                return Err(format!("Invalid session JSONL line {}: {err}", idx + 1));
+            }
+        };
         match rec {
             SessionRecord::Header(h) => header = Some(h),
             SessionRecord::Message { message } => messages.push(message),
