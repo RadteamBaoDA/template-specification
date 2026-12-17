@@ -961,7 +961,7 @@ async fn assert_failed_stdio_reports_stderr(cfg: McpServerConfig) {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_stdio_handshake_reports_stderr_tail() {
-    let mut cfg = http_cfg("diag", String::new(), Some(300));
+    let mut cfg = http_cfg("diag", String::new(), Some(2000));
     cfg.transport = McpTransportConfig::Stdio {
         command: "sh".into(),
         // `exec` so kill-on-drop reaches the sleeper and it cannot hold the stderr pipe open.
@@ -1491,7 +1491,7 @@ fn redact_stderr_is_order_independent_for_nested_secrets() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_stdio_status_redacts_secrets() {
-    let mut cfg = http_cfg("redact", String::new(), Some(300));
+    let mut cfg = http_cfg("redact", String::new(), Some(2000));
     cfg.transport = McpTransportConfig::Stdio {
         command: "sh".into(),
         args: vec![
@@ -1534,4 +1534,97 @@ async fn assert_redacted(cfg: McpServerConfig) {
         "{all}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_trusted_deferred_prompt_has_mcp_tools() {
+    use rust_lightweight_agent::agent::interactions::PermissionMode;
+    use rust_lightweight_agent::agent::trust::DefaultProjectTrust;
+    use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+    use rust_lightweight_agent::provider::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+    let url = http_mcp_tools(Some(Duration::from_millis(800)), json!([{"name":"echo"}])).await;
+    let dir = std::env::temp_dir().join(format!("rla-trustmcp-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".agent")).unwrap();
+    std::fs::write(
+        dir.join(".agent").join("mcp.json"),
+        json!({"mcpServers": {"slow": {"url": url}}}).to_string(),
+    )
+    .unwrap();
+    let (llm, bodies) = llm_recorder().await;
+    let harness = Harness::new(HarnessConfig {
+        cwd: dir.clone(),
+        agent_dir: Some(dir.join("agent-home")),
+        permission_mode: PermissionMode::Ask,
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(llm, "m"));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel = CancellationToken::new();
+    tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx,
+        cancel.clone(),
+    ));
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"p1","type":"prompt","message":"hi"})).unwrap())
+        .await
+        .unwrap();
+    let request_id = loop {
+        let v = next_line(&mut out_rx, 5000).await;
+        if v["type"] == "interaction_request" && v["request"]["kind"] == "trust" {
+            break v["request"]["requestId"].as_str().unwrap().to_owned();
+        }
+    };
+    cmd_tx
+        .send(
+            serde_json::from_value(json!({"id":"i1","type":"interaction_response",
+                "requestId": request_id, "decision":"allow_once"}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    loop {
+        let v = next_line(&mut out_rx, 10000).await;
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    let first = bodies.lock().unwrap()[0].clone();
+    let req: Value = serde_json::from_str(&first).unwrap();
+    assert!(
+        req["tools"].to_string().contains("mcp__slow__echo"),
+        "{}",
+        req["tools"]
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn rpc_shutdown_during_mcp_wait_is_immediate() {
+    let (cmd_tx, mut out_rx, bodies, cancel) = rpc_with_slow_mcp().await;
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"p1","type":"prompt","message":"hi"})).unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t0 = Instant::now();
+    cmd_tx
+        .send(serde_json::from_value(json!({"id":"s1","type":"shutdown"})).unwrap())
+        .await
+        .unwrap();
+    loop {
+        let v = next_line(&mut out_rx, 300).await;
+        if v["id"] == "s1" {
+            assert_eq!(v["success"], true, "{v}");
+            break;
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    assert!(bodies.lock().unwrap().is_empty(), "LLM was called");
+    cancel.cancel();
 }

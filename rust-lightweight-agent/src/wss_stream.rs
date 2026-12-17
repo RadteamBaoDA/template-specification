@@ -616,6 +616,10 @@ async fn wait_mcp_ready(
                     send_ok(out_tx, id, "abort", Value::Null);
                     return McpWait::Aborted;
                 }
+                Some(RpcCommand::Shutdown { id }) => {
+                    send_ok(out_tx, id, "shutdown", Value::Null);
+                    return McpWait::Closed;
+                }
                 Some(RpcCommand::GetState { id }) => {
                     let mut snap = snapshot.clone();
                     snap.is_streaming = false;
@@ -626,6 +630,37 @@ async fn wait_mcp_ready(
                 Some(_) => send_err(out_tx, None, "rpc", "busy: waiting for MCP connect"),
             }
         }
+    }
+}
+
+/// `wait_mcp_ready` plus `attach_ready` on success: the one place a parked prompt waits.
+#[allow(clippy::too_many_arguments)]
+async fn wait_and_attach(
+    harness: &mut Harness,
+    pending: &mut Option<PendingMcp>,
+    cmd_rx: &mut mpsc::Receiver<RpcCommand>,
+    replay: &mut VecDeque<RpcCommand>,
+    cancel: &CancellationToken,
+    out_tx: &mpsc::UnboundedSender<String>,
+    snapshot: &HarnessStateSnapshot,
+    interactions: &InteractionBroker,
+) -> Option<McpWait> {
+    match wait_mcp_ready(
+        pending,
+        cmd_rx,
+        replay,
+        cancel,
+        out_tx,
+        snapshot,
+        interactions,
+    )
+    .await
+    {
+        McpWait::Ready(res) => {
+            attach_ready(harness, res, out_tx);
+            None
+        }
+        other => Some(other),
     }
 }
 
@@ -984,7 +1019,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
         match cmd {
             RpcCommand::Prompt { id, message } => {
                 if mcp_pending.is_some() {
-                    match wait_mcp_ready(
+                    match wait_and_attach(
+                        &mut harness,
                         &mut mcp_pending,
                         &mut cmd_rx,
                         &mut replay,
@@ -995,16 +1031,15 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                     )
                     .await
                     {
-                        McpWait::Ready(res) => {
-                            attach_ready(&mut harness, res, &out_tx);
+                        None => {
                             refresh_caches!(harness);
                         }
-                        McpWait::Aborted => {
+                        Some(McpWait::Aborted) => {
                             send_err(&out_tx, id, "prompt", "Aborted before MCP was ready");
                             idle = Some((harness, provider));
                             continue;
                         }
-                        McpWait::Closed => break,
+                        Some(_) => break,
                     }
                 }
                 if pending_trust.is_some() {
@@ -1497,6 +1532,41 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                             }
                         }
                     }
+                    if mcp_pending.is_some() {
+                        match wait_and_attach(
+                            &mut harness,
+                            &mut mcp_pending,
+                            &mut cmd_rx,
+                            &mut replay,
+                            &cancel,
+                            &out_tx,
+                            &cached_snapshot,
+                            &interactions,
+                        )
+                        .await
+                        {
+                            None => {
+                                refresh_caches!(harness);
+                            }
+                            Some(McpWait::Aborted) => {
+                                send_err(
+                                    &out_tx,
+                                    id,
+                                    "interaction_response",
+                                    "Aborted before MCP was ready",
+                                );
+                                emit_interaction_resolved(
+                                    &out_tx,
+                                    &req.request_id,
+                                    "answered",
+                                    Some(&norm),
+                                );
+                                idle = Some((harness, provider));
+                                continue;
+                            }
+                            Some(_) => break,
+                        }
+                    }
                     emit_interaction_resolved(&out_tx, &req.request_id, "answered", Some(&norm));
                     send_ok(
                         &out_tx,
@@ -1602,7 +1672,8 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                         // The deferred prompt runs now: it needs the MCP tools.
                         let mut deferred_aborted = false;
                         if mcp_pending.is_some() {
-                            match wait_mcp_ready(
+                            match wait_and_attach(
+                                &mut harness,
                                 &mut mcp_pending,
                                 &mut cmd_rx,
                                 &mut replay,
@@ -1613,9 +1684,9 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                             )
                             .await
                             {
-                                McpWait::Ready(res) => attach_ready(&mut harness, res, &out_tx),
-                                McpWait::Aborted => deferred_aborted = true,
-                                McpWait::Closed => break,
+                                None => {}
+                                Some(McpWait::Aborted) => deferred_aborted = true,
+                                Some(_) => break,
                             }
                         }
                         emit_interaction_resolved(
