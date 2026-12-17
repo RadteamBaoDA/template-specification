@@ -832,18 +832,22 @@ impl Harness {
         )
     }
 
-    pub fn save_session(&self, path: Option<&Path>) -> Result<PathBuf, String> {
-        let target = path
-            .map(Path::to_path_buf)
-            .or_else(|| self.config.session_path.clone())
-            .ok_or_else(|| "No session path configured".to_owned())?;
-        let header = SessionHeader {
+    fn session_header(&self) -> SessionHeader {
+        SessionHeader {
             version: 1,
             cwd: self.workspace.root().to_path_buf(),
             model_id: self.config.model.id.clone(),
             provider: self.config.model.provider.clone(),
             thinking_level: self.config.thinking_level.clone(),
-        };
+        }
+    }
+
+    pub fn save_session(&self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let target = path
+            .map(Path::to_path_buf)
+            .or_else(|| self.config.session_path.clone())
+            .ok_or_else(|| "No session path configured".to_owned())?;
+        let header = self.session_header();
         save_session(&target, &header, &self.messages, &self.plan())?;
         Ok(target)
     }
@@ -1199,6 +1203,7 @@ impl Harness {
             .auto_compaction
             .then(|| self.effective_auto_compact_at());
         let keep_recent_tokens = self.compaction_keep_recent_tokens();
+        let checkpoint_header = self.session_header();
         let mut host = HarnessLoopHost {
             config: &self.config,
             shell_env: &self.shell_env,
@@ -1225,6 +1230,12 @@ impl Harness {
             compact_at,
             keep_recent_tokens,
             compacted_mid_run: false,
+            checkpoint: self
+                .config
+                .session_path
+                .as_deref()
+                .map(|path| (path, checkpoint_header)),
+            base_messages: &self.messages,
         };
 
         let result = match entry {
@@ -1297,6 +1308,10 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     compact_at: Option<u64>,
     keep_recent_tokens: u64,
     compacted_mid_run: bool,
+    /// D-18: session file and header written after every completed turn.
+    checkpoint: Option<(&'a Path, SessionHeader)>,
+    /// History before this run; prefix of every checkpoint.
+    base_messages: &'a [Message],
 }
 
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
@@ -1329,6 +1344,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
                     }
+                }
+                if let Some((path, header)) = &self.checkpoint {
+                    let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
+                    let all = [self.base_messages, out].concat();
+                    let _ = save_session(path, header, &all, &self.registry.plan_snapshot());
                 }
             }
             AgentEvent::AgentEnd { messages } => {

@@ -1339,3 +1339,117 @@ async fn stopped_response_does_not_store_dangling_tool_calls() {
         "dangling ToolCall stored"
     );
 }
+
+/// Like `start_mock_openai_server`, but holds the second request open until the
+/// test releases it. Signals `arrived` once the second request has been read.
+async fn start_gated_second_request_server(
+    first: Vec<Value>,
+    second: Vec<Value>,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let mut arrived_tx = Some(arrived_tx);
+        let mut release_rx = Some(release_rx);
+        for (index, sse_chunks) in [first, second].into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            reader.read_exact(&mut body_buf).await.unwrap();
+
+            if index == 1 {
+                let _ = arrived_tx.take().unwrap().send(());
+                let _ = release_rx.take().unwrap().await;
+            }
+
+            let mut body = String::new();
+            for chunk in sse_chunks {
+                body.push_str(&format!("data: {chunk}\n\n"));
+            }
+            body.push_str("data: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+
+    (format!("http://{addr}"), arrived_rx, release_tx)
+}
+
+fn session_shape(msgs: &[Message]) -> Vec<&'static str> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            Message::User { .. } => Some("user"),
+            Message::Assistant { .. } => Some("assistant"),
+            Message::ToolResult { .. } => Some("toolResult"),
+            Message::System { .. } => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn session_checkpointed_after_each_turn() {
+    let tmp = TempDir::new("checkpoint");
+    fs::write(tmp.path.join("a.txt"), "hello").unwrap();
+    let session_file = tmp.path.join("s.jsonl");
+    let final_turn = vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})];
+    let (base_url, arrived_rx, release_tx) =
+        start_gated_second_request_server(read_call_turn("tc1", "a.txt"), final_turn).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        session_path: Some(session_file.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+
+    let mid_run_path = session_file.clone();
+    let check_mid_run = async move {
+        arrived_rx.await.unwrap();
+        let loaded = rust_lightweight_agent::session::load_session(&mid_run_path).unwrap();
+        let shape = session_shape(&loaded.messages);
+        release_tx.send(()).unwrap();
+        shape
+    };
+    let (result, mid_run_shape) = tokio::join!(
+        harness.prompt("go", &mut provider, None, CancellationToken::new()),
+        check_mid_run
+    );
+    result.unwrap();
+
+    assert_eq!(
+        mid_run_shape,
+        ["user", "assistant", "toolResult"],
+        "session file must hold the completed turn while request 2 is in flight"
+    );
+    let final_loaded = rust_lightweight_agent::session::load_session(&session_file).unwrap();
+    assert_eq!(
+        session_shape(&final_loaded.messages),
+        ["user", "assistant", "toolResult", "assistant"]
+    );
+}
