@@ -401,7 +401,7 @@ pub fn format_messages_for_summarizer(
             Message::User { content, .. } => {
                 format!(
                     "[Turn {i} USER] {}",
-                    truncate_chars(&user_content_text(content), 400)
+                    truncate_chars(&user_content_text(content), 2_000)
                 )
             }
             Message::Assistant { content, .. } => {
@@ -528,26 +528,82 @@ pub fn compact_messages(
     apply_compaction_summary(messages, start_idx, cut_idx, summary_text, "deterministic")
 }
 
+const MAX_CARRIED_SUMMARY_CHARS: usize = 8_000;
+const MAX_ORIGINAL_REQUEST_CHARS: usize = 2_000;
+const MAX_ASSISTANT_NOTES: usize = 3;
+const MAX_ASSISTANT_NOTE_CHARS: usize = 500;
+
+fn is_carried_summary(text: &str) -> bool {
+    text.trim_start().starts_with("<compaction_summary")
+}
+
+/// Inner lines of a previous summary, without its own opening/closing tag lines.
+fn carried_summary_body(text: &str) -> String {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let mut body = lines.as_slice();
+    if body
+        .first()
+        .is_some_and(|l| l.trim_start().starts_with("<compaction_summary"))
+    {
+        body = &body[1..];
+    }
+    if body
+        .last()
+        .is_some_and(|l| l.trim() == "</compaction_summary>")
+    {
+        body = &body[..body.len() - 1];
+    }
+    body.join("\n")
+}
+
 fn summarize_dropped_messages(
     dropped: &[Message],
     plan: &CodingPlanState,
     custom_instructions: Option<&str>,
 ) -> String {
+    let mut carried_summaries = Vec::new();
     let mut user_goals = Vec::new();
     let mut touched_files = BTreeSet::new();
     let mut tools_used = BTreeSet::new();
     let mut errors = Vec::new();
+    let mut assistant_notes = Vec::new();
 
-    for msg in dropped {
+    // The original task survives only while no earlier summary carries it forward.
+    let has_carried = dropped.iter().any(|m| {
+        matches!(m, Message::User { content, .. } if is_carried_summary(&user_content_text(content)))
+    });
+    let original_request = if has_carried {
+        None
+    } else {
+        dropped.iter().enumerate().find_map(|(idx, m)| match m {
+            Message::User { content, .. } => {
+                let text = user_content_text(content);
+                (!text.trim().is_empty()).then_some((idx, text))
+            }
+            _ => None,
+        })
+    };
+
+    for (idx, msg) in dropped.iter().enumerate() {
         match msg {
             Message::User { content, .. } => {
                 let text = user_content_text(content);
-                let first_line = text.lines().next().unwrap_or("").trim();
-                if !first_line.is_empty() {
-                    user_goals.push(truncate_chars(first_line, 180));
+                if is_carried_summary(&text) {
+                    carried_summaries.push(carried_summary_body(&text));
+                } else if original_request.as_ref().is_some_and(|(i, _)| *i == idx) {
+                    // Emitted under "Original request:" instead.
+                } else {
+                    let first_line = text.lines().next().unwrap_or("").trim();
+                    if !first_line.is_empty() {
+                        user_goals.push(truncate_chars(first_line, 180));
+                    }
                 }
             }
             Message::Assistant { content, .. } => {
+                let text = blocks_text(content);
+                if !text.trim().is_empty() {
+                    assistant_notes.push(truncate_chars(&text, MAX_ASSISTANT_NOTE_CHARS));
+                }
                 for block in content {
                     if let Block::ToolCall(tc) = block {
                         tools_used.insert(tc.name.clone());
@@ -579,6 +635,16 @@ fn summarize_dropped_messages(
         "<compaction_summary compacted_messages=\"{}\">",
         dropped.len()
     )];
+    if !carried_summaries.is_empty() {
+        out.push("Earlier summary:".into());
+        for body in &carried_summaries {
+            out.push(truncate_chars(body, MAX_CARRIED_SUMMARY_CHARS));
+        }
+    }
+    if let Some((_, text)) = &original_request {
+        out.push("Original request:".into());
+        out.push(truncate_chars(text, MAX_ORIGINAL_REQUEST_CHARS));
+    }
     if !user_goals.is_empty() {
         out.push("Earlier user requests:".into());
         for g in user_goals.iter().take(6) {
@@ -607,6 +673,13 @@ fn summarize_dropped_messages(
         && !instr.trim().is_empty()
     {
         out.push(format!("Focus instructions: {}", instr.trim()));
+    }
+    if !assistant_notes.is_empty() {
+        out.push("Recent assistant notes:".into());
+        let start = assistant_notes.len().saturating_sub(MAX_ASSISTANT_NOTES);
+        for note in &assistant_notes[start..] {
+            out.push(format!("- {note}"));
+        }
     }
     out.push("</compaction_summary>".into());
     out.join("\n")
