@@ -1679,3 +1679,44 @@ async fn mid_run_compaction_rearms_after_growth() {
     );
     assert!(!reqs[4].to_string().contains(&z), "never re-armed");
 }
+
+#[tokio::test]
+async fn truncated_tool_args_not_executed() {
+    let tmp = TempDir::new("truncated-args");
+    // The proxy cuts the stream inside the write call's JSON arguments: no finish reason, no [DONE].
+    let sse = format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"write","arguments":"{\"path\":\"out.txt\",\"content\":\"hel"}}]}}]})
+    );
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sse.len(),
+        sse
+    );
+    let base_url = start_mock_server_raw(vec![resp]).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    let _ = harness
+        .prompt("write it", &mut provider, None, CancellationToken::new())
+        .await;
+
+    assert!(!tmp.path.join("out.txt").exists(), "truncated write ran");
+    let h = harness.messages();
+    assert!(
+        !h.iter().any(|m| matches!(m, Message::ToolResult { .. })),
+        "tool result stored: {h:?}"
+    );
+    assert!(
+        !h.iter()
+            .any(|m| matches!(m, Message::Assistant { content, .. }
+            if content.iter().any(|b| matches!(b, Block::ToolCall(_))))),
+        "ToolCall stored: {h:?}"
+    );
+}

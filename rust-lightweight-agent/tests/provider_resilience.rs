@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use rust_lightweight_agent::agent::types::{Block, Message, StopReason};
 use rust_lightweight_agent::provider::{
-    ModelProvider as _, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderRequest,
+    ApiProtocol, ModelProvider as _, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+    ProviderRequest,
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -499,4 +501,122 @@ async fn cancel_during_retry_wait_aborts() {
         .expect("must not hang");
     assert_eq!(res.err().unwrap(), "Operation aborted");
     assert!(t.elapsed() < Duration::from_millis(500));
+}
+
+/// Serves `body` after the headers, then closes the connection (no `[DONE]` unless the body has it).
+async fn stream_outcome(body: String, protocol: ApiProtocol) -> (StopReason, String, Vec<Block>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(HEAD.as_bytes()).await.unwrap();
+        s.write_all(body.as_bytes()).await.unwrap();
+        let _ = s.shutdown().await;
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| c.api_protocol = protocol);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx = p.stream(req(), CancellationToken::new()).await.unwrap();
+        while rx.recv().await.is_some() {}
+        match rx.result().await.unwrap() {
+            Message::Assistant {
+                stop_reason,
+                content,
+                metadata,
+                ..
+            } => (
+                *stop_reason,
+                metadata
+                    .get("errorMessage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                content.clone(),
+            ),
+            m => panic!("{m:?}"),
+        }
+    })
+    .await
+    .expect("must not hang")
+}
+
+fn has_text(content: &[Block], expected: &str) -> bool {
+    content
+        .iter()
+        .any(|b| matches!(b, Block::Text { text, .. } if text == expected))
+}
+
+fn tool_chunk(args: &str) -> String {
+    let c = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"read","arguments":args}}]}}]});
+    format!("data: {c}\n\n")
+}
+
+fn finish_chunk(reason: &str) -> String {
+    let c = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+    format!("data: {c}\n\n")
+}
+
+#[tokio::test]
+async fn openai_error_chunk_ends_with_error() {
+    let body = delta("a") + "data: {\"error\":{\"message\":\"overloaded\"}}\n\n";
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Error);
+    assert!(err.contains("overloaded"), "{err}");
+    assert!(has_text(&content, "a"), "{content:?}");
+}
+
+#[tokio::test]
+async fn eof_without_done_or_finish_is_error() {
+    let (stop, err, content) = stream_outcome(delta("a"), ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Error);
+    assert!(
+        err.contains("Provider stream ended before completion"),
+        "{err}"
+    );
+    assert!(has_text(&content, "a"), "{content:?}");
+}
+
+#[tokio::test]
+async fn eof_after_finish_reason_is_ok() {
+    let body = delta("a") + &finish_chunk("stop");
+    let (stop, err, _) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Stop, "{err}");
+}
+
+#[tokio::test]
+async fn truncated_tool_args_end_with_error() {
+    let body = tool_chunk("{\"path\":\"a") + &finish_chunk("tool_calls") + "data: [DONE]\n\n";
+    let (stop, err, _) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Error);
+    assert!(err.contains("incomplete arguments"), "{err}");
+}
+
+#[tokio::test]
+async fn truncated_tool_args_at_length_name_output_limit() {
+    let body = tool_chunk("{\"path\":\"a") + &finish_chunk("length") + "data: [DONE]\n\n";
+    let (stop, err, _) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Error);
+    assert_eq!(
+        err,
+        "Output limit reached inside tool call read; raise max_tokens or write smaller pieces"
+    );
+}
+
+#[tokio::test]
+async fn content_filter_maps_to_error() {
+    let body = delta("a") + &finish_chunk("content_filter") + "data: [DONE]\n\n";
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::Error);
+    assert_eq!(err, "Provider stopped: content_filter");
+    assert!(has_text(&content, "a"), "{content:?}");
+}
+
+#[tokio::test]
+async fn anthropic_refusal_maps_to_error() {
+    let body = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n\
+                data: {\"type\":\"message_stop\"}\n\n"
+        .to_string();
+    let (stop, err, _) = stream_outcome(body, ApiProtocol::AnthropicMessages).await;
+    assert_eq!(stop, StopReason::Error);
+    assert_eq!(err, "Provider stopped: refusal");
 }

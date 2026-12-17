@@ -902,8 +902,11 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     }
 
     if !state.finished {
-        let reason = state.stop_reason.unwrap_or(StopReason::Stop);
-        state.finish_and_emit(tx, reason).await;
+        // D-25: EOF after a finish reason is a normal finish; without one the stream was cut.
+        let Some(reason) = state.stop_reason else {
+            return Err("Provider stream ended before completion".into());
+        };
+        state.finish_and_emit(tx, reason).await?;
     }
     Ok(())
 }
@@ -1011,8 +1014,7 @@ async fn drain_sse_lines(
         let payload = data.trim();
         if payload == "[DONE]" {
             let reason = state.stop_reason.unwrap_or(StopReason::Stop);
-            state.finish_and_emit(tx, reason).await;
-            return Ok(());
+            return state.finish_and_emit(tx, reason).await;
         }
         let chunk: Value = serde_json::from_str(payload)
             .map_err(|err| format!("Invalid SSE JSON chunk: {err}"))?;
@@ -1113,6 +1115,14 @@ impl StreamAccumulator {
         chunk: &Value,
         tx: &mut crate::agent::events::EventSink<Value, Message>,
     ) -> Result<(), String> {
+        // D-25: a mid-stream error chunk ends the turn as an Error; the caller's error branch keeps partial text.
+        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+            return Err(err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| err.to_string()));
+        }
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(normalize_openai_usage(usage, self.cost_rates));
         }
@@ -1249,6 +1259,9 @@ impl StreamAccumulator {
         }
 
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if reason == "content_filter" {
+                return Err("Provider stopped: content_filter".into());
+            }
             self.stop_reason = Some(match reason {
                 "stop" => StopReason::Stop,
                 "length" => StopReason::Length,
@@ -1467,6 +1480,9 @@ impl StreamAccumulator {
             }
             "message_delta" => {
                 if let Some(reason) = chunk.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    if matches!(reason, "refusal" | "model_context_window_exceeded") {
+                        return Err(format!("Provider stopped: {reason}"));
+                    }
                     self.stop_reason = Some(match reason {
                         "tool_use" => StopReason::ToolUse,
                         "max_tokens" => StopReason::Length,
@@ -1496,7 +1512,7 @@ impl StreamAccumulator {
             }
             "message_stop" => {
                 let reason = self.stop_reason.unwrap_or(StopReason::Stop);
-                self.finish_and_emit(tx, reason).await;
+                self.finish_and_emit(tx, reason).await?;
             }
             "error" => {
                 let msg = chunk
@@ -1514,11 +1530,29 @@ impl StreamAccumulator {
         &mut self,
         tx: &mut crate::agent::events::EventSink<Value, Message>,
         reason: StopReason,
-    ) {
+    ) -> Result<(), String> {
         if self.finished {
-            return;
+            return Ok(());
         }
         self.finished = true;
+        // D-25: a tool call whose non-empty arguments do not parse was cut off; never emit it as complete.
+        for entry in self.tool_calls.values() {
+            if !entry.arguments_json.trim().is_empty()
+                && serde_json::from_str::<Value>(&entry.arguments_json).is_err()
+            {
+                return Err(if reason == StopReason::Length {
+                    format!(
+                        "Output limit reached inside tool call {}; raise max_tokens or write smaller pieces",
+                        entry.name
+                    )
+                } else {
+                    format!(
+                        "Provider sent incomplete arguments for tool call {}",
+                        entry.name
+                    )
+                });
+            }
+        }
         self.ensure_started(tx).await;
 
         if self.thinking_started && !self.thinking_ended {
@@ -1585,6 +1619,7 @@ impl StreamAccumulator {
                 "message": final_msg,
             }))
             .await;
+        Ok(())
     }
 
     fn partial_message(&self, stop_reason: StopReason) -> Message {
