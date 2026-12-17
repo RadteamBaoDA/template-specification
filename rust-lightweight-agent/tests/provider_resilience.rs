@@ -7,7 +7,7 @@ use rust_lightweight_agent::provider::{
     ApiProtocol, ModelProvider as _, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     ProviderRequest,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -969,4 +969,82 @@ async fn openai_cached_tokens_not_double_counted() {
     close(&u["cost"]["input"], 200.0 * 2.0 / 1e6);
     close(&u["cost"]["cacheRead"], 800.0 * 0.5 / 1e6);
     close(&u["cost"]["output"], 10.0 * 8.0 / 1e6);
+}
+
+/// Builds an SSE body from raw `delta` objects, then a `tool_calls` finish and `[DONE]`.
+fn tool_deltas_body(deltas: &[Value]) -> String {
+    let mut body = String::new();
+    for d in deltas {
+        body += &format!("data: {}\n\n", json!({"choices":[{"index":0,"delta":d}]}));
+    }
+    body + &finish_chunk("tool_calls") + "data: [DONE]\n\n"
+}
+
+/// (name, arguments) of every tool call in `content`, in order.
+fn calls_of(content: &[Block]) -> Vec<(String, Value)> {
+    content
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolCall(tc) => Some((
+                tc.name.clone(),
+                serde_json::to_value(&tc.arguments).unwrap(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_calls_without_index_stay_separate() {
+    let body = tool_deltas_body(&[
+        json!({"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}),
+        json!({"tool_calls":[{"id":"c2","type":"function","function":{"name":"ls","arguments":"{\"dir\":\"b\"}"}}]}),
+    ]);
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::ToolUse, "{err}");
+    assert_eq!(
+        calls_of(&content),
+        vec![
+            ("read".to_owned(), json!({"path": "a"})),
+            ("ls".to_owned(), json!({"dir": "b"})),
+        ],
+        "{content:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_calls_with_index_unchanged() {
+    // Two interleaved indexed calls, each with split arguments.
+    let body = tool_deltas_body(&[
+        json!({"tool_calls":[{"index":0,"id":"a1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}),
+        json!({"tool_calls":[{"index":1,"id":"b2","type":"function","function":{"name":"ls","arguments":"{\"dir\":"}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}),
+        json!({"tool_calls":[{"index":1,"function":{"arguments":"\"b\"}"}}]}),
+    ]);
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::ToolUse, "{err}");
+    assert_eq!(
+        calls_of(&content),
+        vec![
+            ("read".to_owned(), json!({"path": "a"})),
+            ("ls".to_owned(), json!({"dir": "b"})),
+        ],
+        "{content:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_call_without_index_joins_arguments_across_three_deltas() {
+    let body = tool_deltas_body(&[
+        json!({"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"pa"}}]}),
+        json!({"tool_calls":[{"function":{"arguments":"th\":\"a"}}]}),
+        json!({"tool_calls":[{"function":{"arguments":"\"}"}}]}),
+    ]);
+    let (stop, err, content) = stream_outcome(body, ApiProtocol::OpenaiCompletions).await;
+    assert_eq!(stop, StopReason::ToolUse, "{err}");
+    assert_eq!(
+        calls_of(&content),
+        vec![("read".to_owned(), json!({"path": "a"}))],
+        "{content:?}"
+    );
 }

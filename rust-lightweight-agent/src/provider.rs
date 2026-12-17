@@ -1064,6 +1064,8 @@ struct PartialToolCall {
     arguments_json: String,
     started: bool,
     ended: bool,
+    // created from a delta without `index`: its name is set once, never appended
+    indexless: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1094,6 +1096,7 @@ struct StreamAccumulator {
     thinking_signature: Option<String>,
     redacted_data: Option<String>,
     tool_calls: BTreeMap<usize, PartialToolCall>,
+    last_tool_index: Option<usize>,
     usage: Option<Value>,
     stop_reason: Option<StopReason>,
     finished: bool,
@@ -1121,6 +1124,7 @@ impl StreamAccumulator {
             thinking_signature: None,
             redacted_data: None,
             tool_calls: BTreeMap::new(),
+            last_tool_index: None,
             usage: None,
             stop_reason: None,
             finished: false,
@@ -1238,15 +1242,45 @@ impl StreamAccumulator {
             }
             let base_idx = usize::from(self.thinking_started) + usize::from(self.text_started);
             for tc in tc_list {
-                let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let entry = self.tool_calls.entry(tc_idx).or_default();
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                let delta_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let tc_idx = match tc.get("index").and_then(Value::as_u64) {
+                    Some(i) => i as usize,
+                    // no index: a new id opens the next entry, otherwise continue the last one
+                    None => match self.last_tool_index {
+                        None => 0,
+                        Some(last) => match delta_id {
+                            Some(id)
+                                if self
+                                    .tool_calls
+                                    .get(&last)
+                                    .is_some_and(|e| !e.id.is_empty() && e.id != id) =>
+                            {
+                                last + 1
+                            }
+                            _ => last,
+                        },
+                    },
+                };
+                self.last_tool_index = Some(tc_idx);
+                let indexless = tc.get("index").is_none();
+                let entry = self
+                    .tool_calls
+                    .entry(tc_idx)
+                    .or_insert_with(|| PartialToolCall {
+                        indexless,
+                        ..Default::default()
+                    });
+                if let Some(id) = delta_id {
                     entry.id = id.to_owned();
                 }
                 if let Some(name) = tc
                     .get("function")
                     .and_then(|f| f.get("name"))
                     .and_then(Value::as_str)
+                    && (!entry.indexless || entry.name.is_empty())
                 {
                     entry.name.push_str(name);
                 }
@@ -1378,6 +1412,7 @@ impl StreamAccumulator {
                                 arguments_json: String::new(),
                                 started: true,
                                 ended: false,
+                                indexless: false,
                             },
                         );
                         let partial = self.partial_message(StopReason::Pending);
