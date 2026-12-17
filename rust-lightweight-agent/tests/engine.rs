@@ -363,6 +363,54 @@ mod runtime_tests {
     }
 
     #[tokio::test]
+    async fn runtime_canonicalises_tool_call_case() {
+        let cancel = CancellationToken::new();
+        let mut engine = runtime_engine();
+        let mut host = FakeHost::new(
+            vec![
+                Ok(tool_call_events(
+                    "c1",
+                    "Search_Code",
+                    json!({"query": "orders"}),
+                    "toolUse",
+                )),
+                Ok(tool_call_events("c2", "submit", json!({}), "toolUse")),
+            ],
+            cancel.clone(),
+        );
+        let prompt =
+            from_value::<Message>(json!({"role":"user","content":"write wiki","timestamp":0}))
+                .unwrap();
+        let outcome = run_unit(
+            &mut engine,
+            &mut host,
+            AgentContext::default(),
+            vec![prompt],
+            None,
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(host.executed, vec![Action::SearchCode("orders".into())]);
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolExecutionEnd { is_error: true, .. }))
+        );
+        assert!(outcome.messages.iter().any(|m| matches!(
+            m,
+            Message::Assistant { content, .. }
+                if content.iter().any(|b| matches!(
+                    b,
+                    Block::ToolCall(call) if call.name == "search_code"
+                ))
+        )));
+    }
+
+    #[tokio::test]
     async fn runtime_cancels_and_never_reissues_uncertain_call() {
         let cancel = CancellationToken::new();
         let mut engine = runtime_engine();

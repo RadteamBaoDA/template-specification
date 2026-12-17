@@ -254,6 +254,11 @@ impl<H: ProductHost> Tools for ProductAdapter<'_, H> {
         self.declarations.iter().any(|tool| tool["name"] == name)
     }
 
+    fn canonical_tool_name(&self, name: &str) -> Option<String> {
+        let lower = name.to_lowercase();
+        (!self.has_tool(name) && self.has_tool(&lower)).then_some(lower)
+    }
+
     fn monotonic_ms(&mut self) -> f64 {
         self.clock_ms += 1;
         self.clock_ms as f64
