@@ -17,7 +17,9 @@ use rust_lightweight_agent::provider::{
     ApiProtocol, ModelProvider as _, ModelSpec, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     ProviderRequest,
 };
-use rust_lightweight_agent::wss_stream::{AGENT_WSS_SUBPROTOCOL, WssServerConfig, serve_wss};
+use rust_lightweight_agent::wss_stream::{
+    AGENT_WSS_SUBPROTOCOL, WssLimits, WssServerConfig, serve_wss,
+};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -405,6 +407,7 @@ async fn wss_stream_e2e_skills_tools_and_live_deltas() {
             cert_der,
             key_der,
             token: "secret-wss-token".into(),
+            limits: WssLimits::default(),
             harness: h_cfg,
         },
         move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
@@ -522,6 +525,7 @@ async fn wss_stream_abort_cancels_active_turn() {
             cert_der,
             key_der,
             token: "abort-token".into(),
+            limits: WssLimits::default(),
             harness: h_cfg,
         },
         move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
@@ -928,6 +932,7 @@ async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap(
         cert_der: leaf_cert.der().to_vec(),
         key_der: leaf_kp.serialize_der(),
         token: "tok-swap".into(),
+        limits: WssLimits::default(),
         harness: HarnessConfig {
             cwd: tmp.path.clone(),
             agent_dir: Some(agent_dir),
@@ -1087,6 +1092,7 @@ async fn wss_does_not_spawn_mcp_before_auth() {
             cert_der,
             key_der,
             token: "right-token".into(),
+            limits: WssLimits::default(),
             harness: h_cfg,
         },
         move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
@@ -1231,6 +1237,7 @@ async fn wss_rpc(lock: bool, reqs: Vec<Value>) -> Vec<Value> {
             cert_der,
             key_der,
             token: "lock-token".into(),
+            limits: WssLimits::default(),
             harness: h_cfg,
         },
         move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
@@ -1316,4 +1323,138 @@ async fn wss_unlocked_allows_set_permission_mode() {
     )
     .await;
     assert_eq!(r[0]["success"], true, "{}", r[0]);
+}
+
+async fn spawn_limited_server(
+    limits: WssLimits,
+) -> (std::net::SocketAddr, Arc<ClientConfig>, CancellationToken) {
+    let tmp = std::env::temp_dir();
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new("http://127.0.0.1:1", "mock-limits");
+    tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "limits-token".into(),
+            limits,
+            harness: HarnessConfig {
+                cwd: tmp,
+                ..Default::default()
+            },
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    (addr_rx.await.unwrap(), client_tls, cancel)
+}
+
+type LimitedWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_limited(
+    addr: std::net::SocketAddr,
+    tls: &Arc<ClientConfig>,
+) -> Result<LimitedWs, String> {
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer limits-token"),
+    );
+    match timeout(
+        Duration::from_secs(2),
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(tls.clone()))),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timeout".into()),
+    }
+}
+
+#[tokio::test]
+async fn wss_rejects_connections_over_limit() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        max_connections: 1,
+        ..WssLimits::default()
+    })
+    .await;
+    let conn1 = connect_limited(addr, &tls).await.unwrap();
+    assert!(connect_limited(addr, &tls).await.is_err());
+    drop(conn1);
+    // Slot release is asynchronous (server notices the close); retry briefly.
+    let mut ok = false;
+    for _ in 0..20 {
+        if connect_limited(addr, &tls).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "slot not released after first connection dropped");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_handshake_timeout_drops_silent_client() {
+    let (addr, _tls, cancel) = spawn_limited_server(WssLimits {
+        handshake_timeout: Duration::from_millis(200),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = timeout(Duration::from_secs(1), tcp.read(&mut buf))
+        .await
+        .expect("server did not drop silent client")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_idle_timeout_closes_session() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        idle_timeout: Duration::from_millis(300),
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let end = timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("idle session not closed");
+    assert!(matches!(
+        end,
+        None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))
+    ));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_rejects_oversize_message() {
+    let (addr, tls, cancel) = spawn_limited_server(WssLimits {
+        max_message_size: 1024,
+        max_frame_size: 1024,
+        ..WssLimits::default()
+    })
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    ws.send(WsMessage::text("x".repeat(2048))).await.unwrap();
+    let end = timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "oversize message did not end the stream");
+    cancel.cancel();
 }

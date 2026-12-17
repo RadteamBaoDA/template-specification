@@ -26,7 +26,7 @@ use crate::tools::plan::render_plan_markdown;
 use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
 use crate::wire::Fault;
 use crate::wss_stream::{
-    RpcCommand, WssServerConfig, drive_rpc_session, load_cert_or_key_der, serve_wss,
+    RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, load_cert_or_key_der, serve_wss,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,7 @@ pub enum Command {
         token_file: PathBuf,
         harness: HarnessConfig,
         provider: OpenAiCompatibleConfig,
+        limits: WssLimits,
     },
     Bridge {
         config: Option<BridgeConfig>,
@@ -128,6 +129,8 @@ COMMON HARNESS OPTIONS:
   --permission-mode <MODE>     bypass | auto-edit | ask | ask-all (default: bypass; wss-serve: ask; or AGENT_PERMISSION_MODE)
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
   --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust; the prompt's bypass option is disabled (or AGENT_LOCK_PERMISSIONS=1)
+  --max-connections <N>        wss-serve only: concurrent connection cap (default: 8)
+  --idle-timeout-secs <N>      wss-serve only: close a connection after N seconds without frames (default: 900)
   --non-interactive            Never block waiting for FE question/permission replies
   --cache-retention <MODE>     Anthropic prompt cache: none | short | long (or AGENT_CACHE_RETENTION)
   --read-only                  Restrict tools to read, grep, find, ls
@@ -316,6 +319,7 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
             token_file,
             harness,
             provider,
+            limits,
         } => {
             let Ok(cert_der) = load_cert_or_key_der(&cert_file) else {
                 eprintln!("wss-serve: invalid tls cert");
@@ -335,6 +339,7 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                 key_der,
                 token: token.trim().to_owned(),
                 harness,
+                limits,
             };
             match serve_wss(
                 cfg,
@@ -1174,6 +1179,7 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
     let mut cert_file = None;
     let mut key_file = None;
     let mut token_file = None;
+    let mut limits = WssLimits::default();
     if std::env::var("AGENT_LOCK_PERMISSIONS").is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -1215,6 +1221,23 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
                 common.harness.lock_permissions = true;
                 i += 1;
             }
+            "--max-connections" => {
+                limits.max_connections = next(i)?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--max-connections must be a positive integer")?;
+                i += 2;
+            }
+            "--idle-timeout-secs" => {
+                let secs = next(i)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--idle-timeout-secs must be a positive integer")?;
+                limits.idle_timeout = std::time::Duration::from_secs(secs);
+                i += 2;
+            }
             other => return Err(format!("Unknown wss-serve argument: {other}")),
         }
     }
@@ -1227,6 +1250,7 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
         token_file: token_file.ok_or_else(|| "Missing --token-file".to_owned())?,
         harness: common.harness,
         provider,
+        limits,
     })
 }
 

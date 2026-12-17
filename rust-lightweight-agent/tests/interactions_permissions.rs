@@ -12,7 +12,9 @@ use rust_lightweight_agent::agent::interactions::PermissionMode;
 use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::harness::HarnessConfig;
 use rust_lightweight_agent::provider::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
-use rust_lightweight_agent::wss_stream::{AGENT_WSS_SUBPROTOCOL, WssServerConfig, serve_wss};
+use rust_lightweight_agent::wss_stream::{
+    AGENT_WSS_SUBPROTOCOL, WssLimits, WssServerConfig, serve_wss,
+};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -537,6 +539,7 @@ async fn ask_user_question_to_fe_over_wss_even_in_bypass_mode() {
                 cert_der,
                 key_der,
                 token: "test-wss-token".into(),
+                limits: WssLimits::default(),
                 harness: h_cfg,
             },
             move || Ok(OpenAiCompatibleProvider::new(provider_cfg.clone())),
@@ -1020,6 +1023,7 @@ async fn wss_set_model_roundtrip(frames: Vec<Value>) -> Vec<Value> {
                 cert_der,
                 key_der,
                 token: "test-wss-token".into(),
+                limits: WssLimits::default(),
                 harness: h_cfg,
             },
             move || Ok(OpenAiCompatibleProvider::new(provider_cfg.clone())),

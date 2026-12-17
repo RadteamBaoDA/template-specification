@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
@@ -12,10 +13,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, Response, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::interactions::{
@@ -187,6 +190,32 @@ pub struct WssServerConfig {
     pub key_der: Vec<u8>,
     pub token: String,
     pub harness: HarnessConfig,
+    pub limits: WssLimits,
+}
+
+/// Server-side resource limits (D-7).
+#[derive(Clone, Debug)]
+pub struct WssLimits {
+    /// Concurrent connections; extra TCP connections are dropped before TLS.
+    pub max_connections: usize,
+    /// TLS accept plus WebSocket upgrade.
+    pub handshake_timeout: Duration,
+    /// Reset by any inbound or outbound frame.
+    pub idle_timeout: Duration,
+    pub max_message_size: usize,
+    pub max_frame_size: usize,
+}
+
+impl Default for WssLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 8,
+            handshake_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(15 * 60),
+            max_message_size: 8 << 20,
+            max_frame_size: 8 << 20,
+        }
+    }
 }
 
 pub fn load_cert_or_key_der(path: &Path) -> Result<Vec<u8>, String> {
@@ -268,6 +297,8 @@ where
     }
 
     let make_provider = Arc::new(make_provider);
+    let slots = Arc::new(Semaphore::new(config.limits.max_connections));
+    let limits = config.limits.clone();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -278,6 +309,11 @@ where
             Ok(pair) => pair,
             Err(_) => continue,
         };
+        // Over the cap: drop the TCP stream before any TLS work.
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let limits = limits.clone();
 
         // Nothing (provider, harness, MCP children) is built before the client authenticates.
         let make_provider = make_provider.clone();
@@ -287,11 +323,14 @@ where
         let conn_cancel = cancel.child_token();
 
         tokio::spawn(async move {
-            let Ok(tls) = acceptor.accept(tcp).await else {
-                return;
-            };
+            let _permit = permit;
+            let ws_cfg = WebSocketConfig::default()
+                .max_message_size(Some(limits.max_message_size))
+                .max_frame_size(Some(limits.max_frame_size));
             let auth_header = format!("Bearer {expected_token}");
-            let ws_res = tokio_tungstenite::accept_hdr_async(
+            let handshake = async {
+                let tls = acceptor.accept(tcp).await.map_err(|_| ())?;
+                tokio_tungstenite::accept_hdr_async_with_config(
                 tls,
                 move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                       mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
@@ -323,10 +362,12 @@ where
                     }
                     Ok(resp)
                 },
+                Some(ws_cfg),
             )
-            .await;
-
-            let Ok(ws) = ws_res else {
+            .await
+            .map_err(|_| ())
+            };
+            let Ok(Ok(ws)) = tokio::time::timeout(limits.handshake_timeout, handshake).await else {
                 return;
             };
             let (mut ws_write, mut ws_read) = ws.split();
@@ -364,6 +405,8 @@ where
                 rpc_cancel,
             ));
 
+            let idle_sleep = tokio::time::sleep(limits.idle_timeout);
+            tokio::pin!(idle_sleep);
             loop {
                 tokio::select! {
                     biased;
@@ -371,7 +414,13 @@ where
                         let _ = ws_write.close().await;
                         break;
                     }
+                    _ = &mut idle_sleep => {
+                        conn_cancel.cancel();
+                        let _ = ws_write.close().await;
+                        break;
+                    }
                     out_line = out_rx.recv() => {
+                        idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
                         match out_line {
                             Some(line) => {
                                 if ws_write.send(WsMessage::text(line)).await.is_err() {
@@ -386,6 +435,7 @@ where
                         }
                     }
                     inbound = ws_read.next() => {
+                        idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
                         match inbound {
                             Some(Ok(WsMessage::Text(text))) => {
                                 match serde_json::from_str::<RpcCommand>(&text) {
