@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -327,7 +327,7 @@ pub async fn execute_with_progress(
     let out_dir = spill_dir(session_env);
     let out_dir_for_fallback = out_dir.clone();
 
-    let (exit_code, state, wall_time_seconds, interrupted) =
+    let (exit_code, signal, state, wall_time_seconds, interrupted) =
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             let mut cmd = Command::new(&resolved.program);
@@ -363,6 +363,9 @@ pub async fn execute_with_progress(
             if let Some(ref level) = session_env_clone.reasoning_level {
                 cmd.env("AGENT_REASONING_LEVEL", level);
             }
+            // Plain output for tools that check these (D-47). No session option covers these
+            // names, so they are set after the scrubbed env and win over an inherited value.
+            cmd.env("NO_COLOR", "1").env("TERM", "dumb");
 
             let effective_command = match kind {
                 ShellKind::Bash => command,
@@ -483,9 +486,14 @@ pub async fn execute_with_progress(
                     let _ = tx.send(progress_event(&delta, total, false));
                 }
             }
-            let code = status.and_then(|s| s.code()).unwrap_or(1);
+            // `status` is None only when the agent itself killed the child (timeout/abort), and
+            // those return before the exit code is read, so a signal here is an external one.
+            let (code, signal) = match status {
+                Some(s) => exit_code_and_signal(s),
+                None => (1, None),
+            };
             let wall_time_seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-            Ok((code, state, wall_time_seconds, interrupted))
+            Ok((code, signal, state, wall_time_seconds, interrupted))
         })
         .await
         .map_err(|err| format!("Shell task failed: {err}"))??;
@@ -520,6 +528,9 @@ pub async fn execute_with_progress(
     } else {
         body
     };
+    if let Some(sig) = signal {
+        text = format!("Command killed by signal {sig}\n{text}");
+    }
 
     if interrupted == Some(Interrupt::TimedOut) {
         text.push_str(&format!(
@@ -566,8 +577,80 @@ fn resolve_timeout(timeout: Option<f64>) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs_f64(secs)))
 }
 
+/// Exit code for a finished child. A child killed by a signal (Unix only) gets `128 + N`.
+fn exit_code_and_signal(status: ExitStatus) -> (i32, Option<i32>) {
+    if let Some(code) = status.code() {
+        return (code, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return (128 + sig, Some(sig));
+        }
+    }
+    (1, None)
+}
+
+/// Removes ANSI escape sequences from `input` (D-47). Char-based, so UTF-8 stays intact.
+/// CSI (`ESC [ … final`) and OSC (`ESC ] … BEL|ESC \`) are dropped whole. An unterminated one
+/// is dropped to the end of input. `ESC x` with x in 0x40..=0x5F (Fe, e.g. `ESC M`) is dropped.
+/// Other escapes lose only their ESC, which the control-char filter removes anyway.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                // Parameter and intermediate bytes, then one final byte. A byte outside both
+                // ranges ends the sequence without being consumed (malformed; keep the text).
+                while let Some(&n) = chars.peek() {
+                    if ('\u{20}'..='\u{3f}').contains(&n) {
+                        chars.next();
+                    } else {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                // Ends at BEL, or at ST (`ESC \`). A bare ESC inside ends it unconsumed.
+                while let Some(&n) = chars.peek() {
+                    if n == '\u{07}' {
+                        chars.next();
+                        break;
+                    }
+                    if n == '\u{1b}' {
+                        let mut ahead = chars.clone();
+                        ahead.next();
+                        if ahead.peek() == Some(&'\\') {
+                            chars.next();
+                            chars.next();
+                        }
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            Some(n) if ('\u{40}'..='\u{5f}').contains(&n) => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn sanitize_binary_output(input: &str) -> String {
-    input
+    strip_ansi(input)
         .chars()
         .filter(|&c| {
             let code = c as u32;
@@ -833,4 +916,43 @@ fn signal_group(pgid: u32, signal: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+#[cfg(test)]
+mod strip_ansi_tests {
+    use super::strip_ansi;
+
+    #[test]
+    fn plain_text_unchanged() {
+        assert_eq!(strip_ansi("hello, wörld\tok\n"), "hello, wörld\tok\n");
+    }
+
+    #[test]
+    fn csi_sgr_removed() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m!"), "red!");
+        assert_eq!(strip_ansi("a\u{1b}[1;38;5;208mb"), "ab");
+    }
+
+    #[test]
+    fn osc_terminated_by_bel_or_st() {
+        assert_eq!(strip_ansi("x\u{1b}]0;title\u{7}y"), "xy");
+        assert_eq!(strip_ansi("x\u{1b}]8;;http://a\u{1b}\\y"), "xy");
+    }
+
+    #[test]
+    fn unterminated_sequences_drop_to_end() {
+        assert_eq!(strip_ansi("ok\u{1b}[31"), "ok");
+        assert_eq!(strip_ansi("ok\u{1b}]0;never ends"), "ok");
+    }
+
+    #[test]
+    fn fe_escape_dropped() {
+        assert_eq!(strip_ansi("a\u{1b}Mb"), "ab");
+    }
+
+    #[test]
+    fn multibyte_utf8_around_sequences_kept() {
+        assert_eq!(strip_ansi("日本\u{1b}[32m語\u{1b}[0m🙂"), "日本語🙂");
+        assert_eq!(strip_ansi("é\u{1b}]0;ü\u{7}ß"), "éß");
+    }
 }

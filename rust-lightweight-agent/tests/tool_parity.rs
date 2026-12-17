@@ -1152,6 +1152,38 @@ async fn bash_scrubs_secret_env() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn bash_strips_ansi_sequences() {
+    let tmp = TempDir::new("bash-ansi");
+    let reg = bash_registry(&tmp.path, &[]);
+    let text = bash_text(
+        &reg,
+        json!({"command": "printf '\\033[31mred\\033[0m \\033]0;t\\007ok'"}),
+    )
+    .await;
+    assert!(text.contains("red ok"), "{text}");
+    assert!(!text.contains("[31m"), "{text}");
+    assert!(!text.contains("]0;t"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_sets_no_color_and_dumb_term() {
+    let tmp = TempDir::new("bash-color");
+    let reg = bash_registry(&tmp.path, &[]);
+    let text = bash_text(&reg, json!({"command": "echo \"$NO_COLOR $TERM\""})).await;
+    assert!(text.contains("1 dumb"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn bash_reports_signal_death() {
+    let tmp = TempDir::new("bash-signal");
+    let reg = bash_registry(&tmp.path, &[]);
+    let text = bash_text(&reg, json!({"command": "kill -9 $$"})).await;
+    assert!(text.contains("Command killed by signal 9"), "{text}");
+    assert!(text.contains("Exit code: 137"), "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bash_workdir_param() {
     let tmp = TempDir::new("bash-workdir");
     fs::create_dir_all(tmp.path.join("sub")).unwrap();
