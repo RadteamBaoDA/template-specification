@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use rust_lightweight_agent::agent::types::{Message, StopReason};
+use rust_lightweight_agent::agent::types::{Block, Message, StopReason};
 use rust_lightweight_agent::provider::{
     ModelProvider as _, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderRequest,
 };
@@ -230,6 +230,91 @@ async fn chunked_idle_stream_times_out() {
             }
             m => panic!("{m:?}"),
         }
+    })
+    .await
+    .expect("must not hang");
+}
+
+fn assistant_text(m: &Message) -> String {
+    match m {
+        Message::Assistant { content, .. } => content
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_error_keeps_partial_text() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(HEAD.as_bytes()).await.unwrap();
+        s.write_all(delta("hello ").as_bytes()).await.unwrap();
+        s.write_all(delta("world").as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| {
+        c.stream_idle_timeout = Duration::from_millis(300)
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx = p.stream(req(), CancellationToken::new()).await.unwrap();
+        while rx.recv().await.is_some() {}
+        let msg = rx.result().await.unwrap();
+        match &msg {
+            Message::Assistant {
+                stop_reason,
+                metadata,
+                ..
+            } => {
+                assert_eq!(*stop_reason, StopReason::Error);
+                assert!(metadata["errorMessage"].as_str().unwrap().contains("idle"));
+            }
+            m => panic!("{m:?}"),
+        }
+        assert_eq!(assistant_text(msg), "hello world");
+    })
+    .await
+    .expect("must not hang");
+}
+
+#[tokio::test]
+async fn cancel_mid_stream_keeps_partial_text() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(HEAD.as_bytes()).await.unwrap();
+        s.write_all(delta("partial").as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut p = provider(format!("http://{addr}/v1"), |c| {
+        c.stream_idle_timeout = Duration::from_secs(30)
+    });
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        trigger.cancel();
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx = p.stream(req(), cancel).await.unwrap();
+        while rx.recv().await.is_some() {}
+        let msg = rx.result().await.unwrap();
+        match &msg {
+            Message::Assistant { stop_reason, .. } => {
+                assert_eq!(*stop_reason, StopReason::Aborted)
+            }
+            m => panic!("{m:?}"),
+        }
+        assert_eq!(assistant_text(msg), "partial");
     })
     .await
     .expect("must not hang");

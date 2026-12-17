@@ -433,37 +433,27 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let idle = self.config.stream_idle_timeout;
         let (mut tx, rx) = event_stream(NonZeroUsize::new(64).unwrap(), terminal_from_event);
         tokio::spawn(async move {
-            if let Err(err) = pump_sse_body(
-                &mut reader,
-                chunked,
-                protocol,
-                cost_rates,
-                &provider_name,
-                &mut tx,
-                &cancel,
-                &model,
-                idle,
-            )
-            .await
+            let mut state = StreamAccumulator::new(&model, &provider_name, protocol, cost_rates);
+            if let Err(err) =
+                pump_sse_body(&mut reader, chunked, &mut state, &mut tx, &cancel, idle).await
             {
                 let stop = if cancel.is_cancelled() {
                     StopReason::Aborted
                 } else {
                     StopReason::Error
                 };
-                let mut metadata = Fields::new();
-                metadata.insert("model".into(), Value::String(model));
                 let err = if err == READ_TIMED_OUT {
                     format!("Provider stream idle for {}s", idle.as_secs())
                 } else {
                     err
                 };
-                metadata.insert("errorMessage".into(), Value::String(err));
-                let msg = Message::Assistant {
-                    content: Vec::new(),
-                    stop_reason: stop,
-                    metadata,
-                };
+                // Keep the text and thinking streamed so far. ToolCall blocks are
+                // dropped by the harness (stream.rs) before storing, and turn.rs never
+                // executes tools for Error/Aborted, so partial tool calls cannot run.
+                let mut msg = state.partial_message(stop);
+                if let Message::Assistant { metadata, .. } = &mut msg {
+                    metadata.insert("errorMessage".into(), Value::String(err));
+                }
                 let event = json!({
                     "type": "error",
                     "reason": if stop == StopReason::Aborted { "aborted" } else { "error" },
@@ -863,15 +853,11 @@ async fn connect_and_send(
 async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     chunked: bool,
-    protocol: ApiProtocol,
-    cost_rates: CostRates,
-    provider_name: &str,
+    state: &mut StreamAccumulator,
     tx: &mut crate::agent::events::EventSink<Value, Message>,
     cancel: &CancellationToken,
-    model: &str,
     idle: Duration,
 ) -> Result<(), String> {
-    let mut state = StreamAccumulator::new(model, provider_name, protocol, cost_rates);
     let mut sse_buf = String::new();
 
     if chunked {
@@ -895,7 +881,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
             let _ = read_exact_cancellable(reader, &mut crlf, cancel, idle).await;
             let text = String::from_utf8_lossy(&buf);
             sse_buf.push_str(&text);
-            drain_sse_lines(&mut sse_buf, &mut state, tx, cancel).await?;
+            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
             if state.finished {
                 return Ok(());
             }
@@ -908,7 +894,7 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
                 break;
             }
             sse_buf.push_str(&line);
-            drain_sse_lines(&mut sse_buf, &mut state, tx, cancel).await?;
+            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
             if state.finished {
                 return Ok(());
             }
