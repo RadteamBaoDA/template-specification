@@ -1718,6 +1718,16 @@ impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
     }
 }
 
+/// D-32: turn budget of a delegated run. The agent file is workspace content, so its
+/// `max-turns` can lower the budget freely but never raise it above the run's own cap
+/// (`DEFAULT_MAX_TURNS` when the run is unlimited).
+fn subagent_budget(agent_max: Option<usize>, parent_max: Option<usize>) -> usize {
+    agent_max
+        .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
+        .min(parent_max.unwrap_or(DEFAULT_MAX_TURNS))
+        .max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_delegated_subagent<P: ModelProvider>(
     agent: &CustomAgent,
@@ -1782,7 +1792,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
         cancel: cancel.clone(),
         started: Instant::now(),
         turns: 0,
-        budget: agent.max_turns.unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS),
+        budget: subagent_budget(agent.max_turns, config.max_turns),
         final_summary: false,
     };
     let ctx = AgentContext {
@@ -2388,4 +2398,18 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod subagent_budget_tests {
+    use super::*;
+
+    #[test]
+    fn agent_file_cannot_exceed_the_run_cap() {
+        assert_eq!(subagent_budget(None, Some(200)), 25);
+        assert_eq!(subagent_budget(Some(40), Some(200)), 40);
+        assert_eq!(subagent_budget(Some(1_000_000), Some(200)), 200);
+        assert_eq!(subagent_budget(Some(1_000_000), None), DEFAULT_MAX_TURNS);
+        assert_eq!(subagent_budget(None, Some(5)), 5);
+    }
 }
