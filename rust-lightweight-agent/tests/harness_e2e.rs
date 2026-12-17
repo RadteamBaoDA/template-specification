@@ -1158,6 +1158,10 @@ fn read_call_turn(id: &str, path: &str) -> Vec<Value> {
 
 /// Four turns, each reading a ~2 KB file; returns (requests, harness).
 async fn long_run_with_big_reads(auto_compaction: bool) -> (Vec<Value>, Harness) {
+    long_run_with_threshold(auto_compaction, 16_000).await
+}
+
+async fn long_run_with_threshold(auto_compaction: bool, threshold: u64) -> (Vec<Value>, Harness) {
     let tmp = TempDir::new(if auto_compaction {
         "midcompact"
     } else {
@@ -1181,7 +1185,7 @@ async fn long_run_with_big_reads(auto_compaction: bool) -> (Vec<Value>, Harness)
         cwd: tmp.path.clone(),
         context_window: 20_000,
         auto_compaction,
-        auto_compact_threshold: Some(13_500),
+        auto_compact_threshold: Some(threshold),
         ..Default::default()
     })
     .unwrap();
@@ -1250,10 +1254,25 @@ async fn auto_compaction_runs_between_turns_of_one_run() {
         .iter()
         .filter(|m| matches!(m, Message::System { metadata, .. } if metadata.contains_key("toolsAdded")))
         .count();
-    assert!(
-        decls <= 1,
-        "tools re-declared by mid-run compaction: {decls}"
-    );
+    assert_eq!(decls, 1, "tool declaration lost or duplicated: {decls}");
+}
+
+#[tokio::test]
+async fn mid_run_compaction_does_not_thrash_on_small_window() {
+    // Threshold below system prompt + keep_recent: compaction cannot get under it.
+    let (reqs, _harness) = long_run_with_threshold(true, 3_000).await;
+    let summary_of = |i: usize| -> String {
+        let t = reqs[i].to_string();
+        let a = t.find("<compaction_summary").expect("summary present");
+        t[a..].chars().take(400).collect()
+    };
+    for r in &reqs {
+        assert!(
+            r.to_string().matches("<compaction_summary").count() <= 1,
+            "nested or repeated summary"
+        );
+    }
+    assert_eq!(summary_of(2), summary_of(3), "re-summarised");
 }
 
 #[tokio::test]

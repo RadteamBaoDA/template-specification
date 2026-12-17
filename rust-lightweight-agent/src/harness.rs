@@ -2159,27 +2159,21 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<Vec<Message>, String> {
         // D-12: deterministic summarizer (no model call in the loop). `messages_out`
         // keeps the full run output; the harness re-compacts its history after the run.
+        let decl_tokens = serde_json::to_string(&self.declarations)
+            .map_or(0, |s| s.len() as u64)
+            .div_ceil(4);
         if let Some(at) = self.compact_at
-            && estimate_messages_tokens(&context.messages) >= at
+            && decl_tokens + estimate_messages_tokens(&context.messages) >= at
         {
             let plan = self.registry.plan_snapshot();
-            let old = std::mem::take(&mut context.messages);
-            let old_len = old.len();
-            let mut kept = old.clone();
-            let res = compact_messages(&mut kept, &plan, self.keep_recent_tokens, None);
+            let res = compact_messages(&mut context.messages, &plan, self.keep_recent_tokens, None);
             if res.compacted {
-                // Tool-declaration System messages summarized away would be re-declared by
-                // the loop (duplicate history entry); keep the dropped ones after the summary.
-                let start = usize::from(matches!(old.first(), Some(Message::System { .. })));
-                let boundary = old_len - (kept.len() - start - 1);
-                let decls = old[start..boundary].iter().filter(|m| {
-                    matches!(m, Message::System { metadata, .. }
-                        if metadata.contains_key("toolsAdded") || metadata.contains_key("toolsRemoved"))
-                });
-                kept.splice(start + 1..start + 1, decls.cloned());
                 self.compacted_mid_run = true;
             }
-            context.messages = kept;
+            // ponytail: no-gain guard — one ineffective firing disables mid-run compaction for this run; the provider's context error is the backstop
+            if !res.compacted || decl_tokens + res.after_tokens >= at {
+                self.compact_at = None;
+            }
         }
         Ok(vec![])
     }

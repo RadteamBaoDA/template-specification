@@ -480,6 +480,17 @@ pub fn apply_compaction_summary(
         rebuilt.push(messages[0].clone());
     }
     rebuilt.push(summary_msg);
+    // Tool-declaration System messages summarized away would be re-declared by the loop
+    // (duplicate history entry): keep the dropped ones after the summary.
+    rebuilt.extend(
+        messages[start_idx..cut_idx]
+            .iter()
+            .filter(|m| {
+                matches!(m, Message::System { metadata, .. }
+                    if metadata.contains_key("toolsAdded") || metadata.contains_key("toolsRemoved"))
+            })
+            .cloned(),
+    );
     rebuilt.extend_from_slice(&messages[cut_idx..]);
     *messages = rebuilt;
 
