@@ -136,7 +136,7 @@ COMMON HARNESS OPTIONS:
   --autocompact-buffer <N>     Reserved compaction buffer tokens (or AGENT_AUTOCOMPACT_BUFFER)
   --session <PATH>             JSONL session file to load & persist conversation + plan
                                (wss-serve: each connection writes its own <stem>-<ms>-<n>.jsonl)
-  --max-turns <N>              Maximum model turns per prompt
+  --max-turns <N>              Maximum model turns per prompt (default 200; 0 = unlimited)
 
 PROVIDER OPTIONS (run, chat, wss-serve):
   --api-url <URL>              Provider base URL (or OPENAI_BASE_URL / AGENT_API_URL)
@@ -712,7 +712,8 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                 let n: usize = next(i)?
                     .parse()
                     .map_err(|_| "Invalid --max-turns".to_owned())?;
-                harness.max_turns = Some(n);
+                // D-22: 0 = unlimited.
+                harness.max_turns = (n > 0).then_some(n);
                 i += 2;
             }
             "--api-url" => {

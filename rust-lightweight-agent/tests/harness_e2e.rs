@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::agent::tools::ToolExecutionMode;
 use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message};
-use rust_lightweight_agent::harness::{Harness, HarnessConfig, QueueMode};
+use rust_lightweight_agent::harness::{DEFAULT_MAX_TURNS, Harness, HarnessConfig, QueueMode};
 use rust_lightweight_agent::provider::{
     ApiProtocol, CacheRetention, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
 };
@@ -150,6 +150,53 @@ fn complete_prefix_drops_unanswered_tool_call() {
     assert_eq!(complete_prefix_len(&msgs), 3);
     assert_eq!(complete_prefix_len(&[user]), 1);
     assert_eq!(complete_prefix_len(&[]), 0);
+}
+
+#[test]
+fn default_config_caps_turns() {
+    assert_eq!(HarnessConfig::default().max_turns, Some(DEFAULT_MAX_TURNS));
+    assert_eq!(DEFAULT_MAX_TURNS, 200);
+}
+
+/// Cap cuts a tool-calling run short -> flag true; a later run that ends
+/// naturally (text-only reply, no tool calls) on the same turn number -> false.
+#[tokio::test]
+async fn max_turns_reached_is_reported() {
+    let tmp = TempDir::new("maxturns");
+    fs::write(tmp.path.join("a.txt"), "hello").unwrap();
+    let turns = vec![
+        read_call_turn("c0", "a.txt"),
+        read_call_turn("c1", "a.txt"),
+        vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})],
+    ];
+    let (base_url, rx) = start_mock_openai_server(turns).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        max_turns: Some(2),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+
+    harness
+        .prompt("read it", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(harness.max_turns_reached(), "cap cut the run short");
+    assert!(harness.state_snapshot().max_turns_reached);
+
+    harness
+        .prompt("say done", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        !harness.max_turns_reached(),
+        "natural end on turn 1 of this run must not report the cap"
+    );
+    assert!(!harness.state_snapshot().max_turns_reached);
+
+    // Two requests in the capped run, one in the natural-end run.
+    assert_eq!(rx.await.unwrap().len(), 3);
 }
 
 #[tokio::test]

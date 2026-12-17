@@ -58,6 +58,9 @@ pub enum QueueMode {
     All,
 }
 
+/// D-22: default cap on model turns per prompt (`--max-turns 0` = unlimited).
+pub const DEFAULT_MAX_TURNS: usize = 200;
+
 #[derive(Clone, Debug)]
 pub struct HarnessConfig {
     pub cwd: PathBuf,
@@ -126,7 +129,7 @@ impl Default for HarnessConfig {
             auto_discover_mcp: true,
             deferred_tools: Vec::new(),
             session_path: None,
-            max_turns: None,
+            max_turns: Some(DEFAULT_MAX_TURNS),
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             tool_execution_mode: ToolExecutionMode::Parallel,
@@ -191,6 +194,8 @@ pub struct HarnessStateSnapshot {
     pub context: ContextBreakdown,
     /// Bare file name of `config.session_path` (D-19); `None` when no session is configured.
     pub session_file: Option<String>,
+    /// D-22: the last run was stopped by the `max_turns` cap.
+    pub max_turns_reached: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -285,6 +290,8 @@ pub struct Harness {
     project_trust: ProjectTrustDecisionInfo,
     interactions: InteractionBroker,
     compaction_indices: BTreeSet<usize>,
+    /// D-22: the last run was cut short by `max_turns` while the model still wanted tool turns.
+    max_turns_reached: bool,
 }
 
 impl Drop for Harness {
@@ -456,6 +463,7 @@ impl Harness {
             project_trust,
             interactions,
             compaction_indices: BTreeSet::new(),
+            max_turns_reached: false,
         };
         if let Some(ref session_file) = h.config.session_path.clone()
             && session_file.is_file()
@@ -463,6 +471,11 @@ impl Harness {
             h.load_session_from(session_file)?;
         }
         Ok(h)
+    }
+
+    /// True when the last run stopped because `max_turns` cut it short (D-22).
+    pub fn max_turns_reached(&self) -> bool {
+        self.max_turns_reached
     }
 
     pub fn config(&self) -> &HarnessConfig {
@@ -1004,6 +1017,7 @@ impl Harness {
             bypass_permissions: perm.bypass_permissions,
             allowed_tools: perm.allowed_tools,
             pending_interactions: perm.pending_count,
+            max_turns_reached: self.max_turns_reached,
             mcp_resources_count: self
                 .mcp_manager
                 .as_ref()
@@ -1196,6 +1210,7 @@ impl Harness {
         }
         self.is_streaming = true;
         self.error_message = None;
+        self.max_turns_reached = false;
         let sse_cancel = cancel.child_token();
         if let Some(ref mcp) = self.mcp_manager {
             mcp.start_sse_listeners(sse_cancel.clone());
@@ -1238,6 +1253,7 @@ impl Harness {
             compact_at,
             keep_recent_tokens,
             compacted_mid_run: false,
+            max_turns_hit: false,
             checkpoint: self
                 .config
                 .session_path
@@ -1252,6 +1268,7 @@ impl Harness {
         };
         let messages_out = std::mem::take(&mut host.messages_out);
         let compacted_mid_run = host.compacted_mid_run;
+        self.max_turns_reached = host.max_turns_hit;
         sse_cancel.cancel();
         self.is_streaming = false;
         self.pending_tool_calls.clear();
@@ -1316,6 +1333,8 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     compact_at: Option<u64>,
     keep_recent_tokens: u64,
     compacted_mid_run: bool,
+    /// D-22: set by `finish_turn` when the cap ends the run with tool results pending.
+    max_turns_hit: bool,
     /// D-18: session file and header written after every completed turn.
     checkpoint: Option<(&'a Path, SessionHeader)>,
     /// History before this run; prefix of every checkpoint.
@@ -2236,7 +2255,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         &mut self,
         _context: &AgentContext,
         _assistant: &Message,
-        _tools: &[Message],
+        tools: &[Message],
     ) -> Result<Decision, String> {
         if self.cancel.is_cancelled() {
             return Ok(Decision::End);
@@ -2244,6 +2263,9 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if let Some(limit) = self.config.max_turns
             && self.turn_count_this_run + 1 >= limit
         {
+            // Tool results pending means the model wanted another turn: the cap cut the run.
+            // A natural end (no tool calls) on the same turn number is not a cap stop.
+            self.max_turns_hit = !tools.is_empty();
             return Ok(Decision::End);
         }
         Ok(Decision::Default)

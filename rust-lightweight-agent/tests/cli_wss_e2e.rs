@@ -1169,6 +1169,13 @@ fn run_harness(s: &str) -> HarnessConfig {
 }
 
 #[test]
+fn max_turns_default_zero_and_explicit() {
+    assert_eq!(run_harness("hi").max_turns, Some(200));
+    assert_eq!(run_harness("--max-turns 0 hi").max_turns, None);
+    assert_eq!(run_harness("--max-turns 5 hi").max_turns, Some(5));
+}
+
+#[test]
 fn wss_serve_defaults_to_ask_and_untrusted_workspace() {
     let h = wss_harness("wss-serve");
     assert_eq!(h.permission_mode, PermissionMode::Ask);
