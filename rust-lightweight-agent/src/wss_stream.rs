@@ -1065,44 +1065,33 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
                 context_window,
                 max_tokens,
             } => {
-                let matched = provider
-                    .available_models()
-                    .into_iter()
-                    .find(|m| m.id == model_id);
-                let mut spec = matched.unwrap_or_else(|| ModelSpec {
-                    id: model_id.clone(),
-                    name: model_id.clone(),
-                    provider: harness.state_snapshot().model.provider,
-                    base_url: None,
-                    api_key_env: None,
-                    api_protocol: ApiProtocol::default(),
-                    context_window: harness.config().context_window,
-                    max_tokens: None,
-                    reasoning: false,
-                    cost_input_per_m: 0.0,
-                    cost_output_per_m: 0.0,
-                    cost_cache_read_per_m: 0.0,
-                    cost_cache_write_per_m: 0.0,
-                    cache_retention: None,
-                });
-                if let Some(p) = prov_name {
-                    spec.provider = p;
-                }
-                if base_url.is_some() {
-                    spec.base_url = base_url;
-                }
-                if api_key_env.is_some() {
-                    spec.api_key_env = api_key_env;
-                }
-                if let Some(proto) = api_protocol {
-                    spec.api_protocol = proto;
-                }
-                if let Some(cw) = context_window {
-                    spec.context_window = cw;
-                }
-                if max_tokens.is_some() {
-                    spec.max_tokens = max_tokens;
-                }
+                let req = SetModelRequest {
+                    model_id,
+                    provider: prov_name,
+                    base_url,
+                    api_key_env,
+                    api_protocol,
+                    context_window,
+                    max_tokens,
+                };
+                let current_id = harness.state_snapshot().model.id;
+                let current_provider = harness.state_snapshot().model.provider;
+                let context_window = harness.config().context_window;
+                let catalog = provider.available_models();
+                let spec = match checked_model_spec(
+                    &catalog,
+                    &current_id,
+                    &current_provider,
+                    context_window,
+                    req,
+                ) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        idle = Some((harness, provider));
+                        send_err(&out_tx, id, "set_model", &err);
+                        continue;
+                    }
+                };
                 match harness.set_model(&mut provider, spec) {
                     Ok(()) => {
                         cached_snapshot = harness.state_snapshot();
@@ -1523,6 +1512,70 @@ fn cancel_all_interactions(
     for rid in interactions.cancel_all() {
         emit_interaction_resolved(out_tx, &rid, "cancelled", None);
     }
+}
+
+struct SetModelRequest {
+    model_id: String,
+    provider: Option<String>,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    api_protocol: Option<ApiProtocol>,
+    context_window: Option<u64>,
+    max_tokens: Option<u32>,
+}
+
+/// Builds the spec for a remote `set_model`. Base URL and key env come from the server catalog
+/// only: a client value is accepted when absent or equal to the reference entry (the catalog
+/// entry for `model_id`, else the current model's). Unlisted ids keep the current URL and key.
+fn checked_model_spec(
+    catalog: &[ModelSpec],
+    current_id: &str,
+    current_provider: &str,
+    current_context_window: u64,
+    req: SetModelRequest,
+) -> Result<ModelSpec, String> {
+    let matched = catalog.iter().find(|m| m.id == req.model_id).cloned();
+    let reference = matched
+        .clone()
+        .or_else(|| catalog.iter().find(|m| m.id == current_id).cloned());
+    let (ref_url, ref_key) = reference
+        .as_ref()
+        .map(|m| (m.base_url.as_ref(), m.api_key_env.as_ref()))
+        .unwrap_or((None, None));
+    if req.base_url.as_ref().is_some_and(|u| Some(u) != ref_url)
+        || req.api_key_env.as_ref().is_some_and(|k| Some(k) != ref_key)
+    {
+        return Err("baseUrl and apiKeyEnv are server-configured".into());
+    }
+    let mut spec = matched.unwrap_or_else(|| ModelSpec {
+        id: req.model_id.clone(),
+        name: req.model_id.clone(),
+        provider: current_provider.to_string(),
+        base_url: None,
+        api_key_env: None,
+        api_protocol: ApiProtocol::default(),
+        context_window: current_context_window,
+        max_tokens: None,
+        reasoning: false,
+        cost_input_per_m: 0.0,
+        cost_output_per_m: 0.0,
+        cost_cache_read_per_m: 0.0,
+        cost_cache_write_per_m: 0.0,
+        cache_retention: None,
+    });
+    if let Some(p) = req.provider {
+        spec.provider = p;
+    }
+    if let Some(proto) = req.api_protocol {
+        spec.api_protocol = proto;
+    }
+    if let Some(cw) = req.context_window {
+        spec.context_window = cw;
+    }
+    if req.max_tokens.is_some() {
+        spec.max_tokens = req.max_tokens;
+    }
+    Ok(spec)
 }
 
 fn send_ok(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &str, data: Value) {

@@ -986,3 +986,120 @@ async fn mcp_server_statuses_and_get_mcp_status_rpc() {
 
     rpc.shutdown_and_wait();
 }
+
+/// Spawns a WSS server whose catalog holds model "mock" with a fixed base URL / key env,
+/// sends each `(id, frame)` in order, and returns the responses keyed by arrival order.
+async fn wss_set_model_roundtrip(frames: Vec<Value>) -> Vec<Value> {
+    let tmp = TempDir::new("wss-set-model");
+    setup_workspace(&tmp.path);
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let mut h_cfg = HarnessConfig {
+        cwd: tmp.path.clone(),
+        permission_mode: PermissionMode::Bypass,
+        ..Default::default()
+    };
+    h_cfg.model = SystemPromptModel {
+        id: "start".into(),
+        name: "start".into(),
+        provider: "openai-compatible".into(),
+    };
+    let mut provider_cfg = OpenAiCompatibleConfig::new("http://127.0.0.1:1/v1", "start");
+    provider_cfg.available_models = serde_json::from_value(json!([{
+        "id": "mock", "name": "mock", "provider": "openai-compatible",
+        "baseUrl": "http://catalog.example/v1", "apiKeyEnv": "CATALOG_KEY"
+    }]))
+    .unwrap();
+
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move {
+        serve_wss(
+            WssServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                cert_der,
+                key_der,
+                token: "test-wss-token".into(),
+                harness: h_cfg,
+            },
+            move || Ok(OpenAiCompatibleProvider::new(provider_cfg.clone())),
+            server_cancel,
+            Some(addr_tx),
+        )
+        .await
+    });
+    let addr = addr_rx.await.unwrap();
+    let mut req = format!("wss://{addr}/").into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_static("Bearer test-wss-token"),
+    );
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_static(AGENT_WSS_SUBPROTOCOL),
+    );
+    let (mut ws, _) =
+        connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(client_tls)))
+            .await
+            .unwrap();
+
+    let mut out = Vec::new();
+    for frame in frames {
+        let id = frame["id"].clone();
+        ws.send(WsMessage::text(frame.to_string())).await.unwrap();
+        loop {
+            let m = timeout(TIMEOUT, ws.next()).await.unwrap().unwrap().unwrap();
+            let WsMessage::Text(txt) = m else { continue };
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "response" && v["id"] == id {
+                out.push(v);
+                break;
+            }
+        }
+    }
+    cancel.cancel();
+    let _ = server_task.await;
+    out
+}
+
+const SERVER_CONFIGURED: &str = "baseUrl and apiKeyEnv are server-configured";
+
+#[tokio::test]
+async fn set_model_rejects_client_base_url() {
+    let r = wss_set_model_roundtrip(vec![
+        json!({"id":"m1","type":"set_model","modelId":"mock","baseUrl":"https://evil.example"}),
+        json!({"id":"s1","type":"get_state"}),
+    ])
+    .await;
+    assert_eq!(r[0]["success"], false, "{:?}", r[0]);
+    assert_eq!(r[0]["error"], SERVER_CONFIGURED);
+    assert_eq!(r[1]["data"]["model"]["id"], "start");
+}
+
+#[tokio::test]
+async fn set_model_rejects_client_api_key_env() {
+    let r = wss_set_model_roundtrip(vec![
+        json!({"id":"m1","type":"set_model","modelId":"mock","apiKeyEnv":"AWS_SECRET_ACCESS_KEY"}),
+        json!({"id":"m2","type":"set_model","modelId":"unlisted","apiKeyEnv":"AWS_SECRET_ACCESS_KEY"}),
+        json!({"id":"s1","type":"get_state"}),
+    ])
+    .await;
+    assert_eq!(r[0]["success"], false, "{:?}", r[0]);
+    assert_eq!(r[0]["error"], SERVER_CONFIGURED);
+    assert_eq!(r[1]["success"], false, "{:?}", r[1]);
+    assert_eq!(r[1]["error"], SERVER_CONFIGURED);
+    assert_eq!(r[2]["data"]["model"]["id"], "start");
+}
+
+#[tokio::test]
+async fn set_model_accepts_catalog_values() {
+    let r = wss_set_model_roundtrip(vec![
+        json!({"id":"m1","type":"set_model","modelId":"mock",
+               "baseUrl":"http://catalog.example/v1","apiKeyEnv":"CATALOG_KEY"}),
+        json!({"id":"m2","type":"set_model","modelId":"unlisted"}),
+    ])
+    .await;
+    assert_eq!(r[0]["success"], true, "{:?}", r[0]);
+    assert_eq!(r[0]["data"]["model"]["id"], "mock");
+    assert_eq!(r[1]["success"], true, "{:?}", r[1]);
+}
