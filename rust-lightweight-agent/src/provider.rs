@@ -575,6 +575,20 @@ fn resolve_endpoint_with_suffix(
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// `retry-after-ms` (millis) or `retry-after` (integer seconds). HTTP-dates are ignored (AR-3).
+fn parse_retry_after(name: &str, value: &str) -> Option<Duration> {
+    let n: u64 = value.trim().parse().ok()?;
+    if name.eq_ignore_ascii_case("retry-after-ms") {
+        Some(Duration::from_millis(n))
+    } else if name.eq_ignore_ascii_case("retry-after") {
+        Some(Duration::from_secs(n))
+    } else {
+        None
+    }
+}
+
 async fn open_sse_stream_with_retry(
     endpoint: &ParsedEndpoint,
     config: &OpenAiCompatibleConfig,
@@ -590,13 +604,14 @@ async fn open_sse_stream_with_retry(
 
     let mut last_err = String::new();
     for attempt in 0..attempts {
+        let mut hint = Duration::ZERO;
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
 
         let attempt_res = try_open_once(endpoint, config, protocol, body, cancel).await;
         match attempt_res {
-            Ok((status_code, chunked, mut reader)) => {
+            Ok((status_code, chunked, retry_after, mut reader)) => {
                 if (200..300).contains(&status_code) {
                     return Ok((chunked, reader));
                 }
@@ -605,10 +620,14 @@ async fn open_sse_stream_with_retry(
                     return Err("Operation aborted".into());
                 };
                 let err_msg = format!("Provider HTTP {status_code}: {}", err_body.trim());
-                let retryable = matches!(status_code, 429 | 500 | 502 | 503 | 504);
+                let retryable = matches!(status_code, 408 | 429 | 500 | 502 | 503 | 504 | 529);
                 if !retryable || attempt + 1 >= attempts {
                     return Err(err_msg);
                 }
+                if retry_after.is_some_and(|d| d > MAX_RETRY_AFTER) {
+                    return Err(err_msg);
+                }
+                hint = retry_after.unwrap_or_default();
                 last_err = err_msg;
             }
             Err((retryable, err_msg)) => {
@@ -620,7 +639,7 @@ async fn open_sse_stream_with_retry(
         }
 
         let shift = u32::try_from(attempt).unwrap_or(3).min(3);
-        let delay = Duration::from_millis(400 * (1u64 << shift));
+        let delay = hint.max(Duration::from_millis(400 * (1u64 << shift)));
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("Operation aborted".into()),
@@ -641,7 +660,15 @@ async fn try_open_once(
     protocol: ApiProtocol,
     body: &str,
     cancel: &CancellationToken,
-) -> Result<(u16, bool, BufReader<Box<dyn AsyncReadWrite>>), (bool, String)> {
+) -> Result<
+    (
+        u16,
+        bool,
+        Option<Duration>,
+        BufReader<Box<dyn AsyncReadWrite>>,
+    ),
+    (bool, String),
+> {
     let stream = connect_and_send(endpoint, config, protocol, body, cancel).await?;
     let mut reader = BufReader::new(stream);
 
@@ -671,6 +698,7 @@ async fn try_open_once(
         })?;
 
     let mut chunked = false;
+    let (mut hint_ms, mut hint_s) = (None, None);
     loop {
         let mut header_line = String::new();
         let read = read_line_cancellable(&mut reader, &mut header_line, cancel, left())
@@ -690,9 +718,23 @@ async fn try_open_once(
         {
             chunked = true;
         }
+        if let Some((name, val)) = header_line.split_once(':') {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("retry-after-ms") {
+                hint_ms = parse_retry_after(name, val);
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                hint_s = parse_retry_after(name, val);
+            }
+        }
     }
 
-    Ok((status_code, chunked, reader))
+    // retry-after-ms wins over retry-after; only meaningful on retryable statuses.
+    let retry_after = if matches!(status_code, 408 | 429 | 500 | 502 | 503 | 504 | 529) {
+        hint_ms.or(hint_s)
+    } else {
+        None
+    };
+    Ok((status_code, chunked, retry_after, reader))
 }
 
 #[allow(deprecated)]

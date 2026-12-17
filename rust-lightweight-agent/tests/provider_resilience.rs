@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rust_lightweight_agent::agent::types::{Message, StopReason};
@@ -254,4 +256,162 @@ fn timeout_env_parsing() {
             None => std::env::remove_var(name),
         }
     }
+}
+
+/// Each accepted connection gets the next response (last one repeats), then closes.
+async fn serve(resps: Vec<String>) -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = n.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let i = n2.fetch_add(1, Ordering::SeqCst).min(resps.len() - 1);
+            read_request(&mut s).await;
+            let _ = s.write_all(resps[i].as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    (format!("http://{addr}/v1"), n)
+}
+
+fn err_resp(status: &str, extra: &str) -> String {
+    format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+fn ok_resp() -> String {
+    format!("{HEAD}{}data: [DONE]\n\n", delta("ok"))
+}
+
+async fn run_ok(p: &mut OpenAiCompatibleProvider) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rx = p.stream(req(), CancellationToken::new()).await.unwrap();
+        while rx.recv().await.is_some() {}
+        format!("{:?}", rx.result().await.unwrap())
+    })
+    .await
+    .expect("must not hang")
+}
+
+#[tokio::test]
+async fn retries_429_honoring_retry_after() {
+    let (base, n) = serve(vec![
+        err_resp("429 Too Many Requests", "Retry-After: 1\r\n"),
+        ok_resp(),
+    ])
+    .await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    let t = Instant::now();
+    assert!(run_ok(&mut p).await.contains("ok"));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    let e = t.elapsed();
+    assert!(
+        e >= Duration::from_millis(1000) && e < Duration::from_millis(3000),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_after_ms_preferred() {
+    let (base, n) = serve(vec![
+        err_resp(
+            "503 Service Unavailable",
+            "retry-after-ms: 50\r\nretry-after: 30\r\n",
+        ),
+        ok_resp(),
+    ])
+    .await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    let t = Instant::now();
+    assert!(run_ok(&mut p).await.contains("ok"));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    assert!(t.elapsed() < Duration::from_millis(1500));
+}
+
+#[tokio::test]
+async fn retries_529_overloaded() {
+    let (base, n) = serve(vec![err_resp("529 Overloaded", ""), ok_resp()]).await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    assert!(run_ok(&mut p).await.contains("ok"));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retries_408() {
+    let (base, n) = serve(vec![err_resp("408 Request Timeout", ""), ok_resp()]).await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    assert!(run_ok(&mut p).await.contains("ok"));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn retry_after_above_cap_fails_fast() {
+    let (base, n) = serve(vec![err_resp(
+        "429 Too Many Requests",
+        "Retry-After: 120\r\n",
+    )])
+    .await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    let t = Instant::now();
+    let err = p
+        .stream(req(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("Provider HTTP 429"), "{err}");
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    assert!(t.elapsed() < Duration::from_millis(1000));
+}
+
+#[tokio::test]
+async fn http_date_retry_after_is_ignored() {
+    let (base, n) = serve(vec![
+        err_resp(
+            "429 Too Many Requests",
+            "Retry-After: Wed, 21 Oct 2037 07:28:00 GMT\r\n",
+        ),
+        ok_resp(),
+    ])
+    .await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    assert!(run_ok(&mut p).await.contains("ok"));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn non_retryable_400_fails_once() {
+    let (base, n) = serve(vec![err_resp("400 Bad Request", "")]).await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    let err = p
+        .stream(req(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("Provider HTTP 400"), "{err}");
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancel_during_retry_wait_aborts() {
+    let (base, _n) = serve(vec![err_resp(
+        "429 Too Many Requests",
+        "Retry-After: 5\r\n",
+    )])
+    .await;
+    let mut p = provider(base, |c| c.max_retries = 3);
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    let t = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(5), p.stream(req(), cancel))
+        .await
+        .expect("must not hang");
+    assert_eq!(res.err().unwrap(), "Operation aborted");
+    assert!(t.elapsed() < Duration::from_millis(500));
 }
