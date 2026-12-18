@@ -346,16 +346,22 @@ fn read_small_file(path: &Path) -> Option<String> {
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {
-    let dot_git = cwd
-        .ancestors()
-        .map(|p| p.join(".git"))
-        .find(|p| p.exists())?;
-    let git_dir = if dot_git.is_file() {
+    // symlink_metadata: a `.git` symlink is not followed (it could point at a share).
+    let (dot_git, meta) = cwd.ancestors().find_map(|p| {
+        let g = p.join(".git");
+        fs::symlink_metadata(&g).ok().map(|m| (g, m))
+    })?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let git_dir = if meta.is_file() {
         let text = read_small_file(&dot_git)?;
         let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
         // A UNC or device path would make Windows open a remote share (and send NTLM
         // credentials) just to show a branch name.
-        if target.starts_with("\\\\") || target.starts_with("//") {
+        let sep = |c: char| c == '/' || c == '\\';
+        let mut lead = target.chars();
+        if lead.next().is_some_and(sep) && lead.next().is_some_and(sep) {
             return None;
         }
         dot_git.parent()?.join(target)
@@ -754,6 +760,10 @@ mod env_tests {
         assert_eq!(git_branch(&u), None);
         fs::write(u.join(".git"), "gitdir: //attacker/share/x\n").unwrap();
         assert_eq!(git_branch(&u), None);
+        for mixed in ["\\/attacker/share", "/\\attacker\\share"] {
+            fs::write(u.join(".git"), format!("gitdir: {mixed}\n")).unwrap();
+            assert_eq!(git_branch(&u), None, "{mixed}");
+        }
 
         fs::write(
             d.join(".git/HEAD"),
