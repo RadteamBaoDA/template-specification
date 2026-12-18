@@ -919,3 +919,11 @@ No work. The number is kept so later task numbers do not move.
 | Subagent default turns | 25 | D-32, Task 18 |
 | Compaction summary | Add last 3 assistant texts | D-23, Task 6 |
 | Atomic write on rename failure | Fall back to in-place | D-45, Task 33 |
+
+## Execution status (2026-12-18)
+
+All tasks 0-40 are implemented, reviewed, committed and pushed to `main` (last task commit `c8cc067`; hardening `990e621`, `1f3df5d`). Windows checks pass: 382 tests, clippy, fmt, release binary 11,878,912 B.
+
+- **Linux verification not run (owner declined, 2026-12-18).** Docker was down; the owner chose not to start it. The `#[cfg(unix)]` parts of Tasks 31 (`Dockerfile.sandbox` + `tini`, never built), 33 (file mode, symlink, read-only dir fallback), 35 (signal exit codes), 38 (background process survival), the Task 3 timing check and the Linux full-suite run are unverified. Run them before relying on these paths on Linux.
+- **D-51 narrowed (author's call).** Session prefix approval is granted only for listed leaf actions (`PREFIX_ACTIONS` in `src/agent/interactions.rs`) with plain-operand extra tokens, and every rule is bound to its `workdir`. Everything else is approved exactly.
+- **Known gaps:** standalone MCP GET SSE listener drops server requests unanswered; ANSI split across shell progress deltas can leak a fragment (final result clean); a prompt template shadowed by `.agent/prompts` gets no diagnostic; `ToolExecutionStart` shows raw, not normalized, tool args; `validate_named` cycle error also lists downstream items.
