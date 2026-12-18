@@ -578,7 +578,7 @@ fn agent_tool_aliases_normalize() {
         ("Read", Some("read")),
         ("Glob", Some("find")),
         ("TodoWrite", Some("update_plan")),
-        ("WebFetch", None),
+        ("WebFetch", Some("web_fetch")),
         ("mcp__srv__tool", Some("mcp__srv__tool")),
         ("GREP", Some("grep")),
         ("MultiEdit", Some("edit")),

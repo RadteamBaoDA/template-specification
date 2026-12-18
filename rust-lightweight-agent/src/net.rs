@@ -229,9 +229,15 @@ impl Connector {
     }
 
     async fn tunnel(&self, s: &mut TcpStream, t: &Target, p: &Proxy) -> Result<(), NetError> {
+        // An IPv6 literal needs brackets in the authority (RFC 9110 / 3986).
+        let host = if t.host.contains(':') && !t.host.starts_with('[') {
+            format!("[{}]", t.host)
+        } else {
+            t.host.clone()
+        };
         let mut req = format!(
             "CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n",
-            t.host, t.port
+            host, t.port
         );
         if let Some(a) = &p.auth {
             req.push_str(&format!("Proxy-Authorization: Basic {a}\r\n"));

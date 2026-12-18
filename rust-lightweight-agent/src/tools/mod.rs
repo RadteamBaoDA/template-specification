@@ -12,6 +12,7 @@ pub mod plan;
 pub mod read;
 pub mod shell;
 pub mod truncate;
+pub mod web_fetch;
 pub mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,7 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
     "ls",
     "update_plan",
     "ask_user",
+    "web_fetch",
 ];
 pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "update_plan", "ask_user"];
 pub const ALL_TOOL_NAMES: &[&str] = &[
@@ -56,6 +58,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "list_mcp_resources",
     "list_mcp_resource_templates",
     "read_mcp_resource",
+    "web_fetch",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -92,6 +95,8 @@ pub struct ToolRegistry {
     mcp_allow: Option<Vec<String>>,
     mutation_queue: file_mutation_queue::FileMutationQueue,
     file_times: FileTimes,
+    /// Test-only escape hatch (D-71): lets `web_fetch` reach loopback/private hosts. Not reachable from the CLI or model.
+    web_fetch_allow_private: bool,
 }
 
 impl ToolRegistry {
@@ -143,7 +148,13 @@ impl ToolRegistry {
             mcp_allow: None,
             mutation_queue: file_mutation_queue::FileMutationQueue::new(),
             file_times: FileTimes::default(),
+            web_fetch_allow_private: false,
         })
+    }
+
+    pub fn with_web_fetch_allow_private(mut self, allow: bool) -> Self {
+        self.web_fetch_allow_private = allow;
+        self
     }
 
     pub fn with_shell_env(mut self, session_env: shell::ShellSessionEnv) -> Self {
@@ -520,6 +531,9 @@ impl ToolRegistry {
                 "ask_user" => {
                     let _ = ask_user::validate_input(&prepared.arguments)?;
                 }
+                "web_fetch" => {
+                    let _ = web_fetch::validate_input(&prepared.arguments)?;
+                }
                 "tool_search" => {
                     let _: ToolSearchInput =
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
@@ -695,6 +709,10 @@ impl ToolRegistry {
             "update_plan" => plan::execute(&self.plan, args),
             "ask_user" => {
                 Err("ask_user must be executed through Harness interaction broker".into())
+            }
+            "web_fetch" => {
+                let spill = truncate::spill_dir(&self.session_env);
+                web_fetch::execute(args, &spill, cancel, self.web_fetch_allow_private).await
             }
             "tool_search" => self.execute_tool_search(args),
             "list_mcp_resources" => self.execute_list_mcp_resources(args),
@@ -1077,6 +1095,15 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             prompt_snippet: ask_user::snippet().into(),
             prompt_guidelines: ask_user::guidelines(),
             read_only: true,
+            origin: ToolOrigin::System,
+        }),
+        "web_fetch" => Ok(ToolMetadata {
+            name: "web_fetch".into(),
+            description: web_fetch::description().into(),
+            parameters: web_fetch::schema(),
+            prompt_snippet: web_fetch::snippet().into(),
+            prompt_guidelines: web_fetch::guidelines(),
+            read_only: false,
             origin: ToolOrigin::System,
         }),
         "tool_search" => Ok(ToolMetadata {

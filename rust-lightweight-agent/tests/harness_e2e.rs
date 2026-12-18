@@ -2050,14 +2050,14 @@ async fn delegate_with_only_unknown_tools_gets_no_default_tools() {
     // Chosen behaviour: the delegate call fails with an error; no child run starts.
     let (_details, text, is_error, reqs) = run_delegate_case(
         "fetcher",
-        "---\nname: fetcher\ndescription: Only unknown tools\ntools: WebFetch\n---\nFetch things.",
+        "---\nname: fetcher\ndescription: Only unknown tools\ntools: WebSearch\n---\nFetch things.",
         Vec::new(),
     )
     .await;
 
     assert!(is_error, "expected delegate error, got: {text}");
     assert!(text.contains("no usable tools"), "error text: {text}");
-    assert!(text.contains("WebFetch"), "error text: {text}");
+    assert!(text.contains("WebSearch"), "error text: {text}");
     assert_eq!(reqs.len(), 2, "child must not call the provider");
 }
 

@@ -295,6 +295,7 @@ pub fn normalize_agent_tool(name: &str) -> Option<String> {
         "multiedit" => "edit",
         "glob" => "find",
         "todowrite" => "update_plan",
+        "webfetch" => "web_fetch",
         other => other,
     };
     ALL_TOOL_NAMES.contains(&mapped).then(|| mapped.to_owned())

@@ -88,7 +88,8 @@ async fn read_write_edit_grep_find_ls_and_jail() {
             "find",
             "ls",
             "update_plan",
-            "ask_user"
+            "ask_user",
+            "web_fetch"
         ]
     );
     let cancel = CancellationToken::new();
