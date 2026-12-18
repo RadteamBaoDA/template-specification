@@ -581,6 +581,7 @@ async fn harness_level_b_context_breakdown_delegate_agent_and_llm_compaction() {
     assert_eq!(effective_at, 7500);
     assert_eq!(harness.context_breakdown().auto_compact_mode, "custom");
 
+    let (input_before, output_before) = (harness.usage().input, harness.usage().output);
     let llm_compact = harness
         .compact_with_provider(
             &mut provider,
@@ -596,6 +597,9 @@ async fn harness_level_b_context_breakdown_delegate_agent_and_llm_compaction() {
             .unwrap()
             .contains("auditor verified notes.txt")
     );
+    // D-65: the summarizer call is billed like any other turn.
+    assert_eq!(harness.usage().input, input_before + 80);
+    assert_eq!(harness.usage().output, output_before + 12);
 }
 
 #[tokio::test]

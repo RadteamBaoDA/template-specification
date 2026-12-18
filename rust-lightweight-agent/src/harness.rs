@@ -859,7 +859,16 @@ impl Harness {
 
         if let Ok(mut stream) = provider.stream(req, cancel).await {
             while stream.recv().await.is_some() {}
-            if let Ok(Message::Assistant { content, .. }) = stream.result().await {
+            if let Ok(Message::Assistant {
+                content, metadata, ..
+            }) = stream.result().await
+            {
+                // D-65: the summarizer call counts in the session totals, used or not.
+                if let Some(raw_usage) = metadata.get("usage")
+                    && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
+                {
+                    let _ = add_usage_to_totals(&mut self.usage, &parsed);
+                }
                 let text = content
                     .iter()
                     .filter_map(|b| match b {
