@@ -66,6 +66,8 @@ pub struct ShellSessionEnv {
     pub output_dir: Option<PathBuf>,
     /// Secret-looking env var names that child processes may still inherit.
     pub shell_env_passthrough: Vec<String>,
+    /// D-76: argv prefix in front of the shell program (`--client-wrapper`).
+    pub command_wrapper: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,7 +330,14 @@ fn spawn_shell(
     stdin_data: Option<&str>,
     extra_env: &[(&str, &OsStr)],
 ) -> Result<(Child, Option<ProcJob>), String> {
-    let mut cmd = Command::new(&resolved.program);
+    let mut cmd = match session_env.command_wrapper.split_first() {
+        Some((prog, rest)) => {
+            let mut c = Command::new(prog);
+            c.args(rest).arg(&resolved.program);
+            c
+        }
+        None => Command::new(&resolved.program),
+    };
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

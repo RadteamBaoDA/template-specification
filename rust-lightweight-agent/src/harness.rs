@@ -119,6 +119,34 @@ pub struct HarnessConfig {
     pub cost_cache_read_per_m: f64,
     /// Secret-looking env var names bash children may still inherit (`--shell-env NAME`).
     pub shell_env_passthrough: Vec<String>,
+    /// D-76: argv prefix put in front of every shell, hook and stdio MCP process (`wss-serve
+    /// --client-wrapper`); empty = spawn directly.
+    pub command_wrapper: Vec<String>,
+    /// D-76: per-client sessions dir (`wss-serve` token names); overrides the default lookup.
+    pub sessions_dir: Option<PathBuf>,
+}
+
+impl HarnessConfig {
+    /// Where `load_session`/`save_session` look: the per-client override, else
+    /// dirname(`--session`), else `<agent-dir | ~/.agent>/sessions`.
+    pub fn base_sessions_dir(&self) -> Option<PathBuf> {
+        if let Some(d) = &self.sessions_dir {
+            return Some(d.clone());
+        }
+        if let Some(parent) = self.session_path.as_deref().and_then(Path::parent) {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            return Some(parent.to_path_buf());
+        }
+        let base = self
+            .agent_dir
+            .clone()
+            .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")))?;
+        Some(base.join("sessions"))
+    }
 }
 
 impl Default for HarnessConfig {
@@ -161,8 +189,26 @@ impl Default for HarnessConfig {
             lock_permissions: false,
             cost_cache_read_per_m: 0.0,
             shell_env_passthrough: Vec::new(),
+            command_wrapper: Vec::new(),
+            sessions_dir: None,
         }
     }
+}
+
+/// D-76: `command args` of every stdio MCP server becomes `<wrapper...> command args`.
+fn wrap_stdio_servers(mut cfgs: Vec<McpServerConfig>, wrapper: &[String]) -> Vec<McpServerConfig> {
+    use crate::mcp_client::McpTransportConfig;
+    if let Some((prog, rest)) = wrapper.split_first() {
+        for c in &mut cfgs {
+            if let McpTransportConfig::Stdio { command, args, .. } = &mut c.transport {
+                let mut a = rest.to_vec();
+                a.push(std::mem::replace(command, prog.clone()));
+                a.append(args);
+                *args = a;
+            }
+        }
+    }
+    cfgs
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -396,6 +442,7 @@ impl Harness {
             reasoning_level: Some(config.thinking_level.clone()),
             output_dir: Some(shell_output_dir.clone()),
             shell_env_passthrough: config.shell_env_passthrough.clone(),
+            command_wrapper: config.command_wrapper.clone(),
         };
         let session_id = config
             .session_path
@@ -483,6 +530,7 @@ impl Harness {
         } else {
             (config.mcp_servers.clone(), Vec::new())
         };
+        let mcp_configs = wrap_stdio_servers(mcp_configs, &config.command_wrapper);
         init_mcp_diags.extend(trust_diags);
         if !project_trust.trusted && project_trust.has_project_resources {
             init_mcp_diags.push(format!(
@@ -1007,20 +1055,7 @@ impl Harness {
     /// Directory RPC session names resolve under: `dirname(--session)`, else
     /// `<agent_dir | ~/.agent>/sessions`.
     pub fn sessions_dir(&self) -> Option<PathBuf> {
-        if let Some(parent) = self.config.session_path.as_deref().and_then(Path::parent) {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            return Some(parent.to_path_buf());
-        }
-        let base = self
-            .config
-            .agent_dir
-            .clone()
-            .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")))?;
-        Some(base.join("sessions"))
+        self.config.base_sessions_dir()
     }
 
     /// Resolve an RPC-supplied session name. `None` -> the operator's

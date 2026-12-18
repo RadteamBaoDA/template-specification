@@ -440,9 +440,99 @@ pub struct WssServerConfig {
     pub listen: SocketAddr,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
-    pub token: String,
+    /// `(client name, bearer token)` pairs (D-76); see `parse_token_file`.
+    pub clients: Vec<(String, String)>,
+    /// `DIR/<name>` is each client's workspace (D-76).
+    pub client_workspaces: Option<PathBuf>,
+    /// Whitespace-split argv template; `{client}` is replaced per client (D-76).
+    pub client_wrapper: Vec<String>,
     pub harness: HarnessConfig,
     pub limits: WssLimits,
+}
+
+/// Client name of a single bare token.
+pub const DEFAULT_CLIENT: &str = "default";
+const MIN_CLIENT_TOKEN: usize = 16;
+
+/// D-76. One bare token line (no whitespace) is the old single shared token, client
+/// `default`. Otherwise every non-comment line is `name token`. Errors name the line
+/// number and never echo a token.
+pub fn parse_token_file(text: &str) -> Result<Vec<(String, String)>, String> {
+    let lines: Vec<(usize, &str)> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if let [(_, only)] = lines.as_slice()
+        && !only.contains(char::is_whitespace)
+    {
+        return Ok(vec![(DEFAULT_CLIENT.to_owned(), (*only).to_owned())]);
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (n, line) in lines {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, token] = fields.as_slice() else {
+            return Err(format!("token file line {n}: expected `name token`"));
+        };
+        if !(1..=32).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "token file line {n}: client name must match [A-Za-z0-9_-]{{1,32}}"
+            ));
+        }
+        if token.len() < MIN_CLIENT_TOKEN {
+            return Err(format!(
+                "token file line {n}: token shorter than {MIN_CLIENT_TOKEN} characters"
+            ));
+        }
+        if out.iter().any(|(m, _)| m == name) {
+            return Err(format!("token file line {n}: duplicate client name"));
+        }
+        if out.iter().any(|(_, t)| t == token) {
+            return Err(format!("token file line {n}: token already used"));
+        }
+        out.push(((*name).to_owned(), (*token).to_owned()));
+    }
+    if out.is_empty() {
+        return Err("token file has no tokens".to_owned());
+    }
+    Ok(out)
+}
+
+/// Per-client harness config (D-76): own sessions dir, workspace and command wrapper.
+/// A lone `default` client keeps the unchanged shared layout.
+fn client_harness_cfg(
+    config: &WssServerConfig,
+    name: &str,
+    seq: u64,
+) -> Result<HarnessConfig, String> {
+    let mut cfg = config.harness.clone();
+    let mut base = config.harness.session_path.clone();
+    if !(config.clients.len() == 1 && name == DEFAULT_CLIENT) {
+        let dir = config
+            .harness
+            .base_sessions_dir()
+            .ok_or("no sessions directory available")?
+            .join(name);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create sessions dir: {e}"))?;
+        base = base.and_then(|b| Some(dir.join(b.file_name()?)));
+        cfg.sessions_dir = Some(dir);
+    }
+    cfg.session_path = base.map(|b| connection_session_path(&b, seq));
+    if let Some(root) = &config.client_workspaces {
+        cfg.cwd = root.join(name);
+        std::fs::create_dir_all(&cfg.cwd).map_err(|e| format!("create workspace: {e}"))?;
+    }
+    cfg.command_wrapper = config
+        .client_wrapper
+        .iter()
+        .map(|a| a.replace("{client}", name))
+        .collect();
+    Ok(cfg)
 }
 
 /// Server-side resource limits (D-7).
@@ -644,12 +734,13 @@ where
     F: Fn() -> Result<P, String> + Send + Sync + 'static,
     P: ModelProvider + 'static,
 {
-    if config.token.trim().is_empty() {
+    if config.clients.is_empty() || config.clients.iter().any(|(_, t)| t.trim().is_empty()) {
         return Err(Fault::Denied);
     }
     // Fail fast on a bad harness config; Harness::new spawns nothing.
     Harness::new(config.harness.clone()).map_err(|_| Fault::Invalid)?;
     let acceptor = build_server_tls(config.cert_der.clone(), config.key_der.clone())?;
+    let config = Arc::new(config);
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| Fault::Transport)?;
@@ -685,16 +776,17 @@ where
 
         // Nothing (provider, harness, MCP children) is built before the client authenticates.
         let make_provider = make_provider.clone();
-        let mut harness_cfg = config.harness.clone();
-        // D-19: each connection gets its own session file, never the shared `--session` one.
-        harness_cfg.session_path = config
-            .harness
-            .session_path
-            .as_deref()
-            .map(|base| connection_session_path(base, conn_seq));
+        // D-19: each connection gets its own session file, never the shared `--session` one
+        // (built after auth, once the client is known).
+        let seq = conn_seq;
         conn_seq += 1;
         let acceptor = acceptor.clone();
-        let expected_token = config.token.trim().to_owned();
+        let auth_headers: Vec<(String, String)> = config
+            .clients
+            .iter()
+            .map(|(n, t)| (n.clone(), format!("Bearer {}", t.trim())))
+            .collect();
+        let config = config.clone();
         let conn_cancel = cancel.child_token();
 
         let registry = registry.clone();
@@ -702,7 +794,8 @@ where
             let ws_cfg = WebSocketConfig::default()
                 .max_message_size(Some(limits.max_message_size))
                 .max_frame_size(Some(limits.max_frame_size));
-            let auth_header = format!("Bearer {expected_token}");
+            let client_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+            let client_set = client_slot.clone();
             // The session permit is taken in the upgrade callback, after the token check.
             let session_permit = Arc::new(std::sync::Mutex::new(None));
             let permit_slot = session_permit.clone();
@@ -714,11 +807,20 @@ where
                 tls,
                 move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                       mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                    let authorized = req
+                    // Every token is compared; the match is kept, not returned early.
+                    let got = req
                         .headers()
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
-                        .is_some_and(|got| ct_eq(got.as_bytes(), auth_header.as_bytes()));
+                        .unwrap_or("");
+                    let mut who = None;
+                    for (name, header) in &auth_headers {
+                        if ct_eq(got.as_bytes(), header.as_bytes()) {
+                            who = Some(name.clone());
+                        }
+                    }
+                    let authorized = who.is_some();
+                    *client_set.lock().unwrap() = who;
                     if !authorized {
                         let reject = Response::builder()
                             .status(StatusCode::UNAUTHORIZED)
@@ -768,6 +870,9 @@ where
             let Ok(Ok(ws)) = handshake_res else {
                 return;
             };
+            let Some(client) = client_slot.lock().unwrap().take() else {
+                return;
+            };
             let grace = limits.resume_grace;
             let close_bound = limits.idle_timeout.min(Duration::from_secs(5));
             let (mut ws_write, mut ws_read) = ws.split();
@@ -790,8 +895,7 @@ where
                         }) = parse_rpc_command(text)
                     {
                         let found =
-                            find_and_attach(&registry, OWNER_DEFAULT, &resume_token, after_seq)
-                                .await;
+                            find_and_attach(&registry, &client, &resume_token, after_seq).await;
                         let Some((entry, attached, kick, epoch)) = found else {
                             let mut obj = json!({
                                 "type": "response", "command": "resume", "success": false,
@@ -863,6 +967,14 @@ where
                     return;
                 }
             };
+            let harness_cfg = match client_harness_cfg(&config, &client, seq) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("wss-serve: session init failed: {err}");
+                    let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                    return;
+                }
+            };
             let harness = match Harness::new(harness_cfg) {
                 Ok(h) => h,
                 Err(err) => {
@@ -881,7 +993,7 @@ where
             let busy = Arc::new(AtomicBool::new(false));
             let token = random_hex128();
             let entry = Arc::new(SessionEntry {
-                owner: OWNER_DEFAULT.to_owned(),
+                owner: client.clone(),
                 token: token.clone(),
                 cmd_tx,
                 out_tx: out_tx.clone(),
@@ -952,8 +1064,6 @@ const LIVE_QUEUE: usize = 64;
 /// How long a new connection waits for its first frame before starting a session; a
 /// resuming client sends `resume` straight after the upgrade.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
-/// D-76 will set this from the client's token name; every client is `default` for now.
-const OWNER_DEFAULT: &str = "default";
 const RESUME_FIRST: &str = "resume must be the first command on a connection";
 
 /// The last lines of a session with their `seq`, bounded by count and total bytes.

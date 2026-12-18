@@ -406,7 +406,9 @@ async fn wss_stream_e2e_skills_tools_and_live_deltas() {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "secret-wss-token".into(),
+            clients: vec![("default".into(), "secret-wss-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: h_cfg,
         },
@@ -525,7 +527,9 @@ async fn wss_stream_abort_cancels_active_turn() {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "abort-token".into(),
+            clients: vec![("default".into(), "abort-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: h_cfg,
         },
@@ -1012,7 +1016,9 @@ async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap(
         listen: "127.0.0.1:0".parse().unwrap(),
         cert_der: leaf_cert.der().to_vec(),
         key_der: leaf_kp.serialize_der(),
-        token: "tok-swap".into(),
+        clients: vec![("default".into(), "tok-swap".into())],
+        client_workspaces: None,
+        client_wrapper: vec![],
         limits: WssLimits::default(),
         harness: HarnessConfig {
             cwd: tmp.path.clone(),
@@ -1172,7 +1178,9 @@ async fn wss_does_not_spawn_mcp_before_auth() {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "right-token".into(),
+            clients: vec![("default".into(), "right-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: h_cfg,
         },
@@ -1329,7 +1337,9 @@ async fn wss_rpc_in(tmp: &TempDir, lock: bool, reqs: Vec<Value>) -> Vec<Value> {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "lock-token".into(),
+            clients: vec![("default".into(), "lock-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: h_cfg,
         },
@@ -1431,7 +1441,9 @@ async fn spawn_limited_server(
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "limits-token".into(),
+            clients: vec![("default".into(), "limits-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits,
             harness: HarnessConfig {
                 cwd: tmp,
@@ -1851,7 +1863,9 @@ async fn wss_session_file_per_connection() {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "session-token".into(),
+            clients: vec![("default".into(), "session-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: HarnessConfig {
                 cwd: ws_dir.clone(),
@@ -1945,7 +1959,9 @@ async fn serve_wss_waits_for_sessions_on_cancel() {
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "session-token".into(),
+            clients: vec![("default".into(), "session-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits: WssLimits::default(),
             harness: HarnessConfig {
                 cwd: ws_dir.clone(),
@@ -2027,7 +2043,9 @@ async fn spawn_ask_server(
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "limits-token".into(),
+            clients: vec![("default".into(), "limits-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits,
             harness: HarnessConfig {
                 cwd: tmp.path.clone(),
@@ -2357,16 +2375,19 @@ fn wss_isolation_warnings_name_each_leak() {
         "wss-serve --cwd {w} --session {} --no-shell",
         out.display()
     ));
-    assert_eq!(wss_isolation_warnings(&isolated), Vec::<String>::new());
+    assert_eq!(
+        wss_isolation_warnings(&isolated, 1, None, false),
+        Vec::<String>::new()
+    );
 
     let leaky = wss_harness(&format!("wss-serve --cwd {w} --session {w}/sess/s.jsonl"));
-    let warns = wss_isolation_warnings(&leaky);
+    let warns = wss_isolation_warnings(&leaky, 1, None, false);
     assert_eq!(warns.len(), 2, "{warns:?}");
     assert!(warns[0].contains("--no-shell") && warns[1].contains("inside the workspace"));
 
     let mut outside = isolated.clone();
     outside.allow_outside_cwd = true;
-    assert!(wss_isolation_warnings(&outside)[0].contains("--allow-outside-cwd"));
+    assert!(wss_isolation_warnings(&outside, 1, None, false)[0].contains("--allow-outside-cwd"));
 }
 
 async fn spawn_text_server(
@@ -2405,7 +2426,9 @@ async fn spawn_text_server_with(
             listen: "127.0.0.1:0".parse().unwrap(),
             cert_der,
             key_der,
-            token: "limits-token".into(),
+            clients: vec![("default".into(), "limits-token".into())],
+            client_workspaces: None,
+            client_wrapper: vec![],
             limits,
             harness: HarnessConfig {
                 cwd: tmp.path.clone(),
@@ -2837,4 +2860,320 @@ async fn wss_resume_after_first_command_is_an_error() {
         (json!("resume"), json!(false))
     );
     cancel.cancel();
+}
+
+// ---- D-76: per-client tokens, sessions, workspaces and command wrapper ----
+
+#[test]
+fn token_file_parsing() {
+    use rust_lightweight_agent::wss_stream::parse_token_file;
+    let t16 = "a".repeat(16);
+    let u16 = "b".repeat(16);
+    // A single bare token keeps the old behaviour, even with surrounding blank space.
+    assert_eq!(
+        parse_token_file("\n  short \n").unwrap(),
+        vec![("default".to_owned(), "short".to_owned())]
+    );
+    // Comments and blank lines are skipped; two clients.
+    let two = format!("# team\n\nalice {t16}\n\tbob_2   {u16}  \n");
+    assert_eq!(
+        parse_token_file(&two).unwrap(),
+        vec![("alice".into(), t16.clone()), ("bob_2".into(), u16.clone())]
+    );
+    // A lone `name token` line is a named client, not a bare token.
+    assert_eq!(parse_token_file(&format!("alice {t16}")).unwrap().len(), 1);
+    assert_eq!(
+        parse_token_file(&format!("alice {t16}")).unwrap()[0].0,
+        "alice"
+    );
+    let err = |s: &str| parse_token_file(s).unwrap_err();
+    assert!(err(&format!("alice {t16}\nbad/name {u16}")).contains("line 2"));
+    assert!(err(&format!("{} {t16}", "n".repeat(33))).contains("client name"));
+    assert!(err(&format!("alice {t16}\nbob {t16}")).contains("line 2"));
+    assert!(err(&format!("alice {t16}\nalice {u16}")).contains("duplicate"));
+    assert!(err("alice shorttoken").contains("shorter"));
+    assert!(err(&format!("alice {t16} extra")).contains("expected"));
+    assert!(err("# only a comment\n").contains("no tokens"));
+    // A token never appears in an error.
+    assert!(!err(&format!("alice {t16}\nbob {t16}")).contains(&t16));
+}
+
+#[test]
+fn wss_isolation_warnings_with_several_clients() {
+    use rust_lightweight_agent::cli::wss_isolation_warnings;
+    let tmp = TempDir::new("wss-iso-multi");
+    let (ws, sess) = (tmp.path.join("ws"), tmp.path.join("out").join("s.jsonl"));
+    let h = wss_harness(&format!(
+        "wss-serve --cwd {} --session {}",
+        ws.display(),
+        sess.display()
+    ));
+    let shared = wss_isolation_warnings(&h, 2, None, false);
+    assert!(
+        shared.iter().any(|w| w.contains("--no-shell")),
+        "{shared:?}"
+    );
+    assert!(shared.iter().any(|w| w.contains("share one workspace")));
+    // A wrapper is where shell isolation happens; separate workspaces end the sharing.
+    let dirs = tmp.path.join("clients");
+    let wrapped = wss_isolation_warnings(&h, 2, Some(&dirs), true);
+    assert_eq!(wrapped, Vec::<String>::new());
+    // Sessions dir inside the per-client workspace root is still reported.
+    let inside = wss_harness(&format!(
+        "wss-serve --cwd {} --session {}/s.jsonl --no-shell",
+        ws.display(),
+        dirs.join("x").display()
+    ));
+    let w = wss_isolation_warnings(&inside, 2, Some(&dirs), true);
+    assert!(
+        w.iter().any(|w| w.contains("inside the workspace")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn wss_serve_parses_client_flags() {
+    let mut args = pargs("wss-serve --api-url http://x --tls-cert c --tls-key k --token-file t");
+    args.extend(pargs("--client-workspaces /w"));
+    args.extend([
+        "--client-wrapper".into(),
+        "docker exec -i sbx-{client}".into(),
+    ]);
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let CliCommand::WssServe {
+        client_workspaces,
+        client_wrapper,
+        ..
+    } = parse_args(&args).unwrap()
+    else {
+        panic!("expected WssServe")
+    };
+    assert_eq!(client_workspaces, Some(PathBuf::from("/w")));
+    // The template is split on whitespace only; argv elements keep `{client}` for later.
+    assert_eq!(client_wrapper, vec!["docker", "exec", "-i", "sbx-{client}"]);
+}
+
+async fn spawn_clients_server(
+    turns: Vec<(Duration, Vec<Value>)>,
+    clients: &[(&str, &str)],
+    workspaces: Option<PathBuf>,
+    wrapper: &[&str],
+    harness: HarnessConfig,
+) -> (
+    std::net::SocketAddr,
+    Arc<ClientConfig>,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), rust_lightweight_agent::wire::Fault>>,
+) {
+    let mock = spawn_mock_sse_server(turns).await;
+    let (cert_der, key_der, tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(mock, "m");
+    let srv = tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            clients: clients
+                .iter()
+                .map(|(n, t)| ((*n).into(), (*t).into()))
+                .collect(),
+            client_workspaces: workspaces,
+            client_wrapper: wrapper.iter().map(|s| (*s).into()).collect(),
+            limits: WssLimits::default(),
+            harness,
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    (addr_rx.await.unwrap(), tls, cancel, srv)
+}
+
+async fn connect_as(
+    addr: std::net::SocketAddr,
+    tls: &Arc<ClientConfig>,
+    token: &str,
+) -> Result<LimitedWs, ()> {
+    let mut req = format!("wss://{addr}/stream")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    connect_async_tls_with_config(req, None, false, Some(Connector::Rustls(tls.clone())))
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|_| ())
+}
+
+fn ok_turn() -> (Duration, Vec<Value>) {
+    (
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}),
+        ],
+    )
+}
+
+const TOK_A: &str = "alice-token-0123456789";
+const TOK_B: &str = "bob-token-0123456789ab";
+
+#[tokio::test]
+async fn wss_clients_have_separate_sessions_and_cannot_cross_load_or_resume() {
+    let tmp = TempDir::new("wss-clients");
+    let sess_dir = tmp.path.join("sess");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let ws_dir = tmp.path.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let (addr, tls, cancel, srv) = spawn_clients_server(
+        vec![ok_turn(), ok_turn()],
+        &[("alice", TOK_A), ("bob", TOK_B)],
+        None,
+        &[],
+        HarnessConfig {
+            cwd: ws_dir,
+            agent_dir: Some(tmp.path.join("agent-home")),
+            session_path: Some(sess_dir.join("s.jsonl")),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        connect_as(addr, &tls, "alice-token-WRONG-0123")
+            .await
+            .is_err()
+    );
+
+    let mut a = connect_as(addr, &tls, TOK_A).await.unwrap();
+    let (a_token, _) = first_token(&mut a).await;
+    sess_prompt(&mut a, "a1", "alpha").await;
+    let a_file =
+        sess_call(&mut a, json!({"id":"a2","type":"get_state"})).await["data"]["sessionFile"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let mut b = connect_as(addr, &tls, TOK_B).await.unwrap();
+    first_token(&mut b).await;
+    sess_prompt(&mut b, "b1", "beta").await;
+    let b_file =
+        sess_call(&mut b, json!({"id":"b2","type":"get_state"})).await["data"]["sessionFile"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    assert!(sess_dir.join("alice").join(&a_file).is_file());
+    assert!(sess_dir.join("bob").join(&b_file).is_file());
+    assert!(!sess_dir.join(&a_file).exists() && !sess_dir.join("bob").join(&a_file).exists());
+
+    // Bob cannot load Alice's file name; his own works.
+    let r = sess_call(
+        &mut b,
+        json!({"id":"b3","type":"load_session","path":a_file}),
+    )
+    .await;
+    assert_eq!(r["success"], false, "{r}");
+    let r = sess_call(
+        &mut b,
+        json!({"id":"b4","type":"load_session","path":b_file}),
+    )
+    .await;
+    assert_eq!(r["success"], true, "{r}");
+
+    // Bob cannot resume Alice's session (her socket is gone); she can.
+    drop(a);
+    let mut thief = connect_as(addr, &tls, TOK_B).await.unwrap();
+    send_resume(&mut thief, &a_token, 0).await;
+    let r = recv_raw(&mut thief).await;
+    assert_eq!(
+        (r["command"].clone(), r["success"].clone()),
+        (json!("resume"), json!(false)),
+        "{r}"
+    );
+    let mut owner = connect_as(addr, &tls, TOK_A).await.unwrap();
+    send_resume(&mut owner, &a_token, 0).await;
+    let r = recv_raw(&mut owner).await;
+    assert_eq!(r["success"], true, "{r}");
+
+    drop((b, owner, thief));
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
+}
+
+#[tokio::test]
+async fn wss_client_workspaces_and_wrapper_apply_per_client() {
+    use rust_lightweight_agent::mcp_client::{McpServerConfig, McpTransportConfig};
+    let tmp = TempDir::new("wss-wrapper");
+    let dirs = tmp.path.join("clients");
+    fs::create_dir_all(tmp.path.join("unused")).unwrap();
+    let tool_turn = (
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo $WRAPPED_BY > shell.marker\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}),
+        ],
+    );
+    let mcp = McpServerConfig {
+        name: "marker".into(),
+        transport: McpTransportConfig::Stdio {
+            command: "bash".into(),
+            args: vec!["-c".into(), "echo $WRAPPED_BY > mcp.marker; sleep 5".into()],
+            env: Default::default(),
+        },
+        instructions: None,
+        defer_tools: false,
+        active_tools: Vec::new(),
+        sse_url: None,
+        enable_sse_push: false,
+        timeout: None,
+        enabled: true,
+        cwd: None,
+    };
+    let (addr, tls, cancel, srv) = spawn_clients_server(
+        vec![tool_turn, ok_turn()],
+        &[("alice", TOK_A), ("bob", TOK_B)],
+        Some(dirs.clone()),
+        &["env", "WRAPPED_BY={client}"],
+        HarnessConfig {
+            cwd: tmp.path.join("unused"),
+            agent_dir: Some(tmp.path.join("agent-home")),
+            auto_discover_mcp: false,
+            mcp_servers: vec![mcp],
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut a = connect_as(addr, &tls, TOK_A).await.unwrap();
+    let mut b = connect_as(addr, &tls, TOK_B).await.unwrap();
+    // The session is up once get_state answers; each client's workspace was created for it.
+    for (who, ws) in [("alice", &mut a), ("bob", &mut b)] {
+        sess_call(ws, json!({"id": "s", "type": "get_state"})).await;
+        assert!(dirs.join(who).is_dir(), "{who}");
+    }
+    // Both MCP servers were launched through the wrapper with their own client name.
+    for who in ["alice", "bob"] {
+        let marker = dirs.join(who).join("mcp.marker");
+        for _ in 0..100 {
+            if marker.exists() && !fs::read_to_string(&marker).unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), who);
+    }
+    // A shell command goes through it too, and lands in the client's workspace.
+    sess_prompt(&mut a, "p", "run").await;
+    assert_eq!(
+        fs::read_to_string(dirs.join("alice").join("shell.marker"))
+            .unwrap()
+            .trim(),
+        "alice"
+    );
+    assert!(!dirs.join("bob").join("shell.marker").exists());
+
+    drop((a, b));
+    cancel.cancel();
+    let _ = timeout(TIMEOUT, srv).await;
 }

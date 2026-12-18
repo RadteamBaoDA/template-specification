@@ -25,7 +25,7 @@ use crate::tools::plan::render_plan_markdown;
 use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
 use crate::wss_stream::{
     RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, line_channel, load_cert_or_key_der,
-    parse_rpc_command, serve_wss,
+    parse_rpc_command, parse_token_file, serve_wss,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,8 @@ pub enum Command {
         cert_file: PathBuf,
         key_file: PathBuf,
         token_file: PathBuf,
+        client_workspaces: Option<PathBuf>,
+        client_wrapper: Vec<String>,
         harness: HarnessConfig,
         provider: OpenAiCompatibleConfig,
         limits: WssLimits,
@@ -174,7 +176,9 @@ WSS-SERVE OPTIONS:
   --listen <ADDR>              Socket address to bind (default: 127.0.0.1:8443)
   --tls-cert <PATH>            Server certificate (PEM or DER)
   --tls-key <PATH>             Server PKCS#8 private key (PEM or DER)
-  --token-file <PATH>          File containing expected Bearer token
+  --token-file <PATH>          File with the Bearer token, or one `name token` line per client (tokens >= 16 chars; # comments)
+  --client-workspaces <DIR>    wss-serve only: each client's workspace is DIR/<name> (created)
+  --client-wrapper <TEMPLATE>  wss-serve only: run a client's shell/hook/stdio-MCP processes as `<TEMPLATE> <program> <args>`; {client} = client name, split on whitespace
 "
 }
 
@@ -336,6 +340,8 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
             cert_file,
             key_file,
             token_file,
+            client_workspaces,
+            client_wrapper,
             harness,
             provider,
             limits,
@@ -348,18 +354,32 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                 eprintln!("wss-serve: invalid tls key");
                 return ExitCode::from(2);
             };
-            let Ok(token) = std::fs::read_to_string(&token_file) else {
+            let Ok(token_text) = std::fs::read_to_string(&token_file) else {
                 eprintln!("wss-serve: cannot read token file");
                 return ExitCode::from(2);
             };
-            for w in wss_isolation_warnings(&harness) {
+            let clients = match parse_token_file(&token_text) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("wss-serve: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            for w in wss_isolation_warnings(
+                &harness,
+                clients.len(),
+                client_workspaces.as_deref(),
+                !client_wrapper.is_empty(),
+            ) {
                 eprintln!("wss-serve: warning: {w}");
             }
             let cfg = WssServerConfig {
                 listen,
                 cert_der,
                 key_der,
-                token: token.trim().to_owned(),
+                clients,
+                client_workspaces,
+                client_wrapper,
                 harness,
                 limits,
             };
@@ -949,37 +969,43 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
     })
 }
 
-/// Why one `wss-serve` client could read another's session files (D-67). Every client holds
-/// the same token and answers its own permission prompts, so a shell tool, file tools
-/// outside the workspace, or a sessions dir inside the workspace each defeat the
-/// unguessable per-connection session names.
-pub fn wss_isolation_warnings(h: &HarnessConfig) -> Vec<String> {
+/// Why one `wss-serve` client could read another's files (D-67, D-76). Every client answers
+/// its own permission prompts, so a shell tool, file tools outside the workspace, or a
+/// sessions dir inside the workspace each defeat the per-client session dirs / unguessable
+/// session names. A `--client-wrapper` is where shell isolation happens, so it silences
+/// the shell warning; file tools still run in-process, hence the workspace warnings.
+pub fn wss_isolation_warnings(
+    h: &HarnessConfig,
+    clients: usize,
+    client_workspaces: Option<&Path>,
+    wrapper: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let shell = |t: &String| t == "bash" || t == "powershell";
-    if h.selected_tools.is_empty() && !h.read_only || h.selected_tools.iter().any(shell) {
+    if (h.selected_tools.is_empty() && !h.read_only || h.selected_tools.iter().any(shell))
+        && !(clients > 1 && wrapper)
+    {
         out.push(
-            "shell tools are enabled: any client can read every file this process can, including other clients' sessions (use --no-shell)".to_owned(),
+            "shell tools are enabled: any client can read every file this process can, including other clients' sessions (use --no-shell, or --client-wrapper with several clients)".to_owned(),
         );
     }
     if h.allow_outside_cwd {
         out.push(
-            "file tools may leave the workspace (--allow-outside-cwd): any client can read other clients' sessions".to_owned(),
+            "file tools may leave the workspace (--allow-outside-cwd): any client can read other clients' files and sessions".to_owned(),
         );
     }
-    let sessions = match h.session_path.as_deref().and_then(Path::parent) {
-        Some(p) => Some(p.to_path_buf()),
-        None => h
-            .agent_dir
-            .clone()
-            .or_else(|| crate::agent::skills::user_home_dir().map(|d| d.join(".agent")))
-            .map(|d| d.join("sessions")),
-    };
+    if clients > 1 && client_workspaces.is_none() {
+        out.push(
+            "several clients share one workspace (--cwd): they can read and overwrite each other's files (use --client-workspaces)".to_owned(),
+        );
+    }
     let key = |p: &Path| {
         let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         PathBuf::from(crate::agent::skills::canonical_key(&p))
     };
-    if let Some(dir) = sessions
-        && key(&dir).starts_with(key(&h.cwd))
+    // With --client-workspaces every client root lies under that dir.
+    if let Some(dir) = h.base_sessions_dir()
+        && key(&dir).starts_with(key(client_workspaces.unwrap_or(&h.cwd)))
     {
         out.push(format!(
             "sessions dir {} is inside the workspace: file tools can list and read other clients' sessions (put --session outside it)",
@@ -1200,6 +1226,8 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
     let mut cert_file = None;
     let mut key_file = None;
     let mut token_file = None;
+    let mut client_workspaces = None;
+    let mut client_wrapper = Vec::new();
     let mut limits = WssLimits::default();
     if std::env::var("AGENT_LOCK_PERMISSIONS").is_ok_and(|v| {
         matches!(
@@ -1236,6 +1264,18 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
             }
             "--token-file" => {
                 token_file = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--client-workspaces" => {
+                client_workspaces = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--client-wrapper" => {
+                // Plain whitespace split, no shell parsing.
+                client_wrapper = next(i)?.split_whitespace().map(str::to_owned).collect();
+                if client_wrapper.is_empty() {
+                    return Err("--client-wrapper must not be empty".to_owned());
+                }
                 i += 2;
             }
             "--lock-permissions" => {
@@ -1285,6 +1325,8 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
         cert_file: cert_file.ok_or_else(|| "Missing --tls-cert".to_owned())?,
         key_file: key_file.ok_or_else(|| "Missing --tls-key".to_owned())?,
         token_file: token_file.ok_or_else(|| "Missing --token-file".to_owned())?,
+        client_workspaces,
+        client_wrapper,
         harness: common.harness,
         provider,
         limits,
