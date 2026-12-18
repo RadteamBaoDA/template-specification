@@ -326,8 +326,10 @@ fn build_server_tls(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<TlsAcceptor, 
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-/// `dirname(base)/<stem>-<unix_ms>-<seq>.jsonl` (D-19). The name always passes
-/// `Harness::resolve_rpc_session_path`, so a client can `load_session` it.
+/// `dirname(base)/<stem>-<unix_ms>-<seq>-<32 hex>.jsonl` (D-19). The name always passes
+/// `Harness::resolve_rpc_session_path`, so a client can `load_session` it. The random part
+/// makes the name a capability: every client holds the same token, so only a client that
+/// was told the name (its own `sessionFile`) can load or overwrite that history (D-67).
 fn connection_session_path(base: &Path, seq: u64) -> PathBuf {
     let mut stem: String = base
         .file_stem()
@@ -341,7 +343,7 @@ fn connection_session_path(base: &Path, seq: u64) -> PathBuf {
                 '_'
             }
         })
-        .take(64)
+        .take(48)
         .collect();
     if !stem.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         stem.insert(0, 's');
@@ -350,7 +352,28 @@ fn connection_session_path(base: &Path, seq: u64) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    base.with_file_name(format!("{stem}-{ms}-{seq}.jsonl"))
+    base.with_file_name(format!("{stem}-{ms}-{seq}-{}.jsonl", random_hex128()))
+}
+
+/// 128 random bits as hex, from the OS RNG rustls already uses for TLS.
+#[allow(deprecated)] // same ring provider as the TLS setup above
+fn random_hex128() -> String {
+    let mut buf = [0u8; 16];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .is_err()
+    {
+        // TLS cannot work without the OS RNG either; SipHash keyed from it per thread
+        // still keeps the name unpredictable.
+        use std::hash::{BuildHasher as _, Hasher as _};
+        for (i, chunk) in buf.chunks_mut(8).enumerate() {
+            let mut h = std::hash::RandomState::new().build_hasher();
+            h.write_usize(i);
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Constant-time byte comparison (length is not secret).
@@ -2365,11 +2388,29 @@ mod session_name_tests {
 
     #[test]
     fn generated_names_are_loadable_bare_jsonl() {
-        for base in ["d/s.jsonl", "d/my session.v2.json", "d/.hidden", "d/x"] {
-            let p = connection_session_path(Path::new(base), 3);
+        let long = format!("d/{}.jsonl", "x".repeat(200));
+        for base in [
+            "d/s.jsonl",
+            "d/my session.v2.json",
+            "d/.hidden",
+            "d/x",
+            &long,
+        ] {
+            let p = connection_session_path(Path::new(base), u64::MAX);
             let name = p.file_name().unwrap().to_str().unwrap();
             assert_eq!(p.parent(), Path::new(base).parent());
-            assert!(name.ends_with("-3.jsonl"), "{name}");
+            let (rest, rand) = name
+                .strip_suffix(".jsonl")
+                .unwrap()
+                .rsplit_once('-')
+                .unwrap();
+            assert!(rest.ends_with(&format!("-{}", u64::MAX)), "{name}");
+            assert!(
+                rand.len() == 32 && rand.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{name}"
+            );
+            assert!(name.len() <= 128, "{name}");
+            assert_ne!(p, connection_session_path(Path::new(base), u64::MAX));
             assert!(name.as_bytes()[0].is_ascii_alphanumeric(), "{name}");
             assert!(!name.contains(".."), "{name}");
             assert!(
