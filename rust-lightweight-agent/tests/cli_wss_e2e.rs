@@ -2261,3 +2261,72 @@ async fn rpc_continue_retries_after_failed_turn() {
     drop(cmd_tx);
     let _ = timeout(TIMEOUT, session).await;
 }
+
+#[tokio::test]
+async fn wss_bad_frames_get_errors_and_prompt_follows_tool_start() {
+    let (addr, tls, cancel, _tmp) = spawn_ask_server(WssLimits::default()).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let next_text = async |ws: &mut LimitedWs| -> Value {
+        loop {
+            match timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+                Some(Ok(WsMessage::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                Some(Ok(_)) => continue,
+                other => panic!("connection ended: {other:?}"),
+            }
+        }
+    };
+
+    ws.send(WsMessage::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    let v = next_text(&mut ws).await;
+    assert_eq!(v["command"], "parse");
+    assert_eq!(v["success"], false);
+    assert!(v["error"].as_str().unwrap().contains("Binary"), "{v}");
+
+    ws.send(WsMessage::text(
+        json!({"id":"x9","type":"nope"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let v = next_text(&mut ws).await;
+    assert_eq!(
+        (v["command"].clone(), v["id"].clone()),
+        (json!("parse"), json!("x9"))
+    );
+    ws.send(WsMessage::text(json!({"id":5,"type":"nope"}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(next_text(&mut ws).await["id"], 5);
+
+    ws.send(WsMessage::text(
+        json!({"id":"p1","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let v = next_text(&mut ws).await;
+        let kind = if v["type"] == "event" {
+            v["event"]["type"].as_str().unwrap_or("").to_string()
+        } else {
+            v["type"].as_str().unwrap_or("").to_string()
+        };
+        if kind == "interaction_request" {
+            let reply = json!({"id":"r1","type":"interaction_response",
+                "requestId": v["request"]["requestId"], "decision":"allow_once"});
+            ws.send(WsMessage::text(reply.to_string())).await.unwrap();
+        }
+        let end = kind == "agent_end";
+        seen.push(kind);
+        if end {
+            break;
+        }
+    }
+    let pos = |k: &str| seen.iter().position(|s| s == k).unwrap_or(usize::MAX);
+    assert!(
+        pos("tool_execution_start") < pos("interaction_request"),
+        "{seen:?}"
+    );
+    cancel.cancel();
+}

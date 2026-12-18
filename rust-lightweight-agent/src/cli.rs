@@ -24,7 +24,8 @@ use crate::provider::{
 use crate::tools::plan::render_plan_markdown;
 use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
 use crate::wss_stream::{
-    RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, load_cert_or_key_der, serve_wss,
+    RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, load_cert_or_key_der,
+    parse_rpc_command, serve_wss,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,23 +429,15 @@ async fn run_stdin_rpc(
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<RpcCommand>(trimmed) {
+        match parse_rpc_command(trimmed) {
             Ok(cmd) => {
                 let is_shutdown = matches!(cmd, RpcCommand::Shutdown { .. });
                 if cmd_tx.send(cmd).await.is_err() || is_shutdown {
                     break;
                 }
             }
-            Err(err) => {
-                let _ = out_tx.send(
-                    json!({
-                        "type": "response",
-                        "command": "parse",
-                        "success": false,
-                        "error": format!("Invalid RPC command: {err}"),
-                    })
-                    .to_string(),
-                );
+            Err(line) => {
+                let _ = out_tx.send(line);
             }
         }
     }

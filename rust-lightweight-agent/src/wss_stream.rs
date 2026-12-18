@@ -585,7 +585,7 @@ where
                         idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
                         match inbound {
                             Some(Ok(WsMessage::Text(text))) => {
-                                match serde_json::from_str::<RpcCommand>(&text) {
+                                match parse_rpc_command(&text) {
                                     Ok(cmd) => {
                                         if !matches!(
                                             tokio::time::timeout(io_bound, cmd_tx.send(cmd)).await,
@@ -595,18 +595,13 @@ where
                                             break;
                                         }
                                     }
-                                    Err(err) => {
-                                        let _ = out_tx.send(
-                                            json!({
-                                                "type": "response",
-                                                "command": "parse",
-                                                "success": false,
-                                                "error": format!("Invalid RPC command: {err}"),
-                                            })
-                                            .to_string(),
-                                        );
+                                    Err(line) => {
+                                        let _ = out_tx.send(line);
                                     }
                                 }
+                            }
+                            Some(Ok(WsMessage::Binary(_))) => {
+                                send_err(&out_tx, None, "parse", "Binary frames are not supported; send RPC commands as text frames");
                             }
                             Some(Ok(WsMessage::Ping(payload))) => {
                                 if !matches!(
@@ -645,6 +640,10 @@ struct ActiveTurn<P: ModelProvider> {
     done_rx: oneshot::Receiver<(Harness, P, Result<(), String>)>,
     /// Forwards events; withholds `agent_end` and returns its line (D-14).
     forwarder: tokio::task::JoinHandle<Option<String>>,
+    /// Interaction lines (requests, cancellations) raised during the turn, written by the
+    /// forwarder after every event sent before them, so a prompt never precedes its
+    /// `tool_execution_start` and a cancellation never precedes its prompt.
+    lines: mpsc::UnboundedSender<String>,
 }
 
 /// A background MCP connect; dropping it aborts the connect (stdio children are `kill_on_drop`).
@@ -865,13 +864,14 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     break;
                 }
                 Some(req) = interaction_rx.recv() => {
-                    emit_interaction_request(&out_tx, &req);
+                    emit_interaction_request(&turn.lines, &req);
                     active = Some(turn);
                 }
                 res = &mut turn.done_rx => {
                     while let Ok(req) = interaction_rx.try_recv() {
-                        emit_interaction_request(&out_tx, &req);
+                        emit_interaction_request(&turn.lines, &req);
                     }
+                    drop(turn.lines);
                     if let Ok((h, p, run_res)) = res {
                         let end = turn.forwarder.await.ok().flatten();
                         cached_snapshot = h.state_snapshot();
@@ -904,9 +904,9 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     };
                     match cmd {
                         RpcCommand::Abort { id } => {
-                            cancel_all_interactions(&interactions, &out_tx);
+                            cancel_all_interactions(&interactions, &turn.lines);
                             turn.cancel.cancel();
-                            send_ok(&out_tx, id, "abort", json!({"aborted": true}));
+                            send_ok(&turn.lines, id, "abort", json!({"aborted": true}));
                         }
                         RpcCommand::Steer { id, message } => {
                             queues.steer(message);
@@ -1978,26 +1978,44 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     let turn_cancel = cancel.child_token();
     let (done_tx, done_rx) = oneshot::channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
     let out_forward = out_tx.clone();
     let ev_cancel = turn_cancel.clone();
     let forwarder = tokio::spawn(async move {
         let mut end = None;
-        while let Some(ev) = ev_rx.recv().await {
-            if ev_cancel.is_cancelled()
-                && matches!(
-                    ev,
-                    AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
-                )
-            {
-                continue;
+        loop {
+            // Events first: an event sent before a request is already queued when the
+            // request arrives, so `biased` writes it first.
+            tokio::select! {
+                biased;
+                ev = ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    if ev_cancel.is_cancelled()
+                        && matches!(
+                            ev,
+                            AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    let is_end = matches!(ev, AgentEvent::AgentEnd { .. });
+                    let line = json!({ "type": "event", "event": ev }).to_string();
+                    if is_end {
+                        end = Some(line);
+                    } else if out_forward.send(line).is_err() {
+                        return end;
+                    }
+                }
+                Some(line) = lines_rx.recv() => {
+                    if out_forward.send(line).is_err() {
+                        return end;
+                    }
+                }
             }
-            let is_end = matches!(ev, AgentEvent::AgentEnd { .. });
-            let line = json!({ "type": "event", "event": ev }).to_string();
-            if is_end {
-                end = Some(line);
-            } else if out_forward.send(line).is_err() {
-                break;
-            }
+        }
+        // Events closed: write lines still queued until the session loop drops the sender.
+        while let Some(line) = lines_rx.recv().await {
+            let _ = out_forward.send(line);
         }
         end
     });
@@ -2031,6 +2049,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
         cancel: turn_cancel,
         done_rx,
         forwarder,
+        lines: lines_tx,
     }
 }
 
@@ -2176,6 +2195,25 @@ fn send_ok(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &str
         obj["data"] = data;
     }
     let _ = tx.send(obj.to_string());
+}
+
+/// Parse one RPC command line. On failure returns the `parse` error response, echoing the
+/// request's `id` (string or number) when the line is a JSON object that has one.
+pub fn parse_rpc_command(text: &str) -> Result<RpcCommand, String> {
+    serde_json::from_str(text).map_err(|err| {
+        let mut obj = json!({
+            "type": "response",
+            "command": "parse",
+            "success": false,
+            "error": format!("Invalid RPC command: {err}"),
+        });
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text)
+            && let Some(id) = map.get("id").filter(|id| id.is_string() || id.is_number())
+        {
+            obj["id"] = id.clone();
+        }
+        obj.to_string()
+    })
 }
 
 fn send_err(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &str, error: &str) {
