@@ -30,4 +30,5 @@
 
 ## Execution status
 
-- (updated per task)
+- All nine tasks done on `runtime-gaps` (2026-12-18), each reviewed: 1 `ce29a89`, 2 `e3bd7af`, 3 `1c25d03` (review: pool keyed by tokio runtime), 4 `0428c5c` (review: IPv6 CONNECT brackets), 5 `6588e90` (review: at most 24 shells remembered), 6 `2cd8bb3`, 7 `9e0859b` (review: full mode keeps merged deltas so delta-appending clients like mock-ui stay correct), 8 `26b50f4` (review: resume-only connections keep a pre-auth permit), 9 `29a88bd`. Windows: 463 passed, 0 failed; clippy clean.
+- Not verified: Linux build/tests (no Linux environment now), a real `docker exec` wrapper, the 2000-line resume gap end to end (ring unit tests only). Hook stdin `tool_name` is our tool name, not the Claude Code name.
