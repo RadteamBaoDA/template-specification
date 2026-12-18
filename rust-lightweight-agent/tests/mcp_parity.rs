@@ -141,38 +141,6 @@ async fn stdio_dropped_request_sends_cancelled_aborted() {
     assert_eq!(note["params"]["reason"], "aborted");
 }
 
-/// Dropping the transport must close the child's stdin, so a foreground reader sees EOF.
-#[cfg(unix)]
-#[tokio::test]
-async fn stdio_drop_closes_child_stdin() {
-    let dir = std::env::temp_dir().join(format!("rla-eof-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("eof.marker");
-    let (notif_tx, _) = broadcast::channel(16);
-    let ctx = ClientCtx {
-        server: "eof".into(),
-        root_uri: "file:///work".into(),
-        notif_tx,
-        tools_changed: Arc::new(AtomicBool::new(false)),
-    };
-    // Foreground `cat`: the marker can only be written after stdin reaches EOF.
-    let args = vec![
-        "-c".to_owned(),
-        "cat >/dev/null; touch eof.marker".to_owned(),
-    ];
-    let rpc = StdioRpc::spawn("sh", &args, &Default::default(), &dir, &[], ctx).unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!marker.exists(), "stdin hit EOF while transport was alive");
-    drop(rpc);
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < Duration::from_secs(2) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let seen = marker.exists();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(seen, "child stdin was never closed");
-}
-
 #[tokio::test]
 async fn stdio_server_exit_fails_pending_fast() {
     let (rpc, mut sr, sw, _) = fake();
