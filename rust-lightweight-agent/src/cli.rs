@@ -50,6 +50,7 @@ pub enum TrustAction {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // parsed once at start-up
 pub enum Command {
     Help,
     Version,
@@ -125,6 +126,7 @@ COMMON HARNESS OPTIONS:
   --bypass-permissions         Run all tools & sandbox code without user confirmation (or --dangerously-skip-permissions / AGENT_BYPASS_PERMISSIONS=1)
   --lock-permissions           wss-serve only: clients cannot change permission mode or workspace trust; the prompt's bypass option is disabled (or AGENT_LOCK_PERMISSIONS=1)
   --max-connections <N>        wss-serve only: concurrent authenticated session cap (default: 8)
+  --resume-grace-secs <N>      wss-serve only: keep a session whose socket dropped for N seconds so a client can resume it (default: 120; 0 = tear down at disconnect)
   --idle-timeout-secs <N>      wss-serve only: close a connection idle for N seconds while no prompt turn runs (default: 900)
   --ping-interval-secs <N>     wss-serve only: ping every N seconds; close a peer silent for 2xN seconds (default: 30)
   --non-interactive            Never block waiting for FE question/permission replies
@@ -1246,6 +1248,13 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
                     .ok()
                     .filter(|n| *n > 0)
                     .ok_or("--max-connections must be a positive integer")?;
+                i += 2;
+            }
+            "--resume-grace-secs" => {
+                let secs = next(i)?
+                    .parse::<u64>()
+                    .map_err(|_| "--resume-grace-secs must be a non-negative integer")?;
+                limits.resume_grace = std::time::Duration::from_secs(secs);
                 i += 2;
             }
             "--idle-timeout-secs" => {

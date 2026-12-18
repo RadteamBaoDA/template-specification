@@ -420,6 +420,14 @@ pub enum RpcCommand {
         id: Option<String>,
         mode: String,
     },
+    /// D-75: first command of a connection; reattaches a detached session.
+    Resume {
+        id: Option<String>,
+        #[serde(alias = "resumeToken")]
+        resume_token: String,
+        #[serde(default, alias = "afterSeq")]
+        after_seq: u64,
+    },
     Shutdown {
         id: Option<String>,
     },
@@ -453,6 +461,9 @@ pub struct WssLimits {
     pub ping_interval: Duration,
     /// A permission / ask_user prompt unanswered this long resolves as denied (D-20).
     pub interaction_timeout: Duration,
+    /// A session whose socket dropped stays alive this long for `resume`; zero tears it down
+    /// at disconnect (D-75).
+    pub resume_grace: Duration,
     pub max_message_size: usize,
     pub max_frame_size: usize,
 }
@@ -466,6 +477,7 @@ impl Default for WssLimits {
             idle_timeout: Duration::from_secs(15 * 60),
             ping_interval: Duration::from_secs(30),
             interaction_timeout: Duration::from_secs(120 * 60),
+            resume_grace: Duration::from_secs(120),
             max_message_size: 8 << 20,
             max_frame_size: 8 << 20,
         }
@@ -649,6 +661,7 @@ where
     let make_provider = Arc::new(make_provider);
     let slots = Arc::new(Semaphore::new(config.limits.max_connections));
     let pending = Arc::new(Semaphore::new(config.limits.max_pending_handshakes));
+    let registry: Registry = Arc::default();
     let limits = config.limits.clone();
     let mut conn_seq: u64 = 0;
     let mut conns = tokio::task::JoinSet::<()>::new();
@@ -684,6 +697,7 @@ where
         let expected_token = config.token.trim().to_owned();
         let conn_cancel = cancel.child_token();
 
+        let registry = registry.clone();
         conns.spawn(async move {
             let ws_cfg = WebSocketConfig::default()
                 .max_message_size(Some(limits.max_message_size))
@@ -692,6 +706,8 @@ where
             // The session permit is taken in the upgrade callback, after the token check.
             let session_permit = Arc::new(std::sync::Mutex::new(None));
             let permit_slot = session_permit.clone();
+            let slots_late = slots.clone();
+            let registry_check = registry.clone();
             let handshake = async {
                 let tls = acceptor.accept(tcp).await.map_err(|_| ())?;
                 tokio_tungstenite::accept_hdr_async_with_config(
@@ -712,6 +728,9 @@ where
                     }
                     match slots.try_acquire_owned() {
                         Ok(p) => *permit_slot.lock().unwrap() = Some(p),
+                        // Full of detached sessions: a reconnect must still get in to resume
+                        // one (D-75); without a permit it may only resume.
+                        Err(_) if !registry_check.lock().unwrap().is_empty() => {}
                         Err(_) => {
                             let reject = Response::builder()
                                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -742,16 +761,99 @@ where
             .map_err(|_| ())
             };
             let handshake_res = tokio::time::timeout(limits.handshake_timeout, handshake).await;
-            drop(pending_permit);
+            let mut permit = session_permit.lock().unwrap().take();
+            // A connection let in without a session slot (resume-only) keeps its pre-auth
+            // permit until its first frame is handled, so such connections stay capped.
+            let resume_only_permit = permit.is_none().then_some(pending_permit);
             let Ok(Ok(ws)) = handshake_res else {
                 return;
             };
-            let Some(_permit) = session_permit.lock().unwrap().take() else {
-                return;
-            };
-            let io_bound = limits.idle_timeout;
+            let grace = limits.resume_grace;
             let close_bound = limits.idle_timeout.min(Duration::from_secs(5));
             let (mut ws_write, mut ws_read) = ws.split();
+
+            // With reattach on, the first frame decides: `resume` attaches to a detached
+            // session, anything else starts a new one (and is handled once it is up).
+            let mut stash = None;
+            if !grace.is_zero() {
+                let wait = if permit.is_some() {
+                    FIRST_FRAME_WAIT
+                } else {
+                    limits.handshake_timeout
+                };
+                if let Ok(first) = tokio::time::timeout(wait, ws_read.next()).await {
+                    if let Some(Ok(WsMessage::Text(text))) = &first
+                        && let Ok(RpcCommand::Resume {
+                            id,
+                            resume_token,
+                            after_seq,
+                        }) = parse_rpc_command(text)
+                    {
+                        let found =
+                            find_and_attach(&registry, OWNER_DEFAULT, &resume_token, after_seq)
+                                .await;
+                        let Some((entry, attached, kick, epoch)) = found else {
+                            let mut obj = json!({
+                                "type": "response", "command": "resume", "success": false,
+                                "error": "unknown or expired resume token",
+                            });
+                            if let Some(id) = id {
+                                obj["id"] = Value::String(id);
+                            }
+                            let _ = tokio::time::timeout(
+                                close_bound,
+                                ws_write.send(WsMessage::text(obj.to_string())),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                            return;
+                        };
+                        // The detached session already holds its own slot.
+                        drop((permit, resume_only_permit));
+                        let mut obj = match attached.gap {
+                            None => json!({
+                                "type": "response", "command": "resume", "success": true,
+                                "data": {"seq": attached.seq},
+                            }),
+                            Some(oldest) => json!({
+                                "type": "response", "command": "resume", "success": false,
+                                "error": "resume_gap",
+                                "data": {"seq": attached.seq, "oldestSeq": oldest},
+                            }),
+                        };
+                        if let Some(id) = id {
+                            obj["id"] = Value::String(id);
+                        }
+                        let mut replay = vec![obj.to_string()];
+                        replay.extend(attached.replay);
+                        socket_loop(
+                            &mut ws_write,
+                            &mut ws_read,
+                            None,
+                            replay,
+                            attached.live,
+                            &entry,
+                            &limits,
+                            kick,
+                        )
+                        .await;
+                        spawn_grace_timer(entry, epoch, grace);
+                        drop((ws_write, ws_read));
+                        return;
+                    }
+                    stash = Some(first);
+                }
+            }
+            drop(resume_only_permit);
+            // A new session needs its own slot (none was free at upgrade when `permit` is None).
+            let Some(permit) = permit
+                .take()
+                .or_else(|| slots_late.try_acquire_owned().ok())
+            else {
+                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                return;
+            };
+
             // A build failure closes only this connection, but is logged for the operator.
             let provider = match make_provider() {
                 Ok(p) => p,
@@ -770,121 +872,66 @@ where
                 }
             };
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
-            let (out_tx, mut out_rx) = line_channel();
+            let (out_tx, out_rx) = line_channel();
+            let (attach_tx, attach_rx) = mpsc::channel::<Attach>(4);
 
             harness
                 .interaction_broker()
                 .set_timeout(Some(limits.interaction_timeout));
-            let rpc_cancel = conn_cancel.clone();
             let busy = Arc::new(AtomicBool::new(false));
+            let token = random_hex128();
+            let entry = Arc::new(SessionEntry {
+                owner: OWNER_DEFAULT.to_owned(),
+                token: token.clone(),
+                cmd_tx,
+                out_tx: out_tx.clone(),
+                busy: busy.clone(),
+                attach_tx,
+                kick: std::sync::Mutex::new(CancellationToken::new()),
+                epoch: std::sync::atomic::AtomicU64::new(0),
+                cancel: conn_cancel.clone(),
+            });
+            tokio::spawn(pump(out_rx, attach_rx));
+            let _ = out_tx.send(
+                json!({"type": "event", "event": {"type": "session_started", "resumeToken": token}})
+                    .to_string(),
+            );
             let session_task = tokio::spawn(drive_rpc_session_observed(
                 harness,
                 provider,
                 cmd_rx,
-                out_tx.clone(),
-                rpc_cancel,
-                busy.clone(),
+                out_tx,
+                conn_cancel.clone(),
+                busy,
             ));
-
-            let idle_sleep = tokio::time::sleep(limits.idle_timeout);
-            tokio::pin!(idle_sleep);
-            let mut last_inbound = Instant::now();
-            let mut ping = tokio::time::interval_at(
-                Instant::now() + limits.ping_interval,
-                limits.ping_interval,
-            );
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = conn_cancel.cancelled() => {
-                        let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
-                        break;
-                    }
-                    _ = &mut idle_sleep => {
-                        if busy.load(Ordering::Relaxed) {
-                            idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
-                            continue;
-                        }
-                        conn_cancel.cancel();
-                        let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
-                        break;
-                    }
-                    _ = ping.tick() => {
-                        if last_inbound.elapsed() > 2 * limits.ping_interval {
-                            conn_cancel.cancel();
-                            let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
-                            break;
-                        }
-                        if !matches!(
-                            tokio::time::timeout(io_bound, ws_write.send(WsMessage::Ping(vec![].into()))).await,
-                            Ok(Ok(()))
-                        ) {
-                            conn_cancel.cancel();
-                            break;
-                        }
-                    }
-                    out_line = out_rx.recv() => {
-                        idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
-                        match out_line {
-                            Some(line) => {
-                                if !matches!(
-                                    tokio::time::timeout(io_bound, ws_write.send(WsMessage::text(line))).await,
-                                    Ok(Ok(()))
-                                ) {
-                                    conn_cancel.cancel();
-                                    break;
-                                }
-                            }
-                            None => {
-                                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
-                                break;
-                            }
-                        }
-                    }
-                    inbound = ws_read.next() => {
-                        last_inbound = Instant::now();
-                        idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
-                        match inbound {
-                            Some(Ok(WsMessage::Text(text))) => {
-                                match parse_rpc_command(&text) {
-                                    Ok(cmd) => {
-                                        if !matches!(
-                                            tokio::time::timeout(io_bound, cmd_tx.send(cmd)).await,
-                                            Ok(Ok(()))
-                                        ) {
-                                            conn_cancel.cancel();
-                                            break;
-                                        }
-                                    }
-                                    Err(line) => {
-                                        let _ = out_tx.send(line);
-                                    }
-                                }
-                            }
-                            Some(Ok(WsMessage::Binary(_))) => {
-                                send_err(&out_tx, None, "parse", "Binary frames are not supported; send RPC commands as text frames");
-                            }
-                            Some(Ok(WsMessage::Ping(payload))) => {
-                                if !matches!(
-                                    tokio::time::timeout(io_bound, ws_write.send(WsMessage::Pong(payload))).await,
-                                    Ok(Ok(()))
-                                ) {
-                                    conn_cancel.cancel();
-                                    break;
-                                }
-                            }
-                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
-                                conn_cancel.cancel();
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            if !grace.is_zero() {
+                registry.lock().unwrap().push(entry.clone());
             }
-
-            drop(cmd_tx);
+            if let Some((attached, kick, epoch)) = attach(&entry, 0).await {
+                socket_loop(
+                    &mut ws_write,
+                    &mut ws_read,
+                    stash,
+                    attached.replay,
+                    attached.live,
+                    &entry,
+                    &limits,
+                    kick,
+                )
+                .await;
+                if grace.is_zero() {
+                    conn_cancel.cancel();
+                } else {
+                    spawn_grace_timer(entry.clone(), epoch, grace);
+                }
+                drop((ws_write, ws_read));
+            } else {
+                conn_cancel.cancel();
+            }
             let _ = session_task.await;
+            registry.lock().unwrap().retain(|e| !Arc::ptr_eq(e, &entry));
+            entry.cancel.cancel();
+            drop(permit);
         });
     }
 
@@ -894,6 +941,324 @@ where
     })
     .await;
     Ok(())
+}
+
+// ---- D-75 reattach: seq, replay ring, detached sessions ----
+
+const RING_LINES: usize = 2000;
+const RING_BYTES: usize = 8 << 20;
+/// Lines the pump may queue ahead of the attached socket before it waits (keeps D-74 pressure).
+const LIVE_QUEUE: usize = 64;
+/// How long a new connection waits for its first frame before starting a session; a
+/// resuming client sends `resume` straight after the upgrade.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
+/// D-76 will set this from the client's token name; every client is `default` for now.
+const OWNER_DEFAULT: &str = "default";
+const RESUME_FIRST: &str = "resume must be the first command on a connection";
+
+/// The last lines of a session with their `seq`, bounded by count and total bytes.
+struct Ring {
+    lines: VecDeque<(u64, String)>,
+    bytes: usize,
+    next_seq: u64,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl Ring {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            next_seq: 1,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    /// Stamps `"seq":n` into the JSON object `line`, stores it, and returns the stamped line.
+    /// The newest line is always kept, even if it alone exceeds the byte bound.
+    fn push(&mut self, line: String) -> String {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let line = match line.strip_prefix('{') {
+            Some(rest) if rest.starts_with('}') => format!("{{\"seq\":{seq}{rest}"),
+            Some(rest) => format!("{{\"seq\":{seq},{rest}"),
+            None => line,
+        };
+        self.bytes += line.len();
+        self.lines.push_back((seq, line.clone()));
+        while self.lines.len() > 1
+            && (self.lines.len() > self.max_lines || self.bytes > self.max_bytes)
+        {
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes -= old.len();
+            }
+        }
+        line
+    }
+
+    fn last_seq(&self) -> u64 {
+        self.next_seq - 1
+    }
+
+    /// Lines with `seq > after`, plus `Some(oldest kept seq)` when some of them were dropped.
+    fn since(&self, after: u64) -> (Vec<String>, Option<u64>) {
+        let oldest = self.lines.front().map_or(self.next_seq, |l| l.0);
+        let gap = (oldest > after.saturating_add(1)).then_some(oldest);
+        let lines = self
+            .lines
+            .iter()
+            .filter(|l| l.0 > after)
+            .map(|l| l.1.clone())
+            .collect();
+        (lines, gap)
+    }
+}
+
+struct Attach {
+    after: u64,
+    reply: oneshot::Sender<Attached>,
+}
+
+struct Attached {
+    /// Newest seq at attach time.
+    seq: u64,
+    gap: Option<u64>,
+    replay: Vec<String>,
+    live: mpsc::Receiver<String>,
+}
+
+fn attach_to(ring: &Ring, sink: &mut Option<mpsc::Sender<String>>, a: Attach) {
+    let (tx, live) = mpsc::channel(LIVE_QUEUE);
+    let (replay, gap) = ring.since(a.after);
+    let attached = Attached {
+        seq: ring.last_seq(),
+        gap,
+        replay,
+        live,
+    };
+    if a.reply.send(attached).is_ok() {
+        *sink = Some(tx);
+    }
+}
+
+/// Owns the session's output: stamps and records every line, and hands it to the attached
+/// socket if there is one. Detached, a line goes to the ring only, so the forwarder never
+/// stalls; attached, a slow socket makes this wait, which backs up `LineTx` (D-74). A new
+/// attach snapshots the ring and swaps the sink in one step, so replay and live never overlap.
+async fn pump(mut out_rx: LineRx, mut attach_rx: mpsc::Receiver<Attach>) {
+    let mut ring = Ring::new(RING_LINES, RING_BYTES);
+    let mut sink: Option<mpsc::Sender<String>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            Some(a) = attach_rx.recv() => attach_to(&ring, &mut sink, a),
+            line = out_rx.recv() => {
+                let Some(line) = line else { break };
+                let line = ring.push(line);
+                let Some(tx) = sink.clone() else { continue };
+                tokio::select! {
+                    biased;
+                    // The line is in the ring, so the new socket's replay covers it.
+                    Some(a) = attach_rx.recv() => attach_to(&ring, &mut sink, a),
+                    sent = tx.send(line) => if sent.is_err() { sink = None },
+                }
+            }
+        }
+    }
+}
+
+/// A live session. Present in the registry only while `--resume-grace-secs` > 0.
+struct SessionEntry {
+    owner: String,
+    /// The resume capability.
+    token: String,
+    cmd_tx: mpsc::Sender<RpcCommand>,
+    out_tx: LineTx,
+    busy: Arc<AtomicBool>,
+    attach_tx: mpsc::Sender<Attach>,
+    /// Closes the currently attached socket when a newer one attaches.
+    kick: std::sync::Mutex<CancellationToken>,
+    /// Bumped per attach; a grace timer only fires if no attach happened since it started.
+    epoch: std::sync::atomic::AtomicU64,
+    /// Tears the session down.
+    cancel: CancellationToken,
+}
+
+type Registry = Arc<std::sync::Mutex<Vec<Arc<SessionEntry>>>>;
+
+/// Attaches a socket: returns the replay/live feed, the token that kicks this socket when
+/// a newer one attaches, and this attach's epoch.
+async fn attach(entry: &SessionEntry, after: u64) -> Option<(Attached, CancellationToken, u64)> {
+    let (reply, rx) = oneshot::channel();
+    entry.attach_tx.send(Attach { after, reply }).await.ok()?;
+    let attached = rx.await.ok()?;
+    let kick = CancellationToken::new();
+    std::mem::replace(&mut *entry.kick.lock().unwrap(), kick.clone()).cancel();
+    let epoch = entry.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    Some((attached, kick, epoch))
+}
+
+/// The session `token` resumes, if it belongs to `owner`. Tokens are compared in constant time.
+async fn find_and_attach(
+    registry: &Registry,
+    owner: &str,
+    token: &str,
+    after: u64,
+) -> Option<(Arc<SessionEntry>, Attached, CancellationToken, u64)> {
+    let entry = registry
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.owner == owner && ct_eq(e.token.as_bytes(), token.as_bytes()))
+        .cloned()?;
+    let (attached, kick, epoch) = attach(&entry, after).await?;
+    Some((entry, attached, kick, epoch))
+}
+
+/// Tears the session down after `grace` unless a socket attached since `epoch`.
+fn spawn_grace_timer(entry: Arc<SessionEntry>, epoch: u64, grace: Duration) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(grace) => {
+                if entry.epoch.load(Ordering::SeqCst) == epoch {
+                    entry.cancel.cancel();
+                }
+            }
+            _ = entry.cancel.cancelled() => {}
+        }
+    });
+}
+
+type WsSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+    WsMessage,
+>;
+type WsStream = futures_util::stream::SplitStream<
+    tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+>;
+
+/// One socket attached to a session: writes `replay` then live lines, forwards commands.
+/// Returns when the socket ends (closed, timed out, kicked) or the session is cancelled;
+/// the caller decides whether the session outlives it.
+#[allow(clippy::too_many_arguments)]
+async fn socket_loop(
+    ws_write: &mut WsSink,
+    ws_read: &mut WsStream,
+    first: Option<Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>>,
+    replay: Vec<String>,
+    mut live: mpsc::Receiver<String>,
+    entry: &SessionEntry,
+    limits: &WssLimits,
+    kick: CancellationToken,
+) {
+    let io_bound = limits.idle_timeout;
+    let close_bound = limits.idle_timeout.min(Duration::from_secs(5));
+    let mut first = first;
+    for line in replay {
+        if !matches!(
+            tokio::time::timeout(io_bound, ws_write.send(WsMessage::text(line))).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+    }
+    let idle_sleep = tokio::time::sleep(limits.idle_timeout);
+    tokio::pin!(idle_sleep);
+    let mut last_inbound = Instant::now();
+    let mut ping =
+        tokio::time::interval_at(Instant::now() + limits.ping_interval, limits.ping_interval);
+    loop {
+        tokio::select! {
+            biased;
+            _ = entry.cancel.cancelled() => {
+                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                break;
+            }
+            _ = kick.cancelled() => {
+                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                break;
+            }
+            _ = &mut idle_sleep => {
+                if entry.busy.load(Ordering::Relaxed) {
+                    idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
+                    continue;
+                }
+                let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                break;
+            }
+            _ = ping.tick() => {
+                if last_inbound.elapsed() > 2 * limits.ping_interval {
+                    let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                    break;
+                }
+                if !matches!(
+                    tokio::time::timeout(io_bound, ws_write.send(WsMessage::Ping(vec![].into()))).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            out_line = live.recv() => {
+                idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
+                match out_line {
+                    Some(line) => {
+                        if !matches!(
+                            tokio::time::timeout(io_bound, ws_write.send(WsMessage::text(line))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
+                        break;
+                    }
+                }
+            }
+            inbound = async {
+                match first.take() {
+                    Some(m) => m,
+                    None => ws_read.next().await,
+                }
+            } => {
+                last_inbound = Instant::now();
+                idle_sleep.as_mut().reset(Instant::now() + limits.idle_timeout);
+                match inbound {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        match parse_rpc_command(&text) {
+                            Ok(cmd) => {
+                                if !matches!(
+                                    tokio::time::timeout(io_bound, entry.cmd_tx.send(cmd)).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
+                                }
+                            }
+                            Err(line) => {
+                                let _ = entry.out_tx.send(line);
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(_))) => {
+                        send_err(&entry.out_tx, None, "parse", "Binary frames are not supported; send RPC commands as text frames");
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if !matches!(
+                            tokio::time::timeout(io_bound, ws_write.send(WsMessage::Pong(payload))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(close_bound, ws_write.close()).await;
 }
 
 struct ActiveTurn<P: ModelProvider> {
@@ -1375,6 +1740,9 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             send_ok(&out_tx, id, "shutdown", Value::Null);
                             let _ = turn.done_rx.await;
                             break;
+                        }
+                        RpcCommand::Resume { id, .. } => {
+                            send_err(&out_tx, id, "resume", RESUME_FIRST);
                         }
                         RpcCommand::Prompt { id, .. } => {
                             send_err(&out_tx, id, "prompt", "Agent is already streaming");
@@ -2244,6 +2612,10 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                 idle = Some((harness, provider));
                 send_ok(&out_tx, id, "reset", Value::Null);
             }
+            RpcCommand::Resume { id, .. } => {
+                idle = Some((harness, provider));
+                send_err(&out_tx, id, "resume", RESUME_FIRST);
+            }
             RpcCommand::Shutdown { id } => {
                 send_ok(&out_tx, id, "shutdown", Value::Null);
                 break;
@@ -2758,5 +3130,48 @@ mod forwarder_tests {
         assert_eq!(out_rx.rx.len(), OUT_QUEUE_CAP);
         drop((ev_tx, _lines_tx));
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::Ring;
+
+    #[test]
+    fn stamps_seq_and_replays_from_a_cursor() {
+        let mut r = Ring::new(10, 1000);
+        assert_eq!(r.push(r#"{"a":1}"#.into()), r#"{"seq":1,"a":1}"#);
+        assert_eq!(r.push("{}".into()), r#"{"seq":2}"#);
+        r.push(r#"{"b":2}"#.into());
+        let (lines, gap) = r.since(1);
+        assert_eq!((lines.len(), gap), (2, None));
+        assert!(lines[0].starts_with(r#"{"seq":2"#));
+        assert_eq!(r.since(3), (vec![], None));
+        assert_eq!(r.last_seq(), 3);
+    }
+
+    #[test]
+    fn evicts_by_count_and_by_bytes_and_reports_the_gap() {
+        let mut r = Ring::new(3, 1000);
+        for _ in 0..5 {
+            r.push(r#"{"x":1}"#.into());
+        }
+        // seq 1 and 2 were dropped.
+        let (lines, gap) = r.since(0);
+        assert_eq!((lines.len(), gap), (3, Some(3)));
+        assert_eq!(r.since(2).1, None);
+        assert_eq!(r.since(1).1, Some(3));
+
+        let mut r = Ring::new(100, 40);
+        for _ in 0..10 {
+            r.push(r#"{"x":"0123456789"}"#.into());
+        }
+        let (lines, gap) = r.since(0);
+        assert!(lines.iter().map(String::len).sum::<usize>() <= 40 + lines[0].len());
+        assert!(lines.len() < 10 && gap.is_some());
+        // A single oversize line is still kept.
+        let mut r = Ring::new(100, 5);
+        r.push(r#"{"x":"too long for the bound"}"#.into());
+        assert_eq!(r.since(0).0.len(), 1);
     }
 }

@@ -1519,9 +1519,16 @@ async fn wss_idle_timeout_closes_session() {
     })
     .await;
     let mut ws = connect_limited(addr, &tls).await.unwrap();
-    let end = timeout(Duration::from_secs(2), ws.next())
-        .await
-        .expect("idle session not closed");
+    let end = timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMessage::Text(_))) => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("idle session not closed");
     assert!(matches!(
         end,
         None | Some(Ok(WsMessage::Close(_))) | Some(Err(_))
@@ -2272,7 +2279,12 @@ async fn wss_bad_frames_get_errors_and_prompt_follows_tool_start() {
     let next_text = async |ws: &mut LimitedWs| -> Value {
         loop {
             match timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
-                Some(Ok(WsMessage::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                Some(Ok(WsMessage::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["event"]["type"] != "session_started" {
+                        return v;
+                    }
+                }
                 Some(Ok(_)) => continue,
                 other => panic!("connection ended: {other:?}"),
             }
@@ -2357,9 +2369,21 @@ fn wss_isolation_warnings_name_each_leak() {
     assert!(wss_isolation_warnings(&outside)[0].contains("--allow-outside-cwd"));
 }
 
-/// Server whose mock model streams `w0 w1 ... w39 ` as 40 text deltas after `delay`.
 async fn spawn_text_server(
     delay: Duration,
+) -> (
+    std::net::SocketAddr,
+    Arc<ClientConfig>,
+    CancellationToken,
+    TempDir,
+) {
+    spawn_text_server_with(delay, WssLimits::default()).await
+}
+
+/// Server whose mock model streams `w0 w1 ... w39 ` as 40 text deltas, each after `delay`.
+async fn spawn_text_server_with(
+    delay: Duration,
+    limits: WssLimits,
 ) -> (
     std::net::SocketAddr,
     Arc<ClientConfig>,
@@ -2382,7 +2406,7 @@ async fn spawn_text_server(
             cert_der,
             key_der,
             token: "limits-token".into(),
-            limits: WssLimits::default(),
+            limits,
             harness: HarnessConfig {
                 cwd: tmp.path.clone(),
                 agent_dir: Some(tmp.path.join("agent-home")),
@@ -2400,7 +2424,12 @@ async fn spawn_text_server(
 async fn recv_json(ws: &mut LimitedWs) -> Value {
     loop {
         match timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
-            Some(Ok(WsMessage::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(WsMessage::Text(t))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["event"]["type"] != "session_started" {
+                    return v;
+                }
+            }
             Some(Ok(_)) => continue,
             other => panic!("connection ended: {other:?}"),
         }
@@ -2541,6 +2570,271 @@ async fn wss_set_event_mode_rejects_bad_value_and_applies_mid_turn() {
     assert!(
         ups.iter().all(|u| u["event"].get("message").is_none()),
         "{ups:?}"
+    );
+    cancel.cancel();
+}
+
+// ---- D-75 reattach ----
+
+/// Next frame as JSON, `session_started` included.
+async fn recv_raw(ws: &mut LimitedWs) -> Value {
+    loop {
+        match timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            Some(Ok(WsMessage::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(_)) => continue,
+            other => panic!("connection ended: {other:?}"),
+        }
+    }
+}
+
+/// The `resumeToken` of a fresh connection's first line, which must be `session_started`.
+async fn first_token(ws: &mut LimitedWs) -> (String, Value) {
+    let v = recv_raw(ws).await;
+    assert_eq!(v["event"]["type"], "session_started", "{v}");
+    let t = v["event"]["resumeToken"].as_str().unwrap().to_owned();
+    assert!(
+        t.len() == 32 && t.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{t}"
+    );
+    (t, v)
+}
+
+async fn send_resume(ws: &mut LimitedWs, token: &str, after: u64) {
+    ws.send(WsMessage::text(
+        json!({"id":"r","type":"resume","resumeToken":token,"afterSeq":after}).to_string(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn ended(ws: &mut LimitedWs) -> bool {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if !matches!(ws.next().await, Some(Ok(_))) {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Reads to `agent_end` (inclusive), checking `seq` rises by exactly 1 from `after`.
+async fn read_contiguous_to_end(ws: &mut LimitedWs, mut after: u64) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        let v = recv_raw(ws).await;
+        let seq = v["seq"].as_u64().unwrap();
+        assert_eq!(seq, after + 1, "gap or duplicate at {v}");
+        after = seq;
+        let end = v["event"]["type"] == "agent_end";
+        out.push(v);
+        if end {
+            return out;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wss_lines_carry_increasing_seq_after_session_started() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::ZERO).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (_, started) = first_token(&mut ws).await;
+    assert_eq!(started["seq"], 1);
+    ws.send(WsMessage::text(
+        json!({"id":"p","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let lines = read_contiguous_to_end(&mut ws, 1).await;
+    assert!(lines.len() > 3);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_resume_continues_a_turn_after_the_socket_drops() {
+    let (addr, tls, cancel, _tmp) =
+        spawn_text_server_with(Duration::from_millis(60), WssLimits::default()).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut ws).await;
+    ws.send(WsMessage::text(
+        json!({"id":"p","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let mut last = 1;
+    let mut updates_seen = 0;
+    while updates_seen < 3 {
+        let v = recv_raw(&mut ws).await;
+        assert_eq!(v["seq"].as_u64().unwrap(), last + 1);
+        last = v["seq"].as_u64().unwrap();
+        updates_seen += usize::from(v["event"]["type"] == "message_update");
+    }
+    drop(ws);
+    // The turn keeps running while detached.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut ws, &token, last).await;
+    let r = recv_raw(&mut ws).await;
+    assert_eq!(
+        (r["command"].clone(), r["success"].clone(), r["id"].clone()),
+        (json!("resume"), json!(true), json!("r")),
+        "{r}"
+    );
+    assert!(r["data"]["seq"].as_u64().unwrap() > last);
+    let rest = read_contiguous_to_end(&mut ws, last).await;
+    assert_eq!(rest.last().unwrap()["event"]["type"], "agent_end");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_pending_permission_prompt_is_replayed_and_answerable_after_resume() {
+    let (addr, tls, cancel, _tmp) = spawn_ask_server(WssLimits::default()).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut ws).await;
+    ws.send(WsMessage::text(
+        json!({"id":"p","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if recv_raw(&mut ws).await["type"] == "interaction_request" {
+            break;
+        }
+    }
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut ws, &token, 0).await;
+    assert_eq!(recv_raw(&mut ws).await["success"], true);
+    let req = loop {
+        let v = recv_raw(&mut ws).await;
+        if v["type"] == "interaction_request" {
+            break v;
+        }
+    };
+    ws.send(WsMessage::text(
+        json!({"id":"a","type":"interaction_response",
+            "requestId": req["request"]["requestId"], "decision":"allow_once"})
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let v = recv_raw(&mut ws).await;
+        if v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_resume_with_wrong_token_errors_and_closes() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::ZERO).await;
+    let mut a = connect_limited(addr, &tls).await.unwrap();
+    first_token(&mut a).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut ws, &"0".repeat(32), 0).await;
+    let r = recv_raw(&mut ws).await;
+    assert_eq!(
+        (r["command"].clone(), r["success"].clone()),
+        (json!("resume"), json!(false))
+    );
+    assert!(ended(&mut ws).await, "connection stayed open");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_resume_fails_after_the_grace_period() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server_with(
+        Duration::ZERO,
+        WssLimits {
+            resume_grace: Duration::from_secs(1),
+            ..WssLimits::default()
+        },
+    )
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut ws).await;
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut ws, &token, 0).await;
+    assert_eq!(recv_raw(&mut ws).await["success"], false);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_grace_zero_tears_down_at_disconnect() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server_with(
+        Duration::ZERO,
+        WssLimits {
+            resume_grace: Duration::ZERO,
+            max_connections: 1,
+            ..WssLimits::default()
+        },
+    )
+    .await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut ws).await;
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The single slot is free again, and the old token is worthless.
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    first_token(&mut ws).await;
+    send_resume(&mut ws, &token, 0).await;
+    let r = recv_raw(&mut ws).await;
+    assert_eq!(r["success"], false, "{r}");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_detached_session_keeps_its_slot_but_a_resume_still_gets_in() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server_with(
+        Duration::ZERO,
+        WssLimits {
+            max_connections: 1,
+            ..WssLimits::default()
+        },
+    )
+    .await;
+    let mut a = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut a).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // No slot for a new session: the upgrade passes (a resume may be coming) but a
+    // non-resume first frame ends the connection.
+    let mut b = connect_limited(addr, &tls).await.unwrap();
+    b.send(WsMessage::text(
+        json!({"id":"s","type":"get_state"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(ended(&mut b).await, "second session was not refused");
+    // A resume is attached; the newest socket wins and the older one is closed.
+    let mut c = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut c, &token, 0).await;
+    assert_eq!(recv_raw(&mut c).await["success"], true);
+    let mut d = connect_limited(addr, &tls).await.unwrap();
+    send_resume(&mut d, &token, 0).await;
+    assert_eq!(recv_raw(&mut d).await["success"], true);
+    assert!(ended(&mut c).await, "older socket was not closed");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_resume_after_first_command_is_an_error() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::ZERO).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let (token, _) = first_token(&mut ws).await;
+    send_resume(&mut ws, &token, 0).await;
+    let r = recv_raw(&mut ws).await;
+    assert_eq!(
+        (r["command"].clone(), r["success"].clone()),
+        (json!("resume"), json!(false))
     );
     cancel.cancel();
 }
