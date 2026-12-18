@@ -1165,3 +1165,41 @@ fn trusted_git_repo_prompt_has_git_status() {
     assert!(p.contains("Git status:\n## "), "{p}");
     assert!(p.contains("?? new.txt"), "{p}");
 }
+
+#[test]
+fn skill_allowed_tools_parsing_table() {
+    use rust_lightweight_agent::agent::interactions::CommandRule;
+    use rust_lightweight_agent::agent::skills::{Skill, skill_grants};
+    let tmp = TempDir::new("grants");
+    let dir = tmp.path.join("g");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: g\ndescription: d\nmodel: some-model\nallowed-tools: Read Glob mcp__srv__tool Bash Bash(git status:*), bash(npm run x:*) Edit(src/**) Nope PowerShell(*) Bash()\n---\nBody",
+    )
+    .unwrap();
+    let res = load_skills(&tmp.path, Some(&tmp.path), &[dir], false);
+    let skill: &Skill = res.skills.iter().find(|s| s.name == "g").unwrap();
+    assert_eq!(skill.model.as_deref(), Some("some-model"));
+    let (grants, diags) = skill_grants(skill);
+    assert_eq!(
+        grants.tools.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["find", "mcp__srv__tool", "read"]
+    );
+    assert_eq!(
+        grants.commands,
+        vec![
+            ("bash".into(), CommandRule::Prefix("git status".into())),
+            ("bash".into(), CommandRule::Exact("npm run x".into())),
+        ]
+    );
+    let has = |frag: &str| diags.iter().any(|d| d.contains(frag));
+    assert!(has("skill g: allowed-tools entry Bash ignored ("));
+    assert!(has("skill g: allowed-tools entry Edit(src/**) ignored ("));
+    assert!(has(
+        "skill g: allowed-tools entry Nope ignored (unknown tool)"
+    ));
+    assert!(has("skill g: allowed-tools entry PowerShell(*) ignored ("));
+    assert!(has("skill g: allowed-tools entry Bash() ignored ("));
+    assert_eq!(diags.len(), 5);
+}

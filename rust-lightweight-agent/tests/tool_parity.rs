@@ -1219,6 +1219,7 @@ fn system_prompt_sections_keep_build_order() {
             compatibility: None,
             metadata: Default::default(),
             allowed_tools: Vec::new(),
+            model: None,
         }],
         cwd: tmp.path.clone(),
         ..Default::default()

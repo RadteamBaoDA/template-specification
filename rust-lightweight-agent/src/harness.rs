@@ -71,6 +71,15 @@ pub const DEFAULT_MAX_TURNS: usize = 200;
 /// D-32: default model-turn budget for a delegated subagent (agent `max-turns` overrides it).
 pub const DEFAULT_SUBAGENT_MAX_TURNS: usize = 25;
 
+/// Clears the run-scoped skill grants on every exit path.
+struct RunGrantsGuard(InteractionBroker);
+
+impl Drop for RunGrantsGuard {
+    fn drop(&mut self) {
+        self.0.clear_run_grants();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HarnessConfig {
     pub cwd: PathBuf,
@@ -416,6 +425,15 @@ impl Harness {
             }
         }
         let mut diagnostics = skill_res.diagnostics;
+        for skill in &skill_res.skills {
+            for message in crate::agent::skills::skill_grants(skill).1 {
+                diagnostics.push(ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message,
+                    path: skill.file_path.clone(),
+                });
+            }
+        }
         diagnostics.extend(context_diags);
         let omitted = skills_over_budget(&skill_res.skills);
         if omitted > 0 {
@@ -1244,13 +1262,115 @@ impl Harness {
             self.expand_user_input(input)?
         };
         let prompt_msg = make_user_message(&expanded);
-        self.run_with_loop(
-            LoopEntry::Prompt(vec![prompt_msg]),
-            provider,
-            events_tx,
-            cancel,
-        )
-        .await
+        // D-62/D-63: only a user-typed `/skill:name` grants tools or switches the model.
+        let skill = input
+            .trim()
+            .strip_prefix("/skill:")
+            .map(|r| r.split_whitespace().next().unwrap_or(""))
+            .and_then(|n| self.skills.iter().find(|s| s.name == n))
+            .cloned();
+        let Some(skill) = skill else {
+            return self
+                .run_with_loop(
+                    LoopEntry::Prompt(vec![prompt_msg]),
+                    provider,
+                    events_tx,
+                    cancel,
+                )
+                .await;
+        };
+        let grants = crate::agent::skills::skill_grants(&skill).0;
+        self.interactions
+            .set_run_grants(grants.tools, grants.commands);
+        let _guard = RunGrantsGuard(self.interactions.clone());
+        let previous = skill
+            .model
+            .as_deref()
+            .and_then(|m| self.apply_skill_model(provider, &skill.name, m));
+        let res = self
+            .run_with_loop(
+                LoopEntry::Prompt(vec![prompt_msg]),
+                provider,
+                events_tx,
+                cancel,
+            )
+            .await;
+        if let Some(prev) = previous {
+            let prev_id = prev.id.clone();
+            if let Err(err) = self.set_model(provider, prev) {
+                self.push_warning(format!(
+                    "skill {}: failed to restore model {prev_id}: {err}",
+                    skill.name
+                ));
+            }
+        }
+        res
+    }
+
+    fn push_warning(&mut self, message: String) {
+        // Repeated skill runs must not grow the list with the same warning.
+        if self.diagnostics.iter().any(|d| d.message == message) {
+            return;
+        }
+        self.diagnostics.push(ResourceDiagnostic {
+            kind: DiagnosticKind::Warning,
+            message,
+            path: PathBuf::new(),
+        });
+    }
+
+    /// D-63: switch to the skill's catalog model; returns the spec to restore afterwards.
+    fn apply_skill_model<P: ModelProvider>(
+        &mut self,
+        provider: &mut P,
+        skill: &str,
+        model: &str,
+    ) -> Option<ModelSpec> {
+        let model = model.trim();
+        let current = self.config.model.id.clone();
+        if model.eq_ignore_ascii_case("inherit") || model == current {
+            return None;
+        }
+        let Some(target) = provider
+            .available_models()
+            .into_iter()
+            .find(|s| s.id == model)
+        else {
+            self.push_warning(format!(
+                "skill {skill}: model {model} not in catalog; using {current}"
+            ));
+            return None;
+        };
+        let mut prev = provider.active_model().unwrap_or_else(|| ModelSpec {
+            id: current.clone(),
+            name: self.config.model.name.clone(),
+            provider: self.config.model.provider.clone(),
+            base_url: None,
+            api_key_env: None,
+            api_protocol: Default::default(),
+            context_window: self.config.context_window,
+            max_tokens: None,
+            reasoning: false,
+            cost_input_per_m: 0.0,
+            cost_output_per_m: 0.0,
+            cost_cache_read_per_m: self.config.cost_cache_read_per_m,
+            cost_cache_write_per_m: 0.0,
+            cache_retention: None,
+        });
+        prev.id = current.clone();
+        prev.name = self.config.model.name.clone();
+        prev.provider = self.config.model.provider.clone();
+        prev.context_window = self.config.context_window;
+        prev.cost_cache_read_per_m = self.config.cost_cache_read_per_m;
+        match self.set_model(provider, target) {
+            Ok(()) => Some(prev),
+            Err(err) => {
+                self.push_warning(format!(
+                    "skill {skill}: model {model} could not be set ({err}); using {current}"
+                ));
+                None
+            }
+        }
     }
 
     pub async fn continue_run<P: ModelProvider>(

@@ -9,7 +9,7 @@ use rust_lightweight_agent::agent::tools::ToolExecutionMode;
 use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message, StopReason};
 use rust_lightweight_agent::harness::{DEFAULT_MAX_TURNS, Harness, HarnessConfig, QueueMode};
 use rust_lightweight_agent::provider::{
-    ApiProtocol, CacheRetention, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+    ApiProtocol, CacheRetention, ModelSpec, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2164,4 +2164,180 @@ async fn continue_run_after_completed_answer_still_errors() {
         .await
         .unwrap_err();
     assert!(err.contains("Cannot continue"), "{err}");
+}
+
+fn bash_call_turn(command: &str) -> Vec<Value> {
+    let args = json!({ "command": command }).to_string();
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"bash","arguments":args}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+}
+
+fn skill_harness(tmp: &TempDir, frontmatter: &str, model: &str) -> Harness {
+    let dir = tmp.path.join(".agent").join("skills").join("gs");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: gs\ndescription: grants\n{frontmatter}\n---\nBody"),
+    )
+    .unwrap();
+    Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        model: SystemPromptModel {
+            id: model.into(),
+            name: model.into(),
+            provider: "openai-compatible".into(),
+        },
+        permission_mode: rust_lightweight_agent::agent::interactions::PermissionMode::Ask,
+        non_interactive: true,
+        agent_dir: Some(tmp.path.join("agentdir")),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn tool_results(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn skill_allowed_tools_grant_only_for_the_skill_run() {
+    let tmp = TempDir::new("skill-grants");
+    let mut harness = skill_harness(&tmp, "allowed-tools: Bash(git status:*)", "mock");
+    let turns = vec![
+        bash_call_turn("git status"),
+        done_turn(),
+        bash_call_turn("git status"),
+        done_turn(),
+    ];
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    harness
+        .prompt(
+            "/skill:gs go",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        harness
+            .interaction_broker()
+            .snapshot()
+            .allowed_commands
+            .is_empty()
+    );
+    harness
+        .prompt("plain", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let reqs = req_rx.await.unwrap();
+    assert!(!tool_results(&reqs[1]).contains("Permission required"));
+    assert!(tool_results(&reqs[3]).contains("Permission required"));
+}
+
+#[tokio::test]
+async fn skill_run_grants_cleared_when_the_run_errors() {
+    let tmp = TempDir::new("skill-grants-err");
+    let mut harness = skill_harness(&tmp, "allowed-tools: Bash(git status:*) Read", "mock");
+    let (base_url, _req_rx) =
+        start_mock_openai_server_with(vec![Err("{\"error\":\"boom\"}".into())]).await;
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    let _ = harness
+        .prompt(
+            "/skill:gs go",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let b = harness.interaction_broker();
+    assert_eq!(
+        b.evaluate_tool("bash", false, Some("git status"), None),
+        rust_lightweight_agent::agent::interactions::PermissionDecision::Ask
+    );
+}
+
+fn model_spec(id: &str) -> ModelSpec {
+    ModelSpec {
+        id: id.into(),
+        name: id.into(),
+        provider: "openai-compatible".into(),
+        base_url: None,
+        api_key_env: None,
+        api_protocol: Default::default(),
+        context_window: 64_000,
+        max_tokens: None,
+        reasoning: false,
+        cost_input_per_m: 0.0,
+        cost_output_per_m: 0.0,
+        cost_cache_read_per_m: 0.0,
+        cost_cache_write_per_m: 0.0,
+        cache_retention: None,
+    }
+}
+
+#[tokio::test]
+async fn skill_model_switches_for_the_run_and_restores() {
+    let tmp = TempDir::new("skill-model");
+    let mut harness = skill_harness(&tmp, "model: fast", "base");
+    let (base_url, req_rx) = start_mock_openai_server(vec![done_turn(), done_turn()]).await;
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "base");
+    cfg.available_models = vec![model_spec("base"), model_spec("fast")];
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    harness
+        .prompt(
+            "/skill:gs go",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(harness.config().model.id, "base");
+    assert_eq!(harness.config().context_window, 128_000);
+    harness
+        .prompt("plain", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let reqs = req_rx.await.unwrap();
+    assert_eq!(reqs[0]["model"], "fast");
+    assert_eq!(reqs[1]["model"], "base");
+}
+
+#[tokio::test]
+async fn skill_model_not_in_catalog_keeps_model_and_reports() {
+    let tmp = TempDir::new("skill-model-unlisted");
+    let mut harness = skill_harness(&tmp, "model: ghost", "base");
+    let (base_url, req_rx) = start_mock_openai_server(vec![done_turn()]).await;
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "base");
+    cfg.available_models = vec![model_spec("base")];
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    harness
+        .prompt(
+            "/skill:gs go",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_rx.await.unwrap()[0]["model"], "base");
+    assert!(
+        harness
+            .inspect()
+            .diagnostics
+            .iter()
+            .any(|d| { d.message == "skill gs: model ghost not in catalog; using base" })
+    );
 }

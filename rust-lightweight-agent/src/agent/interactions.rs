@@ -269,6 +269,9 @@ struct BrokerInner {
     /// (tool, workdir, rule); a rule only matches calls with the same `workdir` argument.
     allowed_commands: Vec<(String, String, CommandRule)>,
     denied_tools: BTreeSet<String>,
+    /// Grants of one user-typed `/skill:` run (D-62); never part of the session snapshot.
+    run_tools: BTreeSet<String>,
+    run_commands: Vec<(String, CommandRule)>,
     outbound_tx: Option<mpsc::UnboundedSender<InteractionRequest>>,
     timeout: Option<Duration>,
     pending: BTreeMap<String, (InteractionRequest, oneshot::Sender<InteractionResponse>)>,
@@ -290,6 +293,8 @@ impl InteractionBroker {
                 allowed_tools: BTreeSet::new(),
                 allowed_commands: Vec::new(),
                 denied_tools: BTreeSet::new(),
+                run_tools: BTreeSet::new(),
+                run_commands: Vec::new(),
                 outbound_tx: None,
                 timeout: None,
                 pending: BTreeMap::new(),
@@ -345,6 +350,19 @@ impl InteractionBroker {
         guard.allowed_tools.clear();
         guard.allowed_commands.clear();
         guard.denied_tools.clear();
+        guard.run_tools.clear();
+        guard.run_commands.clear();
+    }
+
+    /// Grants for the current skill run only; they count like session grants but never beat a deny.
+    pub fn set_run_grants(&self, tools: BTreeSet<String>, commands: Vec<(String, CommandRule)>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.run_tools = tools;
+        guard.run_commands = commands;
+    }
+
+    pub fn clear_run_grants(&self) {
+        self.set_run_grants(BTreeSet::new(), Vec::new());
     }
 
     pub fn snapshot(&self) -> PermissionStateSnapshot {
@@ -409,9 +427,14 @@ impl InteractionBroker {
                     .allowed_commands
                     .iter()
                     .any(|(t, w, rule)| t == tool_name && w == wd && rule_matches(rule, cmd))
+                    || (wd.is_empty()
+                        && guard
+                            .run_commands
+                            .iter()
+                            .any(|(t, rule)| t == tool_name && rule_matches(rule, cmd)))
             })
         } else {
-            guard.allowed_tools.contains(tool_name)
+            guard.allowed_tools.contains(tool_name) || guard.run_tools.contains(tool_name)
         };
         match guard.mode {
             PermissionMode::Bypass => PermissionDecision::Allow,

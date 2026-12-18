@@ -1400,4 +1400,56 @@ mod session_scope {
         assert!(!b.snapshot().allowed_tools.contains(&"bash".to_string()));
         assert_eq!(ev(&b, "bash", "rm -rf /", None), PermissionDecision::Ask);
     }
+
+    #[test]
+    fn run_grants_allow_but_stay_out_of_snapshot_and_clear() {
+        let b = broker();
+        let grants = || {
+            b.set_run_grants(
+                ["write".to_string()].into(),
+                vec![("bash".into(), command_rule("git status"))],
+            )
+        };
+        grants();
+        assert_eq!(
+            b.evaluate_tool("write", false, None, None),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            ev(&b, "bash", "git status src", None),
+            PermissionDecision::Allow
+        );
+        assert_eq!(ev(&b, "bash", "git push", None), PermissionDecision::Ask);
+        // run command rules never match a call with a workdir argument
+        assert_eq!(
+            ev(&b, "bash", "git status", Some("sub")),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            ev(&b, "powershell", "git status", None),
+            PermissionDecision::Ask
+        );
+        let snap = b.snapshot();
+        assert!(snap.allowed_tools.is_empty() && snap.allowed_commands.is_empty());
+        b.clear_run_grants();
+        assert_eq!(
+            b.evaluate_tool("write", false, None, None),
+            PermissionDecision::Ask
+        );
+        assert_eq!(ev(&b, "bash", "git status", None), PermissionDecision::Ask);
+        grants();
+        b.clear_grants();
+        assert_eq!(ev(&b, "bash", "git status", None), PermissionDecision::Ask);
+    }
+
+    #[tokio::test]
+    async fn run_grants_never_override_a_deny() {
+        let b = broker();
+        answer(&b, "write", "x", None, "deny_session").await;
+        b.set_run_grants(["write".to_string()].into(), Vec::new());
+        assert!(matches!(
+            b.evaluate_tool("write", false, None, None),
+            PermissionDecision::Deny(_)
+        ));
+    }
 }

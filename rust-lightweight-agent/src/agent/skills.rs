@@ -1,12 +1,14 @@
 //! Agent Skills discovery, validation, and prompt formatting (MIT, see third_party/earendil/LICENSE).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::agent::frontmatter::{parse_frontmatter, strip_frontmatter};
+use crate::agent::interactions::{CommandRule, command_rule};
+use crate::agent::subagents::normalize_agent_tool;
 use crate::tools::path::clean_path;
 
 pub const MAX_SKILL_NAME_LEN: usize = 64;
@@ -31,6 +33,91 @@ pub struct Skill {
     pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    /// Model the user's `/skill:name` run switches to (D-63); `inherit` keeps the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Temporary grants a user-typed `/skill:name` run gets from `allowed-tools` (D-62).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillGrants {
+    pub tools: BTreeSet<String>,
+    pub commands: Vec<(String, CommandRule)>,
+}
+
+/// Turn a skill's `allowed-tools` entries into run grants. Anything that would grant more
+/// than declared (bare shell, path-scoped forms, wildcards) or that is unknown is dropped
+/// with a diagnostic message.
+pub fn skill_grants(skill: &Skill) -> (SkillGrants, Vec<String>) {
+    let mut grants = SkillGrants::default();
+    let mut diags = Vec::new();
+    for entry in &skill.allowed_tools {
+        let mut ignore = |reason: &str| {
+            diags.push(format!(
+                "skill {}: allowed-tools entry {entry} ignored ({reason})",
+                skill.name
+            ));
+        };
+        let Some((head, rest)) = entry.split_once('(') else {
+            match normalize_agent_tool(entry) {
+                Some(t) if matches!(t.as_str(), "bash" | "powershell") => {
+                    ignore("bare shell tool would allow every command");
+                }
+                Some(t) => {
+                    grants.tools.insert(t);
+                }
+                None => ignore("unknown tool"),
+            }
+            continue;
+        };
+        let shell = match head.trim().to_ascii_lowercase().as_str() {
+            "bash" => "bash",
+            "powershell" => "powershell",
+            _ => {
+                ignore("scoped form is only supported for Bash and PowerShell");
+                continue;
+            }
+        };
+        let Some(inner) = rest.strip_suffix(')') else {
+            ignore("malformed entry");
+            continue;
+        };
+        let inner = inner.trim();
+        let inner = inner.strip_suffix(":*").unwrap_or(inner).trim();
+        if inner.is_empty() || inner.contains('*') {
+            ignore("wildcard would allow more than a listed command");
+            continue;
+        }
+        grants
+            .commands
+            .push((shell.to_owned(), command_rule(inner)));
+    }
+    (grants, diags)
+}
+
+/// Split on whitespace and commas outside parentheses, so `Bash(git diff:*)` stays one entry.
+fn split_allowed_tools(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && (c.is_whitespace() || c == ',') {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -642,13 +729,20 @@ fn load_skill_from_file(
     }
 
     let allowed_tools = match parsed.fields.get("allowed-tools") {
-        Some(serde_json::Value::String(s)) => s.split_whitespace().map(ToOwned::to_owned).collect(),
+        Some(serde_json::Value::String(s)) => split_allowed_tools(s),
         Some(serde_json::Value::Array(arr)) => arr
             .iter()
             .filter_map(|v| v.as_str().map(ToOwned::to_owned))
             .collect(),
         _ => Vec::new(),
     };
+    let model = parsed
+        .fields
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     (
         Some(Skill {
@@ -662,6 +756,7 @@ fn load_skill_from_file(
             compatibility,
             metadata,
             allowed_tools,
+            model,
         }),
         diagnostics,
     )
