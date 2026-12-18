@@ -1287,12 +1287,12 @@ impl Harness {
                 )
                 .await;
         };
-        // A project skill is repo content: it may pre-approve tools only after the user
-        // explicitly trusted the workspace, not under the default policy.
-        if skill.source == "project" && !self.project_trust.explicitly_trusted() {
+        // Only the agent's own skills (agent dir) may pre-approve tools (D-66); project,
+        // ~/.agents, ~/.claude and --skill skills are content the agent did not install.
+        if skill.source != "agent" {
             if !skill.allowed_tools.is_empty() {
                 self.push_warning(format!(
-                    "skill {}: allowed-tools not applied (project skill in a workspace not explicitly trusted)",
+                    "skill {}: allowed-tools not applied (only skills in the agent's own skills dir grant tools)",
                     skill.name
                 ));
             }

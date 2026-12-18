@@ -310,17 +310,18 @@ pub fn load_skills(
             ));
         }
 
-        // 3 & 4. User skills (~/.agent/skills + ~/.agents/skills, or isolated --agent-dir/skills)
+        // 3 & 4. User skills (~/.agent/skills + ~/.agents/skills, or isolated --agent-dir/skills).
+        // The agent's own skills dir is labelled "agent": only those may pre-approve tools (D-66).
         if let Some(agent_dir) = agent_dir {
             results.push(load_skills_from_dir_with_mode(
                 &agent_dir.join("skills"),
-                "user",
+                "agent",
                 SkillDiscoveryMode::Workspace,
             ));
         } else if let Some(home) = user_home_dir() {
             results.push(load_skills_from_dir_with_mode(
                 &home.join(".agent").join("skills"),
-                "user",
+                "agent",
                 SkillDiscoveryMode::Workspace,
             ));
             if let Some(ref user_agents_dir) = user_agents_skills_dir {

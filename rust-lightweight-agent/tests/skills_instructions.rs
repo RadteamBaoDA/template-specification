@@ -518,7 +518,7 @@ fn skill_folder_precedence_ancestor_git_stop_and_discovery_modes() {
     assert_eq!(shared_collisions, 2);
 
     let user_skill = res.skills.iter().find(|s| s.name == "user-only").unwrap();
-    assert_eq!(user_skill.source, "user");
+    assert_eq!(user_skill.source, "agent");
 }
 
 #[test]

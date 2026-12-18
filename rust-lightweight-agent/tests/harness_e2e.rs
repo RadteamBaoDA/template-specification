@@ -2175,17 +2175,18 @@ fn bash_call_turn(command: &str) -> Vec<Value> {
 }
 
 fn skill_harness(tmp: &TempDir, frontmatter: &str, model: &str) -> Harness {
-    skill_harness_trust(tmp, frontmatter, model, Some(true))
+    skill_harness_in(tmp, ".agentdir/skills", frontmatter, model, Some(true))
 }
 
-/// The skill lives in the project; `trust` is the explicit trust override (None = default).
-fn skill_harness_trust(
+/// Skill `gs` under `tmp/rel_dir`; the agent dir is `tmp/.agentdir`, `trust` the trust override.
+fn skill_harness_in(
     tmp: &TempDir,
+    rel_dir: &str,
     frontmatter: &str,
     model: &str,
     trust: Option<bool>,
 ) -> Harness {
-    let dir = tmp.path.join(".agent").join("skills").join("gs");
+    let dir = tmp.path.join(rel_dir).join("gs");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("SKILL.md"),
@@ -2201,7 +2202,7 @@ fn skill_harness_trust(
         },
         permission_mode: rust_lightweight_agent::agent::interactions::PermissionMode::Ask,
         non_interactive: true,
-        agent_dir: Some(tmp.path.join("agentdir")),
+        agent_dir: Some(tmp.path.join(".agentdir")),
         trust_override: trust,
         ..Default::default()
     })
@@ -2256,10 +2257,16 @@ async fn skill_allowed_tools_grant_only_for_the_skill_run() {
 }
 
 #[tokio::test]
-async fn project_skill_grants_nothing_without_explicit_trust() {
-    let tmp = TempDir::new("skill-grants-default-trust");
-    let mut harness = skill_harness_trust(&tmp, "allowed-tools: Bash(git status:*)", "mock", None);
-    assert!(harness.project_trust().trusted);
+async fn project_skill_grants_nothing_even_when_trusted() {
+    let tmp = TempDir::new("skill-grants-project");
+    let mut harness = skill_harness_in(
+        &tmp,
+        ".agent/skills",
+        "allowed-tools: Bash(git status:*)",
+        "mock",
+        Some(true),
+    );
+    assert!(harness.project_trust().explicitly_trusted());
     let (base_url, req_rx) =
         start_mock_openai_server(vec![bash_call_turn("git status"), done_turn()]).await;
     let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
