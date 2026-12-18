@@ -6,14 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
@@ -1797,16 +1794,12 @@ pub(crate) fn unwrap_jsonrpc_result(val: &Value) -> Result<Value, String> {
     Ok(val.get("result").cloned().unwrap_or(Value::Null))
 }
 
-trait McpAsyncRw: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> McpAsyncRw for T {}
-
-#[allow(deprecated)]
-async fn open_http_stream(url: &str) -> Result<(String, u16, String, Box<dyn McpAsyncRw>), String> {
+async fn open_http_stream(url: &str) -> Result<(String, u16, String, crate::net::Stream), String> {
     let uri: Uri = url
         .trim()
         .parse()
         .map_err(|e| format!("Invalid MCP HTTP URL {url:?}: {e}"))?;
-    let is_tls = match uri.scheme_str() {
+    let tls = match uri.scheme_str() {
         Some("https") => true,
         Some("http") => false,
         other => return Err(format!("Unsupported MCP URL scheme: {other:?}")),
@@ -1815,37 +1808,28 @@ async fn open_http_stream(url: &str) -> Result<(String, u16, String, Box<dyn Mcp
         .host()
         .ok_or_else(|| "MCP URL missing host".to_owned())?
         .to_owned();
-    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/")
         .to_owned();
 
-    let tcp = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| format!("MCP HTTP connect error: {e}"))?;
-
-    let stream: Box<dyn McpAsyncRw> = if is_tls {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(cfg));
-        let server_name =
-            ServerName::try_from(host.clone()).map_err(|_| format!("Invalid TLS host {host}"))?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("MCP TLS error: {e}"))?;
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
+    // MCP HTTP keeps `Connection: close`; the connector only adds proxy support here.
+    let connector = crate::net::Connector {
+        proxy: crate::net::ProxyConfig::from_env(),
+        ca_file: None,
+        timeout: Duration::from_secs(30),
     };
+    let target = crate::net::Target {
+        tls,
+        host: host.clone(),
+        port,
+    };
+    let stream = connector
+        .connect(&target, None)
+        .await
+        .map_err(|(_, m)| format!("MCP HTTP {m}"))?;
     Ok((host, port, path_and_query, stream))
 }
 

@@ -3,22 +3,17 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::{EventStream, event_stream};
 use crate::agent::types::{Block, Fields, Message, StopReason, ToolCall, UserContent};
+use crate::net::Stream;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -194,6 +189,7 @@ pub struct OpenAiCompatibleConfig {
     pub cost_cache_write_per_m: f64,
     pub cache_retention: CacheRetention,
     pub available_models: Vec<ModelSpec>,
+    pub proxy: crate::net::ProxyConfig,
 }
 
 impl OpenAiCompatibleConfig {
@@ -220,6 +216,7 @@ impl OpenAiCompatibleConfig {
             cost_cache_write_per_m: 0.0,
             cache_retention: CacheRetention::Short,
             available_models: Vec::new(),
+            proxy: crate::net::ProxyConfig::from_env(),
         }
     }
 
@@ -425,7 +422,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             }
         };
 
-        let (chunked, mut reader) =
+        let (framing, pool_key, mut reader) =
             open_sse_stream_with_retry(&endpoint, &self.config, protocol, &body, &cancel).await?;
 
         let cost_rates = CostRates {
@@ -439,32 +436,38 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let (mut tx, rx) = event_stream(NonZeroUsize::new(64).unwrap(), terminal_from_event);
         tokio::spawn(async move {
             let mut state = StreamAccumulator::new(&model, &provider_name, protocol, cost_rates);
-            if let Err(err) =
-                pump_sse_body(&mut reader, chunked, &mut state, &mut tx, &cancel, idle).await
-            {
-                let stop = if cancel.is_cancelled() {
-                    StopReason::Aborted
-                } else {
-                    StopReason::Error
-                };
-                let err = if err == READ_TIMED_OUT {
-                    format!("Provider stream idle for {}s", idle.as_secs())
-                } else {
-                    err
-                };
-                // Keep the text and thinking streamed so far. ToolCall blocks are
-                // dropped by the harness (stream.rs) before storing, and turn.rs never
-                // executes tools for Error/Aborted, so partial tool calls cannot run.
-                let mut msg = state.partial_message(stop);
-                if let Message::Assistant { metadata, .. } = &mut msg {
-                    metadata.insert("errorMessage".into(), Value::String(err));
+            match pump_sse_body(&mut reader, framing, &mut state, &mut tx, &cancel, idle).await {
+                Ok(true) => {
+                    if let Some(key) = pool_key {
+                        crate::net::pool_put(key, reader);
+                    }
                 }
-                let event = json!({
-                    "type": "error",
-                    "reason": if stop == StopReason::Aborted { "aborted" } else { "error" },
-                    "error": msg,
-                });
-                let _ = tx.push(event).await;
+                Ok(false) => {}
+                Err(err) => {
+                    let stop = if cancel.is_cancelled() {
+                        StopReason::Aborted
+                    } else {
+                        StopReason::Error
+                    };
+                    let err = if err == READ_TIMED_OUT {
+                        format!("Provider stream idle for {}s", idle.as_secs())
+                    } else {
+                        err
+                    };
+                    // Keep the text and thinking streamed so far. ToolCall blocks are
+                    // dropped by the harness (stream.rs) before storing, and turn.rs never
+                    // executes tools for Error/Aborted, so partial tool calls cannot run.
+                    let mut msg = state.partial_message(stop);
+                    if let Message::Assistant { metadata, .. } = &mut msg {
+                        metadata.insert("errorMessage".into(), Value::String(err));
+                    }
+                    let event = json!({
+                        "type": "error",
+                        "reason": if stop == StopReason::Aborted { "aborted" } else { "error" },
+                        "error": msg,
+                    });
+                    let _ = tx.push(event).await;
+                }
             }
         });
 
@@ -585,8 +588,16 @@ fn resolve_endpoint_with_suffix(
     })
 }
 
-trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+/// How the response body ends; only `Chunked` and `Length` allow keep-alive reuse.
+#[derive(Clone, Copy)]
+enum Framing {
+    Chunked,
+    Length(u64),
+    Eof,
+}
+
+/// Sentinel: a pooled connection turned out dead before any response byte; retry once fresh.
+const STALE: &str = "\0stale-connection";
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -608,7 +619,7 @@ async fn open_sse_stream_with_retry(
     protocol: ApiProtocol,
     body: &str,
     cancel: &CancellationToken,
-) -> Result<(bool, BufReader<Box<dyn AsyncReadWrite>>), String> {
+) -> Result<(Framing, Option<String>, BufReader<Stream>), String> {
     let attempts = if config.auto_retry {
         config.max_retries.saturating_add(1)
     } else {
@@ -624,9 +635,9 @@ async fn open_sse_stream_with_retry(
 
         let attempt_res = try_open_once(endpoint, config, protocol, body, cancel).await;
         match attempt_res {
-            Ok((status_code, chunked, retry_after, mut reader)) => {
+            Ok((status_code, framing, pool_key, retry_after, mut reader)) => {
                 if (200..300).contains(&status_code) {
-                    return Ok((chunked, reader));
+                    return Ok((framing, pool_key, reader));
                 }
                 let Some(err_body) = read_error_body(&mut reader, config.timeout, cancel).await
                 else {
@@ -667,37 +678,65 @@ async fn open_sse_stream_with_retry(
     })
 }
 
+type Opened = (
+    u16,
+    Framing,
+    Option<String>,
+    Option<Duration>,
+    BufReader<Stream>,
+);
+
+/// Opens (pooled or fresh) and reads the response head. A pooled connection that is dead before
+/// the first response byte is replaced once by a fresh one; nothing else is retried here.
 async fn try_open_once(
     endpoint: &ParsedEndpoint,
     config: &OpenAiCompatibleConfig,
     protocol: ApiProtocol,
     body: &str,
     cancel: &CancellationToken,
-) -> Result<
-    (
-        u16,
-        bool,
-        Option<Duration>,
-        BufReader<Box<dyn AsyncReadWrite>>,
-    ),
-    (bool, String),
-> {
-    let stream = connect_and_send(endpoint, config, protocol, body, cancel).await?;
-    let mut reader = BufReader::new(stream);
+) -> Result<Opened, (bool, String)> {
+    match open_head(endpoint, config, protocol, body, cancel, true).await {
+        Err((_, e)) if e == STALE => {
+            open_head(endpoint, config, protocol, body, cancel, false).await
+        }
+        res => res,
+    }
+}
+
+async fn open_head(
+    endpoint: &ParsedEndpoint,
+    config: &OpenAiCompatibleConfig,
+    protocol: ApiProtocol,
+    body: &str,
+    cancel: &CancellationToken,
+    use_pool: bool,
+) -> Result<Opened, (bool, String)> {
+    let (stream, pooled) =
+        connect_and_send(endpoint, config, protocol, body, cancel, use_pool).await?;
+    let mut reader = stream;
+    let stale_or = |e: String| {
+        if pooled && e != READ_TIMED_OUT && !cancel.is_cancelled() {
+            (true, STALE.to_owned())
+        } else {
+            (
+                e != READ_TIMED_OUT && !cancel.is_cancelled(),
+                header_timeout_msg(e, config.timeout),
+            )
+        }
+    };
 
     let deadline = Instant::now() + config.timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut status_line = String::new();
     let n = read_line_cancellable(&mut reader, &mut status_line, cancel, left())
         .await
-        .map_err(|e| {
-            (
-                e != READ_TIMED_OUT && !cancel.is_cancelled(),
-                header_timeout_msg(e, config.timeout),
-            )
-        })?;
+        .map_err(stale_or)?;
     if n == 0 {
-        return Err((true, "Empty HTTP response from provider".into()));
+        return Err(if pooled {
+            (true, STALE.to_owned())
+        } else {
+            (true, "Empty HTTP response from provider".into())
+        });
     }
     let status_code: u16 = status_line
         .split_whitespace()
@@ -709,8 +748,9 @@ async fn try_open_once(
                 format!("Malformed HTTP status line: {}", status_line.trim()),
             )
         })?;
+    let mut keep_alive = status_line.starts_with("HTTP/1.1");
 
-    let mut chunked = false;
+    let (mut chunked, mut length) = (false, None);
     let (mut hint_ms, mut hint_s) = (None, None);
     loop {
         let mut header_line = String::new();
@@ -725,19 +765,20 @@ async fn try_open_once(
         if read == 0 || header_line == "\r\n" || header_line == "\n" {
             break;
         }
-        if let Some((name, val)) = header_line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-        if let Some((name, val)) = header_line.split_once(':') {
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("retry-after-ms") {
-                hint_ms = parse_retry_after(name, val);
-            } else if name.eq_ignore_ascii_case("retry-after") {
-                hint_s = parse_retry_after(name, val);
-            }
+        let Some((name, val)) = header_line.split_once(':') else {
+            continue;
+        };
+        let (name, val) = (name.trim(), val.trim());
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked |= val.to_ascii_lowercase().contains("chunked");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = val.parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("connection") {
+            keep_alive &= !val.to_ascii_lowercase().contains("close");
+        } else if name.eq_ignore_ascii_case("retry-after-ms") {
+            hint_ms = parse_retry_after(name, val);
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            hint_s = parse_retry_after(name, val);
         }
     }
 
@@ -747,65 +788,62 @@ async fn try_open_once(
     } else {
         None
     };
-    Ok((status_code, chunked, retry_after, reader))
+    let framing = match (chunked, length) {
+        (true, _) => Framing::Chunked,
+        (false, Some(n)) => Framing::Length(n),
+        _ => Framing::Eof,
+    };
+    let pool_key = (keep_alive && !matches!(framing, Framing::Eof))
+        .then(|| connector(config).pool_key(&target(endpoint)));
+    Ok((status_code, framing, pool_key, retry_after, reader))
 }
 
-#[allow(deprecated)]
+fn target(endpoint: &ParsedEndpoint) -> crate::net::Target {
+    crate::net::Target {
+        tls: endpoint.is_tls,
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+    }
+}
+
+fn connector(config: &OpenAiCompatibleConfig) -> crate::net::Connector {
+    crate::net::Connector {
+        proxy: config.proxy.clone(),
+        ca_file: config.ca_file.clone(),
+        timeout: config.connect_timeout,
+    }
+}
+
+/// Returns the connection with the request already written, and whether it came from the pool.
 async fn connect_and_send(
     endpoint: &ParsedEndpoint,
     config: &OpenAiCompatibleConfig,
     protocol: ApiProtocol,
     body: &str,
     cancel: &CancellationToken,
-) -> Result<Box<dyn AsyncReadWrite>, (bool, String)> {
-    let connect_fut = TcpStream::connect((endpoint.host.as_str(), endpoint.port));
-    let tcp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
-        res = tokio::time::timeout(config.connect_timeout, connect_fut) => {
-            res.map_err(|_| (true, "Provider connect timed out".to_owned()))?
-                .map_err(|err| (true, format!("Provider connect error: {err}")))?
-        }
+    use_pool: bool,
+) -> Result<(BufReader<Stream>, bool), (bool, String)> {
+    let conn = connector(config);
+    let target = target(endpoint);
+    let pooled = if use_pool {
+        crate::net::pool_take(&conn.pool_key(&target))
+    } else {
+        None
     };
-
-    let mut stream: Box<dyn AsyncReadWrite> = if endpoint.is_tls {
-        let mut roots = RootCertStore::empty();
-        if let Some(ca_path) = config.ca_file.as_ref() {
-            for cert in crate::wss_stream::load_ca_certs(ca_path).map_err(|err| (false, err))? {
-                roots.add(cert).map_err(|err| {
-                    (
-                        false,
-                        format!("Invalid CA certificate in {}: {err}", ca_path.display()),
-                    )
-                })?;
-            }
-        } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| (false, e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(cfg));
-        let server_name = ServerName::try_from(endpoint.host.clone())
-            .map_err(|_| (false, format!("Invalid TLS server name {}", endpoint.host)))?;
-        let tls = tokio::select! {
+    let was_pooled = pooled.is_some();
+    let mut stream = match pooled {
+        Some(s) => s,
+        None => tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
-            res = tokio::time::timeout(config.connect_timeout, connector.connect(server_name, tcp)) => {
-                res.map_err(|_| (true, "Provider TLS handshake timed out".to_owned()))?
-                    .map_err(|err| (true, format!("Provider TLS error: {err}")))?
+            res = conn.connect(&target, None) => {
+                BufReader::new(res.map_err(|(r, m)| (r, format!("Provider {m}")))?)
             }
-        };
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
+        },
     };
 
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n",
         endpoint.path_and_query,
         endpoint.host,
         endpoint.port,
@@ -845,84 +883,103 @@ async fn connect_and_send(
     req.push_str("\r\n");
     req.push_str(body);
 
-    tokio::select! {
+    let write = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err((false, "Operation aborted".into())),
-        res = tokio::time::timeout(config.timeout, stream.write_all(req.as_bytes())) => {
-            res.map_err(|_| (true, "Provider write timed out".to_owned()))?
-                .map_err(|err| (true, format!("Provider write error: {err}")))?;
-        }
+        res = tokio::time::timeout(config.timeout, stream.get_mut().write_all(req.as_bytes())) => res,
+    };
+    match write {
+        Err(_) => return Err((true, "Provider write timed out".to_owned())),
+        Ok(Err(_)) if was_pooled => return Err((true, STALE.to_owned())),
+        Ok(Err(err)) => return Err((true, format!("Provider write error: {err}"))),
+        Ok(Ok(())) => {}
     }
 
-    Ok(stream)
+    Ok((stream, was_pooled))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Reads the SSE body. `Ok(true)` means the body framing ended cleanly, so the connection may be
+/// reused; `Ok(false)` means it must be dropped.
 async fn pump_sse_body<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-    chunked: bool,
+    framing: Framing,
     state: &mut StreamAccumulator,
     tx: &mut crate::agent::events::EventSink<Value, Message>,
     cancel: &CancellationToken,
     idle: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut sse_buf = String::new();
+    let mut clean = false;
 
-    if chunked {
-        // HTTP chunks can split a multi-byte UTF-8 character, so decode only up to the
-        // last b'\n' (never inside a character); the rest waits in `pending`.
-        let mut pending: Vec<u8> = Vec::new();
-        loop {
-            let mut size_line = String::new();
-            let read = read_line_cancellable(reader, &mut size_line, cancel, idle).await?;
-            if read == 0 {
-                break;
+    match framing {
+        Framing::Chunked => {
+            // HTTP chunks can split a multi-byte UTF-8 character, so decode only up to the
+            // last b'\n' (never inside a character); the rest waits in `pending`.
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                let mut size_line = String::new();
+                let read = read_line_cancellable(reader, &mut size_line, cancel, idle).await?;
+                if read == 0 {
+                    break;
+                }
+                let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                let chunk_size = usize::from_str_radix(hex_part, 16)
+                    .map_err(|err| format!("Invalid HTTP chunk size {hex_part:?}: {err}"))?;
+                if chunk_size == 0 {
+                    // Trailers end at the first empty line.
+                    loop {
+                        let mut trailer = String::new();
+                        let n = read_line_cancellable(reader, &mut trailer, cancel, idle).await;
+                        match n {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if trailer.trim().is_empty() => {
+                                clean = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    break;
+                }
+                let mut buf = vec![0u8; chunk_size];
+                read_exact_cancellable(reader, &mut buf, cancel, idle).await?;
+                let mut crlf = [0u8; 2];
+                let _ = read_exact_cancellable(reader, &mut crlf, cancel, idle).await;
+                pending.extend_from_slice(&buf);
+                if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
+                    let complete: Vec<u8> = pending.drain(..=last_nl).collect();
+                    sse_buf.push_str(&String::from_utf8_lossy(&complete));
+                }
+                drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
+                if state.finished {
+                    return Ok(skip_chunked_rest(reader).await);
+                }
             }
-            let hex_part = size_line.split(';').next().unwrap_or("").trim();
-            let chunk_size = usize::from_str_radix(hex_part, 16)
-                .map_err(|err| format!("Invalid HTTP chunk size {hex_part:?}: {err}"))?;
-            if chunk_size == 0 {
-                let mut trailer = String::new();
-                let _ = read_line_cancellable(reader, &mut trailer, cancel, idle).await;
-                break;
+            // End of body: a final line without a trailing newline is still a line.
+            if !pending.is_empty() {
+                sse_buf.push_str(&String::from_utf8_lossy(&pending));
+                sse_buf.push('\n');
+                drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
             }
-            let mut buf = vec![0u8; chunk_size];
-            read_exact_cancellable(reader, &mut buf, cancel, idle).await?;
-            let mut crlf = [0u8; 2];
-            let _ = read_exact_cancellable(reader, &mut crlf, cancel, idle).await;
-            pending.extend_from_slice(&buf);
-            if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
-                let complete: Vec<u8> = pending.drain(..=last_nl).collect();
-                sse_buf.push_str(&String::from_utf8_lossy(&complete));
-            }
-            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
+        }
+        Framing::Length(n) => {
+            let mut body = (&mut *reader).take(n);
+            pump_lines(&mut body, &mut sse_buf, state, tx, cancel, idle).await?;
             if state.finished {
-                return Ok(());
+                let mut sink = tokio::io::sink();
+                let skip = tokio::io::copy(&mut body, &mut sink);
+                let _ = tokio::time::timeout(FRAMING_DRAIN, skip).await;
             }
-        }
-        // End of body: a final line without a trailing newline is still a line.
-        if !pending.is_empty() {
-            sse_buf.push_str(&String::from_utf8_lossy(&pending));
-            sse_buf.push('\n');
-            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
-        }
-    } else {
-        loop {
-            let mut line = String::new();
-            let read = read_line_cancellable(reader, &mut line, cancel, idle).await?;
-            if read == 0 {
-                break;
-            }
-            sse_buf.push_str(&line);
-            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
+            clean = body.limit() == 0;
             if state.finished {
-                return Ok(());
+                return Ok(clean);
             }
         }
-        // Same as the chunked branch: a final line without a trailing newline is still a line.
-        if !sse_buf.is_empty() {
-            sse_buf.push('\n');
-            drain_sse_lines(&mut sse_buf, state, tx, cancel).await?;
+        Framing::Eof => {
+            pump_lines(reader, &mut sse_buf, state, tx, cancel, idle).await?;
+            if state.finished {
+                return Ok(false);
+            }
         }
     }
 
@@ -933,7 +990,74 @@ async fn pump_sse_body<R: AsyncBufRead + Unpin>(
         };
         state.finish_and_emit(tx, reason).await?;
     }
+    Ok(clean)
+}
+
+/// Line-oriented body read until EOF or the accumulator finishes.
+async fn pump_lines<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    sse_buf: &mut String,
+    state: &mut StreamAccumulator,
+    tx: &mut crate::agent::events::EventSink<Value, Message>,
+    cancel: &CancellationToken,
+    idle: Duration,
+) -> Result<(), String> {
+    loop {
+        let mut line = String::new();
+        let read = read_line_cancellable(reader, &mut line, cancel, idle).await?;
+        if read == 0 {
+            break;
+        }
+        sse_buf.push_str(&line);
+        drain_sse_lines(sse_buf, state, tx, cancel).await?;
+        if state.finished {
+            return Ok(());
+        }
+    }
+    // A final line without a trailing newline is still a line.
+    if !sse_buf.is_empty() {
+        sse_buf.push('\n');
+        drain_sse_lines(sse_buf, state, tx, cancel).await?;
+    }
     Ok(())
+}
+
+/// After the stream finished early, how long to wait for the server to end the body so the
+/// connection can go back to the pool.
+const FRAMING_DRAIN: Duration = Duration::from_millis(500);
+
+/// Consumes the remaining chunks and trailers; `false` if they do not arrive in time.
+async fn skip_chunked_rest<R: AsyncBufRead + Unpin>(reader: &mut R) -> bool {
+    let rest = async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.ok()? == 0 {
+                return None;
+            }
+            let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+            if size == 0 {
+                loop {
+                    let mut t = String::new();
+                    match reader.read_line(&mut t).await.ok()? {
+                        0 => return None,
+                        _ if t.trim().is_empty() => return Some(()),
+                        _ => {}
+                    }
+                }
+            }
+            let want = size as u64 + 2;
+            let got = tokio::io::copy(&mut (&mut *reader).take(want), &mut tokio::io::sink())
+                .await
+                .ok()?;
+            if got != want {
+                return None;
+            }
+        }
+    };
+    matches!(
+        tokio::time::timeout(FRAMING_DRAIN, rest).await,
+        Ok(Some(()))
+    )
 }
 
 /// Sentinel from the `*_cancellable` readers; callers map it to a phase-specific message.

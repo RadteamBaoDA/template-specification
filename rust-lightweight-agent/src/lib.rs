@@ -3,6 +3,7 @@ pub mod cli;
 pub mod harness;
 pub mod mcp_client;
 pub mod mcp_stdio;
+pub mod net;
 pub mod plan;
 pub mod provider;
 pub mod session;
