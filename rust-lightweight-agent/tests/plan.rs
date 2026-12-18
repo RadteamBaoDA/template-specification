@@ -234,6 +234,17 @@ fn validate_named_names_the_item() {
             Fault::Invalid,
             "dependency cycle among: \"a\", \"b\"",
         ),
+        (
+            // "c" and "d" only wait on the cycle; they are not part of it.
+            vec![
+                item("a", &["b"], State::Pending, None),
+                item("b", &["a"], State::Pending, None),
+                item("c", &["a"], State::Pending, None),
+                item("d", &["c"], State::Pending, None),
+            ],
+            Fault::Invalid,
+            "dependency cycle among: \"a\", \"b\"",
+        ),
     ];
     for (items, fault, message) in cases {
         assert_eq!(

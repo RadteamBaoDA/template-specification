@@ -122,9 +122,16 @@ pub fn validate_named(items: &[Item]) -> Result<(), (Fault, String)> {
         }
     }
     if visited != items.len() {
-        // ponytail: lists every unresolved item, including ones that only depend on a cycle.
+        // Items that only wait on a cycle are not part of it: drop unresolved items that no
+        // unresolved item depends on, until none changes. At most 20 items, so a plain loop.
+        let mut stuck: Vec<bool> = remaining.iter().map(|&r| r > 0).collect();
+        while let Some(leaf) =
+            (0..items.len()).find(|&i| stuck[i] && !dependents[i].iter().any(|&d| stuck[d]))
+        {
+            stuck[leaf] = false;
+        }
         let unresolved: Vec<&str> = (0..items.len())
-            .filter(|&index| remaining[index] > 0)
+            .filter(|&index| stuck[index])
             .map(|index| items[index].id.as_str())
             .collect();
         return Err(invalid(format!(
