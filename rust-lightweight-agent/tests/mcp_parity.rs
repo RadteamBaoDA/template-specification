@@ -2325,6 +2325,128 @@ async fn sse_listener_answers_server_requests() {
     );
 }
 
+// ---- GET SSE listener reconnects with the current session id ----
+
+#[tokio::test]
+async fn sse_listener_reconnects_with_current_session() {
+    // (method line, lowercased headers) of every GET; (request, headers) of every POST.
+    let gets: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let posts: Arc<std::sync::Mutex<Vec<(Value, String)>>> = Arc::default();
+    let inits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (g2, p2, i2) = (gets.clone(), posts.clone(), inits.clone());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (gets, posts, inits) = (g2.clone(), p2.clone(), i2.clone());
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first).await;
+                let (mut len, mut hdrs) = (0usize, String::new());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    hdrs.push_str(&line.to_ascii_lowercase());
+                }
+                if first.starts_with("GET") {
+                    let n = {
+                        let mut g = gets.lock().unwrap();
+                        g.push(hdrs.clone());
+                        g.len()
+                    };
+                    let ev = format!(
+                        "data: {{\"jsonrpc\":\"2.0\",\"id\":\"r{n}\",\"method\":\"roots/list\"}}\n\n"
+                    );
+                    let body = if n == 1 { String::new() } else { ev };
+                    let _ = reader
+                        .get_mut()
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    if n == 1 {
+                        return; // first stream ends at once
+                    }
+                    std::future::pending::<()>().await;
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                posts.lock().unwrap().push((req.clone(), hdrs.clone()));
+                let (status, result, sid) = match method_of(&req) {
+                    "initialize" => {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            200,
+                            json!({"protocolVersion":"2025-11-25"}),
+                            Some(format!("s{n}")),
+                        )
+                    }
+                    "tools/list" => (200, json!({"tools":[{"name":"t"}]}), None),
+                    "tools/call" if hdrs.contains("mcp-session-id: s1") => {
+                        (404, json!({"error":"gone"}), None)
+                    }
+                    "tools/call" => (200, json!({"content":[{"type":"text","text":"ok"}]}), None),
+                    _ => (200, json!({}), None),
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let sid = sid.map_or(String::new(), |s| format!("Mcp-Session-Id: {s}\r\n"));
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let mut cfg = http_cfg("sse", url, Some(5000));
+    cfg.enable_sse_push = true;
+    let mgr = McpManager::connect(&std::env::temp_dir(), &[cfg], Vec::new(), &[]).await;
+    let cancel = CancellationToken::new();
+    mgr.start_sse_listeners(cancel.clone());
+    // The session s1 is rejected with 404; the client re-initializes and gets s2.
+    mgr.call_tool("sse", "t", json!({}), &cancel, &std::env::temp_dir())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let hit = posts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(r, _)| r["id"] == "r2")
+                .cloned();
+            if let Some(r) = hit {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("client never answered the request on the reconnected stream");
+    cancel.cancel();
+    assert!(reply.1.contains("mcp-session-id: s2"), "{}", reply.1);
+    let gets = gets.lock().unwrap();
+    assert!(gets[0].contains("mcp-session-id: s1"), "{}", gets[0]);
+    assert!(gets[1].contains("mcp-session-id: s2"), "{}", gets[1]);
+}
+
 // ---- crashed stdio server is restarted on the next call ----
 
 #[tokio::test]

@@ -1210,12 +1210,11 @@ impl McpManager {
                 timeout,
                 url,
                 headers,
-                session_id,
-                protocol_version,
                 sse_url,
                 enable_sse_push,
                 tools_changed,
                 root_uri,
+                ..
             } = conn.as_ref()
             else {
                 continue;
@@ -1224,25 +1223,11 @@ impl McpManager {
                 continue;
             }
             let target_url = sse_url.clone().unwrap_or_else(|| url.clone());
-            let mut req_headers = headers.clone();
-            let sid = session_id.lock().unwrap().clone();
-            let pv = protocol_version.lock().unwrap().clone();
-            if let Some(sid) = &sid {
-                req_headers
-                    .entry("Mcp-Session-Id".into())
-                    .or_insert(sid.clone());
-            }
-            if let Some(pv) = &pv {
-                req_headers
-                    .entry("MCP-Protocol-Version".into())
-                    .or_insert(pv.clone());
-            }
             // Server requests on the GET stream are answered by POSTing to the MCP endpoint.
             let reply = SseReply {
+                conn: conn.clone(),
                 url: url.clone(),
                 headers: headers.clone(),
-                session_id: sid,
-                protocol_version: pv,
                 root_uri: root_uri.clone(),
                 timeout: *timeout,
             };
@@ -1251,18 +1236,45 @@ impl McpManager {
             let notif_tx = self.notif_tx.clone();
             let cancel_child = cancel.clone();
             let flag = tools_changed.clone();
+            let base_headers = headers.clone();
+            let conn = conn.clone();
             tokio::spawn(async move {
-                let _ = run_http_sse_push_loop(
-                    &server_name,
-                    &target_url,
-                    &req_headers,
-                    &notif_store,
-                    &notif_tx,
-                    &flag,
-                    &reply,
-                    &cancel_child,
-                )
-                .await;
+                let mut backoff = Duration::from_secs(1);
+                while !cancel_child.is_cancelled() {
+                    // The session may have been re-created since the last attempt.
+                    let (sid, pv) = http_ids(&conn);
+                    let mut req_headers = base_headers.clone();
+                    if let Some(sid) = sid {
+                        req_headers.entry("Mcp-Session-Id".into()).or_insert(sid);
+                    }
+                    if let Some(pv) = pv {
+                        req_headers
+                            .entry("MCP-Protocol-Version".into())
+                            .or_insert(pv);
+                    }
+                    let got_event = run_http_sse_push_loop(
+                        &server_name,
+                        &target_url,
+                        &req_headers,
+                        &notif_store,
+                        &notif_tx,
+                        &flag,
+                        &reply,
+                        &cancel_child,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if got_event {
+                        backoff = Duration::from_secs(1);
+                    }
+                    tokio::select! {
+                        _ = cancel_child.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    if !got_event {
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
+                }
             });
         }
     }
@@ -2020,7 +2032,7 @@ async fn run_http_sse_push_loop(
     tools_changed: &AtomicBool,
     reply: &SseReply,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
     let mut raw_req = format!(
         "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n"
@@ -2041,8 +2053,16 @@ async fn run_http_sse_push_loop(
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
     if reader.read_line(&mut status).await.unwrap_or(0) == 0 {
-        return Ok(());
+        return Ok(false);
     }
+    if status
+        .split_whitespace()
+        .nth(1)
+        .is_none_or(|c| !c.starts_with('2'))
+    {
+        return Err(format!("MCP SSE GET failed: {}", status.trim()));
+    }
+    let got_event = AtomicBool::new(false);
     let mut chunked = false;
     loop {
         let mut hline = String::new();
@@ -2065,6 +2085,7 @@ async fn run_http_sse_push_loop(
             return None;
         }
         let val = serde_json::from_str::<Value>(data).ok()?;
+        got_event.store(true, Ordering::Relaxed);
         if val.get("method").is_some_and(Value::is_string) && val.get("id").is_some() {
             return Some(val);
         }
@@ -2122,15 +2143,29 @@ async fn run_http_sse_push_loop(
             }
         }
     }
-    Ok(())
+    Ok(got_event.load(Ordering::Relaxed))
+}
+
+/// Current session id and protocol version of an HTTP connection.
+fn http_ids(conn: &ServerConn) -> (Option<String>, Option<String>) {
+    match conn {
+        ServerConn::Http {
+            session_id,
+            protocol_version,
+            ..
+        } => (
+            session_id.lock().unwrap().clone(),
+            protocol_version.lock().unwrap().clone(),
+        ),
+        _ => (None, None),
+    }
 }
 
 /// What the GET listener needs to answer server requests through the POST endpoint.
 struct SseReply {
+    conn: Arc<ServerConn>,
     url: String,
     headers: BTreeMap<String, String>,
-    session_id: Option<String>,
-    protocol_version: Option<String>,
     root_uri: String,
     timeout: Duration,
 }
@@ -2141,14 +2176,15 @@ async fn answer_sse_request(server: &str, req: &Value, c: &SseReply, tools_chang
         return;
     };
     let reply = crate::mcp_stdio::server_request_reply(m, id, &c.root_uri);
+    let (sid, pv) = http_ids(&c.conn);
     let _ = tokio::time::timeout(
         c.timeout,
         rpc_http_async(
             server,
             &c.url,
             &c.headers,
-            c.session_id.as_deref(),
-            c.protocol_version.as_deref(),
+            sid.as_deref(),
+            pv.as_deref(),
             &reply,
             None,
             None,
