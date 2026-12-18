@@ -1139,7 +1139,7 @@ async fn llm_recorder() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
 
 async fn rpc_with_slow_mcp() -> (
     tokio::sync::mpsc::Sender<rust_lightweight_agent::wss_stream::RpcCommand>,
-    tokio::sync::mpsc::UnboundedReceiver<String>,
+    rust_lightweight_agent::wss_stream::LineRx,
     Arc<std::sync::Mutex<Vec<String>>>,
     CancellationToken,
 ) {
@@ -1159,7 +1159,7 @@ async fn rpc_with_slow_mcp() -> (
     .unwrap();
     let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(llm, "m"));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
-    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (out_tx, out_rx) = rust_lightweight_agent::wss_stream::line_channel();
     let cancel = CancellationToken::new();
     tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
         harness,
@@ -1231,7 +1231,7 @@ async fn rpc_prompt_waits_for_pending_mcp_connect() {
     cancel.cancel();
 }
 
-async fn next_line(out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, ms: u64) -> Value {
+async fn next_line(out_rx: &mut rust_lightweight_agent::wss_stream::LineRx, ms: u64) -> Value {
     let line = tokio::time::timeout(Duration::from_millis(ms), out_rx.recv())
         .await
         .expect("timed out")
@@ -1591,7 +1591,7 @@ async fn rpc_trusted_deferred_prompt_has_mcp_tools() {
     .unwrap();
     let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(llm, "m"));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = rust_lightweight_agent::wss_stream::line_channel();
     let cancel = CancellationToken::new();
     tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
         harness,

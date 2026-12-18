@@ -24,7 +24,7 @@ use crate::provider::{
 use crate::tools::plan::render_plan_markdown;
 use crate::tools::{DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS};
 use crate::wss_stream::{
-    RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, load_cert_or_key_der,
+    RpcCommand, WssLimits, WssServerConfig, drive_rpc_session, line_channel, load_cert_or_key_der,
     parse_rpc_command, serve_wss,
 };
 
@@ -385,7 +385,7 @@ async fn run_stdin_rpc(
     cancel: CancellationToken,
 ) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = line_channel();
     let rpc_cancel = cancel.clone();
 
     let session = tokio::spawn(drive_rpc_session(

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -33,6 +33,239 @@ use crate::provider::{ApiProtocol, ModelProvider, ModelSpec};
 use crate::wire::Fault;
 
 pub const AGENT_WSS_SUBPROTOCOL: &str = "cw.agent.v1";
+
+/// Lines the forwarder may queue ahead of the socket writer before it waits (D-74).
+const OUT_QUEUE_CAP: usize = 1024;
+
+/// Ordered line queue to the socket/stdout writer. One queue keeps responses and events in
+/// order. Small, rare lines (`send`) never wait; turn traffic uses `wait_capacity` first, so
+/// a slow client stalls the forwarder instead of growing the queue.
+#[derive(Clone)]
+pub struct LineTx {
+    tx: mpsc::UnboundedSender<String>,
+    queued: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+pub struct LineRx {
+    rx: mpsc::UnboundedReceiver<String>,
+    queued: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+pub fn line_channel() -> (LineTx, LineRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let drained = Arc::new(Notify::new());
+    (
+        LineTx {
+            tx,
+            queued: queued.clone(),
+            drained: drained.clone(),
+        },
+        LineRx {
+            rx,
+            queued,
+            drained,
+        },
+    )
+}
+
+impl LineRx {
+    pub async fn recv(&mut self) -> Option<String> {
+        let line = self.rx.recv().await;
+        if line.is_some() && self.queued.fetch_sub(1, Ordering::SeqCst) == OUT_QUEUE_CAP {
+            self.drained.notify_waiters();
+        }
+        line
+    }
+}
+
+impl Drop for LineRx {
+    fn drop(&mut self) {
+        self.drained.notify_waiters();
+    }
+}
+
+impl LineTx {
+    /// Resolves once the queue is below its cap, or the writer is gone.
+    async fn wait_capacity(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.queued.load(Ordering::SeqCst) < OUT_QUEUE_CAP || self.tx.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Where RPC lines go: the writer queue, or the active turn's ordered interaction queue.
+pub trait LineSink {
+    fn send(&self, line: String) -> Result<(), mpsc::error::SendError<String>>;
+}
+
+impl LineTx {
+    /// Queue a line without waiting (responses, interaction lines).
+    pub fn send(&self, line: String) -> Result<(), mpsc::error::SendError<String>> {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        self.tx.send(line).inspect_err(|_| {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+        })
+    }
+}
+
+impl LineSink for LineTx {
+    fn send(&self, line: String) -> Result<(), mpsc::error::SendError<String>> {
+        LineTx::send(self, line)
+    }
+}
+
+impl LineSink for mpsc::UnboundedSender<String> {
+    fn send(&self, line: String) -> Result<(), mpsc::error::SendError<String>> {
+        mpsc::UnboundedSender::send(self, line)
+    }
+}
+
+/// An output item the forwarder holds until the writer has room.
+enum Queued {
+    Event(AgentEvent),
+    /// Consecutive `message_update`s of one message: the newest whole event and the in-order
+    /// deltas without `partial`, same-type neighbours merged.
+    Update {
+        newest: AgentEvent,
+        deltas: Vec<Value>,
+    },
+    Line(String),
+}
+
+/// Queue `ev`, folding it into a directly preceding `message_update` run.
+fn queue_event(pending: &mut VecDeque<Queued>, ev: AgentEvent) {
+    let AgentEvent::MessageUpdate {
+        assistant_message_event: orig,
+        ..
+    } = &ev
+    else {
+        pending.push_back(Queued::Event(ev));
+        return;
+    };
+    let mut d = orig.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.remove("partial");
+    }
+    if let Some(Queued::Update { newest, deltas }) = pending.back_mut() {
+        *newest = ev;
+        merge_delta(deltas, d);
+    } else {
+        pending.push_back(Queued::Update {
+            newest: ev,
+            deltas: vec![d],
+        });
+    }
+}
+
+/// Appends `d`, concatenating into the last delta when both are the same append-only kind.
+fn merge_delta(deltas: &mut Vec<Value>, d: Value) {
+    if let Some(last) = deltas.last_mut()
+        && matches!(
+            d["type"].as_str(),
+            Some("text_delta" | "thinking_delta" | "toolcall_delta")
+        )
+        && last["type"] == d["type"]
+        && last["contentIndex"] == d["contentIndex"]
+        && let (Some(a), Some(b)) = (last["delta"].as_str(), d["delta"].as_str())
+    {
+        last["delta"] = Value::String(format!("{a}{b}"));
+        return;
+    }
+    deltas.push(d);
+}
+
+/// Next output line. A `message_update` run yields one line per merged delta, so clients that
+/// append deltas still see every character. Delta mode sends the delta alone; full mode sends
+/// it with the newest `message` snapshot (and its `partial`), so a coalesced run never loses
+/// text and the snapshot is always current (D-74).
+fn pop_line(pending: &mut VecDeque<Queued>, delta_mode: bool) -> Option<String> {
+    let (newest, mut deltas) = match pending.pop_front()? {
+        Queued::Event(ev) => return Some(json!({ "type": "event", "event": ev }).to_string()),
+        Queued::Line(line) => return Some(line),
+        Queued::Update { newest, deltas } => (newest, deltas),
+    };
+    let mut d = deltas.remove(0);
+    let event = if delta_mode {
+        json!({"type": "message_update", "assistantMessageEvent": d})
+    } else {
+        let mut ev = serde_json::to_value(&newest).unwrap_or(Value::Null);
+        if let Some(partial) = ev["assistantMessageEvent"].get("partial").cloned() {
+            d["partial"] = partial;
+        }
+        ev["assistantMessageEvent"] = d;
+        ev
+    };
+    if !deltas.is_empty() {
+        pending.push_front(Queued::Update { newest, deltas });
+    }
+    Some(json!({"type": "event", "event": event}).to_string())
+}
+
+/// Turn output forwarder (D-74). Events are written before interaction lines that arrived
+/// after them; while the writer is full it keeps reading, so queued updates coalesce.
+async fn forward_turn(
+    mut ev_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    mut lines_rx: mpsc::UnboundedReceiver<String>,
+    out: LineTx,
+    cancelled: CancellationToken,
+    delta_mode: Arc<AtomicBool>,
+) -> Option<String> {
+    let mut end = None;
+    let mut pending: VecDeque<Queued> = VecDeque::new();
+    let (mut events_open, mut lines_open) = (true, true);
+    // `agent_end` is withheld (D-14); updates after cancel are dropped.
+    let mut take = |ev: AgentEvent, pending: &mut VecDeque<Queued>| {
+        if cancelled.is_cancelled()
+            && matches!(
+                ev,
+                AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
+            )
+        {
+            return;
+        }
+        if matches!(ev, AgentEvent::AgentEnd { .. }) {
+            end = Some(json!({ "type": "event", "event": ev }).to_string());
+        } else {
+            queue_event(pending, ev);
+        }
+    };
+    while events_open || lines_open || !pending.is_empty() {
+        tokio::select! {
+            biased;
+            ev = ev_rx.recv(), if events_open => match ev {
+                Some(ev) => {
+                    take(ev, &mut pending);
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        take(ev, &mut pending);
+                    }
+                }
+                None => events_open = false,
+            },
+            line = lines_rx.recv(), if lines_open => match line {
+                Some(line) => pending.push_back(Queued::Line(line)),
+                None => lines_open = false,
+            },
+            _ = out.wait_capacity(), if !pending.is_empty() => {
+                if let Some(line) = pop_line(&mut pending, delta_mode.load(Ordering::Relaxed))
+                    && out.send(line).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    drop(take);
+    end
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -181,6 +414,11 @@ pub enum RpcCommand {
     },
     Reset {
         id: Option<String>,
+    },
+    /// D-74: `full` (default) or `delta` `message_update` payloads.
+    SetEventMode {
+        id: Option<String>,
+        mode: String,
     },
     Shutdown {
         id: Option<String>,
@@ -532,7 +770,7 @@ where
                 }
             };
             let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
-            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+            let (out_tx, mut out_rx) = line_channel();
 
             harness
                 .interaction_broker()
@@ -694,7 +932,7 @@ async fn await_mcp(p: &mut Option<PendingMcp>) -> Result<McpManager, tokio::task
 fn attach_ready(
     harness: &mut Harness,
     res: Result<McpManager, tokio::task::JoinError>,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &impl LineSink,
 ) {
     let mut extra = Vec::new();
     match res {
@@ -750,7 +988,7 @@ async fn wait_mcp_ready(
     cmd_rx: &mut mpsc::Receiver<RpcCommand>,
     replay: &mut VecDeque<RpcCommand>,
     cancel: &CancellationToken,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
 ) -> McpWait {
@@ -793,7 +1031,7 @@ async fn wait_and_attach(
     cmd_rx: &mut mpsc::Receiver<RpcCommand>,
     replay: &mut VecDeque<RpcCommand>,
     cancel: &CancellationToken,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
 ) -> Option<McpWait> {
@@ -820,7 +1058,7 @@ pub async fn drive_rpc_session<P: ModelProvider + 'static>(
     harness: Harness,
     provider: P,
     cmd_rx: mpsc::Receiver<RpcCommand>,
-    out_tx: mpsc::UnboundedSender<String>,
+    out_tx: LineTx,
     cancel: CancellationToken,
 ) {
     drive_rpc_session_observed(
@@ -839,7 +1077,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
     harness: Harness,
     provider: P,
     mut cmd_rx: mpsc::Receiver<RpcCommand>,
-    out_tx: mpsc::UnboundedSender<String>,
+    out_tx: LineTx,
     cancel: CancellationToken,
     busy: Arc<AtomicBool>,
 ) {
@@ -859,6 +1097,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
     let mut idle = Some((harness, provider));
     let mut active: Option<ActiveTurn<P>> = None;
     let mut trust_prompted = false;
+    let delta_mode = Arc::new(AtomicBool::new(false));
     let mut pending_trust: Option<(InteractionRequest, String)> = None;
     let permissions_locked = idle
         .as_ref()
@@ -930,6 +1169,15 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             cancel_all_interactions(&interactions, &turn.lines);
                             turn.cancel.cancel();
                             send_ok(&turn.lines, id, "abort", json!({"aborted": true}));
+                        }
+                        RpcCommand::SetEventMode { id, mode } => {
+                            match mode.as_str() {
+                                "full" | "delta" => {
+                                    delta_mode.store(mode == "delta", Ordering::Relaxed);
+                                    send_ok(&turn.lines, id, "set_event_mode", json!({"mode": mode}));
+                                }
+                                _ => send_err(&turn.lines, id, "set_event_mode", "mode must be \"full\" or \"delta\""),
+                            }
                         }
                         RpcCommand::Steer { id, message } => {
                             queues.steer(message);
@@ -1260,6 +1508,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         TurnEntry::Prompt(message),
                         &out_tx,
                         &cancel,
+                        delta_mode.clone(),
                     ));
                 }
             }
@@ -1305,7 +1554,23 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     TurnEntry::Continue,
                     &out_tx,
                     &cancel,
+                    delta_mode.clone(),
                 ));
+            }
+            RpcCommand::SetEventMode { id, mode } => {
+                idle = Some((harness, provider));
+                match mode.as_str() {
+                    "full" | "delta" => {
+                        delta_mode.store(mode == "delta", Ordering::Relaxed);
+                        send_ok(&out_tx, id, "set_event_mode", json!({"mode": mode}));
+                    }
+                    _ => send_err(
+                        &out_tx,
+                        id,
+                        "set_event_mode",
+                        "mode must be \"full\" or \"delta\"",
+                    ),
+                }
             }
             RpcCommand::Steer { id, message } => {
                 harness.steer(message);
@@ -1813,6 +2078,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         TurnEntry::Prompt(deferred_msg),
                         &out_tx,
                         &cancel,
+                        delta_mode.clone(),
                     ));
                 } else {
                     idle = Some((harness, provider));
@@ -1942,6 +2208,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 TurnEntry::Prompt(deferred_msg),
                                 &out_tx,
                                 &cancel,
+                                delta_mode.clone(),
                             ));
                         }
                     } else {
@@ -1995,53 +2262,21 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     mut harness: Harness,
     mut provider: P,
     entry: TurnEntry,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &LineTx,
     cancel: &CancellationToken,
+    delta_mode: Arc<AtomicBool>,
 ) -> ActiveTurn<P> {
     let turn_cancel = cancel.child_token();
     let (done_tx, done_rx) = oneshot::channel();
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-    let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
-    let out_forward = out_tx.clone();
-    let ev_cancel = turn_cancel.clone();
-    let forwarder = tokio::spawn(async move {
-        let mut end = None;
-        loop {
-            // Events first: an event sent before a request is already queued when the
-            // request arrives, so `biased` writes it first.
-            tokio::select! {
-                biased;
-                ev = ev_rx.recv() => {
-                    let Some(ev) = ev else { break };
-                    if ev_cancel.is_cancelled()
-                        && matches!(
-                            ev,
-                            AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
-                        )
-                    {
-                        continue;
-                    }
-                    let is_end = matches!(ev, AgentEvent::AgentEnd { .. });
-                    let line = json!({ "type": "event", "event": ev }).to_string();
-                    if is_end {
-                        end = Some(line);
-                    } else if out_forward.send(line).is_err() {
-                        return end;
-                    }
-                }
-                Some(line) = lines_rx.recv() => {
-                    if out_forward.send(line).is_err() {
-                        return end;
-                    }
-                }
-            }
-        }
-        // Events closed: write lines still queued until the session loop drops the sender.
-        while let Some(line) = lines_rx.recv().await {
-            let _ = out_forward.send(line);
-        }
-        end
-    });
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (lines_tx, lines_rx) = mpsc::unbounded_channel::<String>();
+    let forwarder = tokio::spawn(forward_turn(
+        ev_rx,
+        lines_rx,
+        out_tx.clone(),
+        turn_cancel.clone(),
+        delta_mode,
+    ));
 
     let tc = turn_cancel.clone();
     tokio::task::spawn_blocking(move || {
@@ -2085,7 +2320,7 @@ fn apply_live_permissions(snap: &mut HarnessStateSnapshot, interactions: &Intera
     snap.pending_interactions = perm.pending_count;
 }
 
-fn emit_interaction_request(out_tx: &mpsc::UnboundedSender<String>, req: &InteractionRequest) {
+fn emit_interaction_request(out_tx: &impl LineSink, req: &InteractionRequest) {
     let _ = out_tx.send(
         json!({
             "type": "interaction_request",
@@ -2096,7 +2331,7 @@ fn emit_interaction_request(out_tx: &mpsc::UnboundedSender<String>, req: &Intera
 }
 
 fn emit_interaction_resolved(
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &impl LineSink,
     request_id: &str,
     status: &str,
     decision: Option<&str>,
@@ -2112,10 +2347,7 @@ fn emit_interaction_resolved(
     let _ = out_tx.send(obj.to_string());
 }
 
-fn cancel_all_interactions(
-    interactions: &InteractionBroker,
-    out_tx: &mpsc::UnboundedSender<String>,
-) {
+fn cancel_all_interactions(interactions: &InteractionBroker, out_tx: &impl LineSink) {
     for rid in interactions.cancel_all() {
         emit_interaction_resolved(out_tx, &rid, "cancelled", None);
     }
@@ -2205,7 +2437,7 @@ fn checked_model_spec(
     Ok(spec)
 }
 
-fn send_ok(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &str, data: Value) {
+fn send_ok(tx: &impl LineSink, id: Option<String>, command: &str, data: Value) {
     let mut obj = json!({
         "type": "response",
         "command": command,
@@ -2239,7 +2471,7 @@ pub fn parse_rpc_command(text: &str) -> Result<RpcCommand, String> {
     })
 }
 
-fn send_err(tx: &mpsc::UnboundedSender<String>, id: Option<String>, command: &str, error: &str) {
+fn send_err(tx: &impl LineSink, id: Option<String>, command: &str, error: &str) {
     let mut obj = json!({
         "type": "response",
         "command": command,
@@ -2419,5 +2651,112 @@ mod session_name_tests {
                 "{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod forwarder_tests {
+    use super::*;
+    use crate::agent::types::Message;
+
+    fn msg() -> Message {
+        Message::User {
+            content: crate::agent::types::UserContent::Text("m".into()),
+            metadata: Default::default(),
+        }
+    }
+
+    fn update(delta: &str) -> AgentEvent {
+        AgentEvent::MessageUpdate {
+            message: msg(),
+            assistant_message_event: json!({"type":"text_delta","contentIndex":0,"delta":delta,"partial":{}}),
+        }
+    }
+
+    /// Runs the forwarder over pre-filled channels; returns the written lines.
+    async fn run(events: Vec<AgentEvent>, delta: bool) -> Vec<Value> {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (lines_tx, lines_rx) = mpsc::unbounded_channel();
+        let (out, mut out_rx) = line_channel();
+        for ev in events {
+            ev_tx.send(ev).unwrap();
+        }
+        lines_tx.send("after".to_string()).unwrap();
+        drop((ev_tx, lines_tx));
+        forward_turn(
+            ev_rx,
+            lines_rx,
+            out,
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(delta)),
+        )
+        .await;
+        let mut v = Vec::new();
+        while let Some(l) = out_rx.recv().await {
+            v.push(serde_json::from_str(&l).unwrap_or(Value::String(l)));
+        }
+        v
+    }
+
+    fn burst() -> Vec<AgentEvent> {
+        let mut e = vec![AgentEvent::TurnStart];
+        e.extend((0..50).map(|i| update(&format!("{i},"))));
+        e.push(AgentEvent::TurnEnd {
+            message: msg(),
+            tool_results: vec![],
+        });
+        e
+    }
+
+    #[tokio::test]
+    async fn queued_updates_coalesce_in_order() {
+        let full = run(burst(), false).await;
+        let kinds: Vec<_> = full
+            .iter()
+            .map(|v| v["event"]["type"].as_str().unwrap_or("after"))
+            .collect();
+        assert_eq!(kinds, ["turn_start", "message_update", "turn_end", "after"]);
+        // Clients that append deltas still get every character; `message` is the newest.
+        let want: String = (0..50).map(|i| format!("{i},")).collect();
+        assert_eq!(
+            full[1]["event"]["assistantMessageEvent"]["delta"],
+            want.as_str()
+        );
+        assert!(full[1]["event"].get("message").is_some());
+
+        let delta = run(burst(), true).await;
+        assert_eq!(delta.len(), 4);
+        let d = &delta[1]["event"];
+        assert!(d.get("message").is_none() && d["assistantMessageEvent"].get("partial").is_none());
+        assert_eq!(d["assistantMessageEvent"]["delta"], want.as_str());
+    }
+
+    #[tokio::test]
+    async fn full_writer_makes_forwarder_wait() {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (_lines_tx, lines_rx) = mpsc::unbounded_channel();
+        let (out, mut out_rx) = line_channel();
+        for _ in 0..OUT_QUEUE_CAP {
+            out.send("x".into()).unwrap();
+        }
+        ev_tx.send(AgentEvent::TurnStart).unwrap();
+        let task = tokio::spawn(forward_turn(
+            ev_rx,
+            lines_rx,
+            out,
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            out_rx.rx.len(),
+            OUT_QUEUE_CAP,
+            "forwarder wrote past the cap"
+        );
+        out_rx.recv().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(out_rx.rx.len(), OUT_QUEUE_CAP);
+        drop((ev_tx, _lines_tx));
+        task.await.unwrap();
     }
 }

@@ -453,6 +453,7 @@ async fn wss_stream_e2e_skills_tools_and_live_deltas() {
         let val: Value = serde_json::from_str(&text).unwrap();
         if val["type"] == "event" {
             let ev = &val["event"];
+            // Full mode: appending deltas still yields the whole text after coalescing.
             if ev["type"] == "message_update" && ev["assistantMessageEvent"]["type"] == "text_delta"
             {
                 deltas.push_str(ev["assistantMessageEvent"]["delta"].as_str().unwrap());
@@ -1688,7 +1689,7 @@ async fn get_state_after_agent_end_is_idle_and_current() {
     .unwrap();
     let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "m"));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = rust_lightweight_agent::wss_stream::line_channel();
     let session = tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
         harness,
         provider,
@@ -2216,7 +2217,7 @@ async fn rpc_continue_retries_after_failed_turn() {
     let mut provider = OpenAiCompatibleProvider::new(cfg);
     harness.set_auto_retry(&mut provider, false);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = rust_lightweight_agent::wss_stream::line_channel();
     let session = tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
         harness,
         provider,
@@ -2354,4 +2355,192 @@ fn wss_isolation_warnings_name_each_leak() {
     let mut outside = isolated.clone();
     outside.allow_outside_cwd = true;
     assert!(wss_isolation_warnings(&outside)[0].contains("--allow-outside-cwd"));
+}
+
+/// Server whose mock model streams `w0 w1 ... w39 ` as 40 text deltas after `delay`.
+async fn spawn_text_server(
+    delay: Duration,
+) -> (
+    std::net::SocketAddr,
+    Arc<ClientConfig>,
+    CancellationToken,
+    TempDir,
+) {
+    let tmp = TempDir::new("wss-text");
+    let mut chunks: Vec<Value> = (0..40)
+        .map(|i| json!({"choices":[{"delta":{"content":format!("w{i} ")}}]}))
+        .collect();
+    chunks.push(json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}}));
+    let mock = spawn_mock_sse_server(vec![(delay, chunks)]).await;
+    let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let p_cfg = OpenAiCompatibleConfig::new(mock, "m");
+    tokio::spawn(serve_wss(
+        WssServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            cert_der,
+            key_der,
+            token: "limits-token".into(),
+            limits: WssLimits::default(),
+            harness: HarnessConfig {
+                cwd: tmp.path.clone(),
+                agent_dir: Some(tmp.path.join("agent-home")),
+                permission_mode: PermissionMode::Ask,
+                ..Default::default()
+            },
+        },
+        move || Ok(OpenAiCompatibleProvider::new(p_cfg.clone())),
+        cancel.clone(),
+        Some(addr_tx),
+    ));
+    (addr_rx.await.unwrap(), client_tls, cancel, tmp)
+}
+
+async fn recv_json(ws: &mut LimitedWs) -> Value {
+    loop {
+        match timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            Some(Ok(WsMessage::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(_)) => continue,
+            other => panic!("connection ended: {other:?}"),
+        }
+    }
+}
+
+fn message_text(m: &Value) -> String {
+    m["content"]
+        .as_array()
+        .map(|bs| bs.iter().filter_map(|b| b["text"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Sends `prompt` (plus optional `set_event_mode` right after it), returns lines to `agent_end`.
+async fn run_text_turn(ws: &mut LimitedWs, mode_after_prompt: Option<&str>) -> Vec<Value> {
+    ws.send(WsMessage::text(
+        json!({"id":"p","type":"prompt","message":"go"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    if let Some(mode) = mode_after_prompt {
+        ws.send(WsMessage::text(
+            json!({"id":"m","type":"set_event_mode","mode":mode}).to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let mut lines = Vec::new();
+    loop {
+        let v = recv_json(ws).await;
+        let end = v["event"]["type"] == "agent_end";
+        lines.push(v);
+        if end {
+            return lines;
+        }
+    }
+}
+
+fn updates(lines: &[Value]) -> Vec<&Value> {
+    lines
+        .iter()
+        .filter(|v| v["event"]["type"] == "message_update")
+        .collect()
+}
+
+#[tokio::test]
+async fn wss_event_mode_full_updates_are_prefix_snapshots() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::ZERO).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    let lines = run_text_turn(&mut ws, None).await;
+    let final_text = lines
+        .iter()
+        .rev()
+        .find(|v| {
+            v["event"]["type"] == "message_end" && v["event"]["message"]["role"] == "assistant"
+        })
+        .map(|v| message_text(&v["event"]["message"]))
+        .unwrap();
+    assert!(
+        final_text.starts_with("w0 ") && final_text.ends_with("w39 "),
+        "{final_text}"
+    );
+    let ups = updates(&lines);
+    assert!(!ups.is_empty());
+    let mut prev = String::new();
+    for u in &ups {
+        let t = message_text(&u["event"]["message"]);
+        assert!(t.starts_with(&prev) && final_text.starts_with(&t), "{t:?}");
+        prev = t;
+    }
+    assert_eq!(prev, final_text, "last update must equal the final message");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_event_mode_delta_has_no_message_and_deltas_sum_to_text() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::ZERO).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    ws.send(WsMessage::text(
+        json!({"id":"m","type":"set_event_mode","mode":"delta"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let v = recv_json(&mut ws).await;
+    assert_eq!(
+        (
+            v["command"].clone(),
+            v["success"].clone(),
+            v["data"]["mode"].clone()
+        ),
+        (json!("set_event_mode"), json!(true), json!("delta"))
+    );
+    let lines = run_text_turn(&mut ws, None).await;
+    let final_text = lines
+        .iter()
+        .rev()
+        .find(|v| {
+            v["event"]["type"] == "message_end" && v["event"]["message"]["role"] == "assistant"
+        })
+        .map(|v| message_text(&v["event"]["message"]))
+        .unwrap();
+    let mut got = String::new();
+    for u in updates(&lines) {
+        assert!(u["event"].get("message").is_none(), "{u}");
+        let d = &u["event"]["assistantMessageEvent"];
+        assert!(d.get("partial").is_none(), "{u}");
+        if d["type"] == "text_delta" {
+            got.push_str(d["delta"].as_str().unwrap());
+        }
+    }
+    assert_eq!(got, final_text);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn wss_set_event_mode_rejects_bad_value_and_applies_mid_turn() {
+    let (addr, tls, cancel, _tmp) = spawn_text_server(Duration::from_millis(400)).await;
+    let mut ws = connect_limited(addr, &tls).await.unwrap();
+    ws.send(WsMessage::text(
+        json!({"id":"b","type":"set_event_mode","mode":"nope"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let v = recv_json(&mut ws).await;
+    assert_eq!(
+        (v["command"].clone(), v["success"].clone()),
+        (json!("set_event_mode"), json!(false))
+    );
+    // The mock waits 400 ms before streaming: the switch lands while the turn is running.
+    let lines = run_text_turn(&mut ws, Some("delta")).await;
+    let resp = lines
+        .iter()
+        .position(|v| v["command"] == "set_event_mode")
+        .unwrap();
+    assert_eq!(lines[resp]["success"], true);
+    let ups = updates(&lines);
+    assert!(!ups.is_empty());
+    assert!(
+        ups.iter().all(|u| u["event"].get("message").is_none()),
+        "{ups:?}"
+    );
+    cancel.cancel();
 }
