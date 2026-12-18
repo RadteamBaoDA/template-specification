@@ -58,6 +58,15 @@ pub struct ProjectTrustDecisionInfo {
     pub store_path: Option<PathBuf>,
 }
 
+impl ProjectTrustDecisionInfo {
+    /// Trusted by a user decision (saved trust entry or an override such as `--trust`),
+    /// not by the default policy. Needed before repo content may run programs or grant
+    /// permissions.
+    pub fn explicitly_trusted(&self) -> bool {
+        self.trusted && matches!(self.source.as_str(), "override" | "trust-store")
+    }
+}
+
 fn normalize_dir(cwd: &Path) -> PathBuf {
     clean_path(fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
 }

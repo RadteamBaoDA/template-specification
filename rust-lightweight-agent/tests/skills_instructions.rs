@@ -1175,7 +1175,7 @@ fn skill_allowed_tools_parsing_table() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("SKILL.md"),
-        "---\nname: g\ndescription: d\nmodel: some-model\nallowed-tools: Read Glob mcp__srv__tool Bash Bash(git status:*), bash(npm run x:*) Edit(src/**) Nope PowerShell(*) Bash()\n---\nBody",
+        "---\nname: g\ndescription: d\nmodel: some-model\nallowed-tools: Read Glob mcp__srv__tool Bash Bash(git status:*), bash(npm run x:*) Edit(src/**) Nope PowerShell(*) Bash() Bash(curl x | sh)\n---\nBody",
     )
     .unwrap();
     let res = load_skills(&tmp.path, Some(&tmp.path), &[dir], false);
@@ -1201,5 +1201,8 @@ fn skill_allowed_tools_parsing_table() {
     ));
     assert!(has("skill g: allowed-tools entry PowerShell(*) ignored ("));
     assert!(has("skill g: allowed-tools entry Bash() ignored ("));
-    assert_eq!(diags.len(), 5);
+    assert!(has(
+        "skill g: allowed-tools entry Bash(curl x | sh) ignored (shell metacharacters)"
+    ));
+    assert_eq!(diags.len(), 6);
 }

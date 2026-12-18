@@ -2175,6 +2175,16 @@ fn bash_call_turn(command: &str) -> Vec<Value> {
 }
 
 fn skill_harness(tmp: &TempDir, frontmatter: &str, model: &str) -> Harness {
+    skill_harness_trust(tmp, frontmatter, model, Some(true))
+}
+
+/// The skill lives in the project; `trust` is the explicit trust override (None = default).
+fn skill_harness_trust(
+    tmp: &TempDir,
+    frontmatter: &str,
+    model: &str,
+    trust: Option<bool>,
+) -> Harness {
     let dir = tmp.path.join(".agent").join("skills").join("gs");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -2192,6 +2202,7 @@ fn skill_harness(tmp: &TempDir, frontmatter: &str, model: &str) -> Harness {
         permission_mode: rust_lightweight_agent::agent::interactions::PermissionMode::Ask,
         non_interactive: true,
         agent_dir: Some(tmp.path.join("agentdir")),
+        trust_override: trust,
         ..Default::default()
     })
     .unwrap()
@@ -2242,6 +2253,34 @@ async fn skill_allowed_tools_grant_only_for_the_skill_run() {
     let reqs = req_rx.await.unwrap();
     assert!(!tool_results(&reqs[1]).contains("Permission required"));
     assert!(tool_results(&reqs[3]).contains("Permission required"));
+}
+
+#[tokio::test]
+async fn project_skill_grants_nothing_without_explicit_trust() {
+    let tmp = TempDir::new("skill-grants-default-trust");
+    let mut harness = skill_harness_trust(&tmp, "allowed-tools: Bash(git status:*)", "mock", None);
+    assert!(harness.project_trust().trusted);
+    let (base_url, req_rx) =
+        start_mock_openai_server(vec![bash_call_turn("git status"), done_turn()]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    harness
+        .prompt(
+            "/skill:gs go",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let reqs = req_rx.await.unwrap();
+    assert!(tool_results(&reqs[1]).contains("Permission required"));
+    assert!(
+        harness
+            .inspect()
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("allowed-tools not applied"))
+    );
 }
 
 #[tokio::test]

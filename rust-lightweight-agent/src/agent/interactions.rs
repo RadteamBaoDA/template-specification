@@ -155,7 +155,7 @@ fn is_shell_tool(tool: &str) -> bool {
 }
 
 /// Characters that can chain, redirect, expand or escape; also control chars and `%`/`^` (cmd.exe).
-fn has_unsafe_char(s: &str) -> bool {
+pub(crate) fn has_unsafe_char(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
             c,

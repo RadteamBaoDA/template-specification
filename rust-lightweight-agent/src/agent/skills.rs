@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::agent::frontmatter::{parse_frontmatter, strip_frontmatter};
-use crate::agent::interactions::{CommandRule, command_rule};
+use crate::agent::interactions::{CommandRule, command_rule, has_unsafe_char};
 use crate::agent::subagents::normalize_agent_tool;
 use crate::tools::path::clean_path;
 
@@ -86,6 +86,10 @@ pub fn skill_grants(skill: &Skill) -> (SkillGrants, Vec<String>) {
         let inner = inner.strip_suffix(":*").unwrap_or(inner).trim();
         if inner.is_empty() || inner.contains('*') {
             ignore("wildcard would allow more than a listed command");
+            continue;
+        }
+        if has_unsafe_char(inner) {
+            ignore("shell metacharacters");
             continue;
         }
         grants

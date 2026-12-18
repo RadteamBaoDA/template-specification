@@ -487,9 +487,7 @@ impl Harness {
         // Computed once: rebuilds must not rerun git, and the prompt stays cache-stable.
         // `git status` can run repo-configured programs (clean filters), so it needs an
         // explicit trust decision, not the default that trusts every workspace.
-        let explicit_trust = project_trust.trusted
-            && matches!(project_trust.source.as_str(), "override" | "trust-store");
-        let env_extra = collect_env_extra(workspace.root(), explicit_trust);
+        let env_extra = collect_env_extra(workspace.root(), project_trust.explicitly_trusted());
         let prompt_opts = BuildSystemPromptOptions {
             custom_prompt: config.custom_prompt.clone(),
             force_system_prompt: None,
@@ -1279,9 +1277,20 @@ impl Harness {
                 )
                 .await;
         };
-        let grants = crate::agent::skills::skill_grants(&skill).0;
-        self.interactions
-            .set_run_grants(grants.tools, grants.commands);
+        // A project skill is repo content: it may pre-approve tools only after the user
+        // explicitly trusted the workspace, not under the default policy.
+        if skill.source == "project" && !self.project_trust.explicitly_trusted() {
+            if !skill.allowed_tools.is_empty() {
+                self.push_warning(format!(
+                    "skill {}: allowed-tools not applied (project skill in a workspace not explicitly trusted)",
+                    skill.name
+                ));
+            }
+        } else {
+            let grants = crate::agent::skills::skill_grants(&skill).0;
+            self.interactions
+                .set_run_grants(grants.tools, grants.commands);
+        }
         let _guard = RunGrantsGuard(self.interactions.clone());
         let previous = skill
             .model
