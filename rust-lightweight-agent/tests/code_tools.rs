@@ -82,6 +82,8 @@ async fn read_write_edit_grep_find_ls_and_jail() {
         [
             "read",
             "bash",
+            "shell_output",
+            "shell_kill",
             "edit",
             "write",
             "grep",
@@ -1330,7 +1332,10 @@ fn bash_guidelines_mention_background() {
     let (_tmp, reg) = lenient_registry("bash-guidelines");
     let guidelines = reg.guidelines();
     let bash = guidelines.get("bash").expect("bash guidelines");
-    assert!(bash.iter().any(|g| g.contains("2>&1 &")), "{bash:?}");
+    assert!(
+        bash.iter().any(|g| g.contains("run_in_background")),
+        "{bash:?}"
+    );
 }
 
 #[cfg(unix)]

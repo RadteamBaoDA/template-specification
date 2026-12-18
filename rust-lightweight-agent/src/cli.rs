@@ -997,9 +997,12 @@ fn apply_shell_flags(harness: &mut HarnessConfig, no_shell: bool, allow_shell: b
             };
             harness.selected_tools = base.iter().map(|s| (*s).to_owned()).collect();
         }
-        harness
-            .selected_tools
-            .retain(|t| t != "bash" && t != "powershell");
+        harness.selected_tools.retain(|t| {
+            !matches!(
+                t.as_str(),
+                "bash" | "powershell" | "shell_output" | "shell_kill"
+            )
+        });
         return;
     }
     if allow_shell

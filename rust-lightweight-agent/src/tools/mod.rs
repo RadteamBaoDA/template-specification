@@ -32,6 +32,8 @@ use crate::tools::path::WorkspaceRoot;
 pub const DEFAULT_CODING_TOOLS: &[&str] = &[
     "read",
     "bash",
+    "shell_output",
+    "shell_kill",
     "edit",
     "write",
     "grep",
@@ -46,6 +48,8 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "read",
     "bash",
     "powershell",
+    "shell_output",
+    "shell_kill",
     "edit",
     "write",
     "grep",
@@ -97,6 +101,8 @@ pub struct ToolRegistry {
     file_times: FileTimes,
     /// Test-only escape hatch (D-71): lets `web_fetch` reach loopback/private hosts. Not reachable from the CLI or model.
     web_fetch_allow_private: bool,
+    /// D-72: background shells of this registry; killed when the last clone is dropped.
+    background: Arc<shell::BackgroundShells>,
 }
 
 impl ToolRegistry {
@@ -113,7 +119,7 @@ impl ToolRegistry {
     ) -> Result<Self, String> {
         let mut tools = BTreeMap::new();
         let mut order = Vec::new();
-        let requested: Vec<String> = if selected.is_empty() {
+        let mut requested: Vec<String> = if selected.is_empty() {
             let defaults = if read_only_mode {
                 READ_ONLY_TOOLS
             } else {
@@ -123,6 +129,14 @@ impl ToolRegistry {
         } else {
             selected.to_vec()
         };
+        // shell_output/shell_kill go with the shell tools: added when one is selected, else dropped.
+        let has_shell = requested.iter().any(|t| t == "bash" || t == "powershell");
+        requested.retain(|t| has_shell || !matches!(t.as_str(), "shell_output" | "shell_kill"));
+        for name in ["shell_output", "shell_kill"] {
+            if has_shell && !requested.iter().any(|t| t == name) {
+                requested.push(name.into());
+            }
+        }
 
         for name in requested {
             let meta = builtin_metadata(&name)?;
@@ -149,6 +163,7 @@ impl ToolRegistry {
             mutation_queue: file_mutation_queue::FileMutationQueue::new(),
             file_times: FileTimes::default(),
             web_fetch_allow_private: false,
+            background: Arc::default(),
         })
     }
 
@@ -525,6 +540,22 @@ impl ToolRegistry {
                 "bash" | "powershell" => {
                     let _ = shell::validate_input(&prepared.arguments)?;
                 }
+                "shell_output" | "shell_kill" => {
+                    let wait = prepared.arguments.get("wait_ms");
+                    if !matches!(wait, None | Some(Value::Number(_))) {
+                        return Err("wait_ms must be an integer".into());
+                    }
+                    if prepared.name == "shell_kill" && wait.is_some() {
+                        return Err("shell_kill takes only shell_id".into());
+                    }
+                    if !prepared
+                        .arguments
+                        .get("shell_id")
+                        .is_some_and(Value::is_string)
+                    {
+                        return Err("shell_id is required".into());
+                    }
+                }
                 "update_plan" => {
                     let _ = plan::validate_input(&prepared.arguments)?;
                 }
@@ -692,9 +723,12 @@ impl ToolRegistry {
                     args,
                     cancel,
                     progress_tx,
+                    &self.background,
                 )
                 .await
             }
+            "shell_output" => self.background.output(args, cancel).await,
+            "shell_kill" => self.background.kill(args).await,
             "powershell" => {
                 shell::execute_with_progress(
                     shell::ShellKind::PowerShell,
@@ -703,6 +737,7 @@ impl ToolRegistry {
                     args,
                     cancel,
                     progress_tx,
+                    &self.background,
                 )
                 .await
             }
@@ -1076,6 +1111,24 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             parameters: shell::schema(shell::ShellKind::PowerShell),
             prompt_snippet: shell::snippet(shell::ShellKind::PowerShell).into(),
             prompt_guidelines: shell::guidelines(shell::ShellKind::PowerShell),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "shell_output" => Ok(ToolMetadata {
+            name: "shell_output".into(),
+            description: shell::background::output_description(),
+            parameters: shell::background::output_schema(),
+            prompt_snippet: "Read output and status of a background shell".into(),
+            prompt_guidelines: Vec::new(),
+            read_only: false,
+            origin: ToolOrigin::System,
+        }),
+        "shell_kill" => Ok(ToolMetadata {
+            name: "shell_kill".into(),
+            description: shell::background::kill_description().into(),
+            parameters: shell::background::kill_schema(),
+            prompt_snippet: "Kill a background shell".into(),
+            prompt_guidelines: Vec::new(),
             read_only: false,
             origin: ToolOrigin::System,
         }),

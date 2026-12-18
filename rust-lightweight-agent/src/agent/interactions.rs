@@ -415,7 +415,11 @@ impl InteractionBroker {
         command: Option<&str>,
         workdir: Option<&str>,
     ) -> PermissionDecision {
-        if matches!(tool_name, "ask_user" | "update_plan") {
+        // shell_output/shell_kill only touch shells whose command was already approved.
+        if matches!(
+            tool_name,
+            "ask_user" | "update_plan" | "shell_output" | "shell_kill"
+        ) {
             return PermissionDecision::Allow;
         }
         let guard = self.inner.lock().unwrap();
@@ -655,7 +659,12 @@ pub fn build_permission_request(tool_call: &ToolCall, args: &Fields) -> Interact
             if let Some(real) = args.get("command").and_then(Value::as_str) {
                 payload["allowSessionScope"] = json!(session_scope_label(real));
             }
-            (format!("Run shell command:\n{cmd}"), payload)
+            let bg = if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                " (background)"
+            } else {
+                ""
+            };
+            (format!("Run shell command{bg}:\n{cmd}"), payload)
         }
         "edit" | "write" | "read" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("<path>");

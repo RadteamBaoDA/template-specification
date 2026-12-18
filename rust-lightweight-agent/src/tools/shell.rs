@@ -43,6 +43,15 @@ static OUTPUT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Upper bound on bytes written to a command's spill file (D-44).
 pub const MAX_SPILL_BYTES: u64 = 32 << 20;
 
+pub mod background;
+pub use background::BackgroundShells;
+
+/// Handle that kills a Windows process tree (D-69); nothing on Unix (process groups).
+#[cfg(windows)]
+type ProcJob = crate::winjob::Job;
+#[cfg(not(windows))]
+type ProcJob = ();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
     Bash,
@@ -65,6 +74,8 @@ pub struct ShellInput {
     pub command: String,
     pub timeout: Option<f64>,
     pub workdir: Option<String>,
+    /// D-72: return at once with a shell id; `timeout` is ignored.
+    pub run_in_background: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +132,8 @@ pub fn schema(kind: ShellKind) -> Value {
         "properties": {
             "command": { "type": "string", "description": desc },
             "timeout": { "type": "number", "description": format!("Timeout in seconds (optional, default {DEFAULT_TIMEOUT_SECONDS}, max {MAX_TIMEOUT_SECONDS})") },
-            "workdir": { "type": "string", "description": "Directory to run the command in (default: the workspace root). Use this instead of `cd`." }
+            "workdir": { "type": "string", "description": "Directory to run the command in (default: the workspace root). Use this instead of `cd`." },
+            "run_in_background": { "type": "boolean", "description": "Start the command and return a shell_id at once (timeout is ignored). Read its output with shell_output and stop it with shell_kill." }
         },
         "required": ["command"],
         "additionalProperties": false
@@ -135,16 +147,8 @@ pub fn snippet(kind: ShellKind) -> &'static str {
     }
 }
 
-pub fn guidelines(kind: ShellKind) -> Vec<String> {
-    // D-50: guidance only; there is no background-process tool.
-    let background = match kind {
-        ShellKind::Bash => {
-            "For long-running processes (dev servers, watchers) start them in the background with output redirected, e.g. `cmd > /tmp/app.log 2>&1 &`, then read the log; the call returns about 2 s after the shell exits."
-        }
-        ShellKind::PowerShell => {
-            "For long-running processes (dev servers, watchers) start them detached with output redirected, e.g. `Start-Process -NoNewWindow -RedirectStandardOutput app.log <program>`, then read the log."
-        }
-    };
+pub fn guidelines(_kind: ShellKind) -> Vec<String> {
+    let background = "For long-running processes (dev servers, watchers) set `run_in_background: true`, then read the output with `shell_output` and stop it with `shell_kill`; at most 8 run at once.";
     vec![
         "You can inspect AGENT_* environment variables for current model and session details."
             .into(),
@@ -162,16 +166,6 @@ pub fn description(kind: ShellKind) -> String {
         DEFAULT_MAX_BYTES / 1024,
         os = std::env::consts::OS,
     )
-}
-
-pub async fn execute(
-    kind: ShellKind,
-    workspace: &WorkspaceRoot,
-    session_env: &ShellSessionEnv,
-    args: &Fields,
-    cancel: &CancellationToken,
-) -> Result<AgentToolResult, String> {
-    execute_with_progress(kind, workspace, session_env, args, cancel, None).await
 }
 
 /// Captured command output: a bounded tail ring plus a spill file once output passes the cap.
@@ -319,6 +313,113 @@ fn progress_event(delta: &[u8], total: usize, streaming: bool) -> Value {
     })
 }
 
+/// Spawns the shell for `command` in its own process group (Unix) or Job Object (Windows).
+/// The job has KILL_ON_JOB_CLOSE only when `kill_on_close` (background shells, D-69/D-72); a
+/// foreground job is only terminated on abort/timeout, so a daemon left by a finished
+/// command survives, as on Unix.
+fn spawn_shell(
+    kind: ShellKind,
+    resolved: &ResolvedShell,
+    command: String,
+    cwd: &Path,
+    session_env: &ShellSessionEnv,
+    kill_on_close: bool,
+) -> Result<(Child, Option<ProcJob>), String> {
+    let mut cmd = Command::new(&resolved.program);
+    cmd.current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    // Secret-scrubbed env, then clean AGENT_* vars and expose active session metadata.
+    cmd.env_clear();
+    cmd.envs(scrubbed_env(&session_env.shell_env_passthrough));
+    cmd.env_remove("AGENT_SESSION_ID")
+        .env_remove("AGENT_SESSION_FILE")
+        .env_remove("AGENT_PROVIDER")
+        .env_remove("AGENT_MODEL")
+        .env_remove("AGENT_REASONING_LEVEL");
+    if let Some(ref provider) = session_env.provider {
+        cmd.env("AGENT_PROVIDER", provider);
+    }
+    if let Some(ref model) = session_env.model {
+        cmd.env("AGENT_MODEL", model);
+    }
+    if let Some(ref level) = session_env.reasoning_level {
+        cmd.env("AGENT_REASONING_LEVEL", level);
+    }
+    // Plain output for tools that check these (D-47). No session option covers these
+    // names, so they are set after the scrubbed env and win over an inherited value.
+    cmd.env("NO_COLOR", "1").env("TERM", "dumb");
+
+    let effective_command = match kind {
+        ShellKind::Bash => command,
+        ShellKind::PowerShell => {
+            if std::env::var_os("POWERSHELL_TELEMETRY_OPTOUT").is_none() {
+                cmd.env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+            }
+            let is_win_ps = resolved
+                .program
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"));
+            let suffix = if is_win_ps && !command.ends_with('`') {
+                WINDOWS_POWERSHELL_EXIT_SUFFIX
+            } else {
+                ""
+            };
+            format!("{UTF8_OUTPUT_PREFIX}{command}{suffix}")
+        }
+    };
+
+    cmd.args(&resolved.args);
+    match resolved.transport {
+        CommandTransport::Argv => {
+            cmd.arg(&effective_command);
+            cmd.stdin(Stdio::null());
+        }
+        CommandTransport::Env => {
+            cmd.env(SHELL_COMMAND_ENV_VAR, &effective_command);
+            cmd.stdin(Stdio::null());
+        }
+        CommandTransport::Stdin => {
+            cmd.stdin(Stdio::piped());
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to spawn shell: {err}"))?;
+
+    if resolved.transport == CommandTransport::Stdin
+        && let Some(mut stdin_pipe) = child.stdin.take()
+    {
+        let _ = stdin_pipe.write_all(effective_command.as_bytes());
+    }
+
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        crate::winjob::Job::with_process(child.as_raw_handle(), kill_on_close)
+    };
+    #[cfg(not(windows))]
+    let job = {
+        let _ = kill_on_close;
+        None
+    };
+    Ok((child, job))
+}
+
 pub async fn execute_with_progress(
     kind: ShellKind,
     workspace: &WorkspaceRoot,
@@ -326,6 +427,7 @@ pub async fn execute_with_progress(
     args: &Fields,
     cancel: &CancellationToken,
     progress_tx: Option<mpsc::UnboundedSender<Value>>,
+    shells: &BackgroundShells,
 ) -> Result<AgentToolResult, String> {
     let input = validate_input(args)?;
     let timeout_duration = resolve_timeout(input.timeout)?;
@@ -356,6 +458,10 @@ pub async fn execute_with_progress(
         ShellKind::PowerShell => resolve_powershell_config()?,
     };
 
+    if input.run_in_background == Some(true) {
+        return shells.start(kind, &resolved, input.command, &cwd, session_env);
+    }
+
     let command = input.command;
     let timeout_secs_label = input.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     let cancel_token = cancel.clone();
@@ -366,87 +472,8 @@ pub async fn execute_with_progress(
     let (exit_code, signal, state, wall_time_seconds, interrupted) =
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let mut cmd = Command::new(&resolved.program);
-            cmd.current_dir(&cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-
-            // Secret-scrubbed env, then clean AGENT_* vars and expose active session metadata.
-            cmd.env_clear();
-            cmd.envs(scrubbed_env(&session_env_clone.shell_env_passthrough));
-            cmd.env_remove("AGENT_SESSION_ID")
-                .env_remove("AGENT_SESSION_FILE")
-                .env_remove("AGENT_PROVIDER")
-                .env_remove("AGENT_MODEL")
-                .env_remove("AGENT_REASONING_LEVEL");
-            if let Some(ref provider) = session_env_clone.provider {
-                cmd.env("AGENT_PROVIDER", provider);
-            }
-            if let Some(ref model) = session_env_clone.model {
-                cmd.env("AGENT_MODEL", model);
-            }
-            if let Some(ref level) = session_env_clone.reasoning_level {
-                cmd.env("AGENT_REASONING_LEVEL", level);
-            }
-            // Plain output for tools that check these (D-47). No session option covers these
-            // names, so they are set after the scrubbed env and win over an inherited value.
-            cmd.env("NO_COLOR", "1").env("TERM", "dumb");
-
-            let effective_command = match kind {
-                ShellKind::Bash => command,
-                ShellKind::PowerShell => {
-                    if std::env::var_os("POWERSHELL_TELEMETRY_OPTOUT").is_none() {
-                        cmd.env("POWERSHELL_TELEMETRY_OPTOUT", "1");
-                    }
-                    let is_win_ps = resolved
-                        .program
-                        .file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(|n| n.eq_ignore_ascii_case("powershell.exe"));
-                    let suffix = if is_win_ps && !command.ends_with('`') {
-                        WINDOWS_POWERSHELL_EXIT_SUFFIX
-                    } else {
-                        ""
-                    };
-                    format!("{UTF8_OUTPUT_PREFIX}{command}{suffix}")
-                }
-            };
-
-            cmd.args(&resolved.args);
-            match resolved.transport {
-                CommandTransport::Argv => {
-                    cmd.arg(&effective_command);
-                    cmd.stdin(Stdio::null());
-                }
-                CommandTransport::Env => {
-                    cmd.env(SHELL_COMMAND_ENV_VAR, &effective_command);
-                    cmd.stdin(Stdio::null());
-                }
-                CommandTransport::Stdin => {
-                    cmd.stdin(Stdio::piped());
-                }
-            }
-
-            let mut child = cmd
-                .spawn()
-                .map_err(|err| format!("Failed to spawn shell: {err}"))?;
-
-            if resolved.transport == CommandTransport::Stdin
-                && let Some(mut stdin_pipe) = child.stdin.take()
-            {
-                let _ = stdin_pipe.write_all(effective_command.as_bytes());
-            }
+            let (mut child, job) =
+                spawn_shell(kind, &resolved, command, &cwd, &session_env_clone, false)?;
 
             let state = Arc::new(Mutex::new(OutState {
                 ring: Vec::new(),
@@ -459,13 +486,6 @@ pub async fn execute_with_progress(
                 pending: progress_tx.as_ref().map(|_| Vec::new()),
                 detached: false,
             }));
-            // Job without KILL_ON_JOB_CLOSE: only abort/timeout kill the tree, as on Unix; a
-            // background process left by a finished command survives (D-69).
-            #[cfg(windows)]
-            let job = {
-                use std::os::windows::io::AsRawHandle;
-                crate::winjob::Job::with_process(child.as_raw_handle(), false)
-            };
             let (done_tx, done_rx) = std_mpsc::channel();
             spawn_reader(child.stdout.take(), state.clone(), done_tx.clone());
             spawn_reader(child.stderr.take(), state.clone(), done_tx);
@@ -474,22 +494,14 @@ pub async fn execute_with_progress(
             let mut last_emit_at = Instant::now();
             let status = loop {
                 if cancel_token.is_cancelled() {
-                    terminate(
-                        &mut child,
-                        #[cfg(windows)]
-                        job.as_ref(),
-                    );
+                    terminate(&mut child, job.as_ref());
                     interrupted = Some(Interrupt::Aborted);
                     break None;
                 }
                 if let Some(limit) = timeout_duration
                     && started.elapsed() >= limit
                 {
-                    terminate(
-                        &mut child,
-                        #[cfg(windows)]
-                        job.as_ref(),
-                    );
+                    terminate(&mut child, job.as_ref());
                     interrupted = Some(Interrupt::TimedOut);
                     break None;
                 }
@@ -926,8 +938,10 @@ fn find_executables_on_path(executable: &str) -> Vec<PathBuf> {
 
 /// Kill the leader and its descendants: Unix TERM to the process group, KILL after 3 s;
 /// Windows `TerminateJobObject`, `taskkill /T /F` when there is no job.
-fn terminate(child: &mut Child, #[cfg(windows)] job: Option<&crate::winjob::Job>) {
+fn terminate(child: &mut Child, job: Option<&ProcJob>) {
     let pid = child.id();
+    #[cfg(unix)]
+    let _ = job;
     #[cfg(unix)]
     {
         signal_group(pid, "-TERM");

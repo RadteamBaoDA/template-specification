@@ -818,6 +818,8 @@ async fn cli_run_executes_bash_and_inspect_no_shell_disables_shell() {
         .collect();
     assert!(!no_shell_tools.contains(&"bash"));
     assert!(!no_shell_tools.contains(&"powershell"));
+    assert!(!no_shell_tools.contains(&"shell_output"));
+    assert!(!no_shell_tools.contains(&"shell_kill"));
     assert!(no_shell_tools.contains(&"read"));
     assert!(no_shell_tools.contains(&"edit"));
 
