@@ -1097,3 +1097,61 @@ fn untrusted_workspace_drops_project_instructions_but_keeps_agent_dir() {
         .collect();
     assert_eq!(got, vec!["User rule"]);
 }
+
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn untrusted_workspace_prompt_has_date_and_branch_but_no_git_status() {
+    let tmp = TempDir::new("env-untrusted");
+    let proj = tmp.path.join("repo");
+    fs::create_dir_all(proj.join(".git")).unwrap();
+    fs::write(
+        proj.join(".git").join("HEAD"),
+        "ref: refs/heads/feature/a\n",
+    )
+    .unwrap();
+    fs::create_dir_all(proj.join(".agent").join("prompts")).unwrap();
+    fs::write(proj.join(".agent").join("prompts").join("p.md"), "x").unwrap();
+    let h = Harness::new(HarnessConfig {
+        cwd: proj,
+        agent_dir: Some(tmp.path.join("agent-home")),
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!h.project_trust().trusted);
+    let p = h.system_prompt();
+    assert!(p.contains("Date: "), "{p}");
+    assert!(p.contains("Git branch: feature/a"), "{p}");
+    assert!(!p.contains("Git status:"), "{p}");
+}
+
+#[test]
+fn trusted_git_repo_prompt_has_git_status() {
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new("env-trusted");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&tmp.path)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    fs::write(tmp.path.join("new.txt"), "hi").unwrap();
+    let h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
+        default_project_trust: DefaultProjectTrust::Always,
+        ..Default::default()
+    })
+    .unwrap();
+    let p = h.system_prompt();
+    assert!(p.contains("Git status:\n## "), "{p}");
+    assert!(p.contains("?? new.txt"), "{p}");
+}

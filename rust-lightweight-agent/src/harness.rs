@@ -21,7 +21,7 @@ use crate::agent::interactions::{
 };
 use crate::agent::prompt::{
     BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
-    build_system_prompt_state, expand_prompt_template, load_prompt_templates,
+    build_system_prompt_state, collect_env_extra, expand_prompt_template, load_prompt_templates,
 };
 use crate::agent::skills::{
     DiagnosticKind, MAX_SKILL_DESCRIPTIONS_CHARS, ResourceDiagnostic, Skill, expand_skill_command,
@@ -286,6 +286,7 @@ pub struct Harness {
     mcp_diagnostics: Vec<String>,
     diagnostics: Vec<ResourceDiagnostic>,
     templates: Vec<PromptTemplate>,
+    env_extra: Vec<String>,
     system_prompt: String,
     system_sections: Vec<(String, String)>,
     baseline_system: Message,
@@ -465,6 +466,8 @@ impl Harness {
             });
         }
 
+        // Computed once: rebuilds must not rerun git, and the prompt stays cache-stable.
+        let env_extra = collect_env_extra(workspace.root(), project_trust.trusted);
         let prompt_opts = BuildSystemPromptOptions {
             custom_prompt: config.custom_prompt.clone(),
             force_system_prompt: None,
@@ -481,6 +484,7 @@ impl Harness {
             skills: skill_res.skills.clone(),
             custom_agents: custom_agents.clone(),
             mcp_instructions: Vec::new(),
+            env_extra: env_extra.clone(),
         };
 
         let prompt_state = build_system_prompt_state(&prompt_opts)?;
@@ -513,6 +517,7 @@ impl Harness {
             mcp_diagnostics: init_mcp_diags,
             diagnostics,
             templates,
+            env_extra,
             system_prompt,
             system_sections,
             baseline_system: baseline_system.clone(),
@@ -1037,6 +1042,7 @@ impl Harness {
             skills: self.skills.clone(),
             custom_agents: self.custom_agents.clone(),
             mcp_instructions: self.mcp_instructions.clone(),
+            env_extra: self.env_extra.clone(),
         };
         let prompt_state = build_system_prompt_state(&prompt_opts)?;
         self.system_prompt = build_system_prompt(&prompt_opts)?;
