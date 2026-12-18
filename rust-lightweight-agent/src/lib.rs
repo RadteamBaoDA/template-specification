@@ -7,5 +7,7 @@ pub mod plan;
 pub mod provider;
 pub mod session;
 pub mod tools;
+#[cfg(windows)]
+pub mod winjob;
 pub mod wire;
 pub mod wss_stream;

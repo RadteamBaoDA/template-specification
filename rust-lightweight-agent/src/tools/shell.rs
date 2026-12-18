@@ -459,6 +459,13 @@ pub async fn execute_with_progress(
                 pending: progress_tx.as_ref().map(|_| Vec::new()),
                 detached: false,
             }));
+            // Job without KILL_ON_JOB_CLOSE: only abort/timeout kill the tree, as on Unix; a
+            // background process left by a finished command survives (D-69).
+            #[cfg(windows)]
+            let job = {
+                use std::os::windows::io::AsRawHandle;
+                crate::winjob::Job::with_process(child.as_raw_handle(), false)
+            };
             let (done_tx, done_rx) = std_mpsc::channel();
             spawn_reader(child.stdout.take(), state.clone(), done_tx.clone());
             spawn_reader(child.stderr.take(), state.clone(), done_tx);
@@ -467,14 +474,22 @@ pub async fn execute_with_progress(
             let mut last_emit_at = Instant::now();
             let status = loop {
                 if cancel_token.is_cancelled() {
-                    terminate(&mut child);
+                    terminate(
+                        &mut child,
+                        #[cfg(windows)]
+                        job.as_ref(),
+                    );
                     interrupted = Some(Interrupt::Aborted);
                     break None;
                 }
                 if let Some(limit) = timeout_duration
                     && started.elapsed() >= limit
                 {
-                    terminate(&mut child);
+                    terminate(
+                        &mut child,
+                        #[cfg(windows)]
+                        job.as_ref(),
+                    );
                     interrupted = Some(Interrupt::TimedOut);
                     break None;
                 }
@@ -910,8 +925,8 @@ fn find_executables_on_path(executable: &str) -> Vec<PathBuf> {
 }
 
 /// Kill the leader and its descendants: Unix TERM to the process group, KILL after 3 s;
-/// Windows `taskkill /T /F`.
-fn terminate(child: &mut Child) {
+/// Windows `TerminateJobObject`, `taskkill /T /F` when there is no job.
+fn terminate(child: &mut Child, #[cfg(windows)] job: Option<&crate::winjob::Job>) {
     let pid = child.id();
     #[cfg(unix)]
     {
@@ -926,7 +941,7 @@ fn terminate(child: &mut Child) {
         signal_group(pid, "-KILL");
     }
     #[cfg(windows)]
-    {
+    if job.is_none_or(|j| !j.terminate()) {
         let taskkill = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))

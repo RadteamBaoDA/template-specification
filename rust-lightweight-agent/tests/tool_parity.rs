@@ -1044,6 +1044,22 @@ async fn bash_timeout_kills_process_group() {
     );
 }
 
+/// D-69: a timed-out command's grandchild dies with the job.
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn bash_timeout_kills_grandchild_windows() {
+    let tmp = TempDir::new("bash-job");
+    let reg = bash_registry(&tmp.path, &[]);
+    let _ = bash_text(
+        &reg,
+        json!({"command": "cmd //C \"ping -n 30 127.0.0.1 > held.txt\"", "timeout": 2}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A surviving ping would still hold held.txt open.
+    fs::remove_file(tmp.path.join("held.txt")).expect("grandchild still holds held.txt");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn bash_rejects_timeout_over_max() {
     let tmp = TempDir::new("bash-maxtimeout");

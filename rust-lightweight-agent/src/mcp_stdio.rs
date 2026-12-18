@@ -67,94 +67,6 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
-#[cfg(windows)]
-mod job {
-    //! Job Object with KILL_ON_JOB_CLOSE: dropping the handle kills the whole MCP process tree.
-    use std::ffi::c_void;
-    use std::os::windows::io::RawHandle;
-
-    #[repr(C)]
-    #[derive(Default)]
-    #[allow(dead_code)]
-    struct BasicLimit {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    #[allow(dead_code)]
-    struct ExtendedLimit {
-        basic: BasicLimit,
-        io_counters: [u64; 6],
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(a: *mut c_void, n: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(
-            j: *mut c_void,
-            class: i32,
-            info: *const c_void,
-            len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(j: *mut c_void, p: *mut c_void) -> i32;
-        fn CloseHandle(h: *mut c_void) -> i32;
-    }
-
-    pub struct KillOnClose(*mut c_void);
-
-    // SAFETY: a job handle is an opaque kernel handle, usable from any thread.
-    unsafe impl Send for KillOnClose {}
-    // SAFETY: as above; the handle is only closed in `Drop`.
-    unsafe impl Sync for KillOnClose {}
-
-    impl Drop for KillOnClose {
-        fn drop(&mut self) {
-            // SAFETY: the handle came from CreateJobObjectW and is closed exactly once here.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    impl KillOnClose {
-        pub fn assign(process: RawHandle) -> Option<Self> {
-            // SAFETY: plain Win32 calls; `process` is a live child handle owned by the caller and
-            // `info` outlives the call with the size passed.
-            unsafe {
-                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-                if h.is_null() {
-                    return None;
-                }
-                let job = Self(h); // closes on every early return below
-                let mut info = ExtendedLimit::default();
-                info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                if SetInformationJobObject(
-                    h,
-                    9, // JobObjectExtendedLimitInformation
-                    (&raw const info).cast(),
-                    size_of::<ExtendedLimit>() as u32,
-                ) == 0
-                    || AssignProcessToJobObject(h, process.cast()) == 0
-                {
-                    return None;
-                }
-                Some(job)
-            }
-        }
-    }
-}
-
 pub struct StdioRpc {
     server: String,
     tx: mpsc::Sender<String>,
@@ -162,7 +74,7 @@ pub struct StdioRpc {
     next_id: AtomicU64,
     _child: Option<Child>,
     #[cfg(windows)]
-    _job: Option<job::KillOnClose>,
+    _job: Option<crate::winjob::Job>,
 }
 
 #[cfg(unix)]
@@ -369,7 +281,9 @@ impl StdioRpc {
         // ponytail: a grandchild started before AssignProcessToJobObject escapes; CREATE_SUSPENDED needs the thread handle std does not expose
         #[cfg(windows)]
         {
-            rpc._job = child.raw_handle().and_then(job::KillOnClose::assign);
+            rpc._job = child
+                .raw_handle()
+                .and_then(|h| crate::winjob::Job::with_process(h, true));
         }
         rpc._child = Some(child);
         Ok(rpc)
