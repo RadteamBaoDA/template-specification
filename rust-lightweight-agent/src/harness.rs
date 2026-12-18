@@ -467,7 +467,11 @@ impl Harness {
         }
 
         // Computed once: rebuilds must not rerun git, and the prompt stays cache-stable.
-        let env_extra = collect_env_extra(workspace.root(), project_trust.trusted);
+        // `git status` can run repo-configured programs (clean filters), so it needs an
+        // explicit trust decision, not the default that trusts every workspace.
+        let explicit_trust = project_trust.trusted
+            && matches!(project_trust.source.as_str(), "override" | "trust-store");
+        let env_extra = collect_env_extra(workspace.root(), explicit_trust);
         let prompt_opts = BuildSystemPromptOptions {
             custom_prompt: config.custom_prompt.clone(),
             force_system_prompt: None,

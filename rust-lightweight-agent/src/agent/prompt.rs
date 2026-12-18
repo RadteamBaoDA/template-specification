@@ -330,19 +330,39 @@ fn utc_date_string(unix_secs: u64) -> String {
 
 /// Branch name read from `.git/HEAD` without running git. Worktrees and submodules
 /// use a `.git` file holding `gitdir: <path>` (relative to that file's directory).
+/// Regular file only (no symlink, FIFO or device), at most 256 bytes, UTF-8.
+fn read_small_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(256)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
 fn git_branch(cwd: &Path) -> Option<String> {
     let dot_git = cwd
         .ancestors()
         .map(|p| p.join(".git"))
         .find(|p| p.exists())?;
     let git_dir = if dot_git.is_file() {
-        let text = fs::read_to_string(&dot_git).ok()?;
+        let text = read_small_file(&dot_git)?;
         let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        // A UNC or device path would make Windows open a remote share (and send NTLM
+        // credentials) just to show a branch name.
+        if target.starts_with("\\\\") || target.starts_with("//") {
+            return None;
+        }
         dot_git.parent()?.join(target)
     } else {
         dot_git
     };
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = read_small_file(&git_dir.join("HEAD"))?;
     let head = head.trim();
     // HEAD is repo-controlled and read in untrusted workspaces too: only a plain ref name
     // reaches the system prompt, never free text.
@@ -361,8 +381,8 @@ fn git_branch(cwd: &Path) -> Option<String> {
     }
 }
 
-/// `git status --short --branch`, capped at 40 lines, 2 s timeout. Only call for trusted
-/// workspaces: git config in an untrusted repo can run programs.
+/// `git status --short --branch`, capped at 40 lines, 2 s timeout. Only call after an
+/// explicit trust decision: repo config can run programs (clean filters) during status.
 fn git_status_section(cwd: &Path) -> Option<String> {
     use std::process::{Command, Stdio};
     let mut child = Command::new("git")
@@ -728,6 +748,12 @@ mod env_tests {
 
         let n = tmp("nogit");
         assert_eq!(git_branch(&n), None);
+
+        let u = tmp("unc");
+        fs::write(u.join(".git"), "gitdir: \\\\attacker\\share\\x\n").unwrap();
+        assert_eq!(git_branch(&u), None);
+        fs::write(u.join(".git"), "gitdir: //attacker/share/x\n").unwrap();
+        assert_eq!(git_branch(&u), None);
 
         fs::write(
             d.join(".git/HEAD"),

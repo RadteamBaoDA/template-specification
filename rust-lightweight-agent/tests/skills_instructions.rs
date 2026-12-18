@@ -1144,10 +1144,20 @@ fn trusted_git_repo_prompt_has_git_status() {
         .unwrap();
     assert!(init.success());
     fs::write(tmp.path.join("new.txt"), "hi").unwrap();
+    // Trusted only by default: git must not run (repo config can start programs).
     let h = Harness::new(HarnessConfig {
         cwd: tmp.path.clone(),
         agent_dir: Some(tmp.path.join("agent-home")),
         default_project_trust: DefaultProjectTrust::Always,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(h.project_trust().trusted);
+    assert!(!h.system_prompt().contains("Git status:"));
+    let h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(tmp.path.join("agent-home")),
+        trust_override: Some(true),
         ..Default::default()
     })
     .unwrap();
