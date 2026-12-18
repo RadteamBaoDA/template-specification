@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead as _, Read as _, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -350,6 +350,9 @@ pub async fn execute(cmd: Command, cancel: CancellationToken) -> ExitCode {
                 eprintln!("wss-serve: cannot read token file");
                 return ExitCode::from(2);
             };
+            for w in wss_isolation_warnings(&harness) {
+                eprintln!("wss-serve: warning: {w}");
+            }
             let cfg = WssServerConfig {
                 listen,
                 cert_der,
@@ -942,6 +945,46 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
         trust_explicit,
         rest,
     })
+}
+
+/// Why one `wss-serve` client could read another's session files (D-67). Every client holds
+/// the same token and answers its own permission prompts, so a shell tool, file tools
+/// outside the workspace, or a sessions dir inside the workspace each defeat the
+/// unguessable per-connection session names.
+pub fn wss_isolation_warnings(h: &HarnessConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let shell = |t: &String| t == "bash" || t == "powershell";
+    if h.selected_tools.is_empty() && !h.read_only || h.selected_tools.iter().any(shell) {
+        out.push(
+            "shell tools are enabled: any client can read every file this process can, including other clients' sessions (use --no-shell)".to_owned(),
+        );
+    }
+    if h.allow_outside_cwd {
+        out.push(
+            "file tools may leave the workspace (--allow-outside-cwd): any client can read other clients' sessions".to_owned(),
+        );
+    }
+    let sessions = match h.session_path.as_deref().and_then(Path::parent) {
+        Some(p) => Some(p.to_path_buf()),
+        None => h
+            .agent_dir
+            .clone()
+            .or_else(|| crate::agent::skills::user_home_dir().map(|d| d.join(".agent")))
+            .map(|d| d.join("sessions")),
+    };
+    let key = |p: &Path| {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        PathBuf::from(crate::agent::skills::canonical_key(&p))
+    };
+    if let Some(dir) = sessions
+        && key(&dir).starts_with(key(&h.cwd))
+    {
+        out.push(format!(
+            "sessions dir {} is inside the workspace: file tools can list and read other clients' sessions (put --session outside it)",
+            dir.display()
+        ));
+    }
+    out
 }
 
 fn apply_shell_flags(harness: &mut HarnessConfig, no_shell: bool, allow_shell: bool) {

@@ -2330,3 +2330,26 @@ async fn wss_bad_frames_get_errors_and_prompt_follows_tool_start() {
     );
     cancel.cancel();
 }
+
+#[test]
+fn wss_isolation_warnings_name_each_leak() {
+    use rust_lightweight_agent::cli::wss_isolation_warnings;
+    let tmp = TempDir::new("wss-isolation");
+    let ws = tmp.path.join("ws");
+    fs::create_dir_all(ws.join("sess")).unwrap();
+    let (w, out) = (ws.display(), tmp.path.join("out").join("s.jsonl"));
+    let isolated = wss_harness(&format!(
+        "wss-serve --cwd {w} --session {} --no-shell",
+        out.display()
+    ));
+    assert_eq!(wss_isolation_warnings(&isolated), Vec::<String>::new());
+
+    let leaky = wss_harness(&format!("wss-serve --cwd {w} --session {w}/sess/s.jsonl"));
+    let warns = wss_isolation_warnings(&leaky);
+    assert_eq!(warns.len(), 2, "{warns:?}");
+    assert!(warns[0].contains("--no-shell") && warns[1].contains("inside the workspace"));
+
+    let mut outside = isolated.clone();
+    outside.allow_outside_cwd = true;
+    assert!(wss_isolation_warnings(&outside)[0].contains("--allow-outside-cwd"));
+}
