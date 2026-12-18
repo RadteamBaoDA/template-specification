@@ -278,6 +278,32 @@ fn spawn_reader<R: Read + Send + 'static>(
     });
 }
 
+/// How much of `buf` a streaming progress tick may emit: an escape sequence or UTF-8 char
+/// still being written at the end is held back for the next tick, so `strip_ansi` never sees
+/// half of one (the rest would leak as text). A held-back tail longer than 4 KiB is emitted
+/// anyway; `strip_ansi` drops an unterminated sequence.
+fn progress_cut(buf: &[u8]) -> usize {
+    let mut cut = buf.len();
+    if let Some(esc) = buf.iter().rposition(|&b| b == 0x1b)
+        && buf.len() - esc <= 4096
+    {
+        let rest = &buf[esc + 1..];
+        let complete = match rest.first() {
+            None => false,
+            Some(b'[') => rest[1..].iter().any(|b| (0x40..=0x7e).contains(b)),
+            Some(b']') => rest[1..].contains(&0x07) || rest[1..].windows(2).any(|w| w == b"\x1b\\"),
+            Some(_) => true,
+        };
+        if !complete {
+            cut = esc;
+        }
+    }
+    match std::str::from_utf8(&buf[..cut]) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => cut,
+    }
+}
+
 fn progress_event(delta: &[u8], total: usize, streaming: bool) -> Value {
     let text = sanitize_binary_output(&String::from_utf8_lossy(delta));
     let tail = truncate_tail(
@@ -461,8 +487,9 @@ pub async fn execute_with_progress(
                         guard
                             .pending
                             .as_mut()
-                            .filter(|p| !p.is_empty())
-                            .map(|p| (std::mem::take(p), total))
+                            .map(|p| p.drain(..progress_cut(p)).collect::<Vec<u8>>())
+                            .filter(|d| !d.is_empty())
+                            .map(|d| (d, total))
                     };
                     if let Some((delta, total)) = delta {
                         let _ = tx.send(progress_event(&delta, total, true));
@@ -930,7 +957,30 @@ fn signal_group(pgid: u32, signal: &str) {
 
 #[cfg(test)]
 mod strip_ansi_tests {
-    use super::strip_ansi;
+    use super::{progress_cut, strip_ansi};
+
+    #[test]
+    fn progress_cut_holds_back_unfinished_sequences() {
+        let cut = |b: &[u8]| progress_cut(b);
+        assert_eq!(cut(b"abc"), 3);
+        assert_eq!(cut(b"ab\x1b"), 2);
+        assert_eq!(cut(b"ab\x1b[31"), 2);
+        assert_eq!(cut(b"ab\x1b[31mcd"), 9);
+        assert_eq!(cut(b"ab\x1b]0;title"), 2);
+        assert_eq!(cut(b"ab\x1b]0;t\x07cd"), 10);
+        assert_eq!(cut(b"ab\x1b]0;t\x1b\\cd"), 11);
+        assert_eq!(cut("ab\u{e9}".as_bytes()), 4);
+        assert_eq!(cut(&"ab\u{e9}".as_bytes()[..3]), 2);
+        // Two ticks of a split sequence join into clean text.
+        let all = b"red\x1b[31mX\x1b[0m done";
+        let (first, rest) = all.split_at(5);
+        let c = progress_cut(first);
+        let mut second = first[c..].to_vec();
+        second.extend_from_slice(rest);
+        let joined = strip_ansi(&String::from_utf8_lossy(&first[..c]))
+            + &strip_ansi(&String::from_utf8_lossy(&second));
+        assert_eq!(joined, "redX done");
+    }
 
     #[test]
     fn plain_text_unchanged() {
