@@ -301,7 +301,8 @@ impl BackgroundShells {
                 map.remove(&id);
             }
         }
-        let (mut child, job) = spawn_shell(kind, resolved, command, cwd, session_env, true)?;
+        let (mut child, job) =
+            spawn_shell(kind, resolved, command, cwd, session_env, true, None, &[])?;
         let out = Arc::new(Mutex::new(Out {
             tail: Vec::new(),
             dropped: false,

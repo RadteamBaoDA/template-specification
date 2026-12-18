@@ -168,7 +168,27 @@ Skills, agents and prompt templates are also discovered under `.claude/`:
 - Precedence: on a name clash `.agent/` and `.agents/` win over `.claude/`. The shadowed `.claude` file is reported as a diagnostic (skills: collision; agents: `shadowed by`). A shadowed prompt template is reported as `prompt {path}: shadowed by {winner}`.
 - Instruction files (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`) are read from the cwd up to the git root (only the cwd when there is no git repo), each capped at 64 KiB (longer files are cut with a `[truncated: ...]` line and a warning). Project instruction files follow the same untrusted-workspace gate; the user-level file in the agent dir is always read.
 - Trust: `.claude/` project resources follow the same untrusted-workspace gate as `.agent/` project resources (skipped unless the workspace is trusted).
-- Not read: `.claude/settings*.json`, hooks and `CLAUDE.md`.
+- Not read: `.claude/settings*.json` and `CLAUDE.md` (hooks are read from the agent's own `settings.json`, see Hooks).
+
+### Hooks
+
+A Claude Code compatible subset. Hooks are read from the `"hooks"` object of `<--agent-dir | ~/.agent>/settings.json` (user) and `<cwd>/.agent/settings.json` (project). The project file is loaded only when the workspace is explicitly trusted (`--trust` or a saved trust decision, not the default policy); otherwise a diagnostic `project hooks ignored: workspace not explicitly trusted` is added. User hooks run before project hooks.
+
+```json
+{"hooks": {
+  "PreToolUse":       [{"matcher": "bash|edit", "hooks": [{"type": "command", "command": "./check.sh", "timeout": 30}]}],
+  "PostToolUse":      [{"matcher": "*",         "hooks": [{"type": "command", "command": "./log.sh"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "./context.sh"}]}],
+  "Stop":             [{"hooks": [{"type": "command", "command": "./verify.sh"}]}]
+}}
+```
+
+- Events: `PreToolUse` (after argument validation, before the permission prompt), `PostToolUse` (after the tool ran), `UserPromptSubmit`, `Stop` (the run is about to end). Unknown events, types other than `command`, entries without a command and invalid regexes are ignored with a diagnostic. Loaded counts per event are in `inspect` (`hooks`).
+- `matcher` is a regex that must match the whole tool name; empty or `*` matches all. It matches either our name or the Claude Code name (`bash` = `Bash`, `read` = `Read`, `edit` = `Edit`, `write` = `Write`, `grep` = `Grep`, `find` = `Glob`, `ls` = `LS`, `web_fetch` = `WebFetch`, `task` = `Task`); MCP tools are `mcp__server__tool`. Ignored for `UserPromptSubmit` and `Stop`.
+- The command runs through the shell the bash tool uses (resolved bash; on Windows `cmd /C` when no bash is found) in the workspace root, with the shell session environment plus `AGENT_PROJECT_DIR`. JSON on stdin: `session_id`, `cwd`, `hook_event_name`, and `tool_name` (our name) / `tool_input` (tool events), `tool_response` (`PostToolUse`: `{"content": text, "is_error": bool}`), `prompt` (`UserPromptSubmit`), `stop_hook_active` (`Stop`, true on a re-run).
+- Exit 0: ok. For `UserPromptSubmit`, non-empty stdout (or `hookSpecificOutput.additionalContext`) is added to the prompt as a `<system-reminder>` text block. Exit 2 blocks: `PreToolUse` does not run the tool (the result is a tool error with stderr, or `Blocked by hook`, and no permission request is made); `PostToolUse` appends stderr to the tool result; `UserPromptSubmit` rejects the prompt (not added to history, the run returns the error); `Stop` sends stderr to the model as a follow-up user message, at most 3 times per prompt. Any other exit code is a non-blocking warning diagnostic with stderr.
+- stdout JSON (exit 0): `{"decision": "block", "reason": "..."}` acts like exit 2; for `PreToolUse`, `hookSpecificOutput.permissionDecision` is `deny` (block), `allow` (skip the permission prompt for that call; honoured only for user-level hooks, a project hook gets a warning; an explicit deny rule still applies) or `ask` (normal flow).
+- Limits: hooks of one event run sequentially in config order and the first block stops the rest (Claude Code runs them in parallel). Default timeout 60 s (`timeout` in seconds, max 600); on timeout or abort the process tree is killed (process group, or a Windows Job Object) and a warning is added. stdout and stderr are each capped at 64 KiB. Hooks also apply to the tool calls of `delegate_agent` subagents (`PreToolUse`/`PostToolUse` only).
 
 ## Docker Images
 

@@ -2,6 +2,7 @@ pub mod cache_stats;
 pub mod diff;
 pub mod events;
 pub mod frontmatter;
+pub mod hooks;
 pub mod instructions;
 pub mod interactions;
 pub mod prompt;

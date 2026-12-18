@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
 use crate::agent::events::EventStream;
+use crate::agent::hooks::{HookEvent, Hooks, MAX_STOP_CONTINUATIONS};
 use crate::agent::instructions::{ContextFile, MAX_CONTEXT_FILE_BYTES, load_project_context_files};
 use crate::agent::interactions::{
     InteractionBroker, PermissionDecision, PermissionMode, PermissionStateSnapshot,
@@ -31,7 +32,7 @@ use crate::agent::skills::{
 use crate::agent::subagents::{
     CustomAgent, load_custom_agents_with_diagnostics, normalize_agent_tool,
 };
-use crate::agent::tools::{ToolBlock, ToolExecutionMode, Tools};
+use crate::agent::tools::{ToolBlock, ToolExecutionMode, ToolResultPatch, Tools};
 use crate::agent::trust::{DefaultProjectTrust, ProjectTrustDecisionInfo, resolve_project_trust};
 use crate::agent::turn::{Agent, Decision, run_agent_loop, run_agent_loop_continue};
 use crate::agent::types::{
@@ -244,6 +245,8 @@ pub struct HarnessInspection {
     pub system_prompt: String,
     pub system_sections: Vec<(String, String)>,
     pub context: ContextBreakdown,
+    /// Loaded hook commands per event name (D-73).
+    pub hooks: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Default)]
@@ -286,6 +289,7 @@ pub struct Harness {
     workspace: WorkspaceRoot,
     shell_output_dir: PathBuf,
     shell_env: ShellSessionEnv,
+    hooks: Arc<Hooks>,
     registry: ToolRegistry,
     context_files: Vec<ContextFile>,
     skills: Vec<Skill>,
@@ -393,6 +397,23 @@ impl Harness {
             output_dir: Some(shell_output_dir.clone()),
             shell_env_passthrough: config.shell_env_passthrough.clone(),
         };
+        let session_id = config
+            .session_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("agent-{}-{}", std::process::id(), now_unix_ms()));
+        let hooks_user_dir = config
+            .agent_dir
+            .clone()
+            .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")));
+        let (hooks, hook_diags) = Hooks::load(
+            hooks_user_dir.as_deref(),
+            workspace.root(),
+            project_trust.explicitly_trusted(),
+            shell_env.clone(),
+            session_id,
+        );
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
@@ -436,6 +457,11 @@ impl Harness {
             }
         }
         diagnostics.extend(context_diags);
+        diagnostics.extend(hook_diags.into_iter().map(|message| ResourceDiagnostic {
+            kind: DiagnosticKind::Warning,
+            message,
+            path: PathBuf::new(),
+        }));
         let omitted = skills_over_budget(&skill_res.skills);
         if omitted > 0 {
             diagnostics.push(ResourceDiagnostic {
@@ -537,6 +563,7 @@ impl Harness {
             workspace,
             shell_output_dir,
             shell_env,
+            hooks: Arc::new(hooks),
             registry,
             context_files,
             skills: skill_res.skills,
@@ -741,6 +768,7 @@ impl Harness {
             system_prompt: self.system_prompt.clone(),
             system_sections: self.system_sections.clone(),
             context: self.context_breakdown(),
+            hooks: self.hooks.counts(),
         }
     }
 
@@ -1269,7 +1297,35 @@ impl Harness {
         } else {
             self.expand_user_input(input)?
         };
-        let prompt_msg = make_user_message(&expanded);
+        let verdict = self
+            .hooks
+            .run(
+                HookEvent::UserPromptSubmit,
+                None,
+                Fields::from_iter([("prompt".to_owned(), input.into())]),
+                &cancel,
+            )
+            .await;
+        self.drain_hook_warnings();
+        if let Some(reason) = verdict.block {
+            return Err(format!("Prompt blocked by UserPromptSubmit hook: {reason}"));
+        }
+        let mut prompt_msg = make_user_message(&expanded);
+        if !verdict.context.is_empty()
+            && let Message::User { content, .. } = &mut prompt_msg
+        {
+            let text = |text: String| Block::Text {
+                text,
+                metadata: Fields::new(),
+            };
+            *content = UserContent::Blocks(vec![
+                text(expanded.clone()),
+                text(format!(
+                    "<system-reminder>\nUserPromptSubmit hook context:\n{}\n</system-reminder>",
+                    verdict.context
+                )),
+            ]);
+        }
         // D-62/D-63: only a user-typed `/skill:name` grants tools or switches the model.
         let skill = input
             .trim()
@@ -1324,6 +1380,12 @@ impl Harness {
             }
         }
         res
+    }
+
+    fn drain_hook_warnings(&mut self) {
+        for warning in self.hooks.take_warnings() {
+            self.push_warning(warning);
+        }
     }
 
     fn push_warning(&mut self, message: String) {
@@ -1468,6 +1530,8 @@ impl Harness {
         let mut host = HarnessLoopHost {
             config: &self.config,
             shell_env: &self.shell_env,
+            hooks: self.hooks.clone(),
+            stop_continuations: 0,
             registry: &mut self.registry,
             custom_agents: &self.custom_agents,
             mcp_manager: self.mcp_manager.as_ref(),
@@ -1511,6 +1575,7 @@ impl Harness {
         let compacted_mid_run = host.compacted_mid_run;
         self.max_turns_reached = host.max_turns_hit;
         sse_cancel.cancel();
+        self.drain_hook_warnings();
         self.is_streaming = false;
         self.pending_tool_calls.clear();
         match result {
@@ -1550,6 +1615,9 @@ enum LoopEntry {
 struct HarnessLoopHost<'a, P: ModelProvider> {
     config: &'a HarnessConfig,
     shell_env: &'a ShellSessionEnv,
+    hooks: Arc<Hooks>,
+    /// Times a `Stop` hook has sent this run back to the model.
+    stop_continuations: usize,
     registry: &'a mut ToolRegistry,
     custom_agents: &'a [CustomAgent],
     mcp_manager: Option<&'a Arc<McpManager>>,
@@ -1740,7 +1808,8 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
-        authorize_tool_call(
+        hooked_authorize(
+            &self.hooks,
             &self.interactions,
             self.registry,
             tool_call,
@@ -1748,6 +1817,18 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             &self.cancel,
         )
         .await
+    }
+
+    async fn after_tool_call(
+        &mut self,
+        _assistant: &Message,
+        _context: &AgentContext,
+        tool_call: &ToolCall,
+        args: &Fields,
+        result: &AgentToolResult,
+        is_error: bool,
+    ) -> Result<Option<ToolResultPatch>, String> {
+        Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
     async fn execute(
@@ -1775,6 +1856,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 &input.task,
                 self.config,
                 self.shell_env,
+                &self.hooks,
                 self.registry,
                 self.mcp_manager,
                 &self.interactions,
@@ -1816,6 +1898,7 @@ struct SubagentHost<'a, P: ModelProvider> {
     model: String,
     thinking_level: String,
     registry: ToolRegistry,
+    hooks: Arc<Hooks>,
     interactions: InteractionBroker,
     declarations: Vec<Value>,
     provider: &'a mut P,
@@ -1879,7 +1962,8 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
-        authorize_tool_call(
+        hooked_authorize(
+            &self.hooks,
             &self.interactions,
             &self.registry,
             tool_call,
@@ -1887,6 +1971,18 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
             &self.cancel,
         )
         .await
+    }
+
+    async fn after_tool_call(
+        &mut self,
+        _assistant: &Message,
+        _context: &AgentContext,
+        tool_call: &ToolCall,
+        args: &Fields,
+        result: &AgentToolResult,
+        is_error: bool,
+    ) -> Result<Option<ToolResultPatch>, String> {
+        Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
     async fn execute(
@@ -1981,6 +2077,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
     task: &str,
     config: &HarnessConfig,
     shell_env: &ShellSessionEnv,
+    hooks: &Arc<Hooks>,
     parent_registry: &ToolRegistry,
     mcp_manager: Option<&Arc<McpManager>>,
     interactions: &InteractionBroker,
@@ -2078,6 +2175,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
         thinking_level: config.thinking_level.clone(),
         declarations: sub_reg.declarations(),
         registry: sub_reg,
+        hooks: hooks.clone(),
         interactions: interactions.clone(),
         provider,
         cancel: cancel.clone(),
@@ -2172,12 +2270,64 @@ async fn run_delegated_subagent<P: ModelProvider>(
     })
 }
 
+/// D-73: `PreToolUse` hooks run after validation and before the permission prompt. A block
+/// never reaches the prompt; a user-level `allow` skips the prompt but not a deny rule.
+async fn hooked_authorize(
+    hooks: &Hooks,
+    interactions: &InteractionBroker,
+    registry: &ToolRegistry,
+    tool_call: &ToolCall,
+    args: &Fields,
+    cancel: &CancellationToken,
+) -> Result<Option<ToolBlock>, String> {
+    let verdict = hooks.pre_tool(&tool_call.name, args, cancel).await;
+    if let Some(reason) = verdict.block {
+        return Ok(Some(ToolBlock {
+            reason: Some(reason),
+            terminate: false,
+        }));
+    }
+    authorize_tool_call(
+        interactions,
+        registry,
+        tool_call,
+        args,
+        cancel,
+        verdict.allow,
+    )
+    .await
+}
+
+/// D-73: a `PostToolUse` block appends the hook's message to the (already produced) result.
+async fn post_tool_patch(
+    hooks: &Hooks,
+    tool_call: &ToolCall,
+    args: &Fields,
+    result: &AgentToolResult,
+    is_error: bool,
+    cancel: &CancellationToken,
+) -> Option<ToolResultPatch> {
+    let note = hooks
+        .post_tool(&tool_call.name, args, &result.content, is_error, cancel)
+        .await?;
+    let mut content = result.content.clone();
+    content.push(Block::Text {
+        text: format!("\n\n[PostToolUse hook] {note}"),
+        metadata: Fields::new(),
+    });
+    Some(ToolResultPatch {
+        content: Some(content),
+        ..Default::default()
+    })
+}
+
 async fn authorize_tool_call(
     interactions: &InteractionBroker,
     registry: &ToolRegistry,
     tool_call: &ToolCall,
     args: &Fields,
     cancel: &CancellationToken,
+    hook_allowed: bool,
 ) -> Result<Option<ToolBlock>, String> {
     let is_ro = registry.is_tool_read_only(&tool_call.name);
     let command = args.get("command").and_then(|v| v.as_str());
@@ -2188,6 +2338,7 @@ async fn authorize_tool_call(
             reason: Some(reason),
             terminate: false,
         })),
+        PermissionDecision::Ask if hook_allowed => Ok(None),
         PermissionDecision::Ask => {
             if interactions.is_non_interactive() || !interactions.has_responder() {
                 return Ok(Some(ToolBlock {
@@ -2587,7 +2738,30 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     }
 
     async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
-        Ok(self.queues.drain_follow_up(self.config.follow_up_mode))
+        let queued = self.queues.drain_follow_up(self.config.follow_up_mode);
+        // D-73: the run would end here; a blocking `Stop` hook sends it back to the model.
+        if !queued.is_empty()
+            || self.stop_continuations >= MAX_STOP_CONTINUATIONS
+            || self.cancel.is_cancelled()
+            || !self.hooks.has(HookEvent::Stop)
+        {
+            return Ok(queued);
+        }
+        let extra = Fields::from_iter([(
+            "stop_hook_active".to_owned(),
+            Value::Bool(self.stop_continuations > 0),
+        )]);
+        let verdict = self
+            .hooks
+            .run(HookEvent::Stop, None, extra, &self.cancel)
+            .await;
+        Ok(match verdict.block {
+            Some(reason) => {
+                self.stop_continuations += 1;
+                vec![make_user_message(&reason)]
+            }
+            None => Vec::new(),
+        })
     }
 
     async fn prepare_next_turn(

@@ -317,6 +317,7 @@ fn progress_event(delta: &[u8], total: usize, streaming: bool) -> Value {
 /// The job has KILL_ON_JOB_CLOSE only when `kill_on_close` (background shells, D-69/D-72); a
 /// foreground job is only terminated on abort/timeout, so a daemon left by a finished
 /// command survives, as on Unix.
+#[allow(clippy::too_many_arguments)]
 fn spawn_shell(
     kind: ShellKind,
     resolved: &ResolvedShell,
@@ -324,6 +325,8 @@ fn spawn_shell(
     cwd: &Path,
     session_env: &ShellSessionEnv,
     kill_on_close: bool,
+    stdin_data: Option<&str>,
+    extra_env: &[(&str, &OsStr)],
 ) -> Result<(Child, Option<ProcJob>), String> {
     let mut cmd = Command::new(&resolved.program);
     cmd.current_dir(cwd)
@@ -361,6 +364,9 @@ fn spawn_shell(
     // Plain output for tools that check these (D-47). No session option covers these
     // names, so they are set after the scrubbed env and win over an inherited value.
     cmd.env("NO_COLOR", "1").env("TERM", "dumb");
+    for (name, value) in extra_env {
+        cmd.env(name, value);
+    }
 
     let effective_command = match kind {
         ShellKind::Bash => command,
@@ -386,11 +392,19 @@ fn spawn_shell(
     match resolved.transport {
         CommandTransport::Argv => {
             cmd.arg(&effective_command);
-            cmd.stdin(Stdio::null());
+            cmd.stdin(if stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         }
         CommandTransport::Env => {
             cmd.env(SHELL_COMMAND_ENV_VAR, &effective_command);
-            cmd.stdin(Stdio::null());
+            cmd.stdin(if stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         }
         CommandTransport::Stdin => {
             cmd.stdin(Stdio::piped());
@@ -405,6 +419,15 @@ fn spawn_shell(
         && let Some(mut stdin_pipe) = child.stdin.take()
     {
         let _ = stdin_pipe.write_all(effective_command.as_bytes());
+    }
+    // Hook input: written off-thread so a large payload cannot block on a full pipe.
+    if resolved.transport != CommandTransport::Stdin
+        && let (Some(data), Some(mut pipe)) = (stdin_data, child.stdin.take())
+    {
+        let data = data.to_owned();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(data.as_bytes());
+        });
     }
 
     #[cfg(windows)]
@@ -472,8 +495,16 @@ pub async fn execute_with_progress(
     let (exit_code, signal, state, wall_time_seconds, interrupted) =
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let (mut child, job) =
-                spawn_shell(kind, &resolved, command, &cwd, &session_env_clone, false)?;
+            let (mut child, job) = spawn_shell(
+                kind,
+                &resolved,
+                command,
+                &cwd,
+                &session_env_clone,
+                false,
+                None,
+                &[],
+            )?;
 
             let state = Arc::new(Mutex::new(OutState {
                 ring: Vec::new(),
@@ -625,6 +656,122 @@ pub async fn execute_with_progress(
         terminate: None,
         metadata: Fields::new(),
     })
+}
+
+/// Result of one hook command (D-73). `code` is `None` when it was killed or died by signal.
+pub struct HookRun {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Cap on each captured hook stream (D-73).
+const HOOK_STREAM_CAP: usize = 64 << 10;
+
+/// Runs a hook `command` through the platform shell the bash tool uses (resolved bash; on
+/// Windows without one, `cmd /C`) with `stdin_json` on stdin. The tree is killed on timeout
+/// or cancel (process group / Job with KILL_ON_JOB_CLOSE).
+pub async fn run_hook_command(
+    command: &str,
+    cwd: &Path,
+    session_env: &ShellSessionEnv,
+    extra_env: &[(&str, &OsStr)],
+    stdin_json: String,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<HookRun, String> {
+    let resolved = match resolve_bash_config() {
+        Ok(r) => r,
+        Err(_) if cfg!(windows) => ResolvedShell {
+            program: PathBuf::from("cmd.exe"),
+            args: vec!["/C".into()],
+            transport: CommandTransport::Argv,
+        },
+        Err(e) => return Err(e),
+    };
+    let command = command.to_owned();
+    let cwd = cwd.to_path_buf();
+    let session_env = session_env.clone();
+    let extra: Vec<(String, OsString)> = extra_env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let extra_refs: Vec<(&str, &OsStr)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        let (mut child, job) = spawn_shell(
+            ShellKind::Bash,
+            &resolved,
+            command,
+            &cwd,
+            &session_env,
+            true,
+            Some(&stdin_json),
+            &extra_refs,
+        )?;
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (done_tx, done_rx) = std_mpsc::channel();
+            let b = buf.clone();
+            std::thread::spawn(move || {
+                if let Some(mut r) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    while let Ok(n) = r.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut g = b.lock().unwrap();
+                        let room = HOOK_STREAM_CAP.saturating_sub(g.len());
+                        g.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+            (buf, done_rx)
+        };
+        let (out, out_done) = read(child.stdout.take().map(|p| Box::new(p) as _));
+        let (err, err_done) = read(child.stderr.take().map(|p| Box::new(p) as _));
+        let started = Instant::now();
+        let (mut timed_out, mut cancelled) = (false, false);
+        let status = loop {
+            if cancel.is_cancelled() {
+                terminate(&mut child, job.as_ref());
+                cancelled = true;
+                break None;
+            }
+            if started.elapsed() >= timeout {
+                terminate(&mut child, job.as_ref());
+                timed_out = true;
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => return Err(format!("Hook wait error: {err}")),
+            }
+        };
+        // A daemon started by the hook can hold the pipes open: bounded wait, then report.
+        let deadline = Instant::now() + READER_JOIN_GRACE;
+        for done in [&out_done, &err_done] {
+            let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        let text =
+            |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap()).into_owned();
+        Ok(HookRun {
+            code: status.and_then(|s| s.code()),
+            stdout: text(&out),
+            stderr: text(&err),
+            timed_out,
+            cancelled,
+        })
+    })
+    .await
+    .map_err(|e| format!("Hook task failed: {e}"))?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
