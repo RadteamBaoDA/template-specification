@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::agent::tools::ToolExecutionMode;
-use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message};
+use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message, StopReason};
 use rust_lightweight_agent::harness::{DEFAULT_MAX_TURNS, Harness, HarnessConfig, QueueMode};
 use rust_lightweight_agent::provider::{
     ApiProtocol, CacheRetention, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
@@ -2074,4 +2074,94 @@ async fn delegate_with_empty_tools_list_gets_no_default_tools() {
     assert!(is_error, "expected delegate error, got: {text}");
     assert!(text.contains("no usable tools"), "error text: {text}");
     assert_eq!(reqs.len(), 2, "child must not call the provider");
+}
+
+fn raw_sse_response(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}")
+}
+
+fn is_errored_assistant(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::Assistant {
+            stop_reason: StopReason::Error,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn continue_run_retries_after_errored_turn() {
+    let tmp = TempDir::new("continue-error");
+    // First stream is cut before its finish reason: the turn ends in an error.
+    let cut = raw_sse_response(&format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"content":"partial"}}]})
+    ));
+    let ok = raw_sse_response(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})
+    ));
+    let base_url = start_mock_server_raw(vec![cut, ok]).await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    harness.set_auto_retry(&mut provider, false);
+    let _ = harness
+        .prompt("go", &mut provider, None, CancellationToken::new())
+        .await;
+    assert!(
+        harness.messages().iter().any(is_errored_assistant),
+        "errored assistant kept: {:?}",
+        harness.messages()
+    );
+
+    harness
+        .continue_run(&mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let msgs = harness.messages();
+    assert!(
+        !msgs.iter().any(is_errored_assistant),
+        "errored assistant removed: {msgs:?}"
+    );
+    assert!(
+        matches!(msgs.last(), Some(Message::Assistant { stop_reason: StopReason::Stop, content, .. })
+            if content.iter().any(|b| matches!(b, Block::Text { text, .. } if text == "done"))),
+        "continued answer stored: {msgs:?}"
+    );
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .count(),
+        1,
+        "user prompt not duplicated: {msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn continue_run_after_completed_answer_still_errors() {
+    let tmp = TempDir::new("continue-done");
+    let base_url = start_mock_openai_server(vec![done_turn()]).await.0;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock"));
+    harness
+        .prompt("go", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let err = harness
+        .continue_run(&mut provider, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("Cannot continue"), "{err}");
 }

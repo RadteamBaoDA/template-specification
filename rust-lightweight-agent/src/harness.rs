@@ -1269,6 +1269,20 @@ impl Harness {
                     .await;
             }
         }
+        // D-61: a turn that ended in error or abort is retried by dropping its assistant
+        // message. The session file is rewritten so the dropped message is not kept on disk.
+        if matches!(
+            self.messages.last(),
+            Some(Message::Assistant {
+                stop_reason: StopReason::Error | StopReason::Aborted,
+                ..
+            })
+        ) {
+            self.messages.pop();
+            if let Some(ref session_file) = self.config.session_path {
+                let _ = self.save_session(Some(session_file));
+            }
+        }
         self.run_with_loop(LoopEntry::Continue, provider, events_tx, cancel)
             .await
     }

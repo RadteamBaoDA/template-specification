@@ -2156,3 +2156,108 @@ async fn unanswered_interaction_times_out_as_denied() {
     assert_eq!(st["success"], true, "{st}");
     cancel.cancel();
 }
+
+/// Serves raw HTTP responses, one per connection, in order.
+async fn spawn_mock_raw_responses(responses: Vec<String>) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for resp in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body).await;
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn rpc_continue_retries_after_failed_turn() {
+    let tmp = TempDir::new("rpc-continue");
+    let ws = tmp.path.join("ws");
+    setup_workspace(&ws);
+    // First stream is cut before its finish reason (turn ends in error), then a clean answer.
+    let cut = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\n",
+        json!({"choices":[{"delta":{"content":"partial"}}]})
+    );
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]})
+    );
+    let base_url = spawn_mock_raw_responses(vec![cut, ok]).await;
+    let harness = rust_lightweight_agent::harness::Harness::new(HarnessConfig {
+        cwd: ws,
+        agent_dir: Some(tmp.path.join("agent-home")),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "m");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+    harness.set_auto_retry(&mut provider, false);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let session = tokio::spawn(rust_lightweight_agent::wss_stream::drive_rpc_session(
+        harness,
+        provider,
+        cmd_rx,
+        out_tx,
+        CancellationToken::new(),
+    ));
+    let send = |v: Value| {
+        serde_json::from_value::<rust_lightweight_agent::wss_stream::RpcCommand>(v).unwrap()
+    };
+    cmd_tx
+        .send(send(json!({"id":"p1","type":"prompt","message":"go"})))
+        .await
+        .unwrap();
+    loop {
+        let line = timeout(TIMEOUT, out_rx.recv()).await.unwrap().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    cmd_tx
+        .send(send(json!({"id":"c1","type":"continue"})))
+        .await
+        .unwrap();
+    let mut started = false;
+    let mut saw_recovered = false;
+    loop {
+        let line = timeout(TIMEOUT, out_rx.recv()).await.unwrap().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == "response" && v["id"] == "c1" {
+            assert_eq!(v["success"], true, "{v}");
+            assert_eq!(v["data"]["disposition"], "started", "{v}");
+            started = true;
+        }
+        if v["type"] == "event" && line.contains("recovered") {
+            saw_recovered = true;
+        }
+        if v["type"] == "event" && v["event"]["type"] == "agent_end" {
+            break;
+        }
+    }
+    assert!(started && saw_recovered);
+    drop(cmd_tx);
+    let _ = timeout(TIMEOUT, session).await;
+}

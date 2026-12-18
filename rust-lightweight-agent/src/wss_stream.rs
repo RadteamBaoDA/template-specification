@@ -49,6 +49,10 @@ pub enum RpcCommand {
         id: Option<String>,
         message: String,
     },
+    /// D-61: retry after a turn that ended in error or abort.
+    Continue {
+        id: Option<String>,
+    },
     Abort {
         id: Option<String>,
     },
@@ -1104,6 +1108,9 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         RpcCommand::Prompt { id, .. } => {
                             send_err(&out_tx, id, "prompt", "Agent is already streaming");
                         }
+                        RpcCommand::Continue { id } => {
+                            send_err(&out_tx, id, "continue", "Agent is already streaming");
+                        }
                         RpcCommand::GetMessages { id } => {
                             send_err(&out_tx, id, "get_messages", "Agent is streaming");
                         }
@@ -1225,9 +1232,57 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                 } else {
                     send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
                     active = Some(start_prompt_turn(
-                        harness, provider, message, &out_tx, &cancel,
+                        harness,
+                        provider,
+                        TurnEntry::Prompt(message),
+                        &out_tx,
+                        &cancel,
                     ));
                 }
+            }
+            RpcCommand::Continue { id } => {
+                if mcp_pending.is_some() {
+                    match wait_and_attach(
+                        &mut harness,
+                        &mut mcp_pending,
+                        &mut cmd_rx,
+                        &mut replay,
+                        &cancel,
+                        &out_tx,
+                        &cached_snapshot,
+                        &interactions,
+                    )
+                    .await
+                    {
+                        None => {
+                            refresh_caches!(harness);
+                        }
+                        Some(McpWait::Aborted) => {
+                            send_err(&out_tx, id, "continue", "Aborted before MCP was ready");
+                            idle = Some((harness, provider));
+                            continue;
+                        }
+                        Some(_) => break,
+                    }
+                }
+                if pending_trust.is_some() {
+                    idle = Some((harness, provider));
+                    send_err(
+                        &out_tx,
+                        id,
+                        "continue",
+                        "Awaiting project trust interaction response",
+                    );
+                    continue;
+                }
+                send_ok(&out_tx, id, "continue", json!({"disposition": "started"}));
+                active = Some(start_prompt_turn(
+                    harness,
+                    provider,
+                    TurnEntry::Continue,
+                    &out_tx,
+                    &cancel,
+                ));
             }
             RpcCommand::Steer { id, message } => {
                 harness.steer(message);
@@ -1732,7 +1787,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     active = Some(start_prompt_turn(
                         harness,
                         provider,
-                        deferred_msg,
+                        TurnEntry::Prompt(deferred_msg),
                         &out_tx,
                         &cancel,
                     ));
@@ -1861,7 +1916,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             active = Some(start_prompt_turn(
                                 harness,
                                 provider,
-                                deferred_msg,
+                                TurnEntry::Prompt(deferred_msg),
                                 &out_tx,
                                 &cancel,
                             ));
@@ -1907,10 +1962,16 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
     }
 }
 
+/// What a started turn runs: a new user message, or a retry of the failed last turn (D-61).
+enum TurnEntry {
+    Prompt(String),
+    Continue,
+}
+
 fn start_prompt_turn<P: ModelProvider + 'static>(
     mut harness: Harness,
     mut provider: P,
-    message: String,
+    entry: TurnEntry,
     out_tx: &mpsc::UnboundedSender<String>,
     cancel: &CancellationToken,
 ) -> ActiveTurn<P> {
@@ -1948,7 +2009,18 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
             .build()
         {
             Ok(rt) => rt
-                .block_on(harness.prompt(&message, &mut provider, Some(ev_tx), tc))
+                .block_on(async {
+                    match entry {
+                        TurnEntry::Prompt(message) => {
+                            harness
+                                .prompt(&message, &mut provider, Some(ev_tx), tc)
+                                .await
+                        }
+                        TurnEntry::Continue => {
+                            harness.continue_run(&mut provider, Some(ev_tx), tc).await
+                        }
+                    }
+                })
                 .map(|_| ()),
             Err(err) => Err(format!("runtime error: {err}")),
         };
