@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
 use crate::agent::events::EventStream;
-use crate::agent::instructions::{ContextFile, load_project_context_files};
+use crate::agent::instructions::{ContextFile, MAX_CONTEXT_FILE_BYTES, load_project_context_files};
 use crate::agent::interactions::{
     InteractionBroker, PermissionDecision, PermissionMode, PermissionStateSnapshot,
     build_permission_request,
@@ -324,11 +324,27 @@ impl Harness {
         let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
         interactions.set_locked(config.lock_permissions);
 
-        let context_files = if config.load_instructions {
+        let mut context_files = if config.load_instructions {
             load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
         } else {
             Vec::new()
         };
+        if !project_trust.trusted {
+            context_files.retain(|f| !f.project);
+        }
+        let context_diags: Vec<ResourceDiagnostic> = context_files
+            .iter()
+            .filter_map(|f| {
+                f.truncated_from.map(|n| ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message: format!(
+                        "instructions: {} is {n} bytes, truncated to {MAX_CONTEXT_FILE_BYTES}",
+                        f.path.to_string_lossy().replace('\\', "/")
+                    ),
+                    path: f.path.clone(),
+                })
+            })
+            .collect();
 
         let mut skill_res = if config.include_default_skills || !config.skill_paths.is_empty() {
             load_skills(
@@ -399,6 +415,7 @@ impl Harness {
             }
         }
         let mut diagnostics = skill_res.diagnostics;
+        diagnostics.extend(context_diags);
         let omitted = skills_over_budget(&skill_res.skills);
         if omitted > 0 {
             diagnostics.push(ResourceDiagnostic {
@@ -423,7 +440,7 @@ impl Harness {
         init_mcp_diags.extend(trust_diags);
         if !project_trust.trusted && project_trust.has_project_resources {
             init_mcp_diags.push(format!(
-                "Untrusted workspace ({}): skipped project-local MCP servers, skills, custom agents, and prompts.",
+                "Untrusted workspace ({}): skipped project-local MCP servers, instruction files, skills, custom agents, and prompts.",
                 project_trust.source
             ));
         }

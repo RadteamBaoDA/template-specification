@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::frontmatter::strip_bom;
+use crate::agent::instructions::{context_file_in_dir, project_context_dirs};
 use crate::agent::skills::{find_git_repo_root, paths_equal, user_home_dir};
 use crate::tools::path::clean_path;
 
@@ -84,6 +85,12 @@ pub fn collect_trust_gated_project_resources(cwd: &Path) -> Vec<String> {
     let claude_commands = start.join(".claude").join("commands");
     if claude_commands.exists() {
         found.push(claude_commands.to_string_lossy().replace('\\', "/"));
+    }
+
+    for dir in project_context_dirs(&start) {
+        if let Some(f) = context_file_in_dir(&dir) {
+            found.push(clean_path(f).to_string_lossy().replace('\\', "/"));
+        }
     }
 
     let git_root = find_git_repo_root(&start);

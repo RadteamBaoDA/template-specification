@@ -57,6 +57,7 @@ fn frontmatter_and_context_instructions_ancestor_order() {
     let workspace = tmp.path.join("repo").join("packages").join("app");
     fs::create_dir_all(&agent_dir).unwrap();
     fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(tmp.path.join("repo").join(".git")).unwrap();
 
     fs::write(agent_dir.join("AGENTS.md"), "\u{feff}Global agent rule").unwrap();
     fs::write(tmp.path.join("repo").join("CLAUDE.md"), "Repo rule").unwrap();
@@ -1065,4 +1066,34 @@ fn dot_claude_resources_skipped_when_untrusted() {
             .iter()
             .any(|t| t.name == "cl-cmd")
     );
+}
+
+#[test]
+fn untrusted_workspace_drops_project_instructions_but_keeps_agent_dir() {
+    let tmp = TempDir::new("instr-trust");
+    let proj = tmp.path.join("repo");
+    let agent_dir = tmp.path.join("agent-home");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(proj.join("AGENTS.md"), "Project rule").unwrap();
+    fs::write(agent_dir.join("AGENTS.md"), "User rule").unwrap();
+
+    assert!(has_trust_requiring_project_resources(&proj));
+    let gated = rust_lightweight_agent::agent::trust::collect_trust_gated_project_resources(&proj);
+    assert!(gated.iter().any(|p| p.ends_with("AGENTS.md")), "{gated:?}");
+
+    let h = Harness::new(HarnessConfig {
+        cwd: proj.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        default_project_trust: DefaultProjectTrust::Ask,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!h.project_trust().trusted);
+    let got: Vec<&str> = h
+        .instructions()
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect();
+    assert_eq!(got, vec!["User rule"]);
 }
