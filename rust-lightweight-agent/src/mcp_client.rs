@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -388,8 +388,42 @@ impl ServerConn {
     }
 }
 
+/// How to respawn a stdio server: the expanded config, as first connected.
+struct Respawn {
+    cfg: McpServerConfig,
+    cwd: PathBuf,
+    passthrough: Vec<String>,
+}
+
+/// Crashed stdio servers are restarted at most this often per manager lifetime.
+const MAX_STDIO_RESTARTS: u32 = 3;
+
+/// A server's current connection; a crashed stdio one is swapped for a fresh process.
+struct Slot {
+    conn: RwLock<Arc<ServerConn>>,
+    respawn: Option<Respawn>,
+    restarts: AtomicU32,
+    /// Serializes restarts so concurrent callers never spawn two processes.
+    restart_lock: tokio::sync::Mutex<()>,
+}
+
+impl Slot {
+    fn current(&self) -> Arc<ServerConn> {
+        self.conn.read().unwrap().clone()
+    }
+
+    fn is_dead(conn: &ServerConn) -> bool {
+        matches!(conn, ServerConn::Stdio { rpc, .. } if rpc.is_closed())
+    }
+
+    fn can_restart(&self) -> bool {
+        self.respawn.is_some() && self.restarts.load(Ordering::SeqCst) < MAX_STDIO_RESTARTS
+    }
+}
+
 struct Loaded {
     conn: Arc<ServerConn>,
+    respawn: Option<Respawn>,
     tools: Vec<McpToolInfo>,
     resources: Vec<McpResourceInfo>,
     resource_templates: Vec<McpResourceTemplateInfo>,
@@ -399,7 +433,7 @@ struct Loaded {
 }
 
 pub struct McpManager {
-    servers: HashMap<String, Arc<ServerConn>>,
+    servers: HashMap<String, Slot>,
     server_statuses: Vec<McpServerStatus>,
     /// Behind locks: `refresh_changed_tools` updates them through a shared `Arc<McpManager>`.
     tools: RwLock<Vec<McpToolInfo>>,
@@ -653,7 +687,15 @@ impl McpManager {
                     cfg.name.clone(),
                     (cfg.defer_tools, cfg.active_tools.clone()),
                 );
-                self.servers.insert(cfg.name.clone(), l.conn);
+                self.servers.insert(
+                    cfg.name.clone(),
+                    Slot {
+                        conn: RwLock::new(l.conn),
+                        respawn: l.respawn,
+                        restarts: AtomicU32::new(0),
+                        restart_lock: Default::default(),
+                    },
+                );
             }
             Some(Err(err)) => {
                 self.diagnostics.get_mut().unwrap().push(format!(
@@ -675,25 +717,28 @@ impl McpManager {
         let flagged = self
             .servers
             .iter()
-            .filter(|(_, conn)| conn.tools_changed().swap(false, Ordering::SeqCst));
-        let results = futures_util::future::join_all(flagged.map(|(server, conn)| async move {
+            .filter(|(_, slot)| slot.current().tools_changed().swap(false, Ordering::SeqCst));
+        let results = futures_util::future::join_all(flagged.map(|(server, slot)| async move {
             let r = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err("cancelled".to_string()),
-                r = self.list_all_conn(server, conn, "tools/list", "tools", cancel) => r,
+                r = async {
+                    let conn = self.live_conn(server).await?;
+                    self.list_all_conn(server, &conn, "tools/list", "tools", cancel).await
+                } => r,
             };
-            (server, conn, r)
+            (server, slot, r)
         }))
         .await;
         let mut changed = false;
-        for (server, conn, raw) in results {
+        for (server, slot, raw) in results {
             let raw = match raw {
                 Ok(raw) => raw,
                 Err(e) => {
-                    // A dead stdio server can never answer: do not re-arm, do not repeat the diagnostic.
-                    let dead =
-                        matches!(conn.as_ref(), ServerConn::Stdio { rpc, .. } if rpc.is_closed());
-                    if !dead {
+                    // A dead stdio server that cannot be restarted never answers: do not re-arm,
+                    // do not repeat the diagnostic.
+                    let conn = slot.current();
+                    if !Slot::is_dead(&conn) || slot.can_restart() {
                         conn.tools_changed().store(true, Ordering::SeqCst);
                     }
                     let msg = format!("MCP server {server:?} tools/list refresh failed: {e}");
@@ -886,7 +931,16 @@ impl McpManager {
                 ServerConn::Stdio { rpc, .. } => Err(with_stderr_tail(err, &rpc.stderr_tail())),
                 ServerConn::Http { .. } => Err(err),
             },
-            ok => ok,
+            Ok(mut l) => {
+                if matches!(cfg.transport, McpTransportConfig::Stdio { .. }) {
+                    l.respawn = Some(Respawn {
+                        cfg: cfg.clone(),
+                        cwd: cwd.to_path_buf(),
+                        passthrough: passthrough.to_vec(),
+                    });
+                }
+                Ok(l)
+            }
         }
     }
 
@@ -1089,6 +1143,7 @@ impl McpManager {
         };
         Ok(Loaded {
             conn,
+            respawn: None,
             tools: loaded_tools,
             resources: loaded_resources,
             resource_templates: loaded_templates,
@@ -1149,16 +1204,18 @@ impl McpManager {
     }
 
     pub fn start_sse_listeners(&self, cancel: CancellationToken) {
-        for (server, conn) in &self.servers {
+        for (server, slot) in &self.servers {
+            let conn = slot.current();
             let ServerConn::Http {
-                timeout: _,
+                timeout,
                 url,
                 headers,
                 session_id,
+                protocol_version,
                 sse_url,
                 enable_sse_push,
                 tools_changed,
-                ..
+                root_uri,
             } = conn.as_ref()
             else {
                 continue;
@@ -1168,9 +1225,27 @@ impl McpManager {
             }
             let target_url = sse_url.clone().unwrap_or_else(|| url.clone());
             let mut req_headers = headers.clone();
-            if let Some(sid) = session_id.lock().unwrap().clone() {
-                req_headers.entry("Mcp-Session-Id".into()).or_insert(sid);
+            let sid = session_id.lock().unwrap().clone();
+            let pv = protocol_version.lock().unwrap().clone();
+            if let Some(sid) = &sid {
+                req_headers
+                    .entry("Mcp-Session-Id".into())
+                    .or_insert(sid.clone());
             }
+            if let Some(pv) = &pv {
+                req_headers
+                    .entry("MCP-Protocol-Version".into())
+                    .or_insert(pv.clone());
+            }
+            // Server requests on the GET stream are answered by POSTing to the MCP endpoint.
+            let reply = SseReply {
+                url: url.clone(),
+                headers: headers.clone(),
+                session_id: sid,
+                protocol_version: pv,
+                root_uri: root_uri.clone(),
+                timeout: *timeout,
+            };
             let server_name = server.clone();
             let notif_store = self.notifications.clone();
             let notif_tx = self.notif_tx.clone();
@@ -1184,6 +1259,7 @@ impl McpManager {
                     &notif_store,
                     &notif_tx,
                     &flag,
+                    &reply,
                     &cancel_child,
                 )
                 .await;
@@ -1331,9 +1407,7 @@ impl McpManager {
         method: &str,
         key: &str,
     ) -> Result<Vec<Value>, String> {
-        let Some(conn) = self.servers.get(server).cloned() else {
-            return Err(format!("MCP server {server:?} is not connected"));
-        };
+        let conn = self.live_conn(server).await?;
         self.list_all_conn(server, &conn, method, key, &CancellationToken::new())
             .await
     }
@@ -1381,10 +1455,40 @@ impl McpManager {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
-        let Some(conn) = self.servers.get(server).cloned() else {
+        let conn = self.live_conn(server).await?;
+        self.conn_call(server, &conn, method, params, cancel).await
+    }
+
+    /// The server's connection. A stdio process found dead is respawned first (at most
+    /// `MAX_STDIO_RESTARTS` times); the call that was in flight when it died is never resent.
+    async fn live_conn(&self, server: &str) -> Result<Arc<ServerConn>, String> {
+        let Some(slot) = self.servers.get(server) else {
             return Err(format!("MCP server {server:?} is not connected"));
         };
-        self.conn_call(server, &conn, method, params, cancel).await
+        let conn = slot.current();
+        let Some(rz) = slot.respawn.as_ref().filter(|_| Slot::is_dead(&conn)) else {
+            return Ok(conn);
+        };
+        let _guard = slot.restart_lock.lock().await;
+        let conn = slot.current();
+        if !Slot::is_dead(&conn) {
+            return Ok(conn); // a concurrent caller already restarted it
+        }
+        if !slot.can_restart() {
+            return Err(format!(
+                "MCP server {server:?} crashed and the restart limit ({MAX_STDIO_RESTARTS}) was reached"
+            ));
+        }
+        slot.restarts.fetch_add(1, Ordering::SeqCst);
+        // connect_expanded spawns, wires notifications and handshakes (timeout, stderr tail).
+        let fresh = self
+            .connect_expanded(&rz.cwd, &rz.cfg, &rz.passthrough)
+            .await
+            .map_err(|e| format!("MCP server {server:?} crashed; restart failed: {e}"))?
+            .conn;
+        fresh.tools_changed().store(true, Ordering::SeqCst);
+        *slot.conn.write().unwrap() = fresh.clone();
+        Ok(fresh)
     }
 
     pub async fn call_tool(
@@ -1906,6 +2010,7 @@ async fn rpc_http_async(
     Ok((res, new_session_id, srv_reqs))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_http_sse_push_loop(
     server: &str,
     url: &str,
@@ -1913,6 +2018,7 @@ async fn run_http_sse_push_loop(
     notifs: &Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: &broadcast::Sender<McpServerNotification>,
     tools_changed: &AtomicBool,
+    reply: &SseReply,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
@@ -1952,13 +2058,18 @@ async fn run_http_sse_push_loop(
         }
     }
 
-    let handle_sse_line = |line: &str| {
-        if let Some(data) = line.trim().strip_prefix("data:").map(str::trim)
-            && data.starts_with('{')
-            && let Ok(val) = serde_json::from_str::<Value>(data)
-        {
-            push_notif_to_sinks(server, &val, notifs, notif_tx, tools_changed);
+    // Notifications go to the sinks; a server request (`method` + `id`) is returned to be answered.
+    let handle_sse_line = |line: &str| -> Option<Value> {
+        let data = line.trim().strip_prefix("data:").map(str::trim)?;
+        if !data.starts_with('{') {
+            return None;
         }
+        let val = serde_json::from_str::<Value>(data).ok()?;
+        if val.get("method").is_some_and(Value::is_string) && val.get("id").is_some() {
+            return Some(val);
+        }
+        push_notif_to_sinks(server, &val, notifs, notif_tx, tools_changed);
+        None
     };
 
     if chunked {
@@ -1990,7 +2101,9 @@ async fn run_http_sse_push_loop(
             while let Some(pos) = buf_str.find('\n') {
                 let line = buf_str[..pos].to_owned();
                 buf_str.drain(..=pos);
-                handle_sse_line(&line);
+                if let Some(r) = handle_sse_line(&line) {
+                    answer_sse_request(server, &r, reply, tools_changed).await;
+                }
             }
         }
     } else {
@@ -2004,10 +2117,45 @@ async fn run_http_sse_push_loop(
             if read == 0 {
                 break;
             }
-            handle_sse_line(&line);
+            if let Some(r) = handle_sse_line(&line) {
+                answer_sse_request(server, &r, reply, tools_changed).await;
+            }
         }
     }
     Ok(())
+}
+
+/// What the GET listener needs to answer server requests through the POST endpoint.
+struct SseReply {
+    url: String,
+    headers: BTreeMap<String, String>,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    root_uri: String,
+    timeout: Duration,
+}
+
+/// POST the reply to one server request; delivery failures are ignored (as in `http_once`).
+async fn answer_sse_request(server: &str, req: &Value, c: &SseReply, tools_changed: &AtomicBool) {
+    let (Some(m), Some(id)) = (req.get("method").and_then(Value::as_str), req.get("id")) else {
+        return;
+    };
+    let reply = crate::mcp_stdio::server_request_reply(m, id, &c.root_uri);
+    let _ = tokio::time::timeout(
+        c.timeout,
+        rpc_http_async(
+            server,
+            &c.url,
+            &c.headers,
+            c.session_id.as_deref(),
+            c.protocol_version.as_deref(),
+            &reply,
+            None,
+            None,
+            tools_changed,
+        ),
+    )
+    .await;
 }
 
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;

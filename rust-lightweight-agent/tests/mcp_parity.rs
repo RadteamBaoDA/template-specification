@@ -2226,3 +2226,174 @@ async fn http_server_request_reply_failure_does_not_fail_call() {
     assert_eq!(tools, 1);
     assert_eq!(replies.len(), 1);
 }
+
+// ---- standalone GET SSE listener answers server requests ----
+
+#[tokio::test]
+async fn sse_listener_answers_server_requests() {
+    let posts: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let get_headers: Arc<std::sync::Mutex<String>> = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (p2, g2) = (posts.clone(), get_headers.clone());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (posts, get_headers) = (p2.clone(), g2.clone());
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first).await;
+                let (mut len, mut hdrs) = (0usize, String::new());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    hdrs.push_str(&line.to_ascii_lowercase());
+                }
+                if first.starts_with("GET") {
+                    *get_headers.lock().unwrap() = hdrs;
+                    let ev =
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"roots/list\"}\n\n";
+                    let _ = reader
+                        .get_mut()
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{ev}"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    std::future::pending::<()>().await;
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                posts.lock().unwrap().push(req.clone());
+                let result = match method_of(&req) {
+                    "initialize" => json!({"protocolVersion":"2025-11-25"}),
+                    "tools/list" => json!({"tools":[]}),
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let mut cfg = http_cfg("sse", url, Some(5000));
+    cfg.enable_sse_push = true;
+    let mgr = McpManager::connect(&std::env::temp_dir(), &[cfg], Vec::new(), &[]).await;
+    let cancel = CancellationToken::new();
+    mgr.start_sse_listeners(cancel.clone());
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hit = posts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == "s1")
+                .cloned();
+            if let Some(r) = hit {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("client never answered the roots/list request");
+    cancel.cancel();
+    assert!(reply["result"]["roots"].is_array(), "{reply}");
+    assert!(
+        get_headers
+            .lock()
+            .unwrap()
+            .contains("mcp-protocol-version: 2025-11-25")
+    );
+}
+
+// ---- crashed stdio server is restarted on the next call ----
+
+#[tokio::test]
+async fn crashed_stdio_server_restarts_up_to_limit() {
+    // Needs python; skip quietly where it is missing.
+    if std::process::Command::new("python")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mcp-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let starts = dir.join("starts.txt");
+    let script = dir.join("srv.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, os
+open(sys.argv[1], "a").write("x")
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    meth = m["method"]
+    if meth == "initialize":
+        r = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}
+    elif meth == "tools/list":
+        r = {"tools": [{"name": "t", "inputSchema": {"type": "object"}}]}
+    else:
+        r = {"content": [{"type": "text", "text": "pid%d" % os.getpid()}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+    if meth == "tools/call":
+        sys.exit(0)
+"#,
+    )
+    .unwrap();
+    let mut cfg = http_cfg("s", String::new(), Some(10_000));
+    cfg.transport = McpTransportConfig::Stdio {
+        command: "python".into(),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            starts.to_string_lossy().into_owned(),
+        ],
+        env: BTreeMap::new(),
+    };
+    let mgr = McpManager::connect(&dir, &[cfg], Vec::new(), &[]).await;
+    assert_eq!(mgr.server_statuses()[0].status, "connected");
+    let cancel = CancellationToken::new();
+    let (mut pids, mut last_err) = (Vec::new(), String::new());
+    // Each process exits right after its first tools/call; wait for the exit to be noticed.
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match mgr.call_tool("s", "t", json!({}), &cancel, &dir).await {
+            Ok(r) => pids.push(text0(&r).to_owned()),
+            Err(e) => {
+                last_err = e;
+                if last_err.contains("restart limit") {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(last_err.contains("restart limit"), "{last_err}");
+    assert_eq!(pids.len(), 4, "original + 3 restarts: {pids:?}");
+    assert_eq!(
+        pids.iter().collect::<std::collections::HashSet<_>>().len(),
+        4
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().len(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
