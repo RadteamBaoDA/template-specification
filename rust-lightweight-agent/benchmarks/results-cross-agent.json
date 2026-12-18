@@ -1,0 +1,3131 @@
+{
+  "env": {
+    "os": "Windows_NT 10.0.26300",
+    "cpu": "Intel(R) Core(TM) Ultra 5 245K",
+    "cores": 14,
+    "ramGiB": 63.5,
+    "node": "v24.14.0",
+    "date": "2026-12-17T12:22:42.249Z"
+  },
+  "task": "Read target.py and tell me the name of the first function.",
+  "runs": 5,
+  "agents": {
+    "ours": {
+      "label": "rust-lightweight-agent",
+      "runs": [
+        {
+          "wallMs": 38.934999998658895,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 0,
+          "memSamples": 1,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12744,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": true
+        },
+        {
+          "wallMs": 35.660199999809265,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 0,
+          "memSamples": 2,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12746,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 36.04520000144839,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 0,
+          "memSamples": 2,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12746,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 39.08840000256896,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 16.90234375,
+          "memSamples": 1,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12746,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 36.56430000066757,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 0,
+          "memSamples": 2,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12746,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 36.52199999988079,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 14.35546875,
+          "memSamples": 2,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 10073,
+            "tools": 9,
+            "toolsBytes": 7670,
+            "sysBytes": 2138,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write",
+              "grep",
+              "find",
+              "ls",
+              "update_plan",
+              "ask_user"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 10073,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 12746,
+              "tools": 9,
+              "toolsBytes": 7670,
+              "sysBytes": 2138,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "ls",
+                "update_plan",
+                "ask_user"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "[tool:start] read\n[tool:ok] read\n",
+          "warmup": false
+        }
+      ],
+      "footprint": {
+        "path": "D:\\Project\\AIProject\\template-specification\\rust-lightweight-agent\\target\\release\\rust-lightweight-agent.exe",
+        "bytes": 12040704,
+        "note": "single native exe",
+        "mb": 11.5
+      },
+      "version": "rust-lightweight-agent 0.1.0",
+      "cold": {
+        "medianMs": 18.9,
+        "p95Ms": 23,
+        "all": [
+          23,
+          18.7,
+          18.8,
+          19.6,
+          18.9
+        ]
+      },
+      "nonLoopbackTcp": [],
+      "auditRequests": 2,
+      "auditContaminated": 0,
+      "auditMatches": [],
+      "summary": {
+        "n": 5,
+        "successes": 5,
+        "contaminatedRequests": 0,
+        "contaminationMatches": [],
+        "requestsChecked": 14,
+        "wallMedianMs": 36.5,
+        "wallP95Ms": 39.1,
+        "peakMiBMedian": 0,
+        "peakMiBMax": 16.9,
+        "memSamplesMedian": 2,
+        "requestsMedian": 2,
+        "first": {
+          "bodyBytes": 10073,
+          "sysBytes": 2138,
+          "tools": 9,
+          "toolsBytes": 7670,
+          "toolNames": [
+            "read",
+            "bash",
+            "edit",
+            "write",
+            "grep",
+            "find",
+            "ls",
+            "update_plan",
+            "ask_user"
+          ],
+          "proto": "chat",
+          "approxOverheadTokens": 2452
+        }
+      }
+    },
+    "claude": {
+      "label": "Claude Code",
+      "runs": [
+        {
+          "wallMs": 639.195799998939,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 214.23828125,
+          "memSamples": 11,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55636,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": ":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":137,\"type\":\"result\",\"duration_ms\":225,\"uuid\":\"ccf0f40b-48dc-4e59-a52a-d572b111974f\",\"ttft_stream_ms\":136,\"time_to_request_ms\":129,\"first_content_frame_ms\":136,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": true
+        },
+        {
+          "wallMs": 601.5679999999702,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 209.015625,
+          "memSamples": 10,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55638,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": ":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":144,\"type\":\"result\",\"duration_ms\":239,\"uuid\":\"3b754fb6-bb5a-4e6e-b11f-0456a3af61ef\",\"ttft_stream_ms\":142,\"time_to_request_ms\":130,\"first_content_frame_ms\":143,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 520.6063000001013,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 216.89453125,
+          "memSamples": 10,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55638,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": ":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":109,\"type\":\"result\",\"duration_ms\":193,\"uuid\":\"f72b56e6-d955-440d-b3e1-2620734fc8d9\",\"ttft_stream_ms\":108,\"time_to_request_ms\":100,\"first_content_frame_ms\":108,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 537.3819000013173,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 207.29296875,
+          "memSamples": 10,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55638,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": ":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":110,\"type\":\"result\",\"duration_ms\":200,\"uuid\":\"fc920c2b-03a1-4ac2-9205-d2b6ab418646\",\"ttft_stream_ms\":109,\"time_to_request_ms\":101,\"first_content_frame_ms\":109,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 510.3425000011921,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 214.00390625,
+          "memSamples": 9,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55638,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "\":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":106,\"type\":\"result\",\"duration_ms\":192,\"uuid\":\"ad9a39d7-a27d-4dd8-90fd-9795e5873c13\",\"ttft_stream_ms\":104,\"time_to_request_ms\":96,\"first_content_frame_ms\":104,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 542.2538000009954,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 213.890625,
+          "memSamples": 10,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "anthropic",
+            "path": "/v1/messages",
+            "bodyBytes": 53086,
+            "tools": 14,
+            "toolsBytes": 35357,
+            "sysBytes": 7169,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "Agent",
+              "Bash",
+              "Edit",
+              "Glob",
+              "Grep",
+              "ListAgents",
+              "Read",
+              "ReportFindings",
+              "ScheduleWakeup",
+              "Skill",
+              "ToolSearch",
+              "Workflow",
+              "DeferredToolPlaceholder",
+              "Write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 53086,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "anthropic",
+              "path": "/v1/messages",
+              "bodyBytes": 55638,
+              "tools": 14,
+              "toolsBytes": 35357,
+              "sysBytes": 7169,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "Agent",
+                "Bash",
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListAgents",
+                "Read",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "Skill",
+                "ToolSearch",
+                "Workflow",
+                "DeferredToolPlaceholder",
+                "Write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": ":2,\"subtype\":\"success\",\"api_error_status\":null,\"result\":\"The first function is mod_entry.\",\"ttft_ms\":111,\"type\":\"result\",\"duration_ms\":204,\"uuid\":\"5af174bb-1fce-4594-b37c-2433545d0411\",\"ttft_stream_ms\":109,\"time_to_request_ms\":102,\"first_content_frame_ms\":110,\"queued_turn_count\":0,\"result_index\":0}\n",
+          "stderrTail": "[claude-code:unrecognized_model] {\"model\":\"claude-mock\",\"query_source\":\"sdk\"}\n",
+          "warmup": false
+        }
+      ],
+      "footprint": {
+        "path": "C:\\Users\\doana\\.local\\bin\\claude.exe",
+        "bytes": 405798560,
+        "note": "single native exe (bundled runtime)",
+        "mb": 387
+      },
+      "version": "2.1.331 (Claude Code)",
+      "cold": {
+        "medianMs": 36,
+        "p95Ms": 42.4,
+        "all": [
+          42.4,
+          36,
+          36,
+          39,
+          35.8
+        ]
+      },
+      "nonLoopbackTcp": [],
+      "auditRequests": 2,
+      "auditContaminated": 0,
+      "auditMatches": [],
+      "summary": {
+        "n": 5,
+        "successes": 5,
+        "contaminatedRequests": 0,
+        "contaminationMatches": [],
+        "requestsChecked": 14,
+        "wallMedianMs": 537.4,
+        "wallP95Ms": 601.6,
+        "peakMiBMedian": 213.9,
+        "peakMiBMax": 216.9,
+        "memSamplesMedian": 10,
+        "requestsMedian": 2,
+        "first": {
+          "bodyBytes": 53086,
+          "sysBytes": 7169,
+          "tools": 14,
+          "toolsBytes": 35357,
+          "toolNames": [
+            "Agent",
+            "Bash",
+            "Edit",
+            "Glob",
+            "Grep",
+            "ListAgents",
+            "Read",
+            "ReportFindings",
+            "ScheduleWakeup",
+            "Skill",
+            "ToolSearch",
+            "Workflow",
+            "DeferredToolPlaceholder",
+            "Write"
+          ],
+          "proto": "anthropic",
+          "approxOverheadTokens": 10632
+        }
+      }
+    },
+    "codex": {
+      "label": "Codex CLI",
+      "runs": [
+        {
+          "wallMs": 1051.8016999997199,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 188.15234375,
+          "memSamples": 18,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56332,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:22:55.527789Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-0/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": true
+        },
+        {
+          "wallMs": 859.339999999851,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 187.07421875,
+          "memSamples": 15,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56335,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:23:03.805964Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-1/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 875.2230000011623,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 186.8359375,
+          "memSamples": 15,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56335,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:23:11.665444Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-2/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 841.9331000000238,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 186.43359375,
+          "memSamples": 14,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56335,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:23:19.855412Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-3/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 907.3286999985576,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 186.84375,
+          "memSamples": 16,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56335,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:23:27.654647Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-4/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 859.0010000020266,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 187.33203125,
+          "memSamples": 15,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "responses",
+            "path": "/v1/responses",
+            "bodyBytes": 55693,
+            "tools": 9,
+            "toolsBytes": 18444,
+            "sysBytes": 34833,
+            "messages": 4,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "exec_command",
+              "write_stdin",
+              "request_user_input",
+              "view_image",
+              "multi_agent_v1",
+              "get_goal",
+              "create_goal",
+              "update_goal",
+              "web_search"
+            ],
+            "contaminationMatches": [
+              "SKILL.md",
+              "C:/Users/doana"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 55693,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 4,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "responses",
+              "path": "/v1/responses",
+              "bodyBytes": 56335,
+              "tools": 9,
+              "toolsBytes": 18444,
+              "sysBytes": 34833,
+              "messages": 6,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "exec_command",
+                "write_stdin",
+                "request_user_input",
+                "view_image",
+                "multi_agent_v1",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "web_search"
+              ],
+              "contaminationMatches": [
+                "SKILL.md",
+                "C:/Users/doana"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "------\nuser\nRead target.py and tell me the name of the first function.\nwarning: Model metadata for `mock-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\n2026-12-17T12:23:35.506366Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`\\\\\\\"C:\\\\\\\\\\\\\\\\WINDOWS\\\\\\\\\\\\\\\\System32\\\\\\\\\\\\\\\\WindowsPowerShell\\\\\\\\\\\\\\\\v1.0\\\\\\\\\\\\\\\\powershell.exe\\\\\\\" -Command \\\\\\\"Get-Content -Raw 'D:/xbench-1797510161793/ws-codex-5/target.py'\\\\\\\"` rejected: blocked by policy\\\")\" }\ncodex\nThe first function is mod_entry.\ntokens used\n30\n",
+          "warmup": false
+        }
+      ],
+      "footprint": {
+        "path": "C:\\Users\\doana\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex",
+        "bytes": 518638961,
+        "note": "npm package incl. platform binary; launched via node",
+        "mb": 494.6
+      },
+      "version": "codex-cli 0.170.0",
+      "cold": {
+        "medianMs": 71,
+        "p95Ms": 77.6,
+        "all": [
+          77.6,
+          70.4,
+          71.5,
+          71,
+          69.7
+        ]
+      },
+      "nonLoopbackTcp": [
+        "20.6.7.17:443 SYN_SENT",
+        "20.6.7.17:443 ESTABLISHED"
+      ],
+      "auditRequests": 2,
+      "auditContaminated": 2,
+      "auditMatches": [
+        "SKILL.md",
+        "C:/Users/doana"
+      ],
+      "summary": {
+        "n": 5,
+        "successes": 5,
+        "contaminatedRequests": 14,
+        "contaminationMatches": [
+          "SKILL.md",
+          "C:/Users/doana"
+        ],
+        "requestsChecked": 14,
+        "wallMedianMs": 859.3,
+        "wallP95Ms": 907.3,
+        "peakMiBMedian": 186.8,
+        "peakMiBMax": 187.3,
+        "memSamplesMedian": 15,
+        "requestsMedian": 2,
+        "first": {
+          "bodyBytes": 55693,
+          "sysBytes": 34833,
+          "tools": 9,
+          "toolsBytes": 18444,
+          "toolNames": [
+            "exec_command",
+            "write_stdin",
+            "request_user_input",
+            "view_image",
+            "multi_agent_v1",
+            "get_goal",
+            "create_goal",
+            "update_goal",
+            "web_search"
+          ],
+          "proto": "responses",
+          "approxOverheadTokens": 13319
+        }
+      }
+    },
+    "opencode": {
+      "label": "opencode",
+      "runs": [
+        {
+          "wallMs": 2384.0483999997377,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 598.8984375,
+          "memSamples": 39,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34145,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": true
+        },
+        {
+          "wallMs": 2053.2878999970853,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 568.078125,
+          "memSamples": 33,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34147,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 1972.160300001502,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 581.05859375,
+          "memSamples": 32,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34147,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 2127.838100001216,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 571.12890625,
+          "memSamples": 35,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34147,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 1996.0509999990463,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 572.80859375,
+          "memSamples": 32,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34147,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": false
+        },
+        {
+          "wallMs": 2066.6940999999642,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 565.69140625,
+          "memSamples": 34,
+          "requests": 3,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 31425,
+            "tools": 10,
+            "toolsBytes": 21471,
+            "sysBytes": 9568,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "read",
+              "skill",
+              "task",
+              "todowrite",
+              "webfetch",
+              "write"
+            ],
+            "contaminationMatches": [
+              "<available_skills>"
+            ],
+            "contaminated": true
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 2503,
+              "tools": 0,
+              "toolsBytes": 2,
+              "sysBytes": 2120,
+              "messages": 3,
+              "toolTurn": false,
+              "hadToolResult": false,
+              "toolNames": [],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 31425,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 34147,
+              "tools": 10,
+              "toolsBytes": 21471,
+              "sysBytes": 9568,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "read",
+                "skill",
+                "task",
+                "todowrite",
+                "webfetch",
+                "write"
+              ],
+              "contaminationMatches": [
+                "<available_skills>"
+              ],
+              "contaminated": true
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\r\n",
+          "stderrTail": "\u001b[0m\r\n> build · mock-model\r\n\u001b[0m\r\n\u001b[0m→ \u001b[0mRead target.py\r\n",
+          "warmup": false
+        }
+      ],
+      "footprint": {
+        "path": "C:\\Users\\doana\\AppData\\Roaming\\npm\\node_modules\\opencode-ai",
+        "bytes": 538802803,
+        "note": "npm package incl. platform binaries",
+        "mb": 513.8
+      },
+      "version": "1.18.27",
+      "cold": {
+        "medianMs": 437.2,
+        "p95Ms": 483,
+        "all": [
+          428.3,
+          453.2,
+          483,
+          437.2,
+          431.2
+        ]
+      },
+      "nonLoopbackTcp": [
+        "20.6.7.17:443 SYN_SENT",
+        "20.6.7.17:443 ESTABLISHED",
+        "185.199.110.133:443 ESTABLISHED"
+      ],
+      "auditRequests": 3,
+      "auditContaminated": 2,
+      "auditMatches": [
+        "<available_skills>"
+      ],
+      "summary": {
+        "n": 5,
+        "successes": 5,
+        "contaminatedRequests": 14,
+        "contaminationMatches": [
+          "<available_skills>"
+        ],
+        "requestsChecked": 21,
+        "wallMedianMs": 2053.3,
+        "wallP95Ms": 2127.8,
+        "peakMiBMedian": 571.1,
+        "peakMiBMax": 581.1,
+        "memSamplesMedian": 33,
+        "requestsMedian": 3,
+        "first": {
+          "bodyBytes": 31425,
+          "sysBytes": 9568,
+          "tools": 10,
+          "toolsBytes": 21471,
+          "toolNames": [
+            "bash",
+            "edit",
+            "glob",
+            "grep",
+            "read",
+            "skill",
+            "task",
+            "todowrite",
+            "webfetch",
+            "write"
+          ],
+          "proto": "chat",
+          "approxOverheadTokens": 7760
+        }
+      }
+    },
+    "pi": {
+      "label": "pi",
+      "runs": [
+        {
+          "wallMs": 1792.5825999975204,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 152.04296875,
+          "memSamples": 30,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": true
+        },
+        {
+          "wallMs": 1814.2461999990046,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 144.3359375,
+          "memSamples": 31,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": false
+        },
+        {
+          "wallMs": 1968.2729000002146,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 148.7265625,
+          "memSamples": 32,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": false
+        },
+        {
+          "wallMs": 1705.0362000018358,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 143.14453125,
+          "memSamples": 29,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": false
+        },
+        {
+          "wallMs": 1747.1622999981046,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 144.91015625,
+          "memSamples": 29,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": false
+        },
+        {
+          "wallMs": 1878.323899999261,
+          "exit": 0,
+          "timedOut": false,
+          "ok": true,
+          "peakMiB": 146.109375,
+          "memSamples": 31,
+          "requests": 2,
+          "toolRequests": 2,
+          "first": {
+            "proto": "chat",
+            "path": "/v1/chat/completions",
+            "bodyBytes": 5605,
+            "tools": 4,
+            "toolsBytes": 2953,
+            "sysBytes": 2323,
+            "messages": 2,
+            "toolTurn": true,
+            "hadToolResult": false,
+            "toolNames": [
+              "read",
+              "bash",
+              "edit",
+              "write"
+            ],
+            "contaminationMatches": [],
+            "contaminated": false
+          },
+          "reqs": [
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 5605,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 2,
+              "toolTurn": true,
+              "hadToolResult": false,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            },
+            {
+              "proto": "chat",
+              "path": "/v1/chat/completions",
+              "bodyBytes": 7657,
+              "tools": 4,
+              "toolsBytes": 2953,
+              "sysBytes": 2323,
+              "messages": 4,
+              "toolTurn": false,
+              "hadToolResult": true,
+              "toolNames": [
+                "read",
+                "bash",
+                "edit",
+                "write"
+              ],
+              "contaminationMatches": [],
+              "contaminated": false
+            }
+          ],
+          "stdoutTail": "The first function is mod_entry.\n",
+          "stderrTail": "",
+          "warmup": false
+        }
+      ],
+      "footprint": {
+        "path": "D:\\xbench-pi\\node_modules",
+        "bytes": 150579445,
+        "note": "node_modules tree (needs Node)",
+        "mb": 143.6
+      },
+      "version": "0.73.1",
+      "cold": {
+        "medianMs": 1480.2,
+        "p95Ms": 1594.8,
+        "all": [
+          1565.9,
+          1348.3,
+          1475.2,
+          1594.8,
+          1480.2
+        ]
+      },
+      "nonLoopbackTcp": [],
+      "auditRequests": 2,
+      "auditContaminated": 0,
+      "auditMatches": [],
+      "summary": {
+        "n": 5,
+        "successes": 5,
+        "contaminatedRequests": 0,
+        "contaminationMatches": [],
+        "requestsChecked": 14,
+        "wallMedianMs": 1814.2,
+        "wallP95Ms": 1968.3,
+        "peakMiBMedian": 144.9,
+        "peakMiBMax": 148.7,
+        "memSamplesMedian": 31,
+        "requestsMedian": 2,
+        "first": {
+          "bodyBytes": 5605,
+          "sysBytes": 2323,
+          "tools": 4,
+          "toolsBytes": 2953,
+          "toolNames": [
+            "read",
+            "bash",
+            "edit",
+            "write"
+          ],
+          "proto": "chat",
+          "approxOverheadTokens": 1319
+        }
+      }
+    }
+  },
+  "mockProbes": [],
+  "markdown": "| Agent | Version | Install MB | Cold --version med/p95 ms | Task wall med/p95 ms | OK | Clean | Peak tree MiB (med/max) | LLM reqs | 1st req body B | System B | Tools | Tools JSON B | ~Overhead tok/req |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n| rust-lightweight-agent | rust-lightweight-agent 0.1.0 | 11.5 | 18.9 / 23 | 36.5 / 39.1 | 5/5 | yes | 0 / 16.9 | 2 | 10073 | 2138 | 9 | 7670 | 2452 |\n| Claude Code | 2.1.331 (Claude Code) | 387 | 36 / 42.4 | 537.4 / 601.6 | 5/5 | yes | 213.9 / 216.9 | 2 | 53086 | 7169 | 14 | 35357 | 10632 |\n| Codex CLI | codex-cli 0.170.0 | 494.6 | 71 / 77.6 | 859.3 / 907.3 | 5/5 | no (SKILL.md, C:/Users/doana) | 186.8 / 187.3 | 2 | 55693 | 34833 | 9 | 18444 | 13319 |\n| opencode | 1.18.27 | 513.8 | 437.2 / 483 | 2053.3 / 2127.8 | 5/5 | no (<available_skills>) | 571.1 / 581.1 | 3 | 31425 | 9568 | 10 | 21471 | 7760 |\n| pi | 0.73.1 | 143.6 | 1480.2 / 1594.8 | 1814.2 / 1968.3 | 5/5 | yes | 144.9 / 148.7 | 2 | 5605 | 2323 | 4 | 2953 | 1319 |"
+}

@@ -122,3 +122,37 @@ node benchmarks/run-benchmark.mjs --skip-write \
   --baseline-cmd /path/to/baseline-cli \
   --baseline-args '["--mode","rpc","--agent-dir","{agentDir}"]'
 ```
+
+---
+
+## 6. Cross-agent overhead (mock LLM)
+
+Compares agent **overhead** (not model quality) of `rust-lightweight-agent` with Claude Code, Codex CLI, opencode and pi. Every agent talks to a local mock LLM on `127.0.0.1` (dummy key `sk-mock-000`, 0 ms think time), runs the same task (`Read target.py and tell me the name of the first function.`) with its **default tool set and system prompt**, and answers after one scripted `read` tool call. Runner: [cross-agent.mjs](cross-agent.mjs) · raw data: [results-cross-agent.json](results-cross-agent.json) · `node benchmarks/cross-agent.mjs [--runs 5] [--only ours,claude,...]` (needs pi installed in a side folder, see `--pi-dir`).
+
+Host: Windows 11, Intel Core Ultra 5 245K (14 cores), 63.5 GiB RAM, Node v24.14.0. n = 5 per agent after one uncounted warm-up, agents interleaved per iteration.
+
+| Agent | Version | Install MB | Cold --version med/p95 ms | Task wall med/p95 ms | OK | Clean | Peak tree MiB (med/max) | LLM reqs | 1st req body B | System B | Tools | Tools JSON B | ~Overhead tok/req |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| rust-lightweight-agent | 0.1.0 | 11.5 | 18.9 / 23 | 36.5 / 39.1 | 5/5 | yes | 0 / 16.9 | 2 | 10073 | 2138 | 9 | 7670 | 2452 |
+| Claude Code | 2.1.331 | 387 | 36 / 42.4 | 537.4 / 601.6 | 5/5 | yes | 213.9 / 216.9 | 2 | 53086 | 7169 | 14 | 35357 | 10632 |
+| Codex CLI | 0.170.0 | 494.6 | 71 / 77.6 | 859.3 / 907.3 | 5/5 | no (SKILL.md, C:/Users/doana) | 186.8 / 187.3 | 2 | 55693 | 34833 | 9 | 18444 | 13319 |
+| opencode | 1.18.27 | 513.8 | 437.2 / 483 | 2053.3 / 2127.8 | 5/5 | no (<available_skills>) | 571.1 / 581.1 | 3 | 31425 | 9568 | 10 | 21471 | 7760 |
+| pi | 0.73.1 | 143.6 | 1480.2 / 1594.8 | 1814.2 / 1968.3 | 5/5 | yes | 144.9 / 148.7 | 2 | 5605 | 2323 | 4 | 2953 | 1319 |
+
+"Overhead tok/req" = (system prompt bytes + tools JSON bytes) / 4, per request, a rough estimate. "1st req" is the first request that declares tools. OK = exit 0, stdout contains `mod_entry`, and the mock served the final answer after a tool result.
+
+Methodology:
+- **Mock server** (in-process): OpenAI Chat Completions (ours, opencode, pi), OpenAI Responses (Codex, `wire_api="responses"`), Anthropic Messages (Claude Code). On a request with tools and no tool result it emits one tool call chosen from the declared tools (read tool if present, else the shell tool) built from the tool's JSON schema; once a tool result is present it answers `The first function is mod_entry.`; requests without tools (e.g. opencode's title request) get short text. Other probes (models, count_tokens) get a minimal JSON reply.
+- **Memory**: one long-lived `powershell.exe` sampler (C# Toolhelp32 snapshot for parent pids + `Process.WorkingSet64`, about every 50-100 ms). Peak = max over samples of the summed WorkingSet64 of the root process and all its descendants (tree membership accumulates across samples, so orphans stay counted). Short runs get few samples (ours: median 3), so ours is a lower-bound-ish figure.
+- **Wall time**: spawn to process exit. Node-based CLIs (Codex, pi) are launched as `node <entry.js>` directly, not through the `.cmd` shim.
+- **Install MB**: ours = exe; Claude Code = resolved native exe; Codex/opencode = global npm package dir incl. platform binary; pi = its `node_modules` (plus Node itself, not counted).
+- **Isolation**: each CLI gets temp config/state dirs (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, opencode `XDG_*` + `OPENCODE_CONFIG`, `PI_CODING_AGENT_DIR`, ours `--agent-dir`), `HOME/USERPROFILE/APPDATA/LOCALAPPDATA` pointed at temp dirs, and an allow-listed environment (no real API keys).
+
+Caveats:
+- Mock server, 0 ms think time: wall time is pure agent overhead and will not reflect real latency; 1 tool turn only.
+- As-shipped defaults: tool sets and system prompts differ (Claude Code ships 14 tools, pi 4, ours 9), so per-request overhead reflects each product's default, not an equal feature set.
+- Node-based CLIs include Node start-up (pi's 1.6 s cold `--version` is mostly Node module load).
+- Traffic that could not be disabled: Codex opened a connection to `20.6.7.17:443`, and opencode to `20.6.7.17:443` and GitHub (`185.199.x.x:443`), despite autoupdate/models-fetch being disabled (observed with a netstat poll; payload unknown). Claude Code, pi and ours showed no non-loopback TCP. No real LLM API was contacted (all LLM requests hit the mock).
+- opencode was configured with the `@ai-sdk/openai-compatible` provider and worked; whether it fetched anything at runtime is unknown (its GitHub connections above may be that). opencode makes a third (tool-less) request for session title.
+- Ours finishes in about 40 ms, so its peak-memory figure rests on only 3 samples.
+- Workspaces and per-CLI config/state/home dirs live under `D:/xbench-<timestamp>` (outside the user profile), so ancestor-directory skill/instruction discovery cannot pick up the operator's personal files. Every request was checked for `<available_skills>`, `SKILL.md` and `C:/Users/doana`: rust-lightweight-agent, Claude Code and pi are clean. Codex CLI (`SKILL.md`, `C:/Users/doana`) and opencode (`<available_skills>`) still sent matching text in their messages, so their System B and overhead figures are not profile-free and not directly comparable. Cause not yet traced (likely the CLIs resolving the profile without `USERPROFILE`; unverified).
