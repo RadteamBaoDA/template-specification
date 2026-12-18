@@ -148,6 +148,30 @@ pub fn load_prompt_templates(
     prompt_paths: &[PathBuf],
     include_defaults: bool,
 ) -> Vec<PromptTemplate> {
+    load_prompt_templates_with_diagnostics(cwd, agent_dir, prompt_paths, include_defaults).0
+}
+
+/// Like [load_prompt_templates], plus `prompt {path}: shadowed by {winner}` for each template
+/// that lost a name clash.
+pub fn load_prompt_templates_with_diagnostics(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    prompt_paths: &[PathBuf],
+    include_defaults: bool,
+) -> (Vec<PromptTemplate>, Vec<String>) {
+    let mut shadowed = Vec::new();
+    let mut add = |by_name: &mut BTreeMap<String, PromptTemplate>, tpl: PromptTemplate| {
+        if let Some(winner) = by_name.get(&tpl.name) {
+            let show = |p: &Path| p.to_string_lossy().replace('\\', "/");
+            shadowed.push(format!(
+                "prompt {}: shadowed by {}",
+                show(&tpl.file_path),
+                show(&winner.file_path)
+            ));
+        } else {
+            by_name.insert(tpl.name.clone(), tpl);
+        }
+    };
     let mut by_name: BTreeMap<String, PromptTemplate> = BTreeMap::new();
     let mut dirs = Vec::new();
     if include_defaults {
@@ -181,7 +205,7 @@ pub fn load_prompt_templates(
                         && file.extension().and_then(|e| e.to_str()) == Some("md")
                         && let Some(tpl) = load_template_file(&file)
                     {
-                        by_name.entry(tpl.name.clone()).or_insert(tpl);
+                        add(&mut by_name, tpl);
                     }
                 }
             }
@@ -189,10 +213,10 @@ pub fn load_prompt_templates(
             && path.extension().and_then(|e| e.to_str()) == Some("md")
             && let Some(tpl) = load_template_file(&path)
         {
-            by_name.entry(tpl.name.clone()).or_insert(tpl);
+            add(&mut by_name, tpl);
         }
     }
-    by_name.into_values().collect()
+    (by_name.into_values().collect(), shadowed)
 }
 
 fn load_template_file(file_path: &Path) -> Option<PromptTemplate> {

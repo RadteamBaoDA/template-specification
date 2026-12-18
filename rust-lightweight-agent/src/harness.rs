@@ -21,7 +21,8 @@ use crate::agent::interactions::{
 };
 use crate::agent::prompt::{
     BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
-    build_system_prompt_state, collect_env_extra, expand_prompt_template, load_prompt_templates,
+    build_system_prompt_state, collect_env_extra, expand_prompt_template,
+    load_prompt_templates_with_diagnostics,
 };
 use crate::agent::skills::{
     DiagnosticKind, MAX_SKILL_DESCRIPTIONS_CHARS, ResourceDiagnostic, Skill, expand_skill_command,
@@ -467,11 +468,20 @@ impl Harness {
             registry = registry.with_deferred_tools(config.deferred_tools.clone());
         }
 
-        let mut templates = load_prompt_templates(
+        let (mut templates, shadowed_templates) = load_prompt_templates_with_diagnostics(
             workspace.root(),
             config.agent_dir.as_deref(),
             &config.prompt_paths,
             config.include_default_skills,
+        );
+        diagnostics.extend(
+            shadowed_templates
+                .into_iter()
+                .map(|message| ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message,
+                    path: PathBuf::new(),
+                }),
         );
         if !project_trust.trusted {
             let gated_prompts_dirs = [

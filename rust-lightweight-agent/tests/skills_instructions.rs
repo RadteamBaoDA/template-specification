@@ -948,6 +948,28 @@ fn commands_discovered_under_dot_claude_as_templates() {
 }
 
 #[test]
+fn shadowed_prompt_template_is_reported() {
+    use rust_lightweight_agent::agent::prompt::load_prompt_templates_with_diagnostics;
+    let tmp = TempDir::new("prompt-shadow");
+    let app = tmp.path.join("app");
+    for dir in [".agent/prompts", ".claude/commands"] {
+        fs::create_dir_all(app.join(dir)).unwrap();
+        fs::write(app.join(dir).join("review.md"), format!("from {dir}")).unwrap();
+    }
+    let (templates, diags) =
+        load_prompt_templates_with_diagnostics(&app, Some(&tmp.path.join("agent-home")), &[], true);
+    let review = templates.iter().find(|t| t.name == "review").unwrap();
+    assert!(review.file_path.to_string_lossy().contains(".agent"));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].starts_with("prompt "), "{diags:?}");
+    assert!(
+        diags[0].contains(".claude/commands/review.md: shadowed by "),
+        "{diags:?}"
+    );
+    assert!(diags[0].ends_with(".agent/prompts/review.md"), "{diags:?}");
+}
+
+#[test]
 fn dot_agent_wins_over_dot_claude_on_clash() {
     let tmp = TempDir::new("claude-clash");
     let repo = tmp.path.join("repo");
