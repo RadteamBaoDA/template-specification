@@ -1008,6 +1008,7 @@ describe("SEC approval never serves revoked content", () => {
     expect(statusOf(db, rev)).toBe("review");
   });
 
+  // Raw UPDATE revocation is defence in depth: revokeItem suspends the release first, so this state is unreachable in one process.
   it("a review release whose item is revoked after reactivation cannot enter canary", async () => {
     const { db, app, rev } = reviewCell();
     setReleaseStatus(db, rev, "suspended", "test", ["MANUAL"]);
@@ -1030,12 +1031,49 @@ describe("SEC approval never serves revoked content", () => {
     expect(statusOf(db, rev)).toBe("suspended");
   });
 
+  // Defence in depth: through revokeItem the release is suspended first, so this raw-UPDATE state is unreachable in one
+  // process; the tests below pin the check itself.
   it("automatic admission suspends a candidate whose item is revoked", () => {
     const { db, stable } = reviewCell();
     const cand = release(db, "sec-auto", "workbook-reconcile@1", stable);
     db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-reconcile@1'").run();
     tick(db, NOW);
-    expect(statusOf(db, cand)).not.toBe("canary");
+    expect(statusOf(db, cand)).toBe("suspended");
     expect(dep(db).candidate_digest).toBeNull();
+    expect(auditCount(db, "%CONTENT_NOT_SERVABLE%")).toBe(1);
+  });
+
+  it("promotion suspends a canary whose item is revoked", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-reconcile@1'").run();
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(statusOf(db, stable)).toBe("stable");
+    expect(dep(db)).toMatchObject({ stable_digest: stable, candidate_digest: null });
+    expect(auditCount(db, "%CONTENT_NOT_SERVABLE%")).toBeGreaterThanOrEqual(1);
+  });
+
+  it("a revoked item in a retired ancestor does not block a clean descendant of the stable release", () => {
+    const db = openDb();
+    const a = release(db, "anc-a"); // enumerate
+    setReleaseStatus(db, a, "stable", "test", []);
+    const b = release(db, "anc-b", "workbook-reconcile@1", a);
+    setReleaseStatus(db, b, "canary", "test", []);
+    setReleaseStatus(db, b, "stable", "test", []);
+    setReleaseStatus(db, a, "retired", "test", []);
+    const r = casDeployment(db, CELL, 0, { stableDigest: b, thresholdProfile: "production" });
+    if (!r.ok) throw new Error("setup cas failed");
+    revokeItem(db, "workbook-enumerate@1");
+    expect(statusOf(db, a)).toBe("suspended");
+    expect(statusOf(db, b)).toBe("stable");
+    const c = release(db, "anc-c", "workbook-reconcile@1", b);
+    db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(c);
+    tick(db, NOW);
+    expect(statusOf(db, c)).toBe("canary");
+    expect(dep(db)).toMatchObject({ stable_digest: b, candidate_digest: c });
   });
 });

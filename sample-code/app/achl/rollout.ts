@@ -267,11 +267,11 @@ function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
     suspendCandidate(db, d, digest, "STALE_PARENT_RELEASE");
     return false;
   }
-  if (rel && !servableContent(db, rel)) {
-    suspendCandidate(db, d, digest, "CONTENT_NOT_SERVABLE");
-    return false;
-  }
   return tx(db, () => {
+    if (rel && !servableContent(db, rel)) {
+      suspendCandidate(db, d, digest, "CONTENT_NOT_SERVABLE");
+      return false;
+    }
     const r = casDeployment(db, d.cell, d.revision, { stableDigest: digest, previousStableDigest: d.stable_digest, candidateDigest: null, percent: 0, stageStartedAt: null });
     if (!r.ok) return false;
     if (getRelease(db, digest)?.status === "canary") setReleaseStatus(db, digest, "stable", "system", ["CANARY_PROMOTED"]);
@@ -305,13 +305,13 @@ function admitCandidates(db: DatabaseSync, now: number): number {
       setReleaseStatus(db, r.digest, "held", "system", ["STALE_PARENT_RELEASE"]);
       continue;
     }
-    const full = getRelease(db, r.digest);
-    if (full && !servableContent(db, full)) {
-      setReleaseStatus(db, r.digest, "suspended", "system", ["CONTENT_NOT_SERVABLE"]);
-      continue;
-    }
     busy.add(r.cell);
     const admitted = tx(db, () => {
+      const full = getRelease(db, r.digest);
+      if (full && !servableContent(db, full)) {
+        setReleaseStatus(db, r.digest, "suspended", "system", ["CONTENT_NOT_SERVABLE"]);
+        return false;
+      }
       const cas = casDeployment(db, r.cell, d?.revision ?? 0, { candidateDigest: r.digest, percent: STAGES[0], stageStartedAt: now });
       if (!cas.ok) return false;
       setReleaseStatus(db, r.digest, "canary", "system", ["CANARY_ADMITTED"]);

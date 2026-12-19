@@ -384,11 +384,18 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
 // evaluation evidence still present, and no suspended ancestor.
 export function restorable(db: DatabaseSync, digest: string): boolean {
   const r = getRelease(db, digest);
-  return r !== undefined && r !== null && r.status === "retired" && servableContent(db, r);
+  if (r === undefined || r === null || r.status !== "retired" || !servableContent(db, r)) return false;
+  for (let p = r.parent, hops = 0; p !== null && hops < 100; hops++) {
+    const parent = getRelease(db, p);
+    if (!parent) break;
+    if (parent.status === "suspended") return false;
+    p = parent.parent;
+  }
+  return true;
 }
 
-// Status-independent content check shared by every path that (re)admits a release: reactivation, approval into canary,
-// automatic admission, promotion and restoration. Ids and enums only (AR-1).
+// The release's own content only (items approved, study/evaluation rows present), shared by every path that (re)admits a
+// release. Ancestors are not checked: a revoked item in a retired ancestor must not block clean descendants. Ids and enums only (AR-1).
 export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<typeof getRelease>>): boolean {
   for (const id of r.itemIds) {
     const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
@@ -396,12 +403,6 @@ export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<type
   }
   if (r.studyId !== null && db.prepare("SELECT 1 FROM achl_study WHERE id = ?").get(r.studyId) === undefined) return false;
   if (r.evaluationId !== null && db.prepare("SELECT 1 FROM achl_evaluation WHERE id = ?").get(r.evaluationId) === undefined) return false;
-  for (let p = r.parent, hops = 0; p !== null && hops < 100; hops++) {
-    const parent = getRelease(db, p);
-    if (!parent) break;
-    if (parent.status === "suspended") return false;
-    p = parent.parent;
-  }
   return true;
 }
 
