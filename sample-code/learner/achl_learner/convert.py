@@ -36,20 +36,18 @@ def kind_of(rel, text=""):
 
 
 def _lists(guidance):
-    lists = {"active": [], "deferred": []}
+    lists = {}  # only keys actually present; absent ones inherit from the parent
     for line in guidance.splitlines():
         key, _, value = line.partition(":")
-        if key.strip() in lists:
+        if key.strip() in ("active", "deferred"):
             lists[key.strip()] = [v.strip() for v in value.split(",") if v.strip()]
     return lists
 
 
 def _item_id(base, parent_entry, sha):
-    if parent_entry is None:
-        return base
-    if parent_entry["sha256"] == sha:
+    if parent_entry is not None and parent_entry["sha256"] == sha:
         return parent_entry["id"]
-    return f"{base}-{sha[:8]}"  # changed content is a new item
+    return f"{base}-{sha[:8]}"  # new or changed content is a new item; suffix avoids id clashes
 
 
 def tree_to_draft(tree_dir, parent=None):

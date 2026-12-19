@@ -7,12 +7,14 @@ FROM python:3.12-slim AS src
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=harness2 . /opt/harness2
-# autocrlf=true: a Windows checkout has CRLF files; only content changes count as dirty.
-RUN cd /opt/harness2 \
+COPY --from=harness2 . /opt/harness2-ctx
+# Install from a clean `git archive` of the pin, never the working tree: ignored files
+# (build/, *.egg-info) in the context cannot reach the wheel. HEAD must equal the pin.
+RUN cd /opt/harness2-ctx \
  && test "$(git -c safe.directory='*' rev-parse HEAD)" = "6868817518876de8fd170c6a8354daca273b6191" \
- && test -z "$(git -c safe.directory='*' -c core.autocrlf=true status --porcelain --untracked-files=all)" \
- || { echo "harness2 context is not a clean checkout of 6868817518876de8fd170c6a8354daca273b6191" >&2; exit 1; }
+ || { echo "harness2 context HEAD is not 6868817518876de8fd170c6a8354daca273b6191" >&2; exit 1; }
+RUN mkdir /opt/harness2 \
+ && git -c safe.directory='*' -C /opt/harness2-ctx archive 6868817518876de8fd170c6a8354daca273b6191 | tar -x -C /opt/harness2
 
 FROM python:3.12-slim
 RUN groupadd -g 1001 learner && useradd -u 1001 -g 1001 -m learner

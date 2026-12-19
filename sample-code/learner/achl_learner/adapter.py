@@ -113,11 +113,12 @@ class AchlFixtureAdapter:
 
     def execute(self, task_id, harness_dir, run_id, *, timeout=None):
         run_dir = self.root / "executions" / slug(run_id)
+        if harness_dir is None:
+            self.rollout_parent = self.study["parentRelease"]["digest"]
         if (run_dir / "done").is_file():
             return run_dir
         study_id = self.study["studyId"]
         if harness_dir is None:
-            self.rollout_parent = self.study["parentRelease"]["digest"]
             result = self.be.rollout(study_id, task_id, release_digest=self.rollout_parent)
         else:
             draft = self.draft(harness_dir)

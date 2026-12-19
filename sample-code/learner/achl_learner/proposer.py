@@ -33,7 +33,7 @@ MAX_BYTES = 8 * 1024 * 1024  # matches the BE JSON limit
 def _untar(b64, dest):
     shutil.rmtree(dest, ignore_errors=True)
     dest.mkdir(parents=True)
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode="r:") as tar:
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64, validate=True)), mode="r:") as tar:
         members = tar.getmembers()
         if (len(members) > MAX_MEMBERS or sum(m.size for m in members) > MAX_BYTES
                 or any(m.issym() or m.islnk() for m in members)):
@@ -68,7 +68,7 @@ class BeProposer(Proposer):
             if resp.get("treeTarB64"):
                 try:
                     workspace = _untar(resp["treeTarB64"], Path(context_dir) / "harness")
-                except tarfile.TarError:
+                except (tarfile.TarError, ValueError):
                     raise ProposerError(f"[{label}] BE editor tree unreadable", attempts=1) from None
             reply = Reply(label, text, ok=True, cost_usd=cost, attempts=1, channel="be/editor",
                           workspace=workspace)

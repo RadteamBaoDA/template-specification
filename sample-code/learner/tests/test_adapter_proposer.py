@@ -182,3 +182,27 @@ def test_autotrigger_writes_into_systemprompt():
     assert harness_tree.autotrigger(surface, tree) == ["doc-review"]
     assert None not in tree
     assert "- Skill `doc-review`: review docs." in tree["systemprompt.md"]
+
+
+def test_base_draft_inherits_parent_tools(tmp_path, be):
+    _, client = be
+    adapter = AchlFixtureAdapter(client, STUDY, tmp_path)
+    assert adapter.draft(adapter.base_harness())["manifest"] == {}
+
+
+def test_cached_baseline_still_records_rollout_parent(tmp_path, be):
+    _, client = be
+    AchlFixtureAdapter(client, STUDY, tmp_path).execute("d1", None, "run-1")
+    resumed = AchlFixtureAdapter(client, STUDY, tmp_path)
+    resumed.execute("d1", None, "run-1")
+    assert resumed.rollout_parent == STUDY["parentRelease"]["digest"]
+
+
+def test_malformed_base64_is_proposer_error(tmp_path):
+    fake, proposer, ctx = _proposer_with_tree(tmp_path)
+    proposer.be.editor_session = lambda *a, **k: {"treeTarB64": "!!notbase64!!", "text": ""}
+    try:
+        with pytest.raises(ProposerError):
+            proposer.call("edit", ctx, "inv1.a1")
+    finally:
+        fake.stop()

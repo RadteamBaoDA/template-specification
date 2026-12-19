@@ -23,7 +23,7 @@ def test_convert_maps_components(tmp_path):
     draft = tree_to_draft(tmp_path)
     kinds = {i["kind"]: i for i in draft["items"]}
     assert kinds["prompt"]["text"] == "be brief\n"
-    assert kinds["skill"]["id"] == "doc-review"
+    assert kinds["skill"]["id"].startswith("doc-review-")  # new item: base name + sha8
     assert draft["manifest"] == {"active": ["read", "grep"], "deferred": ["bash"]}
     assert {"path": "notes.txt", "kind": "unknown"} in draft["diff"]
 
@@ -80,3 +80,19 @@ def test_item_ids_and_sha_round_trip(tmp_path):
     items = {i["kind"]: i for i in tree_to_draft(tmp_path, parent)["items"]}
     assert items["skill"]["id"] != "enum@1" and items["prompt"]["id"] == "office-base"
     assert items["skill"]["sha256"] == hashlib.sha256(b"# edited\n").hexdigest()
+
+
+def test_lists_only_when_line_present(tmp_path):
+    _write(tmp_path, {"tool_descriptions/tool_guidance.md": ""})
+    assert tree_to_draft(tmp_path)["manifest"] == {}
+    _write(tmp_path, {"tool_descriptions/tool_guidance.md": "active: a, b\n"})
+    assert tree_to_draft(tmp_path)["manifest"] == {"active": ["a", "b"]}
+
+
+def test_new_item_id_does_not_collide_with_parent_id(tmp_path):
+    import hashlib
+    parent = {"systemprompt.md": {"id": "office-base",
+                                  "sha256": hashlib.sha256(b"base\n").hexdigest()}}
+    _write(tmp_path, {"systemprompt.md": "base\n", "skills/office-base/SKILL.md": "# n\n"})
+    ids = [i["id"] for i in tree_to_draft(tmp_path, parent)["items"]]
+    assert len(set(ids)) == 2 and "office-base" in ids
