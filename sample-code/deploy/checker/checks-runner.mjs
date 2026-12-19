@@ -1,0 +1,15 @@
+// Runs the pinned checks. In the image this runs as uid 1000 under run-checks.mjs (root), because the checks
+// execute untrusted snapshot code. Prints exactly one JSON line: {results, limitations}.
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const input = JSON.parse(fs.readFileSync(path.join(process.env.CHECK_DIR, "input.json"), "utf8"));
+const checks = await import(pathToFileURL(process.env.CHECKS_PATH).href);
+const { results, limitations } = await checks.runPublicChecks({
+  template: input.template ?? {},
+  snapshotDir: path.join(process.env.CHECK_DIR, "out"),
+  requiredCheckIds: input.requiredChecks,
+  env: input.env ?? {},
+});
+process.stdout.write(`${JSON.stringify({ results, limitations })}\n`);

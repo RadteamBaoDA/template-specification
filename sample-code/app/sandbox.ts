@@ -77,6 +77,8 @@ export interface SdkFacade {
     signal: AbortSignal;
     /** Always true: only the create POST is abortable, so the id is returned; readiness is waited for in connect. */
     skipHealthCheck: true;
+    /** Explicit egress policy; omitted for agent sandboxes. */
+    networkPolicy?: { defaultAction: "deny" | "allow" };
   }): Promise<SdkHandle>;
   /** Waits for readiness (health check) within readyTimeoutSeconds. */
   connect(id: string, opts: { readyTimeoutSeconds: number; signal: AbortSignal }): Promise<SdkHandle>;
@@ -420,23 +422,36 @@ export interface CheckerSandboxConfig {
   apiKey?: string;
   protocol: "http" | "https";
   image: string; // settings.checkerImage
+  /** host:port targets (management plane, proxy, gateway) the sandbox must NOT reach; at least one. */
+  probeTargets: string[];
   sdk?: SdkFacade;
 }
+
+// $@ are host:port targets; any reachable target is a failure.
+export const CHECKER_PROBE_SCRIPT = String.raw`
+set -u
+for t in "$@"; do
+  IFS=: read -r h p <<<"$t"
+  if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$p" 2>/dev/null; then echo "reachable:$t"; exit 4; fi
+done
+echo "blocked"
+`;
 
 const CHECKER_TOTAL_TIMEOUT_MS = 120_000;
 const CHECKER_TTL_SECONDS = 120;
 const CHECKER_READY_TIMEOUT_SECONDS = 60;
-const CHECKER_USER = "node"; // uid/gid 1000 in the node base image
-const CHECKER_UID = 1000;
+const CHECKER_UID = 1000; // `node` in the base image; only the probe and the checks themselves run as this uid
 const CHECKER_DIR = "/check";
 
 export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
+  if (cfg.probeTargets.length === 0) throw new Error("checker sandbox needs at least one egress probe target");
   const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
-  const owner = { owner: CHECKER_USER, group: CHECKER_USER };
+  // Inputs are root-owned: run-checks.mjs runs as root and drops to uid 1000 only for the checks themselves.
+  const owner = { owner: "root", group: "root" };
   return {
     async run(input, outerSignal) {
       const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(CHECKER_TOTAL_TIMEOUT_MS)]);
-      const run = { uid: CHECKER_UID, gid: CHECKER_UID, workingDirectory: CHECKER_DIR };
+      const asRoot = { uid: 0, gid: 0, workingDirectory: CHECKER_DIR };
       let id: string | undefined;
       try {
         const created = await sdk.create({
@@ -446,24 +461,27 @@ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox 
           timeoutSeconds: CHECKER_TTL_SECONDS,
           signal,
           skipHealthCheck: true,
+          networkPolicy: { defaultAction: "deny" },
         });
         id = created.id;
         await created.close().catch(() => {});
         const handle = await sdk.connect(id, { readyTimeoutSeconds: CHECKER_READY_TIMEOUT_SECONDS, signal });
         try {
+          const probe = await handle.run(["bash", "-c", CHECKER_PROBE_SCRIPT, "probe", ...cfg.probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
+          if (probe.exitCode !== 0) throw new Error(`checker sandbox egress probe failed: ${probe.stdout.trim()}`);
           await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
           // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
           await handle.writeFiles([
-            { path: `${CHECKER_DIR}/input.json`, data: JSON.stringify({ template: input.template, requiredChecks: input.requiredChecks, env: input.env ?? {} }), mode: 600, ...owner },
+            { path: `${CHECKER_DIR}/input.json`, data: JSON.stringify({ template: input.template, requiredChecks: input.requiredChecks, env: input.env ?? {} }), mode: 644, ...owner },
             { path: `${CHECKER_DIR}/snapshot.b64`, data: input.snapshotTar.toString("base64"), mode: 600, ...owner },
           ]);
           const decode = await handle.run(
             ["sh", "-c", `base64 -d ${CHECKER_DIR}/snapshot.b64 > ${CHECKER_DIR}/snapshot.tar && rm -f ${CHECKER_DIR}/snapshot.b64`],
-            run,
+            asRoot,
             signal,
           );
           if (decode.exitCode !== 0) throw new Error("checker snapshot decode failed");
-          const result = await handle.run(["node", "/opt/checker/run-checks.mjs"], run, signal);
+          const result = await handle.run(["node", "/opt/checker/run-checks.mjs"], asRoot, signal);
           if (result.exitCode !== 0) throw new Error(`checker run failed (exit ${result.exitCode})`);
           return parseCheckerStdout(result.stdout);
         } finally {

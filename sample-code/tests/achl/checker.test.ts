@@ -31,6 +31,7 @@ interface TarEntry {
   type?: string;
   body?: string;
   linkname?: string;
+  prefix?: string;
 }
 function packTar(entries: TarEntry[]): Buffer {
   const blocks: Buffer[] = [];
@@ -47,6 +48,7 @@ function packTar(entries: TarEntry[]): Buffer {
     h.write(e.type ?? "0", 156, 1, "ascii");
     h.write(e.linkname ?? "", 157, 100, "utf8");
     h.write("ustar\0" + "00", 257, "ascii");
+    if (e.prefix) h.write(e.prefix, 345, 155, "utf8");
     let sum = 0;
     for (const b of h) sum += b;
     h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
@@ -59,7 +61,7 @@ const snapshotOf = (files: Record<string, string>) => packTar(Object.entries(fil
 
 // Runs deploy/checker/run-checks.mjs locally in a temp /check: the fake CheckerSandbox.
 class LocalCheckerSandbox implements CheckerSandbox {
-  constructor(private readonly opts: { scanPy?: string; python?: string } = {}) {}
+  constructor(private readonly opts: { scanPy?: string; python?: string; checkerDir?: string; timeoutMs?: number } = {}) {}
   async run(input: CheckerRunInput, signal: AbortSignal): Promise<CheckerOutput> {
     const root = tempDir();
     writeFileSync(join(root, "snapshot.tar"), input.snapshotTar);
@@ -69,7 +71,8 @@ class LocalCheckerSandbox implements CheckerSandbox {
       env: {
         ...process.env,
         CHECK_DIR: root,
-        CHECKER_DIR,
+        CHECKER_DIR: this.opts.checkerDir ?? CHECKER_DIR,
+        ...(this.opts.timeoutMs ? { CHECKER_RUNNER_TIMEOUT_MS: String(this.opts.timeoutMs) } : {}),
         CHECKER_SCAN_PY: this.opts.scanPy ?? join(root, "no-scan.py"),
         CHECKER_PYTHON: this.opts.python ?? process.execPath,
       },
@@ -127,8 +130,22 @@ describe("checker verdicts", () => {
     expect(evaluate(output([passResult("prof.artifacts")]), ["prof.artifacts", "prof.totals"])).toMatchObject({ verdict: "unavailable", code: "CHECK_UNAVAILABLE" });
   });
 
-  it("a failed scan is unavailable, never pass", () => {
-    expect(evaluate(output([passResult("prof.artifacts")], { status: "scan_failed" }), ["prof.artifacts"])).toMatchObject({ verdict: "unavailable", code: "CHECK_UNAVAILABLE" });
+  it.each(["clean", "pii_warn", "secret_blocked", "scan_failed"])("scan status %s never changes the verdict (§7.2)", (status) => {
+    const scan = { status, files: [], versions: { detectSecrets: "", anydoc: "", rules: "" } };
+    expect(evaluate(output([passResult("prof.artifacts")], scan), ["prof.artifacts"])).toMatchObject({ verdict: "pass", code: "OK" });
+    expect(evaluate(output([failResult("prof.artifacts", "PROF_MISSING_OUTPUT")], scan), ["prof.artifacts"])).toMatchObject({ verdict: "fail", code: "PROF_MISSING_OUTPUT" });
+  });
+
+  it("empty requiredChecks is unavailable, never pass", () => {
+    expect(evaluate(output([]), [])).toMatchObject({ verdict: "unavailable", code: "CHECK_UNAVAILABLE" });
+  });
+
+  it("duplicate requiredChecks are deduped", () => {
+    expect(evaluate(output([passResult("prof.artifacts")]), ["prof.artifacts", "prof.artifacts"])).toMatchObject({ verdict: "pass" });
+  });
+
+  it("duplicate result entries for a checkId make that check unavailable", () => {
+    expect(evaluate(output([passResult("prof.artifacts"), passResult("prof.artifacts")]), ["prof.artifacts"])).toMatchObject({ verdict: "unavailable" });
   });
 
   it("every CHECK_CODES entry maps a known check id", () => {
@@ -142,6 +159,9 @@ describe("snapshot extraction refuses hostile tar entries", () => {
     ["hardlink", [{ name: "hard", type: "1", linkname: "workbook.json" }]],
     ["parent traversal", [{ name: "../escape.txt", body: "x" }]],
     ["absolute path", [{ name: "/abs.txt", body: "x" }]],
+    ["GNU long name traversal", [{ name: "L", type: "L", body: "../x\0" }, { name: "ok.txt", body: "x" }]],
+    ["pax path traversal", [{ name: "P", type: "x", body: "13 path=../x\n" }, { name: "ok.txt", body: "x" }]],
+    ["ustar prefix traversal", [{ name: "x", prefix: "../..", body: "x" }]],
   ])("%s", async (_label, entries) => {
     const sandbox = new LocalCheckerSandbox();
     const input: CheckerRunInput = { snapshotTar: packTar(entries), template: {}, requiredChecks: [], env: {} };
@@ -163,52 +183,192 @@ describe("scan handling", () => {
   });
 
   it("scan output JSON is passed through", async () => {
-    const scanPy = scriptFile('console.log(JSON.stringify({status: "clean"}));');
-    expect((await new LocalCheckerSandbox({ scanPy }).run(clean(), new AbortController().signal)).scan).toEqual({ status: "clean" });
+    const scanPy = scriptFile('console.log(JSON.stringify({status: "clean", files: [], versions: {detectSecrets: "1", anydoc: "2", rules: "3"}}));');
+    expect((await new LocalCheckerSandbox({ scanPy }).run(clean(), new AbortController().signal)).scan).toEqual({status: "clean", files: [], versions: {detectSecrets: "1", anydoc: "2", rules: "3"}});
   });
 
   it("non-JSON scan output → scan_failed", async () => {
     const scanPy = scriptFile('console.log("not json");');
-    expect((await new LocalCheckerSandbox({ scanPy }).run(clean(), new AbortController().signal)).scan).toEqual({ status: "scan_failed" });
+    expect((await new LocalCheckerSandbox({ scanPy }).run(clean(), new AbortController().signal)).scan).toMatchObject({ status: "scan_failed" });
   });
 
   it("scan spawn error → scan_failed", async () => {
     const scanPy = scriptFile('console.log("{}");');
     const out = await new LocalCheckerSandbox({ scanPy, python: join(dir(), "missing-python") }).run(clean(), new AbortController().signal);
-    expect(out.scan).toEqual({ status: "scan_failed" });
+    expect(out.scan).toMatchObject({ status: "scan_failed" });
   });
 });
 
+describe("parseCheckerStdout trust boundary", () => {
+  const line = (o: unknown) => JSON.stringify(o);
+  const good = { schema: 1, checksVersion: "v", results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [], scan: null };
+
+  it("strips detail and any other result fields (AR-1)", () => {
+    const out = parseCheckerStdout(line({ ...good, results: [{ ...good.results[0], detail: "leaky", extra: 1 }] }) + "\n");
+    expect(out.results).toEqual([{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }]);
+    expect(JSON.stringify(out)).not.toContain("leaky");
+  });
+
+  it("rejects an invalid verdict value", () => {
+    expect(() => parseCheckerStdout(line({ ...good, results: [{ checkId: "a", verdict: "PASS", errorCode: null }] }))).toThrow();
+  });
+
+  it("requires exactly one non-empty stdout line", () => {
+    expect(() => parseCheckerStdout(`${line(good)}\n${line(good)}\n`)).toThrow();
+    expect(() => parseCheckerStdout(`noise\n${line(good)}\n`)).toThrow();
+    expect(() => parseCheckerStdout("\n  \n")).toThrow();
+    expect(parseCheckerStdout(`\n${line(good)}\n\n`).schema).toBe(1);
+  });
+
+  it("an unknown scan status or malformed files becomes scan_failed without throwing", () => {
+    expect(parseCheckerStdout(line({ ...good, scan: { status: "weird", files: [], versions: {} } })).scan).toMatchObject({ status: "scan_failed" });
+    expect(parseCheckerStdout(line({ ...good, scan: { status: "clean", files: "x", versions: {} } })).scan).toMatchObject({ status: "scan_failed" });
+  });
+
+  it("scan data is narrowed to the ScanResult shape", () => {
+    const scan = { status: "secret_blocked", files: [{ path: "a.txt", status: "secret_blocked", extra: 1, findings: [{ type: "k", count: 1, ranges: [[0, 3]], lang: "en", raw: "SECRET" }] }], versions: { detectSecrets: "1", anydoc: "2", rules: "3", x: 1 } };
+    const out = parseCheckerStdout(line({ ...good, scan }));
+    expect(JSON.stringify(out.scan)).not.toContain("SECRET");
+    expect(out.scan).toEqual({ status: "secret_blocked", files: [{ path: "a.txt", status: "secret_blocked", findings: [{ type: "k", count: 1, ranges: [[0, 3]], lang: "en" }] }], versions: { detectSecrets: "1", anydoc: "2", rules: "3" } });
+  });
+});
+
+describe("run-checks privilege-separated runner", () => {
+  const REQUIRED = ["prof.artifacts"];
+  const FORGED = JSON.stringify({ schema: 1, checksVersion: "x", results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [], scan: null });
+  const fakeChecker = (body: string) => {
+    const d = tempDir();
+    writeFileSync(join(d, "checks.mjs"), body);
+    return d;
+  };
+  const runWith = (checkerDir: string, timeoutMs?: number) =>
+    new LocalCheckerSandbox({ checkerDir, timeoutMs }).run({ snapshotTar: snapshotOf({ "a.txt": "a" }), template: {}, requiredChecks: REQUIRED, env: {} }, new AbortController().signal);
+  const realResults = `[{ checkId: "prof.artifacts", verdict: "fail", errorCode: "PROF_MISSING_OUTPUT", detail: "d" }]`;
+
+  it("a forging detached grandchild cannot yield a pass", async () => {
+    const dir = fakeChecker(`
+      import { spawn } from "node:child_process";
+      export async function runPublicChecks() {
+        spawn(process.execPath, ["-e", "setTimeout(() => process.stdout.write(process.argv[1] + '\\\\n'), 100)", ${JSON.stringify(FORGED)}], { detached: true, stdio: ["ignore", "inherit", "ignore"] }).unref();
+        await new Promise((r) => setTimeout(r, 700));
+        return { results: ${realResults}, limitations: [] };
+      }`);
+    const out = await runWith(dir);
+    expect(evaluate(out, REQUIRED).verdict).not.toBe("pass");
+    expect(evaluate(out, REQUIRED).verdict).toBe("unavailable");
+  });
+
+  it("a runner killed by signal makes every required check unavailable", async () => {
+    const dir = fakeChecker(`
+      export async function runPublicChecks() {
+        process.stdout.write(${JSON.stringify(FORGED)} + "\\n");
+        process.kill(process.pid, "SIGKILL");
+        await new Promise((r) => setTimeout(r, 5000));
+      }`);
+    expect(evaluate(await runWith(dir), REQUIRED).verdict).toBe("unavailable");
+  });
+
+  it("two stdout lines from the runner are rejected", async () => {
+    const dir = fakeChecker(`
+      export async function runPublicChecks() {
+        process.stdout.write("extra line\\n");
+        return { results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [] };
+      }`);
+    expect(evaluate(await runWith(dir), REQUIRED).verdict).toBe("unavailable");
+  });
+
+  it("a hanging runner is killed at the budget", async () => {
+    const dir = fakeChecker(`export async function runPublicChecks() { await new Promise(() => {}); }`);
+    expect(evaluate(await runWith(dir, 1500), REQUIRED).verdict).toBe("unavailable");
+  });
+
+  it("a well-behaved runner passes its results through", async () => {
+    const dir = fakeChecker(`export async function runPublicChecks() { return { results: ${realResults}, limitations: [] }; }`);
+    expect(evaluate(await runWith(dir), REQUIRED)).toMatchObject({ verdict: "fail", code: "PROF_MISSING_OUTPUT" });
+  });
+});
+
+type RunCall = { command: string[]; opts: unknown };
+function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: AbortSignal) => Promise<{ exitCode: number | null; stdout: string }> } = {}) {
+  const calls = { created: [] as Record<string, unknown>[], runs: [] as RunCall[], files: [] as unknown[], dirs: [] as unknown[], killed: [] as string[] };
+  const okLine = JSON.stringify({ schema: 1, checksVersion: "v", results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [], scan: null });
+  const handle: SdkHandle = {
+    id: "chk-1",
+    getEndpoint: async () => ({ endpoint: "" }),
+    createDirectories: async (d) => {
+      calls.dirs.push(d);
+    },
+    writeFiles: async (f) => {
+      calls.files.push(f);
+    },
+    run: async (command, opts, signal) => {
+      calls.runs.push({ command, opts });
+      if (over.run) return over.run(command, opts, signal);
+      return { exitCode: 0, stdout: command[1]?.endsWith("run-checks.mjs") ? `${okLine}\n` : "probe=blocked\n" };
+    },
+    close: async () => {},
+  };
+  const sdk: SdkFacade = {
+    create: async (o) => {
+      calls.created.push(o as Record<string, unknown>);
+      return handle;
+    },
+    connect: async () => handle,
+    getState: async () => null,
+    list: async () => [],
+    kill: async (id) => {
+      calls.killed.push(id);
+    },
+    ping: async () => {},
+  };
+  return { sdk, calls };
+}
+const cfgOf = (sdk: SdkFacade) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets: ["10.0.0.1:8080", "10.0.0.2:80"] });
+const emptyInput: CheckerRunInput = { snapshotTar: Buffer.from("tar"), template: {}, requiredChecks: ["prof.artifacts"], env: {} };
+
 describe("createCheckerSandbox lifecycle", () => {
-  it("kills the sandbox in finally when a run step fails", async () => {
-    const killed: string[] = [];
-    const created: unknown[] = [];
-    const handle: SdkHandle = {
-      id: "chk-1",
-      getEndpoint: async () => ({ endpoint: "" }),
-      createDirectories: async () => {},
-      writeFiles: async () => {},
-      run: async () => {
-        throw new Error("exec failed");
-      },
-      close: async () => {},
-    };
-    const sdk: SdkFacade = {
-      create: async (o) => {
-        created.push(o);
-        return handle;
-      },
-      connect: async () => handle,
-      getState: async () => null,
-      list: async () => [],
-      kill: async (id) => {
-        killed.push(id);
-      },
-      ping: async () => {},
-    };
-    const sandbox = createCheckerSandbox({ domain: "sandbox.test", protocol: "http", image: "agent-sample-checker:local", sdk });
-    await expect(sandbox.run({ snapshotTar: Buffer.alloc(0), template: {}, requiredChecks: [], env: {} }, new AbortController().signal)).rejects.toThrow("exec failed");
-    expect(killed).toEqual(["chk-1"]);
-    expect(created[0]).toMatchObject({ image: "agent-sample-checker:local", entrypoint: ["sleep", "infinity"], timeoutSeconds: 120 });
+  it("success path: deny-all network, root-owned inputs, root run-checks without env, probe as node, sandbox killed", async () => {
+    const { sdk, calls } = fakeSdk();
+    const out = await createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal);
+    expect(out.results).toEqual([{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }]);
+    expect(calls.created[0]).toMatchObject({ image: "agent-sample-checker:local", entrypoint: ["sleep", "infinity"], timeoutSeconds: 120, networkPolicy: { defaultAction: "deny" } });
+    const written = (calls.files[0] as { path: string; owner: string; mode: number }[]).map((f) => [f.path, f.owner]);
+    expect(written).toEqual([["/check/input.json", "root"], ["/check/snapshot.b64", "root"]]);
+    const runChecks = calls.runs.find((r) => r.command[1] === "/opt/checker/run-checks.mjs")!;
+    expect(runChecks.opts).toMatchObject({ uid: 0, gid: 0, workingDirectory: "/check" });
+    expect(runChecks.opts).not.toHaveProperty("envs");
+    const probe = calls.runs.find((r) => r.command[0] === "bash")!;
+    expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000 });
+    expect(probe.command.slice(-2)).toEqual(["10.0.0.1:8080", "10.0.0.2:80"]);
+    expect(calls.runs.indexOf(probe)).toBeLessThan(calls.runs.indexOf(runChecks));
+    expect(calls.killed).toEqual(["chk-1"]);
+  });
+
+  it("a reachable probe target fails closed before any check runs", async () => {
+    const { sdk, calls } = fakeSdk({ run: async (c) => (c[0] === "bash" ? { exitCode: 4, stdout: "reachable:10.0.0.1:8080\n" } : { exitCode: 0, stdout: "" }) });
+    await expect(createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal)).rejects.toThrow(/probe/);
+    expect(calls.runs.some((r) => r.command[1] === "/opt/checker/run-checks.mjs")).toBe(false);
+    expect(calls.killed).toEqual(["chk-1"]);
+  });
+
+  it("refuses to start without probe targets", async () => {
+    const { sdk, calls } = fakeSdk();
+    expect(() => createCheckerSandbox({ ...cfgOf(sdk), probeTargets: [] })).toThrow();
+    expect(calls.created).toHaveLength(0);
+  });
+
+  it("kills the sandbox when a run step fails", async () => {
+    const { sdk, calls } = fakeSdk({ run: async () => { throw new Error("exec failed"); } });
+    await expect(createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal)).rejects.toThrow("exec failed");
+    expect(calls.killed).toEqual(["chk-1"]);
+  });
+
+  it("an aborted signal stops the run and still kills the sandbox", async () => {
+    const ac = new AbortController();
+    const { sdk, calls } = fakeSdk({
+      run: (_c, _o, signal) => new Promise((_res, rej) => { signal?.addEventListener("abort", () => rej(new Error("aborted"))); setTimeout(() => ac.abort(), 5); }),
+    });
+    await expect(createCheckerSandbox(cfgOf(sdk)).run(emptyInput, ac.signal)).rejects.toThrow("aborted");
+    expect(calls.killed).toEqual(["chk-1"]);
   });
 });

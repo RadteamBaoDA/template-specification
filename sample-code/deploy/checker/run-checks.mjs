@@ -1,17 +1,27 @@
-// Runs inside the disposable checker sandbox. Reads /check/input.json and /check/snapshot.tar, extracts the
-// snapshot with no links, runs the pinned checks and prints ONE JSON line on stdout.
-// Env overrides (CHECK_DIR, CHECKER_DIR, CHECKER_SCAN_PY, CHECKER_PYTHON) exist only for local fake-sandbox tests.
-import { spawnSync } from "node:child_process";
+// Runs inside the disposable checker sandbox as root. Reads /check/input.json and /check/snapshot.tar, extracts the
+// snapshot with no links, runs the scan FIRST (before any untrusted code runs), then runs the pinned checks in
+// checks-runner.mjs as uid 1000 in its own process group, and prints ONE JSON line on stdout. The runner's result
+// is accepted only on exit code 0 with exactly one valid line; anything else makes every required check unavailable.
+// Env overrides (CHECK_DIR, CHECKER_DIR, CHECKER_SCAN_PY, CHECKER_PYTHON, CHECKER_RUNNER_TIMEOUT_MS) exist only for
+// local fake-sandbox tests; without root the uid drop is skipped.
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const CHECK_DIR = process.env.CHECK_DIR || "/check";
 const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
 const SCAN_PY = process.env.CHECKER_SCAN_PY || path.join(CHECKER_DIR, "scan.py");
-const PYTHON = process.env.CHECKER_PYTHON || path.join(CHECKER_DIR, "venv/bin/python");
+const PYTHON = process.env.CHECKER_PYTHON || "python3";
 const SCAN_TIMEOUT_MS = 60_000;
+const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || 90_000;
+const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
+const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
+const UNPRIVILEGED = 1000;
+const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
+const VERDICTS = ["pass", "fail", "unavailable"];
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 const cstr = (buf, start, len) => {
   const end = buf.indexOf(0, start);
@@ -86,9 +96,95 @@ function runScan(outDir) {
   if (r.error || r.status === null) return { status: "scan_failed" };
   try {
     const parsed = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { status: "scan_failed" };
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) && SCAN_STATUSES.includes(parsed.status) ? parsed : { status: "scan_failed" };
   } catch {
     return { status: "scan_failed" };
+  }
+}
+
+function chownTree(dir) {
+  fs.lchownSync(dir, UNPRIVILEGED, UNPRIVILEGED);
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) chownTree(p);
+    else fs.lchownSync(p, UNPRIVILEGED, UNPRIVILEGED);
+  }
+}
+
+// Kills the runner's process group, then sweeps every remaining uid-1000 process (setsid escapees included).
+function killUntrusted(pid) {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  if (!isRoot || !fs.existsSync("/proc")) return;
+  for (let round = 0; round < 5; round++) {
+    let found = false;
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        if (fs.statSync(`/proc/${name}`).uid !== UNPRIVILEGED) continue;
+        found = true;
+        process.kill(Number(name), "SIGKILL");
+      } catch {}
+    }
+    if (!found) return;
+  }
+}
+
+// Resolves to the runner's single stdout line, or null on any deviation (signal, non-zero exit, timeout, spawn
+// error, oversize, not exactly one non-empty line).
+function runUntrusted(outDir) {
+  return new Promise((resolve) => {
+    const drop = isRoot ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
+    const child = spawn(process.execPath, [RUNNER_PATH], {
+      ...drop,
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+      cwd: outDir,
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs") },
+    });
+    const chunks = [];
+    let size = 0;
+    let bad = false;
+    const timer = setTimeout(() => {
+      bad = true;
+      killUntrusted(child.pid);
+    }, RUNNER_TIMEOUT_MS);
+    child.stdout.on("data", (c) => {
+      size += c.length;
+      if (size > RUNNER_MAX_STDOUT) bad = true;
+      else chunks.push(c);
+    });
+    child.once("error", () => {
+      bad = true;
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      killUntrusted(child.pid);
+      // Output written before the kill is already in the pipe; give the event loop one turn to deliver it.
+      setImmediate(() => {
+        const lines = Buffer.concat(chunks).toString("utf8").split("\n").filter((l) => l.trim() !== "");
+        resolve(!bad && code === 0 && signal === null && lines.length === 1 ? lines[0] : null);
+      });
+    });
+  });
+}
+
+function validRunnerResult(line) {
+  try {
+    const o = JSON.parse(line);
+    if (!o || !Array.isArray(o.results) || !Array.isArray(o.limitations)) return null;
+    const results = o.results.map((r) => {
+      if (!r || typeof r.checkId !== "string" || !VERDICTS.includes(r.verdict) || (r.errorCode !== null && typeof r.errorCode !== "string")) throw new Error("bad result");
+      return { checkId: r.checkId, verdict: r.verdict, errorCode: r.errorCode };
+    });
+    return { results, limitations: o.limitations.filter((l) => typeof l === "string") };
+  } catch {
+    return null;
   }
 }
 
@@ -102,16 +198,17 @@ async function main() {
   fs.mkdirSync(outDir);
   extractTar(path.join(CHECK_DIR, "snapshot.tar"), outDir);
 
-  const checksPath = path.join(CHECKER_DIR, "checks.mjs");
-  const checksBytes = fs.readFileSync(checksPath);
-  const checks = await import(pathToFileURL(checksPath).href);
-  const { results, limitations } = await checks.runPublicChecks({
-    template: input.template ?? {},
-    snapshotDir: outDir,
-    requiredCheckIds: input.requiredChecks,
-    env: input.env ?? {},
-  });
+  // Scan before any untrusted code runs; it never affects the verdict.
   const scan = runScan(outDir);
+  if (isRoot) chownTree(outDir);
+
+  const checksBytes = fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs"));
+  const line = await runUntrusted(outDir);
+  const ok = line === null ? null : validRunnerResult(line);
+  const { results, limitations } = ok ?? {
+    results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
+    limitations: ["checks runner did not produce a trusted result"],
+  };
   const checksVersion = crypto.createHash("sha256").update(checksBytes).digest("hex");
   process.stdout.write(`${JSON.stringify({ schema: 1, checksVersion, results, limitations, scan })}\n`);
 }
