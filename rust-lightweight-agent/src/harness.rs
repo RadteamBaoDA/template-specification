@@ -2886,6 +2886,177 @@ fn compute_context_breakdown(
     }
 }
 
+/// Conservative text token estimator for ACHL profiles (handles multibyte UTF-8 such as Vietnamese).
+pub fn estimate_achl_text_tokens(
+    text: &str,
+    budget: &crate::achl::ContextBudgetConfig,
+) -> u64 {
+    let mut ascii_bytes = 0u64;
+    let mut non_ascii_chars = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes = ascii_bytes.saturating_add(1);
+        } else {
+            non_ascii_chars = non_ascii_chars.saturating_add(1);
+        }
+    }
+    let denom = budget.ascii_chars_per_token.max(1);
+    ascii_bytes
+        .div_ceil(denom)
+        .saturating_add(non_ascii_chars.saturating_mul(budget.non_ascii_tokens_per_char.max(1)))
+}
+
+pub fn estimate_achl_request_tokens(
+    messages: &[Message],
+    tools: &[Value],
+    budget: &crate::achl::ContextBudgetConfig,
+) -> u64 {
+    let mut total = 0u64;
+    for msg in messages {
+        total = total.saturating_add(budget.per_message_overhead);
+        let serialized = serde_json::to_string(msg).unwrap_or_default();
+        total = total.saturating_add(estimate_achl_text_tokens(&serialized, budget));
+    }
+    for tool in tools {
+        total = total.saturating_add(budget.per_tool_overhead);
+        let serialized = serde_json::to_string(tool).unwrap_or_default();
+        total = total.saturating_add(estimate_achl_text_tokens(&serialized, budget));
+    }
+    total
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FitReport {
+    pub estimated_tokens: u64,
+    pub input_budget: u64,
+    pub dropped_lesson: bool,
+    pub dropped_examples: bool,
+    pub dropped_unused_tools: usize,
+    pub compressed_observations: usize,
+}
+
+fn strip_xml_section(text: &str, tag: &str) -> (String, bool) {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = text.find(&open) else {
+        return (text.to_owned(), false);
+    };
+    let Some(rel_end) = text[start..].find(&close) else {
+        return (text.to_owned(), false);
+    };
+    let end = start + rel_end + close.len();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(text[..start].trim_end());
+    let tail = text[end..].trim_start();
+    if !out.is_empty() && !tail.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(tail);
+    (out, true)
+}
+
+/// Progressively fit an ACHL provider request inside the reserved input budget.
+/// Never drops `host_guardrails`, `task_contract`, `workflow`, or `required_tools`.
+pub fn fit_achl_request(
+    messages: &mut Vec<Message>,
+    tools: &mut Vec<Value>,
+    budget: &crate::achl::ContextBudgetConfig,
+    required_tools: &BTreeSet<String>,
+) -> Result<FitReport, String> {
+    let input_budget = budget
+        .effective_input_budget()
+        .map_err(|_| "capacity_exceeded: invalid reserved context budget".to_owned())?;
+    let mut report = FitReport {
+        input_budget,
+        ..Default::default()
+    };
+
+    report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+    if report.estimated_tokens <= input_budget {
+        return Ok(report);
+    }
+
+    // Step A: drop optional `<lesson>` section.
+    if let Some(Message::System {
+        content: UserContent::Text(text),
+        ..
+    }) = messages.first_mut()
+    {
+        let (next, removed) = strip_xml_section(text, "lesson");
+        if removed {
+            *text = next;
+            report.dropped_lesson = true;
+            report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+            if report.estimated_tokens <= input_budget {
+                return Ok(report);
+            }
+        }
+    }
+
+    // Step B: drop optional `<examples>` section.
+    if let Some(Message::System {
+        content: UserContent::Text(text),
+        ..
+    }) = messages.first_mut()
+    {
+        let (next, removed) = strip_xml_section(text, "examples");
+        if removed {
+            *text = next;
+            report.dropped_examples = true;
+            report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+            if report.estimated_tokens <= input_budget {
+                return Ok(report);
+            }
+        }
+    }
+
+    // Step C: drop optional/unused activated tool declarations (never required_tools).
+    let before_tools = tools.len();
+    tools.retain(|decl| {
+        let name = decl["name"]
+            .as_str()
+            .or_else(|| decl["function"]["name"].as_str())
+            .unwrap_or("");
+        required_tools.contains(name)
+    });
+    if tools.len() < before_tools {
+        report.dropped_unused_tools = before_tools - tools.len();
+        report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+        if report.estimated_tokens <= input_budget {
+            return Ok(report);
+        }
+    }
+
+    // Step D: compress older tool observation messages (keeping latest message & system intact).
+    let last_idx = messages.len().saturating_sub(1);
+    for idx in 1..last_idx {
+        let mut modified = false;
+        if let Message::ToolResult { content, .. } = &mut messages[idx] {
+            for block in content.iter_mut() {
+                if let Block::Text { text, .. } = block
+                    && text.chars().count() > 80
+                {
+                    let kept: String = text.chars().take(48).collect();
+                    *text = format!("{kept}... [observation truncated]");
+                    report.compressed_observations += 1;
+                    modified = true;
+                }
+            }
+        }
+        if modified {
+            report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+            if report.estimated_tokens <= input_budget {
+                return Ok(report);
+            }
+        }
+    }
+
+    Err(format!(
+        "capacity_exceeded: request ({} est tokens) exceeds reserved input budget ({input_budget})",
+        report.estimated_tokens
+    ))
+}
+
 impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     fn thinking_level(&self) -> &str {
         &self.config.thinking_level
@@ -2984,28 +3155,57 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             tools: self.declarations.clone(),
             thinking_level: self.config.thinking_level.clone(),
         };
+        if let Some(ref launch) = self.config.achl
+            && let Some(budget) = launch.context_budget()
+        {
+            let required: BTreeSet<String> = launch
+                .active_tools()
+                .iter()
+                .cloned()
+                .collect();
+            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+        }
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
             Err(e)
-                if self.compact_at.is_some()
+                if (self.compact_at.is_some() || self.config.achl.is_some())
                     && !self.overflow_retried
                     && is_context_overflow(&e) =>
             {
                 e
+            }
+            Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                return Err(format!("capacity_exceeded: {e}"));
             }
             other => return other,
         };
         // D-24: an overflow rejected before the body started — compact the outgoing messages
         // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
         // have `prepare_next_turn` compact the loop's own context the same way.
-        // ponytail: overflow retried once per run; per-turn retry if providers shrink windows mid-run
         let plan = self.registry.plan_snapshot();
-        if !compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted {
+        let compacted = compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
+        if let Some(ref launch) = self.config.achl
+            && let Some(budget) = launch.context_budget()
+        {
+            let required: BTreeSet<String> = launch
+                .active_tools()
+                .iter()
+                .cloned()
+                .collect();
+            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+        } else if !compacted {
             return Err(err);
         }
         self.overflow_retried = true;
         self.force_compact = true;
-        self.compacted_mid_run = true;
-        self.provider.stream(req, self.cancel.clone()).await
+        if compacted {
+            self.compacted_mid_run = true;
+        }
+        match self.provider.stream(req, self.cancel.clone()).await {
+            Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                Err(format!("capacity_exceeded: {e}"))
+            }
+            other => other,
+        }
     }
 
     async fn finish_turn(

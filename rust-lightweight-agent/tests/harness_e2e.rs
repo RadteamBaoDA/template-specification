@@ -2387,3 +2387,299 @@ async fn skill_model_not_in_catalog_keeps_model_and_reports() {
             .any(|d| { d.message == "skill gs: model ghost not in catalog; using base" })
     );
 }
+
+fn achl_budget_fixture(
+    root: &std::path::Path,
+    proxy_url: &str,
+    prompt_body: &str,
+    lesson_body: Option<&str>,
+    context_budget: Value,
+) -> std::sync::Arc<rust_lightweight_agent::achl::VerifiedLaunch> {
+    use sha2::{Digest, Sha256};
+    let sha = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let pkg = root.join("package");
+    fs::create_dir_all(pkg.join("prompts")).unwrap();
+    fs::create_dir_all(pkg.join("skills")).unwrap();
+    fs::create_dir_all(pkg.join("lessons")).unwrap();
+
+    let p_bytes = prompt_body.as_bytes().to_vec();
+    let s_bytes = b"WORKFLOW_KEEP: Reconcile workbook.".to_vec();
+    fs::write(pkg.join("prompts/p.md"), &p_bytes).unwrap();
+    fs::write(pkg.join("skills/s.md"), &s_bytes).unwrap();
+
+    let mut catalog = vec![
+        json!({"id":"p@1","kind":"prompt","path":"prompts/p.md","bytes":p_bytes.len(),"sha256":sha(&p_bytes),"language":"vi"}),
+        json!({"id":"s@1","kind":"skill","path":"skills/s.md","bytes":s_bytes.len(),"sha256":sha(&s_bytes),"language":"vi"}),
+    ];
+    let lesson_id = if let Some(lb) = lesson_body {
+        let l_bytes = lb.as_bytes().to_vec();
+        fs::write(pkg.join("lessons/l.md"), &l_bytes).unwrap();
+        catalog.push(json!({
+            "id":"l@1","kind":"lesson","path":"lessons/l.md","bytes":l_bytes.len(),"sha256":sha(&l_bytes),
+            "profile":"local-q4","language":"vi","triggers":["OFFICE_COVERAGE"]
+        }));
+        json!("l@1")
+    } else {
+        Value::Null
+    };
+
+    let manifest = json!({
+        "schema": 1,
+        "release": "ctx-1",
+        "family": "office",
+        "profile": "local-q4",
+        "image": "rust-build-07",
+        "policy": "office-ro-v1",
+        "prompt": "p@1",
+        "skill": "s@1",
+        "lesson": lesson_id,
+        "active": ["read"],
+        "deferred": ["ls"],
+        "checks": ["office.open"],
+        "limits": {"turns": 5, "repairs": 1, "delegates": 0}
+    });
+    let m_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(pkg.join("manifest.json"), &m_bytes).unwrap();
+
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let cw = context_budget["contextWindow"].as_u64().unwrap();
+    let assign = json!({
+        "schema": 1,
+        "binding": "bind-ctx",
+        "expiresAt": expires,
+        "image": "rust-build-07",
+        "profile": "local-q4",
+        "policy": "office-ro-v1",
+        "family": "office",
+        "packageDigest": sha(&m_bytes),
+        "maxPackageBytes": 131072,
+        "allowedTools": ["read", "ls"],
+        "contextBudget": context_budget,
+        "route": {
+            "profileId": "local-q4",
+            "provider": "local",
+            "modelId": "mock-local",
+            "reportedRevision": "rev-1",
+            "gatewayDeployment": "gw-1",
+            "proxyUrl": proxy_url,
+            "protocolAdapter": "openai-completions",
+            "region": "local",
+            "localOnly": true,
+            "routeAvailable": true,
+            "language": "vi",
+            "policy": "office-ro-v1",
+            "requiredCapabilities": ["streaming", "tool_calls"],
+            "supportedCapabilities": ["streaming", "tool_calls"],
+            "contextWindow": cw,
+            "maxTokens": 512
+        },
+        "catalog": catalog,
+        "contract": {
+            "templateId": "tpl-ctx",
+            "family": "office",
+            "language": "vi",
+            "constraints": ["MANDATORY_CONTRACT_KEEP"],
+            "outputContract": "Return JSON.",
+            "requiredChecks": ["office.open"],
+            "sourceHandles": ["SRC_KEEP_1"]
+        }
+    });
+    let a_path = root.join("assignment.json");
+    fs::write(&a_path, serde_json::to_vec_pretty(&assign).unwrap()).unwrap();
+    std::sync::Arc::new(rust_lightweight_agent::achl::load_launch(&a_path, &pkg).unwrap())
+}
+
+#[tokio::test]
+async fn achl_context_reserve() {
+    use rust_lightweight_agent::harness::{estimate_achl_text_tokens, fit_achl_request};
+
+    // 1. Vietnamese multibyte text is conservatively weighted higher than ASCII bytes/4.
+    let vn = "Báo cáo tổng hợp doanh thu và hoàn tiền quý tư năm nay";
+    let tmp = TempDir::new("achl-ctx-1");
+    let launch_vn = achl_budget_fixture(
+        &tmp.path,
+        "http://127.0.0.1:9",
+        "CONTRACT_VN_KEEP",
+        Some(&"Mẹo kiểm tra bảng tính hoàn tiền ẩn rất dài. ".repeat(15)),
+        json!({
+            "contextWindow": 2000,
+            "responseReserve": 200,
+            "observationReserve": 200,
+            "safetyReserve": 100,
+            "asciiCharsPerToken": 4,
+            "nonAsciiTokensPerChar": 2,
+            "perMessageOverhead": 6,
+            "perToolOverhead": 16
+        }),
+    );
+    let cb = launch_vn.context_budget().unwrap();
+    let est_vn = estimate_achl_text_tokens(vn, cb);
+    let naive_bytes_div4 = (vn.len() as u64).div_ceil(4);
+    assert!(est_vn > naive_bytes_div4, "Vietnamese estimate {est_vn} must exceed bytes/4 {naive_bytes_div4}");
+
+    // 2. Mandatory contract over capacity NEVER reaches mock provider (0 HTTP calls).
+    {
+        let tmp_over = TempDir::new("achl-ctx-over");
+        let (base_url, mut req_rx) = start_mock_openai_server(vec![done_turn()]).await;
+        let launch_over = achl_budget_fixture(
+            &tmp_over.path,
+            &base_url,
+            &"CONTRACT_OVERFLOW_MARKER ".repeat(60),
+            None,
+            json!({
+                "contextWindow": 500,
+                "responseReserve": 150,
+                "observationReserve": 100,
+                "safetyReserve": 50,
+                "asciiCharsPerToken": 4,
+                "nonAsciiTokensPerChar": 2,
+                "perMessageOverhead": 6,
+                "perToolOverhead": 16
+            }),
+        );
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp_over.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.achl = Some(launch_over);
+        let mut h = Harness::new(cfg).unwrap();
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let err = h
+            .prompt("xin chào", &mut p, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("capacity_exceeded"), "expected capacity_exceeded, got {err}");
+        let sent = req_rx.try_recv().unwrap_or_default();
+        assert_eq!(sent.len(), 0, "oversized mandatory request must never reach provider");
+    }
+
+    // 3. Progressive trimming drops optional lesson while keeping mandatory contract + source handle.
+    {
+        let lesson_long = "OPTIONAL_LESSON_DROP_ME ".repeat(40);
+        let tmp_trim = TempDir::new("achl-ctx-trim");
+        let launch_trim = achl_budget_fixture(
+            &tmp_trim.path,
+            "http://127.0.0.1:9",
+            "CONTRACT_SURVIVES",
+            Some(&lesson_long),
+            json!({
+                "contextWindow": 1150,
+                "responseReserve": 100,
+                "observationReserve": 100,
+                "safetyReserve": 50,
+                "asciiCharsPerToken": 4,
+                "nonAsciiTokensPerChar": 2,
+                "perMessageOverhead": 6,
+                "perToolOverhead": 16
+            }),
+        );
+        let cb = launch_trim.context_budget().unwrap();
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp_trim.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.achl = Some(launch_trim.clone());
+        let h = Harness::new(cfg).unwrap();
+        let mut msgs = h.messages().to_vec();
+        msgs.push(Message::User {
+            content: rust_lightweight_agent::agent::types::UserContent::Text("Kiểm tra bảng tính doanh thu và hoàn tiền".into()),
+            metadata: rust_lightweight_agent::agent::types::Fields::new(),
+        });
+        let mut tools = h.registry().declarations();
+        let required: std::collections::BTreeSet<String> = ["read".to_owned()].into_iter().collect();
+        let fitted = fit_achl_request(&mut msgs, &mut tools, cb, &required)
+            .expect("progressive trimming should fit request");
+        assert!(fitted.dropped_lesson, "optional lesson should be dropped first");
+        let sys_text = match &msgs[0] {
+            Message::System { content: rust_lightweight_agent::agent::types::UserContent::Text(t), .. } => t.clone(),
+            _ => String::new(),
+        };
+        assert!(sys_text.contains("CONTRACT_SURVIVES"));
+        assert!(sys_text.contains("MANDATORY_CONTRACT_KEEP"));
+        assert!(sys_text.contains("SRC_KEEP_1"));
+        assert!(!sys_text.contains("OPTIONAL_LESSON_DROP_ME"));
+    }
+
+    // 4. Two consecutive provider context overflow errors: 1 bounded retry, then capacity_exceeded.
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(&mut sock);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body).await;
+                let err_json = json!({"error":{"message":"context_length_exceeded"}}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_json.len(),
+                    err_json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp_ov = TempDir::new("achl-ctx-2ov");
+        let base_url = format!("http://{addr}");
+        let launch_ov = achl_budget_fixture(
+            &tmp_ov.path,
+            &base_url,
+            "CONTRACT_OV",
+            None,
+            json!({
+                "contextWindow": 8000,
+                "responseReserve": 200,
+                "observationReserve": 200,
+                "safetyReserve": 100,
+                "asciiCharsPerToken": 4,
+                "nonAsciiTokensPerChar": 2,
+                "perMessageOverhead": 6,
+                "perToolOverhead": 16
+            }),
+        );
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp_ov.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.achl = Some(launch_ov);
+        let mut h = Harness::new(cfg).unwrap();
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let err = h
+            .prompt("test overflow", &mut p, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("capacity_exceeded"), "expected capacity_exceeded, got {err}");
+        assert!(hits.load(Ordering::SeqCst) <= 2, "must allow at most 1 overflow retry (got {})", hits.load(Ordering::SeqCst));
+    }
+}
