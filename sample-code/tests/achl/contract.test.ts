@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseEvidence } from "../../app/achl/internal-api.js";
+import { qualification } from "../../app/achl/contract/qualification.js";
 
 const RUST = fileURLToPath(new URL("../../../rust-lightweight-agent/", import.meta.url));
 const DRIVER = fileURLToPath(new URL("../../scripts/achl-contract-driver.mjs", import.meta.url));
@@ -71,4 +73,27 @@ describe("achl contract driver", () => {
     expect(r.reasonCodes).toEqual(["MALFORMED_JSONL"]);
     expect(r.driverRevision).toBe("achlsvc-0.3.0");
   }, 30_000);
+
+  it("fails closed on learner evidence that the BE's parseEvidence rejects", () => {
+    const bogus = { decision: "eligible", policyValid: true, evidenceSource: "internal_only", reasonCodes: ["NOT_A_LEARNER_REASON"] };
+    expect(() => parseEvidence(bogus)).toThrow();
+    const out: any = qualification({ effectiveDiff: [] }).done!(bogus);
+    expect(out.decision).toBe("hold");
+    expect(out.reasonCodes).toContain("EVIDENCE_UNAVAILABLE");
+  });
+
+  // The §12 gate itself: the five Rust-side validators run read-only against this driver (cwd is only read from).
+  it("passes the five rust-lightweight-agent/benchmarks/achl node suites against the real driver", async () => {
+    const files = ["study", "qualification", "rollout", "routes", "checks"].map((n) => `benchmarks/achl/${n}.test.mjs`);
+    const env = { ...process.env, ACHL_CONTRACT_DRIVER: DRIVER, ACHL_REQUIRE_REAL_DRIVER: "1", ACHL_EXPECTED_DRIVER_REVISION: "achlsvc-0.3.0" };
+    const { code, out } = await new Promise<{ code: number | null; out: string }>((resolve, reject) => {
+      const p = spawn(process.execPath, ["--test", ...files], { cwd: RUST, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+      let buf = "";
+      p.stdout.on("data", (c) => (buf += c));
+      p.stderr.on("data", (c) => (buf += c));
+      p.on("error", reject);
+      p.on("close", (c) => resolve({ code: c, out: buf }));
+    });
+    expect(code, out.slice(-2000)).toBe(0);
+  }, 120_000);
 });

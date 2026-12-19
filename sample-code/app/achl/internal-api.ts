@@ -28,7 +28,7 @@ import {
   type RiskClass,
 } from "./releases.js";
 import { readTar, writeTar } from "./tarpack.js";
-import { admitStudy, findTriggers, type Trigger } from "./triggers.js";
+import { admitStudy, cellInCanary, findTriggers, type Trigger } from "./triggers.js";
 
 // The learner's door into the BE. Bearer-authenticated, loopback-only listener (main.ts). Responses carry opaque ids,
 // fixture content the learner is meant to see and numbers: never scope, run ids, receipts, user data or error text (AR-1).
@@ -48,19 +48,19 @@ const MAX_MISSION_CHARS = 200_000;
 const STUDY_STATUSES = ["reproduced", "unreproduced", "failed", "done"] as const;
 const LIVE = ["leased", "reproduced"];
 const SUITE_STATUSES = ["PASS", "FAIL", "BLOCKED_LICENSE", "BLOCKED_INFRA", "UNSUPPORTED_DOMAIN", "MISSING"];
-const SOURCES = ["official_and_internal", "internal_only", "none"];
+export const SOURCES = ["official_and_internal", "internal_only", "none"];
 const ID = /^[\w.:@-]{1,100}$/;
 const TOOL = /^[a-z][a-z_]{0,31}$/;
 const CODE = /^[A-Za-z0-9_]{1,64}$/;
 const QUEUE_CAP = 2; // requests per study that may wait for the learning slot (one runs, one waits)
 // The only reason codes the learner may name (qualify.decide_evidence). EXTERNAL_<STATUS> is a fixed family.
-const LEARNER_REASONS = new Set([
+export const LEARNER_REASONS = new Set([
   "POLICY_MISSING_OR_CONFLICTING", "GROUP_LEAKAGE_DETECTED", "POST_CANARY_OFFICIAL_FAILURE", "OFFICIAL_FAILURE_PERMANENT", "STALE_PARENT_RELEASE",
   "MISSING_NEGATIVE_CONTROLS", "INTERNAL_SUITE_FAILED", "INTERNAL_SUITE_MISSING", "L2_BOOTSTRAP_HOLD", "MISSING_EXTERNAL_STATE", "LICENSE_MANDATORY_HOLD",
   "LICENSE_EXCEPTION_NOT_REGISTERED", "AGENT_CRASH_NOT_OUTAGE", "INFRA_RETRY_PENDING", "UNVERIFIED_OUTAGE_HOLD", "DOMAIN_NOT_REGISTERED_PRE_EXEC",
   "EXTERNAL_UNKNOWN", "QUALIFIED_OFFICIAL_AND_INTERNAL", "SCOPED_INTERNAL_ONLY_ELIGIBLE",
 ]);
-const knownReason = (c: string): boolean => LEARNER_REASONS.has(c) || /^EXTERNAL_[A-Z_]{1,32}$/.test(c);
+export const knownReason = (c: string): boolean => LEARNER_REASONS.has(c) || /^EXTERNAL_[A-Z_]{1,32}$/.test(c);
 const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 
 const bad = (code = "invalid_request"): never => {
@@ -68,6 +68,21 @@ const bad = (code = "invalid_request"): never => {
 };
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const idOf = (v: unknown, code = "invalid_id"): string => (typeof v === "string" && ID.test(v) ? v : bad(code));
+// The learner's evidence, rechecked by the BE (D-5): enum, source, reason whitelist and flags. Also used by the contract driver.
+export function parseEvidence(v: unknown): EvidenceDecision {
+  if (!isObj(v)) return bad("invalid_evidence");
+  const e = v as Record<string, unknown>;
+  if (!["eligible", "hold", "reject"].includes(e.decision as string)) bad("invalid_evidence");
+  if (typeof e.policyValid !== "boolean" || !SOURCES.includes(e.evidenceSource as string)) bad("invalid_evidence");
+  if (!Array.isArray(e.reasonCodes) || e.reasonCodes.length > 20 || !e.reasonCodes.every((c) => typeof c === "string" && CODE.test(c) && knownReason(c))) bad("invalid_evidence");
+  const out: EvidenceDecision = { decision: e.decision as EvidenceDecision["decision"], policyValid: e.policyValid as boolean, evidenceSource: e.evidenceSource as EvidenceDecision["evidenceSource"], reasonCodes: e.reasonCodes as string[] };
+  if (e.preservedOriginalVerdict === "FAIL") out.preservedOriginalVerdict = "FAIL";
+  for (const k of ["suspendActiveCanary", "fallbackToPreviousRelease", "retryScheduled", "fetchedRestrictedAssets"] as const) {
+    if (typeof e[k] === "boolean") out[k] = e[k] as boolean;
+  }
+  return out;
+}
+
 function only(o: Record<string, unknown>, keys: string[], code = "invalid_request"): void {
   if (Object.keys(o).some((k) => !keys.includes(k))) bad(code); // never a cell, risk class, status or digest from the learner
 }
@@ -356,7 +371,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       if (nat && lapsed(nat)) {
         studyId = nat.id; // the previous learner stopped heartbeating: the same study is leased again
       } else {
-        const r = admitStudy(db, t, { inCanary: dep.candidate !== null, activeStudy: false, profile: settings.thresholdProfile });
+        const r = admitStudy(db, t, { inCanary: cellInCanary(db, SEED_SCOPE, t.cell), activeStudy: false, profile: settings.thresholdProfile });
         if (!r.admitted) {
           const paid = r.reason === "BUDGET_EXCEEDED" || r.reason === "NO_BUDGET_NO_PAID_WORK" || r.reason === "INVALID_BUDGET_VALUES";
           throw new ApiError(paid ? 402 : 409, r.reason);
@@ -616,20 +631,6 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   );
 
   // ---- candidates -----------------------------------------------------------------------------------------------
-
-  const parseEvidence = (v: unknown): EvidenceDecision => {
-    if (!isObj(v)) return bad("invalid_evidence");
-    const e = v as Record<string, unknown>;
-    if (!["eligible", "hold", "reject"].includes(e.decision as string)) bad("invalid_evidence");
-    if (typeof e.policyValid !== "boolean" || !SOURCES.includes(e.evidenceSource as string)) bad("invalid_evidence");
-    if (!Array.isArray(e.reasonCodes) || e.reasonCodes.length > 20 || !e.reasonCodes.every((c) => typeof c === "string" && CODE.test(c) && knownReason(c))) bad("invalid_evidence");
-    const out: EvidenceDecision = { decision: e.decision as EvidenceDecision["decision"], policyValid: e.policyValid as boolean, evidenceSource: e.evidenceSource as EvidenceDecision["evidenceSource"], reasonCodes: e.reasonCodes as string[] };
-    if (e.preservedOriginalVerdict === "FAIL") out.preservedOriginalVerdict = "FAIL";
-    for (const k of ["suspendActiveCanary", "fallbackToPreviousRelease", "retryScheduled", "fetchedRestrictedAssets"] as const) {
-      if (typeof e[k] === "boolean") out[k] = e[k] as boolean;
-    }
-    return out;
-  };
 
   const parseSuites = (v: unknown): Record<string, string> => {
     if (!isObj(v) || Object.keys(v).length > 8) return bad("invalid_suiteResults");

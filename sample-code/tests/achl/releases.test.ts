@@ -447,6 +447,7 @@ describe("finalDecision precedence", () => {
     const out = finalDecision("R3", eligible);
     expect(out.decision).toBe("reject");
     expect(out.reasonCodes).toContain("R3_NO_ACHL_PACKAGE");
+    expect(out.evidenceSource).toBe("none");
   });
   it("R2 with eligible evidence gives review", () => {
     expect(finalDecision("R2", eligible).decision).toBe("review");
@@ -458,6 +459,7 @@ describe("finalDecision precedence", () => {
     const out = finalDecision("UNKNOWN", eligible);
     expect(out.decision).toBe("hold");
     expect(out.reasonCodes).toContain("UNKNOWN_DIFF_HOLD");
+    expect(out.evidenceSource).toBe("none");
   });
   it("non-eligible evidence with R1 passes the evidence decision through and never auto-packages", () => {
     for (const decision of ["hold", "reject"] as const) {

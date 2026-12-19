@@ -48,7 +48,7 @@ export function lifecycle(db: DatabaseSync, caseId: string, input: Json): Staged
       // Teardown first: its confirmed deletion is what the receipt records.
       const sandbox = fakeSandbox(l.deletionConfirmed === false);
       await sandbox.create(lease.runId, new AbortController().signal);
-      const oneshot = new OneShot({ db, grants: new GrantStore(), sandbox, store: {} as never, hub: {} as never, checker: {} as never, settings: {} as never });
+      const oneshot = new OneShot({ db, grants: new GrantStore(), sandbox, store: {} as never, hub: {} as never, checker: {} as never, settings: {} as never, retryMs: 1 });
       const teardown = await oneshot.finalizeForContract(lease);
 
       const ledgerOf = (): EventLedger => {

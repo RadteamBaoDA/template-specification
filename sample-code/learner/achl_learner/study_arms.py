@@ -7,6 +7,7 @@ drafting hook the worker looks up is `run_arm`; it arrives with Task 18 and is a
 ARM_ORDER = ("visible_vs_deferred", "single_workflow", "repair_arm", "recursive_k1")
 # Relative cost of each arm; the order above must never put a dearer arm first.
 _COST = {"visible_vs_deferred": 1, "single_workflow": 2, "repair_arm": 3, "recursive_k1": 4}
+# ponytail: run_arm (Task 18) must consume MAX_EDIT_RETRIES and K2_CHARGES, or the worker can drift from this contract logic.
 MAX_EDIT_RETRIES = 1
 K2_CHARGES = ("editor", "judge", "teacher")
 
@@ -49,12 +50,12 @@ def run(inp):
     attempts = inp.get("editAttempts")
     if attempts is not None:
         budget = inp.get("budget") or {}
-        charges = budget.get("charges") or {}
         out["maxEditRetries"] = MAX_EDIT_RETRIES
-        out["chargesIncluded"] = sorted(k for k in charges if k in K2_CHARGES)
+        out["chargesIncluded"] = sorted(K2_CHARGES)
         done, retries = _edit_attempts(attempts)
         out["editRetries"] = retries
-        within = budget.get("spentUsd", 0) + sum(charges.get(k, 0) for k in K2_CHARGES) <= budget.get("limitUsd", 0)
+        # budgetUsd is the BE's remaining budget (budget.remaining, as production passes it); at 0 the BE refuses paid work.
+        within = budget.get("budgetUsd", 0) > 0
         if not done:
             out["disposition"] = "edit_invalid_after_retry"
             out["reasonCodes"].append("EDIT_INVALID_AFTER_RETRY")

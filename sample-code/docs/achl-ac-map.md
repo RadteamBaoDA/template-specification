@@ -12,3 +12,5 @@ cargo test --locked --test achl_lifecycle
 ```
 
 Counts: study 2/2, qualification 3/3, rollout 2/2, routes 3/3, checks 10/10, achl_lifecycle 2/2 tests (16/16 cases), live-qualified 0.
+
+Caveat (owner open point): `achl_lifecycle` 16/16 was run from a `3beae1f~1` archive of `rust-lightweight-agent`, not in-tree. The owner commit `3beae1f` breaks the Rust library compile (`src/adaptive.rs:189`), so `cargo test --locked --test achl_lifecycle` cannot run at HEAD until the owner fixes it. The test file and `tests/fixtures/achl/lifecycle.json` are byte-identical between `3beae1f~1` and HEAD, and the test only spawns the driver.

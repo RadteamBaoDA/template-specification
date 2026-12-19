@@ -245,11 +245,16 @@ export class OneShot {
     const ctx = this.newCtx(lease.runId);
     ctx.createSent = true;
     let slotHeld = false;
+    const held = (): boolean => db.prepare("SELECT 1 FROM learning_slot WHERE id = 1 AND holder IS NOT NULL").get() !== undefined;
     const cleaned = await this.serial(async () => {
       this.halt(ctx, { outcome: "cancelled", code: "CANCELLED" });
-      const r = await this.cleanup(ctx);
-      slotHeld = db.prepare("SELECT 1 FROM learning_slot WHERE id = 1 AND holder IS NOT NULL").get() !== undefined;
-      return r;
+      let ok = (await this.cleanup(ctx)).ok;
+      slotHeld = held(); // sampled with the first cleanup result in hand: a failed one must not have freed the slot
+      if (!ok) {
+        ok = await this.confirmCleanup(ctx); // as runEval/runEditor do
+        slotHeld = slotHeld && held();
+      }
+      return { ok };
     });
     this.release(ctx);
     const archived = db.prepare("SELECT 1 FROM achl_run WHERE scope = ? AND run_id = ? AND snapshot_digests IS NOT NULL").get(SEED_SCOPE, lease.runId) !== undefined;
@@ -257,7 +262,8 @@ export class OneShot {
       grantRevoked: grants.lookup(bearer) === undefined,
       capacityReservedUntilAbsence: slotHeld,
       stateArchived: archived,
-      // cleanup runs after delivery in solve(), so a failed teardown never gates the user's completion
+      // ponytail: stateArchived / userCompletionBlocked are structural: no archive writer exists on this path, and cleanup runs
+      // after delivery in solve(), so a failed teardown never gates the user's completion.
       userCompletionBlocked: false,
       deleted: cleaned.ok,
     };

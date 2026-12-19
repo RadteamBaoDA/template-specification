@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { charge, CHARGE_KINDS, setBudget, type ChargeKind } from "../budget.js";
+import { charge, CHARGE_KINDS, remaining, setBudget, type ChargeKind } from "../budget.js";
 import { SEED_SCOPE } from "../fixtures.js";
 import { enforce, erase, RETENTION_DAYS } from "../retention.js";
-import { admitStudy, findTriggers, utcDay, type Trigger } from "../triggers.js";
+import { admitStudy, cellInCanary, findTriggers, utcDay, type Trigger } from "../triggers.js";
 import { DAY_MS, insertRelease, reason, revNum, type Json, type Staged } from "./stage.js";
 
 const EXCLUDED_CODE: Record<string, string> = { cancelled: "UNKNOWN", infraFailed: "PROVIDER_ERROR", missingCheck: "CHECK_UNAVAILABLE" };
@@ -76,8 +76,7 @@ export function study(db: DatabaseSync, caseId: string, input: Json): Staged {
   const unadmitted = (disposition: string, codes: string[]): Json => ({ disposition, studyAdmitted: false, paidWorkPerformed: false, studyKey: null, reasonCodes: codes });
   const trigger: Trigger | undefined = findTriggers(db, "production", now)[0];
   if (!trigger) return { done: () => unadmitted("no_study", ["BELOW_SCOPED_THRESHOLD"]) };
-  const inCanary = db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ? AND candidate_digest IS NOT NULL").get(trigger.scope, trigger.cell) !== undefined;
-  const admit = admitStudy(db, trigger, { inCanary, activeStudy: false, profile: "production" });
+  const admit = admitStudy(db, trigger, { inCanary: cellInCanary(db, trigger.scope, trigger.cell), activeStudy: false, profile: "production" });
   if (!admit.admitted) return { done: () => unadmitted(admit.disposition, [admit.reason]) };
 
   const base: Json = {
@@ -86,13 +85,15 @@ export function study(db: DatabaseSync, caseId: string, input: Json): Staged {
     failureRate: trigger.failures / trigger.eligible, selectedCode: trigger.code, reasonCodes: ["STUDY_ADMITTED"],
   };
   if (!input.reproduction && !input.editAttempts && !input.workbookCounterexample) return { done: () => base };
+  // The learner is told the BE's remaining budget, as production's budgetUsd is (null or unset: 0, no paid work).
+  const budgetUsd = remaining(db, `spend-${trigger.scope}`) ?? 0;
   return {
-    py: { op: "study_arms", input },
+    py: { op: "study_arms", input: { ...input, budget: { ...input.budget, budgetUsd } } },
     done(py) {
-      if (!py || py.error) return { ...base, disposition: "denied", studyAdmitted: false, studyKey: null, reasonCodes: ["ARMS_UNAVAILABLE"] };
+      // A learner failure is its own outcome, not a business denial; the study stays leased for the BE to lapse.
+      if (!py || py.error) return { ...base, disposition: "arms_unavailable", paidWorkPerformed: false, reasonCodes: ["ARMS_UNAVAILABLE"] };
       const { stop, reasonCodes, ...arms } = py;
       if (stop) {
-        db.prepare("UPDATE achl_study SET status = 'unreproduced' WHERE id = ?").run(admit.studyId);
         return { ...base, ...arms, studyAdmitted: false, paidWorkPerformed: false, studyKey: null, reasonCodes: reasonCodes };
       }
       return { ...base, ...arms, reasonCodes: [...base.reasonCodes, ...reasonCodes] };

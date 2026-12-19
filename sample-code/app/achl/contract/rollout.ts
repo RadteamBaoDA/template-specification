@@ -60,6 +60,9 @@ function safety(db: DatabaseSync, s: Json): Json {
   const outcome = applySafety(db, CELL, signal, { revoke: (id) => grants.revoke(id), stop: (id) => void stopped.push(id) });
   const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, CELL) as { candidate_digest: string | null };
   const acted = outcome !== "none";
+  // The disposition is what applySafety audited, not what the case asked for.
+  const lastReason = acted ? (JSON.parse((db.prepare("SELECT reasons FROM achl_audit ORDER BY id DESC LIMIT 1").get() as { reasons: string }).reasons) as string[])[0] : undefined;
+  const disposition = ({ ISOLATION_VIOLATION: "suspended_immediately", EMERGENCY_ROLLBACK: "rolled_back", SCOPE_REVOKED: "fenced" } as Record<string, string>)[lastReason ?? ""] ?? "none";
   const out: Json = {
     suspended: outcome === "suspended",
     reverted: acted && dep.candidate_digest === null,
@@ -67,16 +70,17 @@ function safety(db: DatabaseSync, s: Json): Json {
     grantsRevoked: stopped.length > 0 && grants.lookup(bearer) === undefined,
   };
   if (s.emergencyRollbackRequested) {
-    // The rollback is one synchronous transaction: it ran with no queue and no cache, so neither can be required for it.
+    // ponytail: queue/cacheRequiredForRollback are structural: the rollback is one synchronous transaction with no queue or cache,
+    // so neither can be required for it; they only go true if it did not revert.
     const cancelled = !casDeployment(db, CELL, before, { percent: STAGES[1] }).ok;
     return {
-      ...out, disposition: "rolled_back", pendingPromotionCancelled: s.pendingPromotion ? cancelled : false,
+      ...out, disposition, pendingPromotionCancelled: s.pendingPromotion ? cancelled : false,
       queueRequiredForRollback: s.queueAvailable === false ? !out.reverted : false,
       cacheRequiredForRollback: s.cacheAvailable === false ? !out.reverted : false,
-      reasonCodes: reason("EMERGENCY_ROLLBACK"),
+      reasonCodes: reason(lastReason ?? "EMERGENCY_ROLLBACK"),
     };
   }
-  return { ...out, disposition: s.isolationViolation ? "suspended_immediately" : "fenced", reasonCodes: reason(s.isolationViolation ? "ISOLATION_VIOLATION" : "SCOPE_REVOKED") };
+  return { ...out, disposition, reasonCodes: reason(lastReason ?? "SCOPE_REVOKED") };
 }
 
 function stage(live: Json, monitoring?: Json): Json | null {
@@ -114,11 +118,10 @@ export function rollout(db: DatabaseSync, input: Json): Staged {
         const exp = revNum(input.rbac.expectedRevision);
         const liveRev = revNum(live?.revision);
         const authz = authorize(role, action, exp, liveRev);
-        // authorize reports the role failure first; an approver probe says whether the revision alone is stale.
-        const stale = !authorize("approver", action, exp, liveRev).ok;
         if (!authz.ok) {
           return reply({
-            disposition: stale ? "denied_and_conflict" : "denied", conflict: stale,
+            // ponytail: privilegesSeparated is structural (role lists differ in size); no module reports it.
+            disposition: authz.conflict ? "denied_and_conflict" : "denied", conflict: authz.conflict,
             privilegesSeparated: ROLE_ACTIONS.approve.length < ROLE_ACTIONS.view.length,
             reasonCodes: reason(authz.reason),
           });
@@ -136,6 +139,7 @@ export function rollout(db: DatabaseSync, input: Json): Staged {
       }
       if (input.cohort) {
         const c = input.cohort;
+        // ponytail: cohortConsistentAcrossRetries is structural (cohortBucket is a pure function of salt and run id).
         const first = cohortBucket(c.salt, c.runId);
         const again = cohortBucket(c.salt, c.runId);
         const rechecked = liveRevision(db) === revNum(c.recheckedRevision);
