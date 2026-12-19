@@ -496,7 +496,7 @@ impl Harness {
         let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
         interactions.set_locked(config.lock_permissions);
 
-        let mut context_files = if config.load_instructions {
+        let mut context_files = if config.achl.is_none() && config.load_instructions {
             load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
         } else {
             Vec::new()
@@ -518,7 +518,9 @@ impl Harness {
             })
             .collect();
 
-        let mut skill_res = if config.include_default_skills || !config.skill_paths.is_empty() {
+        let mut skill_res = if config.achl.is_none()
+            && (config.include_default_skills || !config.skill_paths.is_empty())
+        {
             load_skills(
                 base_workspace.root(),
                 config.agent_dir.as_deref(),
@@ -898,6 +900,19 @@ impl Harness {
     pub fn attach_mcp(&mut self, mgr: McpManager) -> Result<(), String> {
         let mgr = Arc::new(mgr);
         if self.config.achl.is_some() {
+            let statuses = mgr.server_statuses();
+            for srv in &self.config.mcp_servers {
+                if srv.enabled
+                    && !statuses
+                        .iter()
+                        .any(|st| st.name == srv.name && st.connected)
+                {
+                    return Err(format!(
+                        "unsupported_capability: MCP server '{}' failed to connect",
+                        srv.name
+                    ));
+                }
+            }
             let mut probe = self.registry.clone();
             probe.attach_mcp(mgr.clone());
             probe
@@ -1211,26 +1226,7 @@ impl Harness {
             self.last_estimated_at_report,
         );
         if let Some(ref launch) = self.config.achl {
-            let budget = launch.context_budget().cloned().unwrap_or_else(|| {
-                let cw = launch
-                    .route()
-                    .map_or(self.config.context_window, |r| r.context_window);
-                let out_res = launch
-                    .route()
-                    .map_or(512u64, |r| u64::from(r.max_tokens))
-                    .min(cw / 4);
-                let safety = (cw / 10).max(16).min(cw.saturating_sub(out_res * 2) / 2);
-                crate::achl::ContextBudgetConfig {
-                    context_window: cw,
-                    response_reserve: out_res,
-                    observation_reserve: out_res,
-                    safety_reserve: safety,
-                    ascii_chars_per_token: 4,
-                    non_ascii_tokens_per_char: 2,
-                    per_message_overhead: 6,
-                    per_tool_overhead: 16,
-                }
-            });
+            let budget = achl_effective_budget(launch, self.config.context_window);
             let decls = self.registry.declarations();
             let used = estimate_achl_request_tokens(&self.messages, &decls, &budget);
             let reserved = budget
@@ -1818,7 +1814,7 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
-        if self.config.auto_compaction {
+        if self.config.auto_compaction && self.config.achl.is_none() {
             let threshold = self.effective_auto_compact_at();
             let used = self.context_breakdown().used_tokens;
             if used >= threshold {
@@ -2151,6 +2147,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             }
         });
         let out = join_all(futs).await;
+        if self.config.achl.is_some() && self.mcp_manager.is_some() {
+            self.registry.sync_mcp_tools();
+        }
         self.declarations = self.registry.declarations();
         Ok(out)
     }
@@ -2170,34 +2169,35 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
-        if let Some(ref launch) = self.config.achl {
-            if let Some(ref budget) = self.achl_budget {
-                if budget.is_expired() {
-                    self.achl_terminate_triggered = true;
-                    self.cancel.cancel();
-                    return Ok(Some(ToolBlock {
-                        reason: Some("deadline_expired: assignment TTL elapsed".into()),
-                        terminate: true,
-                    }));
-                }
-                if !try_reserve_credit(&budget.remaining_tool_calls) {
-                    return Ok(Some(ToolBlock {
-                        reason: Some("budget_exhausted: no remaining tool credits".into()),
-                        terminate: false,
-                    }));
-                }
+        if self.config.achl.is_some() {
+            if let Some(ref budget) = self.achl_budget
+                && budget.is_expired()
+            {
+                self.achl_terminate_triggered = true;
+                self.cancel.cancel();
+                return Ok(Some(ToolBlock {
+                    reason: Some("deadline_expired: assignment TTL elapsed".into()),
+                    terminate: true,
+                }));
             }
-            let allowed = launch.allowed_tools().iter().any(|t| t == &tool_call.name);
-            let is_shell = matches!(
-                tool_call.name.as_str(),
-                "bash" | "powershell" | "shell_output" | "shell_kill"
-            );
-            if !allowed || is_shell {
+            let allowed = self
+                .registry
+                .achl_policy()
+                .is_some_and(|p| p.allows_tool(&tool_call.name));
+            if !allowed {
                 return Ok(Some(ToolBlock {
                     reason: Some(format!(
                         "policy_denied: tool '{}' is not permitted in ACHL mode",
                         tool_call.name
                     )),
+                    terminate: false,
+                }));
+            }
+            if let Some(ref budget) = self.achl_budget
+                && !try_reserve_credit(&budget.remaining_tool_calls)
+            {
+                return Ok(Some(ToolBlock {
+                    reason: Some("budget_exhausted: no remaining tool credits".into()),
                     terminate: false,
                 }));
             }
@@ -2296,7 +2296,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
             }
         };
-        // Refresh declared tool schemas in case `tool_search` (or direct call) activated deferred tools.
+        // Refresh declared tool schemas in case `tool_search` activated deferred tools
+        // or ACHL strict pre-dispatch refresh dropped a drifted MCP tool.
+        if self.config.achl.is_some() && self.mcp_manager.is_some() {
+            self.registry.sync_mcp_tools();
+        }
         self.declarations = self.registry.declarations();
         res
     }
@@ -3235,6 +3239,31 @@ fn remove_system_section(msg: &mut Message, tag: &str) -> bool {
     removed_any
 }
 
+fn achl_effective_budget(
+    launch: &crate::achl::VerifiedLaunch,
+    fallback_cw: u64,
+) -> crate::achl::ContextBudgetConfig {
+    launch.context_budget().cloned().unwrap_or_else(|| {
+        let cw = launch.route().map_or(fallback_cw, |r| r.context_window);
+        let response_reserve = launch.route().map_or(512u64, |r| u64::from(r.max_tokens));
+        let remaining = cw.saturating_sub(response_reserve);
+        let observation_reserve = response_reserve.min(remaining / 3);
+        let safety_reserve = (cw / 10)
+            .max(16)
+            .min(remaining.saturating_sub(observation_reserve) / 2);
+        crate::achl::ContextBudgetConfig {
+            context_window: cw,
+            response_reserve,
+            observation_reserve,
+            safety_reserve,
+            ascii_chars_per_token: 4,
+            non_ascii_tokens_per_char: 2,
+            per_message_overhead: 6,
+            per_tool_overhead: 16,
+        }
+    })
+}
+
 /// Progressively fit an ACHL provider request inside the reserved input budget.
 /// Never drops `host_guardrails`, `task_contract`, `workflow`, or `required_tools`.
 pub fn fit_achl_request(
@@ -3375,25 +3404,32 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<Vec<Message>, String> {
         // D-12: deterministic summarizer (no model call in the loop). `messages_out`
         // keeps the full run output; the harness re-compacts its history after the run.
-        let decl_tokens = serde_json::to_string(&self.declarations)
-            .map_or(0, |s| s.len() as u64)
-            .div_ceil(4);
-        if let Some(at) = self.compact_at {
-            let tokens = decl_tokens + estimate_context_tokens(&context.messages);
-            if self.force_compact || tokens >= at.max(self.rearm_at) {
-                self.force_compact = false;
-                let plan = self.registry.plan_snapshot();
-                let res =
-                    compact_messages(&mut context.messages, &plan, self.keep_recent_tokens, None);
-                if res.compacted {
-                    self.compacted_mid_run = true;
+        // ACHL mode uses `fit_achl_request` exclusively instead of naive byte-based compaction.
+        if self.config.achl.is_none() {
+            let decl_tokens = serde_json::to_string(&self.declarations)
+                .map_or(0, |s| s.len() as u64)
+                .div_ceil(4);
+            if let Some(at) = self.compact_at {
+                let tokens = decl_tokens + estimate_context_tokens(&context.messages);
+                if self.force_compact || tokens >= at.max(self.rearm_at) {
+                    self.force_compact = false;
+                    let plan = self.registry.plan_snapshot();
+                    let res = compact_messages(
+                        &mut context.messages,
+                        &plan,
+                        self.keep_recent_tokens,
+                        None,
+                    );
+                    if res.compacted {
+                        self.compacted_mid_run = true;
+                    }
+                    // Ineffective firing: wait for growth instead of firing every turn or never again.
+                    self.rearm_at = if !res.compacted || decl_tokens + res.after_tokens >= at {
+                        tokens + self.keep_recent_tokens / 4
+                    } else {
+                        0
+                    };
                 }
-                // Ineffective firing: wait for growth instead of firing every turn or never again.
-                self.rearm_at = if !res.compacted || decl_tokens + res.after_tokens >= at {
-                    tokens + self.keep_recent_tokens / 4
-                } else {
-                    0
-                };
             }
         }
         Ok(vec![])
@@ -3415,12 +3451,14 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 return Err("budget_exhausted: no remaining model turns".into());
             }
         }
-        // Pick up MCP `tools/list_changed` between turns.
-        if let Some(mcp) = self.mcp_manager
-            && mcp.refresh_changed_tools(&self.cancel).await
-        {
-            self.registry.sync_mcp_tools();
-            self.declarations = self.registry.declarations();
+        // Pick up MCP `tools/list_changed` between turns, and always sync in ACHL mode so
+        // tools dropped during a strict pre-dispatch refresh vanish from declarations immediately.
+        if let Some(mcp) = self.mcp_manager {
+            let refreshed = mcp.refresh_changed_tools(&self.cancel).await;
+            if refreshed || self.config.achl.is_some() {
+                self.registry.sync_mcp_tools();
+                self.declarations = self.registry.declarations();
+            }
         }
         if self.config.achl.is_some() {
             self.registry
@@ -3436,28 +3474,11 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             tools: self.declarations.clone(),
             thinking_level: self.config.thinking_level.clone(),
         };
-        let default_budget = self.config.achl.as_ref().map(|launch| {
-            launch.context_budget().cloned().unwrap_or_else(|| {
-                let cw = launch
-                    .route()
-                    .map_or(self.config.context_window, |r| r.context_window);
-                let out_res = launch
-                    .route()
-                    .map_or(512u64, |r| u64::from(r.max_tokens))
-                    .min(cw / 4);
-                let safety = (cw / 10).max(16).min(cw.saturating_sub(out_res * 2) / 2);
-                crate::achl::ContextBudgetConfig {
-                    context_window: cw,
-                    response_reserve: out_res,
-                    observation_reserve: out_res,
-                    safety_reserve: safety,
-                    ascii_chars_per_token: 4,
-                    non_ascii_tokens_per_char: 2,
-                    per_message_overhead: 6,
-                    per_tool_overhead: 16,
-                }
-            })
-        });
+        let default_budget = self
+            .config
+            .achl
+            .as_ref()
+            .map(|launch| achl_effective_budget(launch, self.config.context_window));
         if let (Some(launch), Some(budget)) = (self.config.achl.as_ref(), default_budget.as_ref()) {
             let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
             fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;

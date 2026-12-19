@@ -383,6 +383,20 @@ async fn checked_terminal() {
     assert!(!b_late.accept_event_for("bind-ct-4:primary"));
     assert!(b_late.accept_event_for("bind-ct-4:repair:1"));
 
+    // 3b. Re-submitting primary snapshot digest on repair MUST be rejected.
+    let mut b_dup_snap = FakeTrustedBridge::new("bind-ct-5", required.clone());
+    b_dup_snap.observe_rpc_ack("bind-ct-5:primary", true);
+    assert_eq!(
+        b_dup_snap.observe_terminal("bind-ct-5:primary", "stop", false, Some("snap-dup-1")),
+        BridgeOutcome::Verified("snap-dup-1".into())
+    );
+    b_dup_snap.start_repair("bind-ct-5:repair:1");
+    b_dup_snap.observe_rpc_ack("bind-ct-5:repair:1", true);
+    assert_eq!(
+        b_dup_snap.observe_terminal("bind-ct-5:repair:1", "stop", false, Some("snap-dup-1")),
+        BridgeOutcome::Failed("duplicate_snapshot")
+    );
+
     // 4. Interrupted upload & failed scan NEVER verify.
     let mut checker = FakeChecker::new(required.clone());
     let mut files1 = BTreeMap::new();
@@ -544,9 +558,20 @@ async fn checked_terminal() {
         ],
     );
     fx.send_json(json!({"id":"bind-live:primary","type":"prompt","message":"first"}));
-    let _ = fx.recv_until_agent_end(TIMEOUT);
+    let ev1 = fx.recv_until_agent_end(TIMEOUT);
+    let end1 = ev1
+        .iter()
+        .find(|e| e["type"] == "event" && e["event"]["type"] == "agent_end")
+        .expect("primary agent_end");
+    assert_eq!(end1["promptId"], json!("bind-live:primary"));
+
     fx.send_json(json!({"id":"bind-live:repair:1","type":"prompt","message":"repair findings"}));
-    let _ = fx.recv_until_agent_end(TIMEOUT);
+    let ev2 = fx.recv_until_agent_end(TIMEOUT);
+    let end2 = ev2
+        .iter()
+        .find(|e| e["type"] == "event" && e["event"]["type"] == "agent_end")
+        .expect("repair agent_end");
+    assert_eq!(end2["promptId"], json!("bind-live:repair:1"));
     let status = fx.close_and_wait();
     assert!(
         status.success(),

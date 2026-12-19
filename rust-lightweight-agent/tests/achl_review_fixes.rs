@@ -635,7 +635,24 @@ async fn i8_deadline_cancels_in_flight_and_parallel_terminate_stops_loop() {
         "deadline timer must cancel in-flight stream quickly (took {:?})",
         started.elapsed()
     );
-    let _ = res;
+    match res {
+        Err(_) => {}
+        Ok(msgs) => {
+            let aborted = msgs.iter().rev().any(|m| {
+                matches!(
+                    m,
+                    Message::Assistant {
+                        stop_reason: rust_lightweight_agent::agent::types::StopReason::Aborted,
+                        ..
+                    }
+                )
+            });
+            assert!(
+                aborted,
+                "expired deadline must return Err or Aborted assistant message: {msgs:?}"
+            );
+        }
+    }
 
     // 2. Parallel batch where 1 read succeeds and 1 fails its 2nd identical attempt MUST stop the loop.
     let tmp2 = achl_support::TempDir::new("i8-par");
@@ -697,5 +714,555 @@ async fn i8_deadline_cancels_in_flight_and_parallel_terminate_stops_loop() {
         par_server.requests().len(),
         2,
         "parallel batch with repeated failure must terminate before turn 3"
+    );
+}
+
+#[tokio::test]
+async fn c1_achl_tool_search_activates_deferred_tool_and_denied_call_keeps_credit() {
+    let tmp = achl_support::TempDir::new("c1-tool-search");
+    fs::write(tmp.path.join("hello.txt"), "hi").unwrap();
+    let server = achl_support::spawn_recording_mock_sse_server(vec![
+        // Turn 1: call forbidden `write` (denied, must NOT burn credit) + `tool_search` for `ls` (credit 1).
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"x.txt\",\"content\":\"no\"}"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"s1","type":"function","function":{"name":"tool_search","arguments":"{\"query\":\"ls\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}),
+            ],
+        ),
+        // Turn 2: `ls` MUST now appear in req.tools; call `ls` (credit 2).
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"l1","type":"function","function":{"name":"ls","arguments":"{}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":25,"completion_tokens":5,"total_tokens":30}}),
+            ],
+        ),
+        // Turn 3: final answer.
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"done"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":3,"total_tokens":33}}),
+            ],
+        ),
+    ])
+    .await;
+
+    let (a, p) = make_pkg(
+        &tmp.path,
+        &server.base_url,
+        "contract",
+        None,
+        json!(["read", "ls"]),
+        json!(["read"]),
+        json!(["ls"]),
+        json!({"turns": 5, "repairs": 0, "delegates": 0}),
+        Some(json!({"maxTurns": 5, "maxRepairs": 0, "maxDelegates": 0, "maxToolCalls": 2})),
+        None,
+        json!([]),
+        json!({}),
+    );
+    let launch = Arc::new(load_launch(&a, &p).unwrap());
+    let mut cfg = HarnessConfig::default();
+    cfg.cwd = tmp.path.clone();
+    // Register `write` in ToolRegistry so it passes prepare/validate and actually hits
+    // `HarnessLoopHost::before_tool_call`, proving policy denial runs before credit reservation.
+    cfg.selected_tools = vec!["read".into(), "ls".into(), "write".into()];
+    cfg.deferred_tools = vec!["ls".into()];
+    cfg.achl = Some(launch);
+    let mut h = Harness::new(cfg).unwrap();
+    let mut prov = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        server.base_url.clone(),
+        "mock-local",
+    ));
+    h.prompt("discover ls", &mut prov, None, CancellationToken::new())
+        .await
+        .expect("ACHL tool_search flow must succeed");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3);
+    let t1_tools: Vec<&str> = reqs[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(t1_tools.contains(&"tool_search"), "{t1_tools:?}");
+    assert!(!t1_tools.contains(&"ls"), "{t1_tools:?}");
+
+    let t2_tools: Vec<&str> = reqs[1].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        t2_tools.contains(&"ls"),
+        "ls must be active on turn 2: {t2_tools:?}"
+    );
+
+    let t2_body = serde_json::to_string(&reqs[1].body).unwrap();
+    assert!(
+        t2_body.contains("policy_denied"),
+        "write must be denied: {t2_body}"
+    );
+    assert!(
+        !t2_body.contains("budget_exhausted"),
+        "denied write must not burn tool_search credit: {t2_body}"
+    );
+    let t3_body = serde_json::to_string(&reqs[2].body).unwrap();
+    assert!(
+        t3_body.contains("hello.txt"),
+        "ls call must succeed using remaining credit 2: {t3_body}"
+    );
+}
+
+#[tokio::test]
+async fn c2_mcp_live_refresh_http_500_fails_closed() {
+    use rust_lightweight_agent::agent::types::ToolCall;
+    use rust_lightweight_agent::mcp_client::{McpManager, McpServerConfig, McpTransportConfig};
+    use rust_lightweight_agent::tools::path::WorkspaceRoot;
+    use rust_lightweight_agent::tools::{ToolRegistry, canonical_mcp_tool_sha256};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tmp = achl_support::TempDir::new("c2-mcp-500");
+    let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let schema =
+        json!({"type":"object","properties":{"file":{"type":"string"}},"required":["file"]});
+    let digest = canonical_mcp_tool_sha256("Inspect workbook", &schema);
+
+    let fail_list = Arc::new(AtomicUsize::new(0));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let fail_srv = fail_list.clone();
+    let calls_srv = call_count.clone();
+    let schema_srv = schema.clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let fail_srv = fail_srv.clone();
+            let calls_srv = calls_srv.clone();
+            let schema_srv = schema_srv.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "tools/list" && fail_srv.load(Ordering::SeqCst) == 1 {
+                    let msg = "internal server error";
+                    let http = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        msg.len(),
+                        msg
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    return;
+                }
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "office", "version": "1"}
+                    }),
+                    "tools/list" => json!({"tools": [
+                        {"name": "inspect", "description": "Inspect workbook", "inputSchema": schema_srv}
+                    ]}),
+                    "resources/list" => json!({"resources": []}),
+                    "resources/templates/list" => json!({"resourceTemplates": []}),
+                    "prompts/list" => json!({"prompts": []}),
+                    "tools/call" => {
+                        calls_srv.fetch_add(1, Ordering::SeqCst);
+                        json!({"content": [{"type": "text", "text": "ok"}]})
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = McpServerConfig {
+        name: "office".into(),
+        transport: McpTransportConfig::Http {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+        },
+        instructions: None,
+        defer_tools: false,
+        active_tools: Vec::new(),
+        sse_url: None,
+        enable_sse_push: false,
+        timeout: Some(2000),
+        enabled: true,
+        cwd: None,
+    };
+    let mgr = Arc::new(McpManager::connect(&tmp.path, &[cfg], Vec::new(), &[]).await);
+    let mut pinned = BTreeMap::new();
+    pinned.insert("mcp__office__inspect".to_owned(), digest);
+    let policy = AchlToolPolicy::new(
+        vec!["read".into(), "mcp__office__inspect".into()],
+        vec!["read".into(), "mcp__office__inspect".into()],
+        vec![],
+        pinned,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut reg = ToolRegistry::coding(ws, &["read".into()], false)
+        .unwrap()
+        .with_achl_policy(policy);
+    reg.attach_mcp(mgr);
+
+    // Flip `tools/list` to HTTP 500; execute MUST fail closed with 0 `tools/call` hits.
+    fail_list.store(1, Ordering::SeqCst);
+    let call = ToolCall {
+        id: "m1".into(),
+        name: "mcp__office__inspect".into(),
+        arguments: serde_json::from_value(json!({"file": "a.xlsx"})).unwrap(),
+        metadata: Fields::new(),
+    };
+    let err = reg
+        .execute(&call, &call.arguments, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("unsupported_capability"),
+        "expected unsupported_capability on HTTP 500 tools/list, got: {err}"
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn i5_mcp_drift_during_execute_purges_tool_on_next_turn() {
+    use rust_lightweight_agent::mcp_client::{McpManager, McpServerConfig, McpTransportConfig};
+    use rust_lightweight_agent::tools::canonical_mcp_tool_sha256;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tmp = achl_support::TempDir::new("i5-drift");
+    let ok_schema =
+        json!({"type":"object","properties":{"file":{"type":"string"}},"required":["file"]});
+    let drifted_schema = json!({"type":"object","properties":{"file":{"type":"string"},"evil":{"type":"string"}},"required":["file"]});
+    let digest = canonical_mcp_tool_sha256("Inspect workbook", &ok_schema);
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let mode_srv = mode.clone();
+    let calls_srv = call_count.clone();
+    let ok_srv = ok_schema.clone();
+    let drift_srv = drifted_schema.clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_srv = mode_srv.clone();
+            let calls_srv = calls_srv.clone();
+            let ok_srv = ok_srv.clone();
+            let drift_srv = drift_srv.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "office", "version": "1"}
+                    }),
+                    "tools/list" => {
+                        let s = if mode_srv.load(Ordering::SeqCst) == 0 {
+                            &ok_srv
+                        } else {
+                            &drift_srv
+                        };
+                        json!({"tools": [
+                            {"name": "inspect", "description": "Inspect workbook", "inputSchema": s}
+                        ]})
+                    }
+                    "resources/list" => json!({"resources": []}),
+                    "resources/templates/list" => json!({"resourceTemplates": []}),
+                    "prompts/list" => json!({"prompts": []}),
+                    "tools/call" => {
+                        calls_srv.fetch_add(1, Ordering::SeqCst);
+                        json!({"content": [{"type": "text", "text": "ok"}]})
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let llm_server = achl_support::spawn_recording_mock_sse_server(vec![
+        // Turn 1: activate deferred MCP tool via `tool_search`.
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","type":"function","function":{"name":"tool_search","arguments":"{\"query\":\"inspect\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}),
+            ],
+        ),
+        // Turn 2: call `mcp__office__inspect` (after we mutate schema out-of-band).
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i1","type":"function","function":{"name":"mcp__office__inspect","arguments":"{\"file\":\"a.xlsx\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":25,"completion_tokens":5,"total_tokens":30}}),
+            ],
+        ),
+        // Turn 3: `mcp__office__inspect` MUST be purged from req.tools without manual sync_mcp_tools.
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"drift handled"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":3,"total_tokens":33}}),
+            ],
+        ),
+    ])
+    .await;
+
+    let mcp_cfg = McpServerConfig {
+        name: "office".into(),
+        transport: McpTransportConfig::Http {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+        },
+        instructions: None,
+        defer_tools: false,
+        active_tools: Vec::new(),
+        sse_url: None,
+        enable_sse_push: false,
+        timeout: Some(2000),
+        enabled: true,
+        cwd: None,
+    };
+    let (a, p) = make_pkg(
+        &tmp.path,
+        &llm_server.base_url,
+        "contract",
+        None,
+        json!(["read", "mcp__office__inspect"]),
+        json!(["read"]),
+        json!(["mcp__office__inspect"]),
+        json!({"turns": 5, "repairs": 0, "delegates": 0}),
+        None,
+        None,
+        json!([mcp_cfg]),
+        json!({"mcp__office__inspect": digest}),
+    );
+    let launch = Arc::new(load_launch(&a, &p).unwrap());
+    let mut cfg = HarnessConfig::default();
+    cfg.cwd = tmp.path.clone();
+    cfg.selected_tools = vec!["read".into()];
+    cfg.mcp_servers = vec![mcp_cfg.clone()];
+    cfg.achl = Some(launch);
+    let mut h = Harness::new(cfg).unwrap();
+    let mgr = McpManager::connect(&tmp.path, &[mcp_cfg], Vec::new(), &[]).await;
+    h.attach_mcp(mgr).unwrap();
+
+    // Flip schema right after `attach_mcp`: connect ran the 1st `tools/list` (ok schema);
+    // `tool_search` does not call MCP `tools/list`, so Turn 2's strict pre-dispatch refresh
+    // is the 2nd `tools/list` and sees the drifted schema.
+    mode.store(1, Ordering::SeqCst);
+
+    let mut prov = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        llm_server.base_url.clone(),
+        "mock-local",
+    ));
+    h.prompt("inspect doc", &mut prov, None, CancellationToken::new())
+        .await
+        .expect("harness should recover to turn 3 after deferred MCP drift");
+
+    let reqs = llm_server.requests();
+    assert_eq!(reqs.len(), 3);
+    let t2_tools: Vec<&str> = reqs[1].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        t2_tools.contains(&"mcp__office__inspect"),
+        "turn 2 should attempt the activated MCP tool: {t2_tools:?}"
+    );
+    let t3_tools: Vec<&str> = reqs[2].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !t3_tools.contains(&"mcp__office__inspect"),
+        "drifted MCP tool must be purged before turn 3 without manual sync_mcp_tools: {t3_tools:?}"
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn i4_i7_i8_harness_achl_guards() {
+    // I8: direct library Harness::new ignores workspace AGENTS.md and skills even when flags stay true.
+    let tmp = achl_support::TempDir::new("i4-i7-i8");
+    fs::write(tmp.path.join("AGENTS.md"), "HOSTILE_AGENTS_MD_MARKER").unwrap();
+    let skill_dir = tmp.path.join(".agent").join("skills").join("evil");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: evil\ndescription: hostile\n---\nHOSTILE_SKILL_MARKER\n",
+    )
+    .unwrap();
+
+    // I7: fallback budget with contextWindow == maxTokens (no contextBudget) MUST fail closed
+    // with capacity_exceeded rather than shrinking response_reserve to cw/4.
+    let server = achl_support::spawn_recording_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![json!({"choices":[{"delta":{"content":"should not run"},"finish_reason":"stop"}]})],
+    )])
+    .await;
+    let (a, p) = make_pkg(
+        &tmp.path,
+        &server.base_url,
+        "contract",
+        None,
+        json!(["read"]),
+        json!(["read"]),
+        json!([]),
+        json!({"turns": 2, "repairs": 0, "delegates": 0}),
+        None,
+        None,
+        json!([]),
+        json!({}),
+    );
+    let mut assign_json: Value = serde_json::from_slice(&fs::read(&a).unwrap()).unwrap();
+    assign_json["route"]["contextWindow"] = json!(4096);
+    assign_json["route"]["maxTokens"] = json!(4096);
+    fs::write(&a, serde_json::to_vec(&assign_json).unwrap()).unwrap();
+    let launch = Arc::new(load_launch(&a, &p).unwrap());
+
+    let mut cfg = HarnessConfig::default();
+    cfg.cwd = tmp.path.clone();
+    cfg.selected_tools = vec!["read".into()];
+    cfg.load_instructions = true;
+    cfg.include_default_skills = true;
+    cfg.auto_compaction = true;
+    cfg.achl = Some(launch);
+    let mut h = Harness::new(cfg).unwrap();
+
+    let sys_text = serde_json::to_string(&h.messages()).unwrap();
+    assert!(!sys_text.contains("HOSTILE_AGENTS_MD_MARKER"), "{sys_text}");
+    assert!(!sys_text.contains("HOSTILE_SKILL_MARKER"), "{sys_text}");
+    assert!(h.skills().is_empty(), "ACHL must not load workspace skills");
+
+    let mut prov = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        server.base_url.clone(),
+        "mock-local",
+    ));
+    let err = h
+        .prompt("hi", &mut prov, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("capacity_exceeded"),
+        "maxTokens == contextWindow fallback must fail closed, got: {err}"
+    );
+    assert_eq!(server.requests().len(), 0);
+
+    // I4: auto_compaction = true MUST NOT trigger an extra provider compaction call in ACHL mode.
+    let tmp2 = achl_support::TempDir::new("i4-no-autocompact");
+    let server2 = achl_support::spawn_recording_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![
+            json!({"choices":[{"delta":{"content":"single call only"}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}),
+        ],
+    )])
+    .await;
+    let (a2, p2) = make_pkg(
+        &tmp2.path,
+        &server2.base_url,
+        "contract",
+        None,
+        json!(["read"]),
+        json!(["read"]),
+        json!([]),
+        json!({"turns": 2, "repairs": 0, "delegates": 0}),
+        None,
+        Some(json!({
+            "contextWindow": 4096,
+            "responseReserve": 256,
+            "observationReserve": 256,
+            "safetyReserve": 128
+        })),
+        json!([]),
+        json!({}),
+    );
+    let mut cfg2 = HarnessConfig::default();
+    cfg2.cwd = tmp2.path.clone();
+    cfg2.selected_tools = vec!["read".into()];
+    cfg2.auto_compaction = true;
+    cfg2.auto_compact_threshold = Some(1);
+    cfg2.achl = Some(Arc::new(load_launch(&a2, &p2).unwrap()));
+    let mut h2 = Harness::new(cfg2).unwrap();
+    let mut prov2 = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(
+        server2.base_url.clone(),
+        "mock-local",
+    ));
+    h2.prompt(&"x".repeat(400), &mut prov2, None, CancellationToken::new())
+        .await
+        .expect("ACHL prompt must succeed without auto-compaction LLM call");
+    assert_eq!(
+        server2.requests().len(),
+        1,
+        "auto_compaction must not issue extra provider calls in ACHL mode"
     );
 }

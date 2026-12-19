@@ -1326,6 +1326,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         harness.include_default_skills = false;
         harness.load_instructions = false;
         harness.auto_discover_mcp = false;
+        harness.auto_compaction = false;
         harness.mcp_servers = launch.mcp_servers().to_vec();
         harness.selected_tools = selected_tools;
         harness.deferred_tools = deferred_tools;

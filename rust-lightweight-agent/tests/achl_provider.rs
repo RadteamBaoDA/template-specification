@@ -143,7 +143,7 @@ async fn profile_binding() {
             (
                 Duration::ZERO,
                 vec![
-                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-1","type":"function","function":{"name":"read","arguments":"{\"path\":\"sam"}}]}}]}),
+                    json!({"choices":[{"delta":{"reasoning_content":"SECRET_REASONING_TRACE_42","tool_calls":[{"index":0,"id":"tc-1","type":"function","function":{"name":"read","arguments":"{\"path\":\"sam"}}]}}]}),
                     json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ple.txt\"}"}}]}}]}),
                     json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}),
                 ],
@@ -188,6 +188,14 @@ async fn profile_binding() {
                     && e["event"]["isError"] == Value::Bool(false)
             }),
             "profile {} failed tool round-trip with fragmented args",
+            route["profileId"]
+        );
+        fx.send_json(json!({"id":"st-1","type":"get_state"}));
+        let state_resp = fx.recv_response("st-1", TIMEOUT);
+        let state_str = serde_json::to_string(&state_resp).unwrap();
+        assert!(
+            !state_str.contains("SECRET_REASONING_TRACE_42"),
+            "reasoning_content leaked into get_state/achlMetrics for profile {}",
             route["profileId"]
         );
         let status = fx.close_and_wait();

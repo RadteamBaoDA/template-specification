@@ -746,15 +746,54 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LaunchEr
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
+    // Zero-`unsafe` TOCTOU boundary: ancestor links are checked by `walk_and_check_no_links`
+    // and the staged package is mounted read-only (FR-RST-02); leaf opens refuse to follow
+    // symlinks/reparse points so handle metadata always inspects the entry itself.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
         const O_NOFOLLOW: i32 = 0o400000;
-        opts.custom_flags(O_NOFOLLOW);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
     }
-    let file = opts
-        .open(path)
-        .map_err(|_| LaunchError::SymlinkOrJunction)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if matches!(err.raw_os_error(), Some(40) | Some(62)) {
+            return LaunchError::SymlinkOrJunction;
+        }
+        let _ = err;
+        LaunchError::IoError
+    })?;
     // Re-validate metadata on the opened handle itself to close the symlink/size TOCTOU window.
     let fmeta = file.metadata().map_err(|_| LaunchError::IoError)?;
     if is_symlink_or_reparse(&fmeta) {

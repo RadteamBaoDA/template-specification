@@ -122,6 +122,15 @@ pub fn canonical_schema_sha256(schema: &Value) -> String {
         .collect()
 }
 
+/// Deterministic SHA-256 hex digest of an MCP tool's model-visible contract
+/// (`description` + normalized `inputSchema`), blocking description rug-pull mutations.
+pub fn canonical_mcp_tool_sha256(description: &str, input_schema: &Value) -> String {
+    canonical_schema_sha256(&json!({
+        "description": description,
+        "inputSchema": input_schema,
+    }))
+}
+
 /// Immutable ACHL tool visibility and pinned MCP schema policy attached to `ToolRegistry`.
 #[derive(Clone, Debug)]
 pub struct AchlToolPolicy {
@@ -430,7 +439,9 @@ impl ToolRegistry {
                     let Some(expected) = policy.pinned_schema(&info.qualified_name) else {
                         return false;
                     };
-                    if !canonical_schema_sha256(&info.input_schema).eq_ignore_ascii_case(expected) {
+                    if !canonical_mcp_tool_sha256(&info.description, &info.input_schema)
+                        .eq_ignore_ascii_case(expected)
+                    {
                         return false;
                     }
                 }
@@ -957,6 +968,7 @@ impl ToolRegistry {
                 }
             }
             other if self.mcp_remote.contains_key(other) => {
+                let (server, remote_name) = self.mcp_remote[other].clone();
                 if let Some(ref policy) = self.achl_policy {
                     if !policy.allows_tool(other) {
                         return Err(format!("policy_denied: tool '{other}' is not allowed"));
@@ -972,12 +984,16 @@ impl ToolRegistry {
                     let Some(ref mcp) = self.mcp else {
                         return Err("MCP manager unavailable".into());
                     };
-                    // Refresh live MCP tool declarations before ACHL dispatch so silent
-                    // schema mutations without tools/list_changed cannot bypass pinning.
-                    let _ = mcp.force_refresh_tools(cancel).await;
+                    // Refresh live MCP tool declarations for the target server strictly so
+                    // silent mutations or tools/list failures cannot fall back to stale cache.
+                    mcp.refresh_server_tools_strict(&server, cancel)
+                        .await
+                        .map_err(|e| {
+                            format!("unsupported_capability: MCP live refresh failed: {e}")
+                        })?;
                     let live_ok = mcp.tools().iter().any(|info| {
                         info.qualified_name == other
-                            && canonical_schema_sha256(&info.input_schema)
+                            && canonical_mcp_tool_sha256(&info.description, &info.input_schema)
                                 .eq_ignore_ascii_case(expected)
                     });
                     if !live_ok {
@@ -986,7 +1002,6 @@ impl ToolRegistry {
                 } else {
                     let _ = self.activate_tools(&[other.to_owned()]);
                 }
-                let (server, remote_name) = self.mcp_remote[other].clone();
                 let Some(ref mcp) = self.mcp else {
                     return Err("MCP manager unavailable".into());
                 };

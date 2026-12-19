@@ -423,6 +423,7 @@ pub struct FakeTrustedBridge {
     acked: bool,
     terminal_seen: bool,
     repairs_started: usize,
+    seen_snapshots: std::collections::BTreeSet<String>,
     _required_checks: Vec<String>,
 }
 
@@ -433,6 +434,7 @@ impl FakeTrustedBridge {
             acked: false,
             terminal_seen: false,
             repairs_started: 0,
+            seen_snapshots: std::collections::BTreeSet::new(),
             _required_checks: required_checks,
         }
     }
@@ -481,7 +483,12 @@ impl FakeTrustedBridge {
             return BridgeOutcome::Incomplete("non_terminal_stop");
         }
         match snapshot_id {
-            Some(id) => BridgeOutcome::Verified(id.to_owned()),
+            Some(id) => {
+                if !self.seen_snapshots.insert(id.to_owned()) {
+                    return BridgeOutcome::Failed("duplicate_snapshot");
+                }
+                BridgeOutcome::Verified(id.to_owned())
+            }
             None => BridgeOutcome::Failed("missing_snapshot"),
         }
     }

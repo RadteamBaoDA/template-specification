@@ -715,6 +715,68 @@ impl McpManager {
         self.refresh_changed_tools(cancel).await
     }
 
+    /// Re-list tools for a single target server and fail closed on any error
+    /// (transport, HTTP status, parse, or cancellation) without trusting stale cache.
+    pub async fn refresh_server_tools_strict(
+        &self,
+        server: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let Some(slot) = self.servers.get(server) else {
+            return Err(format!("MCP server {server:?} is not connected"));
+        };
+        slot.current()
+            .tools_changed()
+            .store(false, Ordering::SeqCst);
+        let raw = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("cancelled".to_string()),
+            r = async {
+                let conn = self.live_conn(server).await?;
+                self.list_all_conn(server, &conn, "tools/list", "tools", cancel).await
+            } => r,
+        };
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(e) => {
+                let conn = slot.current();
+                if !Slot::is_dead(&conn) || slot.can_restart() {
+                    conn.tools_changed().store(true, Ordering::SeqCst);
+                }
+                let msg = format!("MCP server {server:?} tools/list refresh failed: {e}");
+                let mut diags = self.diagnostics.write().unwrap();
+                if !diags.contains(&msg) {
+                    diags.push(msg);
+                }
+                return Err(e);
+            }
+        };
+        let (defer, active) = self
+            .tool_cfg
+            .get(server)
+            .map(|(d, a)| (*d, a.as_slice()))
+            .unwrap_or((false, &[]));
+        let fresh = parse_tools(server, defer, active, &raw);
+        let mut tools = self.tools.write().unwrap();
+        let mut seen: HashSet<String> = tools
+            .iter()
+            .filter(|t| t.server != server)
+            .map(|t| t.qualified_name.clone())
+            .collect();
+        let mut diags = Vec::new();
+        let fresh = dedupe_tools(fresh, &mut seen, &mut diags);
+        tools.retain(|t| t.server != server);
+        tools.extend(fresh);
+        drop(tools);
+        let mut all = self.diagnostics.write().unwrap();
+        for d in diags {
+            if !all.contains(&d) {
+                all.push(d);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `true` when any server's tool list differs afterwards.
     /// Flagged servers are re-listed concurrently; `cancel` aborts them, and a failed
     /// refresh re-arms the flag (stale list kept) so the next turn retries.

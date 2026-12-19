@@ -1538,6 +1538,7 @@ async fn wait_and_attach(
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
     achl_mode: bool,
+    mcp_attach_error: &mut Option<String>,
 ) -> Option<McpWait> {
     match wait_mcp_ready(
         pending,
@@ -1552,7 +1553,11 @@ async fn wait_and_attach(
     .await
     {
         McpWait::Ready(res) => {
-            let _ = attach_ready(harness, res, out_tx);
+            if let Err(err) = attach_ready(harness, res, out_tx)
+                && achl_mode
+            {
+                *mcp_attach_error = Some(err);
+            }
             None
         }
         other => Some(other),
@@ -1703,6 +1708,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
         .as_ref()
         .is_some_and(|(h, _)| h.config().achl.is_some());
     let mut seen_prompt_ids = std::collections::BTreeSet::<String>::new();
+    let mut mcp_attach_error: Option<String> = None;
 
     macro_rules! refresh_caches {
         ($h:expr) => {
@@ -2062,7 +2068,11 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             res = await_mcp(&mut mcp_pending), if mcp_pending.is_some() => {
                 mcp_pending = None;
                 if let Some((h, _)) = idle.as_mut() {
-                    let _ = attach_ready(h, res, &out_tx);
+                    if let Err(err) = attach_ready(h, res, &out_tx)
+                        && achl_mode
+                    {
+                        mcp_attach_error = Some(err);
+                    }
                     refresh_caches!(h);
                 }
                 continue;
@@ -2113,6 +2123,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &cached_snapshot,
                         &interactions,
                         achl_mode,
+                        &mut mcp_attach_error,
                     )
                     .await
                     {
@@ -2144,6 +2155,11 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     && harness.project_trust().has_project_resources
                     && !trust_prompted
                     && !interactions.is_non_interactive();
+                if achl_mode && let Some(ref err) = mcp_attach_error {
+                    idle = Some((harness, provider));
+                    send_err(&out_tx, id, "prompt", err);
+                    continue;
+                }
                 if achl_mode
                     && let Err(cap_err) = harness.registry().check_achl_required_capabilities()
                 {
@@ -2193,6 +2209,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &cached_snapshot,
                         &interactions,
                         achl_mode,
+                        &mut mcp_attach_error,
                     )
                     .await
                     {
@@ -2705,6 +2722,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             &cached_snapshot,
                             &interactions,
                             achl_mode,
+                            &mut mcp_attach_error,
                         )
                         .await
                         {
@@ -2847,6 +2865,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 &cached_snapshot,
                                 &interactions,
                                 achl_mode,
+                                &mut mcp_attach_error,
                             )
                             .await
                             {
