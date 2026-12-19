@@ -722,6 +722,17 @@ describe("R1-8 ACHL_ENABLED=0 keeps audit readable", () => {
     expect((await request(app).post("/api/achl/runs").set(AUTH).send({})).status).toBe(503);
   });
 
+  it("cells label runs by origin (synthetic_traffic is never counted as a user run)", async () => {
+    const { db, app } = mkAdmin({ enabled: true });
+    canaryCell(db, { percent: 5 });
+    const rel = (db.prepare("SELECT stable_digest AS d FROM achl_deployment WHERE cell = ?").get(CELL) as { d: string }).d;
+    const ins = db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('local', ?, ?, 0, ?, '2026-12-01', 'NONE', 'verified', ?)");
+    ins.run(CELL, rel, "synthetic_traffic", 7);
+    ins.run(CELL, rel, "user", 2);
+    const cells = (await request(app).get("/api/achl/admin/cells").set(AUTH)).body as { cell: string; runsByOrigin: Record<string, number> }[];
+    expect(cells.find((c) => c.cell === CELL)!.runsByOrigin).toEqual({ synthetic_traffic: 7, user: 2 });
+  });
+
   it("startServers with the env flag off still opens the database and mounts the audit", async () => {
     const { settings } = mkAdmin();
     const running = startServers({ ...settings, achlEnabled: false }, new GrantStore(), undefined, { sandbox: {} as never });

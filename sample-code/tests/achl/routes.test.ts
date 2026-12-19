@@ -91,6 +91,17 @@ describe("POST /api/achl/runs", () => {
     expect(busy.body).toEqual({ error: "slot_busy" });
   });
 
+  it("origin synthetic_traffic (traffic job) is passed on; any other origin is refused", async () => {
+    passive = true;
+    const bad = await request(app).post("/api/achl/runs").set(auth()).send(body({ origin: "user" }));
+    expect(bad.status).toBe(422);
+    expect(bad.body).toEqual({ error: "invalid_origin" });
+    expect(started).toEqual([]);
+    const r = await request(app).post("/api/achl/runs").set(auth()).send(body({ origin: "synthetic_traffic" }));
+    expect(r.status).toBe(202);
+    expect(started[0]).toMatchObject({ sessionId: r.body.id, origin: "synthetic_traffic" });
+  });
+
   it("validates the body, the template and each file against the template's permitted sources", async () => {
     const post = (b: unknown) => request(app).post("/api/achl/runs").set(auth()).send(b as object);
     expect((await post(body({ templateId: "nope" }))).status).toBe(422);
@@ -128,6 +139,20 @@ describe("files", () => {
     const ok = await upload("good.xlsx", xlsx());
     expect(ok.status).toBe(201);
     expect(ok.body).toEqual({ id: expect.any(String), scanStatus: "clean" });
+  });
+
+  it("an admin release turns a blocked download from 403 into 200 (secret_blocked and scan_failed), and nothing else is releasable", async () => {
+    const mk = (scanStatus: any) => storeOutput(db, dir, { runId: "r1", name: "o.txt", bytes: Buffer.from("payload"), scanStatus, findings: [], versions: null }).id;
+    const get = (id: string) => request(app).get(`/api/achl/files/${id}`).set(auth());
+    const release = (id: string) => request(app).post(`/api/achl/admin/files/${id}/release`).set(auth());
+    for (const status of ["secret_blocked", "scan_failed"]) {
+      const id = mk(status);
+      expect((await get(id)).status).toBe(403);
+      expect((await release(id)).status).toBe(200);
+      const after = await get(id);
+      expect([after.status, Buffer.from(after.body).toString()]).toEqual([200, "payload"]);
+    }
+    expect((await release(mk("clean"))).status).toBe(404); // only blocked uploads are releasable
   });
 
   it("download refused while pending or blocked, with no finding values in the body", async () => {

@@ -134,7 +134,7 @@ interface PackageData {
 
 interface Plan {
   runId: string;
-  origin: "user" | "eval" | "sweep";
+  origin: "user" | "eval" | "sweep" | "synthetic_traffic";
   template: Template;
   cell: string;
   release: { digest: string; arm: Arm; revision: number };
@@ -179,6 +179,8 @@ export interface UserRunInput {
   fileIds: string[];
   providerId: string;
   conversationId?: string;
+  /** Operator traffic job (scripts/achl-traffic.ts): counted like user traffic, labelled apart. */
+  origin?: "synthetic_traffic";
 }
 
 function mapSession(s: Pick<Solved, "outcome" | "code">): { outcome: "completed" | "failed" | "cancelled"; errorCode: string | null } {
@@ -343,7 +345,7 @@ export class OneShot {
       ].join("\n");
       const rev = res.revision;
       const plan: Plan = {
-        runId, origin: "user", template, cell, release: res, revisionStill: () => this.revisionOf(cell) === rev, pkg, provider, route, inputs, message,
+        runId, origin: input.origin ?? "user", template, cell, release: res, revisionStill: () => this.revisionOf(cell) === rev, pkg, provider, route, inputs, message,
         requiredChecks,
         checkTemplate: { templateId: template.id, family: template.family, outputContract: template.outputContract, permittedSources: template.permittedSources },
         purpose: "run", session: true, trace: false,

@@ -232,3 +232,58 @@ Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonze
 - **Compose stack** and the port-8080 endpoint shape were verified on Docker Desktop only.
 - **Images**: `agent-sample-rust:local` is built and used by the live run. `agent-sample-bench:local` builds but no bench task was run in it.
 - **Benchmark (FR-E2E-02 to FR-E2E-04)** is deferred. Nothing here downloads datasets, calls a paid model or grades output.
+
+## 11. ACHL: verified runs and the learning service
+
+ACHL adds a *verified run* mode to the chat (a template, input files, mechanical checks, a scanned output) and a learner that studies recurring check failures and proposes releases. It is off unless `ACHL_ENABLED=1`. Design: `docs/superpowers/specs/2026-12-19-achl-learning-service-design.md`; criterion map and evidence: `docs/achl-ac-map.md`.
+
+**Every release is `internal_only`. No official score is claimed.** Official L3 suites (JobBench, LAB, WorkBuddy) are out of scope for the sample (D-8) and are recorded as `UNSUPPORTED_DOMAIN`. The only agent runtime is the Rust lightweight agent; every model call (solver, editor, selector) goes through `app/proxy.ts` using a `providers` row, so no other runtime, endpoint or provider key exists in the stack.
+
+### Build the images
+
+```bash
+scripts/build-image.sh --achl          # base + bench + the ACHL bridge layer: agent-sample-achl:local, agent-sample-achl-bench:local
+docker build -f deploy/Dockerfile.checker -t agent-sample-checker:local \
+  --build-context achl=../rust-lightweight-agent/benchmarks/achl .      # checker (run from sample-code/)
+# learner (Harness² pinned at 6868817, installed from a clean `git archive` of the pin):
+OPEN_SANDBOX_API_KEY=x AGENT_LEARNER_TOKEN=<40+ chars> HARNESS2_DIR=<path to the harness2 clone> \
+  docker compose -f deploy/docker-compose.yml --profile learn build learner
+```
+
+Compose has the same targets as `--profile build` services `agent-achl` and `checker`. The learner service (profile `learn`) runs on the host network, mounts only `learner-data:/data`, holds no docker socket, no app data volume and no provider key (its preflight refuses to start if one is set).
+
+### Enable it
+
+1. Set `ACHL_ENABLED=1`, `AGENT_LEARNER_TOKEN` (at least 32 characters, different from `AGENT_OPERATOR_TOKEN`) and, optionally, `AGENT_LEARNER_PORT`, `ACHL_THRESHOLD_PROFILE`, `ACHL_SANDBOX_IMAGE`, `ACHL_CHECKER_IMAGE` (see `.env.example`). Start `app`, then `docker compose --profile learn up -d learner`.
+2. Add one provider in the UI, then qualify its route (an `achl_route` row). With exactly one qualified route it is the solver under study; with none or several, studies answer `412 solver_unpinned`.
+3. **Editor role and budget (ACHL Q-1).** Studies spend money, so nothing paid runs until both are set by the operator:
+   `PUT /api/achl/admin/roles/editor` with `{"providerId": "<id>"}` and `PUT /api/achl/admin/budget` with `{"limitUsd": 5}`. Without a budget a study is refused (`402`); an unknown charge blocks further paid work until reconciled. Both calls are audited.
+4. With the app running, `npm run achl:traffic` posts fixture tasks as `synthetic_traffic` runs (labelled apart from user runs in the admin cells view). With the app stopped, `npm run achl:sweep` runs each family's stable release over its approved dev fixtures as origin `sweep` (it starts its own proxy so sandboxes can reach it, and refuses with exit 1 while an app listens on the management or proxy port, because a second stack on the same DB would interrupt the live app's runs and release its learning slot: under compose run `docker compose stop app`, then `docker compose run --rm app npm run achl:sweep`). `npm run achl:live` is the live gate; it exits 2 with `BLOCKED on Q-1` while a precondition is missing.
+
+### Threshold profiles
+
+| | `production` | `local` (default) |
+|---|---|---|
+| Trigger window | 7 complete UTC days | same |
+| Eligible runs / failures / rate | 100 / 10 / 5 % | 10 / 3 / 5 % |
+| Canary stages | 5 → 20 → 50 → 100 %, each at least 24 h and 100 runs per arm | same stages, at least 10 minutes and 10 runs per arm |
+
+A deployment keeps the profile it was created with; changing `ACHL_THRESHOLD_PROFILE` later does not rewrite it. Local-profile results are never production evidence.
+
+### Emergency switch
+
+`ACHL_ENABLED=0` at boot opens the database read-only: receipts and the audit stay readable through the admin API, and no writer starts (no seed, rollout, projector, retention, one-shot, learner API). At runtime `POST /api/achl/admin/emergency` with `{"enabled": false}` revokes ACHL grants, frees the learning slot, ends live studies and stops new runs; the switch survives a restart.
+
+### Output scan: measured quality
+
+The checker scans every output for secrets (detect-secrets, pinned entropy limits `base64_limit=4.5`, `hex_limit=3.0`) and PII (9 rules × en, vi, ja). Measured on the generated corpus (seed 20261219, `deploy/checker/scan-corpus/gen_corpus.py --report`, Task 9):
+
+- PII recall 1.0000 (200/200) for each rule × language; precision against 600 hard negatives 1.0000 (0 false positives per rule).
+- Secret recall 160/160; entropy grid 150/150 recall with 0/300 code-negative false positives.
+- Known false positives, fail-closed on purpose: **checksum-only rules** (they cannot tell a number from a random one that passes the checksum). Epoch-millisecond timestamps pass the Luhn check about 9.8 % of the time (`credit_card`), and arbitrary 12-digit IDs pass the My Number check about 10.2 % of the time (`jp_my_number`). Such files show as `pii_warn` and download after the user confirms. Hex hashes (sha1, sha256) look like random hex secrets and are blocked (`secret_blocked`) until an admin releases the file (`POST /api/achl/admin/files/:id/release`).
+
+### Known limits
+
+- The proxy adds `stream_options.include_usage` to streamed requests so cost can be reconciled. A strict provider may answer `400` to that field; no usage then means an unknown charge, which holds promotion. Do not use such a provider as the solver without a route fix.
+- Live OpenSandbox, a funded provider, the editor role and a budget are required for the live loop; this repository's `docs/achl-ac-map.md` records it as blocked until they exist.
+- Run the learner tests in its container: `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests` (the image entrypoint is the worker).

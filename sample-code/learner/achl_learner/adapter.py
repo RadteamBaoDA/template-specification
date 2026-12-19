@@ -61,6 +61,8 @@ class AchlFixtureAdapter:
         self.rollout_parent = None  # parent digest the baseline rollouts ran on
         self.lesson = None  # set when the adopted candidate carries one: it rides in every candidate package rollout
         self.parent_map = _parent_map(study["parentRelease"]["items"])
+        # approved alternates keep their catalog id when an arm installs them (the BE sees an approved ref, not new text)
+        self.parent_map.update(_parent_map(study.get("alternateItems", [])))
         self._fixtures = None
         channel = ChannelSpec("opencode", CHANNEL_MODEL)
         self.spec = BenchSpec(

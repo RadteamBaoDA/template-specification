@@ -32,9 +32,10 @@ export function limitationText(limitation: string): string {
   return "Other limitation reported by the checker"; // checker prose is never shown verbatim
 }
 
-/** clean downloads; pii_warn asks first; pending, blocked and failed scans cannot be downloaded. */
+/** clean downloads; pii_warn asks first; pending cannot be downloaded. A blocked or failed scan is still attempted:
+ * an admin may have released it, and the backend answers 403 scan_blocked when not (M-8). */
 export function downloadState(scanStatus: string): "download" | "confirm" | "disabled" {
-  if (scanStatus === "clean") return "download";
+  if (scanStatus === "clean" || scanStatus === "secret_blocked" || scanStatus === "scan_failed") return "download";
   if (scanStatus === "pii_warn") return "confirm";
   return "disabled";
 }

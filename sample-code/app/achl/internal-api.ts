@@ -7,7 +7,7 @@ import type { Settings } from "../config.js";
 import { ApiError } from "../store.js";
 import { remaining } from "./budget.js";
 import { nowMs, tx } from "./db.js";
-import { FAMILIES } from "./templates.js";
+import { FAMILIES, SEED_CATALOG } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
 import { roleProvider } from "./model-roles.js";
 import type { OneShot } from "./oneshot.js";
@@ -231,6 +231,25 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     });
   };
 
+  // Approved catalog skills of the family that the parent does not carry: the cheap single-workflow arm's alternates.
+  // Approved catalog text only (same class as parentRelease.items), never anything from runs.
+  const alternateItems = (parent: ReleaseRow, family: string): { id: string; kind: string; text: string; sha256: string }[] => {
+    const get = db.prepare("SELECT kind, sha256, status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?");
+    const out: { id: string; kind: string; text: string; sha256: string }[] = [];
+    for (const e of SEED_CATALOG) {
+      if (e.family !== family || e.kind !== "skill" || parent.itemIds.includes(e.ref)) continue;
+      const c = get.get(SEED_SCOPE, e.ref) as { kind: string; sha256: string; status: string } | undefined;
+      if (!c || c.status !== "approved") continue;
+      try {
+        const text = readFileSync(join(settings.dataDir, "catalog", c.sha256), "utf8");
+        if (sha(text) === c.sha256) out.push({ id: e.ref, kind: c.kind, text, sha256: c.sha256 });
+      } catch {
+        // an alternate whose text is not at hand is simply not offered
+      }
+    }
+    return out;
+  };
+
   const parseTools = (v: unknown): string[] | undefined => {
     if (v === undefined) return undefined; // absent means: inherit the parent's list, never empty
     if (!Array.isArray(v) || v.length > 20 || !v.every((t) => typeof t === "string" && TOOL.test(t))) bad("invalid_manifest");
@@ -389,7 +408,8 @@ export function createInternalApi(deps: InternalApiDeps): Express {
           profile: settings.thresholdProfile,
           devFixtureIds: dev.map((f) => f.id),
           holdoutFixtureIds: holdout.map((f) => f.id),
-          parentRelease: { digest: parent.digest, items: parentItems(parent) },
+          parentRelease: { digest: parent.digest, items: parentItems(parent), tools: { active: parent.manifest.active, deferred: parent.manifest.deferred } },
+          alternateItems: alternateItems(parent, ident.family),
           budgetUsd: remaining(db, studyId) ?? 0,
         },
       };

@@ -87,9 +87,10 @@ describe("download state", () => {
     expect(downloadState("pending")).toBe("disabled");
   });
 
-  it("is disabled for secret_blocked and scan_failed", () => {
-    expect(downloadState("secret_blocked")).toBe("disabled");
-    expect(downloadState("scan_failed")).toBe("disabled");
+  // M-8: an admin may release a blocked output. The card cannot know, so the button stays live and the backend decides (403 scan_blocked).
+  it("attempts the download for secret_blocked and scan_failed so a released output is reachable", () => {
+    expect(downloadState("secret_blocked")).toBe("download");
+    expect(downloadState("scan_failed")).toBe("download");
   });
 
   it("asks for confirmation on pii_warn", () => {

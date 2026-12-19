@@ -118,6 +118,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
     if (!conversationId || !CONVERSATION_ID.test(conversationId)) throw new ApiError(422, "invalid_conversationId");
     if (!templateId) throw new ApiError(422, "invalid_templateId");
     if (!providerId) throw new ApiError(422, "invalid_providerId");
+    if (b.origin !== undefined && b.origin !== "synthetic_traffic") throw new ApiError(422, "invalid_origin");
     const params = (b.params ?? {}) as Record<string, unknown>;
     if (typeof params !== "object" || params === null || Array.isArray(params) || Object.keys(params).length > 20) throw new ApiError(422, "invalid_params");
     for (const [k, v] of Object.entries(params)) {
@@ -142,7 +143,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
       store.finish(sessionId, { outcome: "failed", cleanup: "done", errorCode: "start_failed" });
       throw e;
     }
-    void start({ sessionId, templateId, params: params as Record<string, string>, fileIds: fileIds as string[], providerId, conversationId }).catch(() => undefined);
+    void start({ sessionId, templateId, params: params as Record<string, string>, fileIds: fileIds as string[], providerId, conversationId, ...(b.origin ? { origin: "synthetic_traffic" as const } : {}) }).catch(() => undefined);
     res.status(202).json({ id: sessionId });
   });
 

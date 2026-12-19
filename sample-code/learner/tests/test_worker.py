@@ -84,3 +84,11 @@ def test_evidence_gates_follow_their_inputs():
     assert worker._gates(**{**base, "valid": False})["L2"] == "FAIL"
     code = [{"path": "scripts/a.py", "kind": "code"}]
     assert worker._gates(**{**base, "diff": code})["L0"] == "FAIL"
+
+
+def test_be_client_reads_the_compose_env_names_first():
+    be = worker.be_from_env({"AGENT_LEARNER_URL": "http://127.0.0.1:8789", "AGENT_LEARNER_TOKEN": "t" * 40,
+                             "ACHL_BE_URL": "http://old", "ACHL_LEARNER_TOKEN": "old"})
+    assert be.base_url == "http://127.0.0.1:8789"
+    old = worker.be_from_env({"ACHL_BE_URL": "http://old", "ACHL_LEARNER_TOKEN": "old"})
+    assert old.base_url == "http://old"

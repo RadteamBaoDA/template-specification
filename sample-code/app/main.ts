@@ -16,6 +16,8 @@ import { seedAchl } from "./achl/fixtures.js";
 import { OneShot, type Bridge, type UserRunInput } from "./achl/oneshot.js";
 import { seedBaselineReleases } from "./achl/releases.js";
 import { achlAdminRouter, applyPersistedEmergency } from "./achl/admin.js";
+import { startProjector } from "./achl/projector.js";
+import { enforce as enforceRetention } from "./achl/retention.js";
 import { startRollout, type Fence } from "./achl/rollout.js";
 import { achlRouter, rawUpload } from "./achl/routes.js";
 import { achlPolicy } from "./achl/routes-policy.js";
@@ -39,6 +41,7 @@ export interface AppOptions {
   achl?: { db: DatabaseSync; start: (input: UserRunInput) => Promise<void>; grants?: GrantStore; fence?: Fence; readOnly?: boolean };
 }
 
+export const RETENTION_MS = 60 * 60_000; // retention is by day; hourly is plenty
 const SEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../achl-seed");
 const DEFAULT_WEB_DIST = resolve(dirname(fileURLToPath(import.meta.url)), "../web/dist");
 
@@ -162,11 +165,13 @@ export function startServers(
   grants = new GrantStore(),
   isLive?: (runId: string) => boolean,
   deps: StartDeps = {},
-): { close: () => Promise<void>; servers: Server[] } {
+): { close: () => Promise<void>; servers: Server[]; achl: { db: DatabaseSync; oneshot: OneShot } | null } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   let lifecycle!: RunLifecycle;
   let oneshot: OneShot | null = null;
   let stopRollout: () => void = () => undefined;
+  let stopProjector: () => void = () => undefined;
+  let stopRetention: () => void = () => undefined;
   // ACHL_ENABLED=0 at boot: an existing ACHL database is still opened, so receipts and audit stay readable through the
   // read-only admin router. No writer (seed, rollout, one-shot, learner API) starts.
   const envEnabled = settings.achlEnabled;
@@ -210,6 +215,19 @@ export function startServers(
     seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
     achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     stopRollout = startRollout(achlDb);
+    stopProjector = startProjector(achlDb); // the 5 s catch-up pass behind commitReceipt's inline projection
+    const sweepRetention = (): void => {
+      if (!settings.achlEnabled) return; // runtime emergency switch (persisted or set by the admin): no writes
+      try {
+        enforceRetention(achlDb, Date.now());
+      } catch {
+        // retried next hour; never throws into the timer
+      }
+    };
+    sweepRetention();
+    const retentionTimer = setInterval(sweepRetention, RETENTION_MS);
+    retentionTimer.unref();
+    stopRetention = () => clearInterval(retentionTimer);
     wireGrantUsage(achlDb, grants); // proxy usage of study grants becomes study spend
     let realChecker: CheckerSandbox | null = null;
     const base = sandboxClientConfig(settings);
@@ -245,10 +263,12 @@ export function startServers(
       })),
     );
     stopRollout();
+    stopProjector();
+    stopRetention();
     achlDb?.close();
     store.close();
   };
-  return { close, servers };
+  return { close, servers, achl: achlDb && oneshot ? { db: achlDb, oneshot } : null };
 }
 
 // Direct run: both listeners in one process; close them together on shutdown.
