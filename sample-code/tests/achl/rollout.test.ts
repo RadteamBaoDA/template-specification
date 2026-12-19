@@ -973,3 +973,69 @@ describe("R3 scope revocation, stale canary, candidate path", () => {
     expect(auditCount(db, "%STALE_PARENT_RELEASE%")).toBe(2); // status change + deployment clear
   });
 });
+
+describe("SEC approval never serves revoked content", () => {
+  function reviewCell() {
+    const m = mkAdmin();
+    const stable = release(m.db, "sec-stable");
+    setReleaseStatus(m.db, stable, "stable", "test", []);
+    const r = casDeployment(m.db, CELL, 0, { stableDigest: stable, thresholdProfile: "production" });
+    if (!r.ok) throw new Error("setup cas failed");
+    const rev = release(m.db, "sec-review", "workbook-reconcile@1", stable);
+    setReleaseStatus(m.db, rev, "review", "test", []);
+    return { ...m, stable, rev };
+  }
+  const approve = (app: ReturnType<typeof mkAdmin>["app"], db: DatabaseSync, d: string) =>
+    request(app).post(`/api/achl/admin/releases/${d}/approve`).set(AUTH).send({ expectedRevision: dep(db).revision });
+
+  it("a suspended release whose item was revoked is not reactivated", async () => {
+    const { db, app, rev } = reviewCell();
+    revokeItem(db, "workbook-reconcile@1");
+    expect(statusOf(db, rev)).toBe("suspended");
+    const before = auditCount(db, "%ADMIN_APPROVED_REACTIVATION%");
+    const res = await approve(app, db, rev);
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe("release_not_restorable");
+    expect(statusOf(db, rev)).toBe("suspended");
+    expect(auditCount(db, "%ADMIN_APPROVED_REACTIVATION%")).toBe(before);
+  });
+
+  it("a suspended release with intact items still reactivates to review", async () => {
+    const { db, app, rev } = reviewCell();
+    setReleaseStatus(db, rev, "suspended", "test", ["MANUAL"]);
+    const res = await approve(app, db, rev);
+    expect(res.status).toBe(200);
+    expect(statusOf(db, rev)).toBe("review");
+  });
+
+  it("a review release whose item is revoked after reactivation cannot enter canary", async () => {
+    const { db, app, rev } = reviewCell();
+    setReleaseStatus(db, rev, "suspended", "test", ["MANUAL"]);
+    expect((await approve(app, db, rev)).status).toBe(200);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-reconcile@1'").run();
+    const before = dep(db);
+    const res = await approve(app, db, rev);
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe("release_not_restorable");
+    expect(statusOf(db, rev)).toBe("review");
+    expect(dep(db)).toEqual(before);
+  });
+
+  it("missing evaluation evidence is refused", async () => {
+    const { db, app, rev } = reviewCell();
+    setReleaseStatus(db, rev, "suspended", "test", ["MANUAL"]);
+    db.prepare("UPDATE achl_release SET evaluation_id = 'ghost-eval' WHERE digest = ?").run(rev);
+    const res = await approve(app, db, rev);
+    expect(res.status).toBe(409);
+    expect(statusOf(db, rev)).toBe("suspended");
+  });
+
+  it("automatic admission suspends a candidate whose item is revoked", () => {
+    const { db, stable } = reviewCell();
+    const cand = release(db, "sec-auto", "workbook-reconcile@1", stable);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-reconcile@1'").run();
+    tick(db, NOW);
+    expect(statusOf(db, cand)).not.toBe("canary");
+    expect(dep(db).candidate_digest).toBeNull();
+  });
+});

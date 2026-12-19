@@ -374,6 +374,7 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
   tx(db, () => {
     const cur = getRelease(db, digest);
     if (!cur || cur.status !== "suspended") throw new Error("not a suspended release");
+    if (!servableContent(db, cur)) throw new Error("release_not_restorable");
     db.prepare("UPDATE achl_release SET status = 'review' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
     audit(db, { actor, reasons: ["ADMIN_APPROVED_REACTIVATION"], digests: [digest] });
   });
@@ -383,7 +384,12 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
 // evaluation evidence still present, and no suspended ancestor.
 export function restorable(db: DatabaseSync, digest: string): boolean {
   const r = getRelease(db, digest);
-  if (!r || r.status !== "retired") return false;
+  return r !== undefined && r !== null && r.status === "retired" && servableContent(db, r);
+}
+
+// Status-independent content check shared by every path that (re)admits a release: reactivation, approval into canary,
+// automatic admission, promotion and restoration. Ids and enums only (AR-1).
+export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<typeof getRelease>>): boolean {
   for (const id of r.itemIds) {
     const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
     if (!it || it.status === "revoked" || it.status === "suspended") return false;

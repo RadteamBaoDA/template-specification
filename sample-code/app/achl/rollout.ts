@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { TOKEN_EDGES } from "./projector.js";
-import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, setReleaseStatus } from "./releases.js";
+import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, servableContent, setReleaseStatus } from "./releases.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
 export const EMERGENCY_KEY = "emergency_off";
@@ -267,6 +267,10 @@ function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
     suspendCandidate(db, d, digest, "STALE_PARENT_RELEASE");
     return false;
   }
+  if (rel && !servableContent(db, rel)) {
+    suspendCandidate(db, d, digest, "CONTENT_NOT_SERVABLE");
+    return false;
+  }
   return tx(db, () => {
     const r = casDeployment(db, d.cell, d.revision, { stableDigest: digest, previousStableDigest: d.stable_digest, candidateDigest: null, percent: 0, stageStartedAt: null });
     if (!r.ok) return false;
@@ -299,6 +303,11 @@ function admitCandidates(db: DatabaseSync, now: number): number {
     // Risk was computed against the parent. When the stable release has moved on, the label no longer describes the diff.
     if (r.parent !== (d?.stable_digest ?? null)) {
       setReleaseStatus(db, r.digest, "held", "system", ["STALE_PARENT_RELEASE"]);
+      continue;
+    }
+    const full = getRelease(db, r.digest);
+    if (full && !servableContent(db, full)) {
+      setReleaseStatus(db, r.digest, "suspended", "system", ["CONTENT_NOT_SERVABLE"]);
       continue;
     }
     busy.add(r.cell);

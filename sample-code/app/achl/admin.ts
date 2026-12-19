@@ -10,7 +10,7 @@ import { setBudget } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
 import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, type Fence } from "./rollout.js";
-import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable } from "./releases.js";
+import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent } from "./releases.js";
 import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
 
@@ -163,7 +163,12 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const expected = revisionIn(b);
     if (!gate(req, res, "approve", expected, r.cell)) return;
     if (r.status === "suspended") {
-      reactivateRelease(db, digest, "admin");
+      try {
+        reactivateRelease(db, digest, "admin");
+      } catch (e) {
+        if (e instanceof Error && e.message === "release_not_restorable") throw new ApiError(409, "release_not_restorable");
+        throw e;
+      }
       res.json({ digest, status: "review" });
       return;
     }
@@ -176,10 +181,12 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (r.parent !== (dep?.stable_digest ?? null)) throw new ApiError(409, "stale_parent");
     // One transaction, compare-and-set first: a lost race leaves the release in review.
     const cas = tx(db, () => {
+      if (!servableContent(db, r)) return "not_restorable" as const;
       const c = casDeployment(db, r.cell, expected, { candidateDigest: digest, percent: STAGES[0], stageStartedAt: now() });
       if (c.ok) setReleaseStatus(db, digest, "canary", "admin", ["ADMIN_APPROVED"]);
       return c;
     });
+    if (cas === "not_restorable") throw new ApiError(409, "release_not_restorable");
     if (!cas.ok) {
       res.status(409).json({ error: "stale_revision" });
       return;
