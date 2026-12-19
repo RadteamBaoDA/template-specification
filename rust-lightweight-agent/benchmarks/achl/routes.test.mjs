@@ -171,8 +171,9 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, over
   assert.throws(() => validateDriverOutput("{not-json", miniDoc), /malformed JSONL/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, driverRevision: "old-v0" }), miniDoc), /stale driver revision/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, solverVersion: "old-s0" }), miniDoc), /stale solverVersion/);
-  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: "MOCK_STR" }), miniDoc), /reasonCodes must be an array/);
-  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: [""] }), miniDoc), /reasonCodes must be an array/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: "MOCK_STR" }), miniDoc), /reasonCodes must be a non-empty array/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: [] }), miniDoc), /reasonCodes must be a non-empty array/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: [""] }), miniDoc), /reasonCodes must be a non-empty array/);
   assert.throws(() => parseJsonlReplies(validLine, miniDoc.cases, ""), /expectedDriverRevision/);
   assert.throws(
     () => parseJsonlReplies(validLine, [miniDoc.cases[0], miniDoc.cases[0]], "mock-driver-v1"),
@@ -190,7 +191,7 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, over
     if (prevExpRev === undefined) delete process.env.ACHL_EXPECTED_DRIVER_REVISION;
     else process.env.ACHL_EXPECTED_DRIVER_REVISION = prevExpRev;
   }
-  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, status: "live-qualified", reasonCodes: [] }), miniDoc), /falsely claimed live-qualified/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, status: "live-qualified", reasonCodes: ["FAKE_LIVE"] }), miniDoc), /falsely claimed live-qualified/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "" }), miniDoc), /missing modelUsed/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "openai-gpt-5" }), miniDoc), /cross-model fallback forbidden/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, observedCounters: { ...validObj.observedCounters, billedCostUsd: null } }), miniDoc), /billed spend/);

@@ -124,9 +124,21 @@ fn run_driver(driver_path: &Path, requests: &[Value]) -> Result<String, String> 
         let _ = out_tx.send(res);
     });
     let err_thread = std::thread::spawn(move || {
-        let mut cap = stderr.take(MAX_STDERR_BYTES as u64);
+        let mut r = stderr;
         let mut buf = Vec::new();
-        let _ = cap.read_to_end(&mut buf);
+        let mut chunk = [0u8; 2048];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) if buf.len() < MAX_STDERR_BYTES => {
+                    let take = n.min(MAX_STDERR_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(_) => {
+                    // Drain and discard excess stderr so the child cannot block on a full pipe.
+                }
+            }
+        }
         String::from_utf8_lossy(&buf).into_owned()
     });
 
@@ -232,10 +244,15 @@ fn validate_lifecycle_output(
                 "deletionReconciled must be true when confirmed on {cid}"
             ));
         }
-        // Cross-field invariant: receiptAccepted == false => acceptedCount == 0
+        // Cross-field invariants: receiptAccepted == false => 0, true => 1
         if reply["receiptAccepted"] == Value::Bool(false) && reply["acceptedCount"] != json!(0) {
             return Err(format!(
                 "unaccepted receipt must have acceptedCount==0 on {cid}"
+            ));
+        }
+        if reply["receiptAccepted"] == Value::Bool(true) && reply["acceptedCount"] != json!(1) {
+            return Err(format!(
+                "accepted receipt must have acceptedCount==1 on {cid}"
             ));
         }
 

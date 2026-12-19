@@ -57,7 +57,17 @@ function evaluatePairedBootstrap({
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { decision: "hold", reason: "EMPTY_TASKS" };
   }
-  if (!Number.isFinite(minBenefit) || !Number.isInteger(comparisonsM) || comparisonsM < 1 || replicates < 10000) {
+  if (
+    !Number.isFinite(minBenefit) ||
+    !Number.isInteger(comparisonsM) ||
+    comparisonsM < 1 ||
+    !Number.isInteger(replicates) ||
+    replicates < 10000 ||
+    !Number.isFinite(seed) ||
+    !Number.isFinite(scoreMin) ||
+    !Number.isFinite(scoreMax) ||
+    scoreMin > scoreMax
+  ) {
     return { decision: "hold", reason: "INVALID_PARAMETERS" };
   }
   const assigned = tasks.length;
@@ -254,6 +264,7 @@ test("cluster bootstrap groups by groupId, honors 0.0, Bonferroni m, partial see
   assert.equal(allZero.baseCoverage, 1);
   assert.equal(allZero.candCoverage, 1);
   assert.equal(allZero.conservativeSensitivity, 0);
+  assert.equal(allZero.decision, "hold");
 
   // Partial missing seed [0.8, null] lowers candidate coverage and holds.
   const partialSeed = evaluatePairedBootstrap({
@@ -291,7 +302,7 @@ test("cluster bootstrap groups by groupId, honors 0.0, Bonferroni m, partial see
     ],
   });
   assert.equal(correlated.decision, "hold");
-  assert.ok(correlated.ciLower < 0, `cluster resampling must capture group variance: ${correlated.ciLower}`);
+  assert.ok(correlated.ciLower < -0.35, `cluster resampling must capture group variance: ${correlated.ciLower}`);
 
   // Bonferroni comparisonsM=5 widens CI relative to comparisonsM=1.
   const m1 = evaluatePairedBootstrap({ ...ex, comparisonsM: 1 });

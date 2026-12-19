@@ -40,7 +40,19 @@ function evalClusterBootstrap(spec) {
     scoreMin = 0,
     scoreMax = 1,
   } = spec;
-  if (!Array.isArray(tasks) || tasks.length === 0 || !Number.isFinite(minBenefit)) {
+  if (
+    !Array.isArray(tasks) ||
+    tasks.length === 0 ||
+    !Number.isFinite(minBenefit) ||
+    !Number.isInteger(replicates) ||
+    replicates < 10000 ||
+    !Number.isInteger(comparisonsM) ||
+    comparisonsM < 1 ||
+    !Number.isFinite(seed) ||
+    !Number.isFinite(scoreMin) ||
+    !Number.isFinite(scoreMax) ||
+    scoreMin > scoreMax
+  ) {
     return false;
   }
   const byDomainGroup = new Map();
@@ -72,7 +84,7 @@ function evalClusterBootstrap(spec) {
     if (!dom || dom.size < 2) return false;
     domainGroups.push([...dom.values()].map((arr) => ({ sum: arr.reduce((a, b) => a + b, 0), count: arr.length })));
   }
-  if (candGraded < baseGraded || sensSum / tasks.length <= 0) return false;
+  if (candGraded < baseGraded || !(sensSum / tasks.length > 0)) return false;
   const rng = mulberry32(seed);
   const boot = new Float64Array(replicates);
   for (let r = 0; r < replicates; r += 1) {
@@ -141,11 +153,19 @@ function handleLifecycleCase(caseId, input) {
   let hadReorder = false;
   let prevSeq = 0;
   for (const ev of events) {
-    if (Number(ev.generation) < Number(lease.currentGeneration)) {
-      return { ...base, reasonCodes: ["STALE_GENERATION"] };
+    if (
+      !Number.isInteger(ev.generation) ||
+      !Number.isInteger(lease.currentGeneration) ||
+      ev.generation !== lease.currentGeneration
+    ) {
+      return { ...base, reasonCodes: [Number(ev.generation) < Number(lease.currentGeneration) ? "STALE_GENERATION" : "INVALID_GENERATION"] };
     }
-    if (Number(ev.epoch) < Number(lease.currentEpoch)) {
-      return { ...base, reasonCodes: ["STALE_EPOCH"] };
+    if (
+      !Number.isInteger(ev.epoch) ||
+      !Number.isInteger(lease.currentEpoch) ||
+      ev.epoch !== lease.currentEpoch
+    ) {
+      return { ...base, reasonCodes: [Number(ev.epoch) < Number(lease.currentEpoch) ? "STALE_EPOCH" : "INVALID_EPOCH"] };
     }
     if (
       (ev.policyRev !== undefined && ev.policyRev !== lease.policyRev) ||
@@ -154,7 +174,10 @@ function handleLifecycleCase(caseId, input) {
     ) {
       return { ...base, reasonCodes: ["STALE_BINDING"] };
     }
-    const seq = Number(ev.seq);
+    const seq = ev.seq;
+    if (!Number.isInteger(seq) || seq < 1) {
+      return { ...base, reasonCodes: ["INVALID_SEQ"] };
+    }
     if (seq < prevSeq) hadReorder = true;
     prevSeq = seq;
     if (seenSeqs.has(seq)) {
@@ -296,12 +319,19 @@ function handleStudyCase(caseId, input) {
     return { ...base, disposition: "denied", reasonCodes: ["NO_BUDGET_NO_PAID_WORK"] };
   }
   const charges = budget.charges ?? { editor: 0, teacher: 0, judge: 0 };
-  const totalCost =
-    Number(budget.spentUsd ?? 0) +
-    Number(charges.editor ?? 0) +
-    Number(charges.teacher ?? 0) +
-    Number(charges.judge ?? 0);
-  if (!Number.isFinite(budget.limitUsd) || totalCost > Number(budget.limitUsd)) {
+  const limitUsd = budget.limitUsd;
+  const spentUsd = budget.spentUsd ?? 0;
+  const chargeVals = [spentUsd, ...Object.values(charges)];
+  if (
+    typeof limitUsd !== "number" ||
+    !Number.isFinite(limitUsd) ||
+    limitUsd < 0 ||
+    chargeVals.some((v) => typeof v !== "number" || !Number.isFinite(v) || v < 0)
+  ) {
+    return { ...base, disposition: "denied", reasonCodes: ["INVALID_BUDGET_VALUES"] };
+  }
+  const totalCost = chargeVals.reduce((a, b) => a + b, 0);
+  if (!(totalCost <= limitUsd)) {
     return { ...base, disposition: "denied", reasonCodes: ["BUDGET_EXCEEDED"] };
   }
 
@@ -340,8 +370,8 @@ function handleStudyCase(caseId, input) {
   if (qualifying.length === 0) {
     return { ...base, disposition: "no_study", reasonCodes: ["BELOW_SCOPED_THRESHOLD"] };
   }
-  // FR-LRN-01 rank by affected run count desc, then code ID asc.
-  qualifying.sort((a, b) => b.failures - a.failures || a.code.localeCompare(b.code));
+  // FR-LRN-01 rank by affected run count desc, then deterministic ASCII code ID asc.
+  qualifying.sort((a, b) => b.failures - a.failures || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   const top = qualifying[0];
   const studyKey = `${top.tenantId}:${input.cell}:${input.parent}:${top.code}:${input.window}:${input.fixtureRev}`;
 
@@ -397,10 +427,12 @@ function handleStudyCase(caseId, input) {
     const derivedNames = new Set((wb.sheets ?? []).filter((s) => s.derived).map((s) => s.name));
     const sourceTotal = sourceSheets.reduce((sum, s) => sum + Number(s.amount ?? 0), 0);
     const claimed = Array.isArray(wb.candidateClaimedSheets) ? wb.candidateClaimedSheets : [];
+    const uniqueClaimed = new Set(claimed);
+    const hasDupClaim = uniqueClaimed.size !== claimed.length;
     const claimedDerived = claimed.some((n) => derivedNames.has(n));
-    const missedSource = sourceSheets.some((s) => !claimed.includes(s.name));
+    const missedSource = sourceSheets.some((s) => !uniqueClaimed.has(s.name));
     const sumOk = Number(wb.candidateReportedTotal) === sourceTotal;
-    const blindPassed = !claimedDerived && !missedSource && sumOk;
+    const blindPassed = !hasDupClaim && !claimedDerived && !missedSource && sumOk;
     return {
       ...base,
       disposition: "study_admitted",
@@ -434,18 +466,22 @@ function handleStudyCase(caseId, input) {
 }
 
 function classifyEffectiveDiff(diffs) {
-  if (!Array.isArray(diffs) || diffs.length === 0) return "R0";
+  if (!Array.isArray(diffs) || diffs.length === 0) return "UNKNOWN";
   let highest = 0; // 0=R0, 1=R1, 2=R2, 3=R3, 4=UNKNOWN
   for (const d of diffs) {
+    if (!d || typeof d !== "object" || Array.isArray(d)) return "UNKNOWN";
     if (d.transitiveExecutable || d.authorityExpansion || d.kind === "code" || d.kind === "plugin") {
       return "R3";
     }
-    if (d.kind === "unknown") {
-      highest = Math.max(highest, 4);
+    if (d.kind === "visibility_reduction" || d.kind === "context_bounds") {
+      continue;
+    }
+    if (d.kind === "approved_fragment" || d.kind === "workflow_choice") {
+      if (highest !== 4) highest = Math.max(highest, 1);
     } else if (d.kind === "novel_text" || d.kind === "new_prompt" || d.kind === "model_route") {
       if (highest !== 4) highest = Math.max(highest, 2);
-    } else if (d.kind === "approved_fragment" || d.kind === "workflow_choice") {
-      if (highest !== 4) highest = Math.max(highest, 1);
+    } else {
+      highest = 4;
     }
   }
   return ["R0", "R1", "R2", "R3", "UNKNOWN"][highest];
@@ -773,7 +809,10 @@ function handleRolloutCase(caseId, input) {
   if (drop > 0.03 + 1e-9) {
     return { ...base, disposition: "reverted", reverted: true, reasonCodes: ["QUALITY_DECLINE_GT_3PP"] };
   }
-  if (Number(live.hoursAtStage ?? 0) >= 168 && Number(live.completedCandidate ?? 0) < 100) {
+  if (
+    Number(live.hoursAtStage ?? 0) >= 168 &&
+    (Number(live.completedCandidate ?? 0) < 100 || Number(live.completedStable ?? 0) < 100)
+  ) {
     return { ...base, disposition: "reverted", expansionFrozen: true, reverted: true, reasonCodes: ["STAGE_HOLD_TIMEOUT_7D"] };
   }
   if (

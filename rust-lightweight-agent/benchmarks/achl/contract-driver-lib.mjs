@@ -148,9 +148,10 @@ export function parseJsonlReplies(rawStdout, expectedCases, expectedDriverRevisi
     }
     if (
       !Array.isArray(reply.reasonCodes) ||
+      reply.reasonCodes.length === 0 ||
       !reply.reasonCodes.every((r) => typeof r === "string" && r.trim().length > 0)
     ) {
-      throw new Error(`reasonCodes must be an array of non-empty strings on ${reply.caseId}`);
+      throw new Error(`reasonCodes must be a non-empty array of non-empty strings on ${reply.caseId}`);
     }
     replies.push(reply);
   }
