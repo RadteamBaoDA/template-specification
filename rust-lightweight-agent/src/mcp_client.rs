@@ -706,7 +706,6 @@ impl McpManager {
         self.server_statuses.push(status);
     }
 
-    /// Re-list tools of every server that sent `notifications/tools/list_changed`.
     /// Mark every connected server dirty and re-list its tools immediately.
     pub async fn force_refresh_tools(&self, cancel: &CancellationToken) -> bool {
         for slot in self.servers.values() {
@@ -777,6 +776,7 @@ impl McpManager {
         Ok(())
     }
 
+    /// Re-list servers that sent tools/list_changed.
     /// Returns `true` when any server's tool list differs afterwards.
     /// Flagged servers are re-listed concurrently; `cancel` aborts them, and a failed
     /// refresh re-arms the flag (stale list kept) so the next turn retries.

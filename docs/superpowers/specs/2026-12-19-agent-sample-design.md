@@ -3,11 +3,12 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-ASAMPLE-001 |
-| Version | 0.6 |
+| Version | 0.7 |
 | Date | 2026-12-19 |
 | Audience | Application, runtime and evaluation engineers |
 | Language | English (normative) |
 | Status | Draft for owner review |
+| Change note | v0.7 covers AS-01–08, terminal validation, safe interaction retry, cleanup evidence and dedicated sandbox networking. |
 | Change note | v0.6 hardens the Docker Desktop/Linux sandbox firewall (INPUT chain, DNS rule, IPv6 refusal, teardown), adds the `AGENT_MGMT_PROBE_EXTRA` provisioning probe targets and sets `restart: "no"` on firewall-dependent services (D-6). |
 | Change note | v0.5 clarifies that AR-2 also lets the operator-side e2e runner mount the Docker socket, and adds a sandbox egress firewall on the default bridge (deploy). |
 | Change note | v0.4 moves wss-serve to container port 8080 (D-5) and clarifies that AR-2 covers agent sandboxes, not the OpenSandbox server. |
@@ -152,6 +153,14 @@ data: {"seq":7,"type":"interaction.requested","data":{"requestId":"p1","kind":"p
 
 Use 202 for accepted stop and interaction requests, 200 for repeated stop after termination. On a missing browser sequence, stop applying later events and reopen from the last contiguous cursor. Close after the single run.finished. A Rust replay gap terminates the run with agent_replay_gap. A provider error terminates with provider_failed. A deadline produces timeout. Each outcome still enters cleanup.
 
+### Review corrections (AS-01 through AS-07)
+
+- An agent_end requires a final assistant stop for success. Map length to failed/output_truncated, terminal toolUse to failed/unfinished_tool_turn, explicit exhausted budgets to failed/budget_exhausted and missing final answers to failed/missing_final_answer. A prior toolUse followed by stop is normal. Explicit Stop wins over terminal classification.
+- A 409 agent_reconnecting proves no send occurred. Restore the reply controls for manual retry. Never replay an uncertain delivery. Cancel pending and claimed interactions in the terminal transaction and suppress stale controls during replay.
+- A question submission requires at least one allowed choice or nonblank text when permitted. Reject duplicate or foreign IDs, multiple choices for single select and forbidden text.
+- Update elapsed time while active. Coalesce identical progress snapshots. Display byte counts, duration, exit code and bounded test-count previews where available. Exclude file bodies and arbitrary stdout from tool events.
+- The E2E launcher must check the complete scenario set, unique session and sandbox IDs, expected terminal outcomes, sufficient scripted calls, confirmed cleanup and zero remaining sandboxes. Any unmet condition fails the run.
+
 ## 5. Browser
 
 | ID | Acceptance surface |
@@ -220,9 +229,9 @@ D-4 **(author's call)**. The proxy authenticates possession of the short-lived b
 
 D-5 **(author's call)**. `wss-serve` listens on container port 8080 (was 8443). OpenSandbox 1.3.1 Docker bridge mode maps only 8080 (plus execd 44772) as raw host ports; other ports are returned as an HTTP `/proxy/N` path, unusable for raw TLS [ref: OpenSandbox release-1.3.1 server/opensandbox_server/services/docker/networking.py `_resolve_host_mapped_endpoint`, services/docker/docker_service.py:835].
 
-D-6 **(author's call)**. On Docker Desktop and Linux deploys the "management unreachable from the sandbox" invariant relies on four things together: (a) management is bound to loopback; (b) the `sandbox-firewall` rules for `docker0` cover both forwarded traffic (`DOCKER-USER`) and traffic to the host/VM itself (`INPUT`, only the proxy port and DNS pass); (c) the provisioning probe also checks every gateway path listed in `AGENT_MGMT_PROBE_EXTRA` (comma-separated `host:port`, default empty; invalid values fail at load) in addition to the management host and port, and fails provisioning when any is reachable; (d) `opensandbox-server`, `app`, `mgmt-bridge` and `mgmt-gateway` use `restart: "no"`, so after a Docker or VM restart (which wipes the rules) nothing returns until the operator runs `docker compose --profile app up -d`, which re-applies the firewall first. Residual: flows established before the firewall was applied survive (conntrack). The rules affect all default-bridge containers on the host until removed (`--profile fw-off`).
+D-6 **(author's call)**. Compose reserves agent-sample-sandbox on br-agent-sample (172.28.249.0/24). Restrict host access to the bridge proxy at 172.28.249.1:8788 and established replies. Drop new forwarded traffic and IPv6 on that interface. Apply IPv4 changes atomically. Preserve other bridges. Management remains on loopback. Probe AGENT_MGMT_PROBE_EXTRA routes during provisioning. Require firewall setup before the server starts and manual restart after Docker restarts. Remove rules only after sandbox teardown. Docker embedded DNS is outside the HTTP proxy contract.
 
-Q-1. Which OpenSandbox release is installed? The live deployment is **(unverified)**. Pin compatible server and SDK versions during preflight. Verify label lookup and deletion using the lifecycle API. Require an authoritative absent or expired result for a known ID. For ambiguous creation without an ID, reconcile by label and require server confirmation that no create is pending. If the API cannot establish this, keep admission blocked and document operator reconciliation against the host inventory.
+Q-1. Server and SDK 1.3.1 verified on Docker Desktop. Native Linux remains **(unverified)**. An empty label lookup plus elapsed TTL cannot prove absence after ambiguous create. Persist a recovered ID before verified deletion. Keep admission blocked without authoritative confirmation. See sample-code/README.md §8 for offline operator reconciliation.
 
 Q-2. Confirm dataset licensing, model budget and judge credentials during the later benchmark phase. Upstream OpenCode/Codex scores cannot establish Rust quality.
 
@@ -232,8 +241,8 @@ Choose internal component boundaries, test runner and compatible dependency patc
 
 ## 11. Reference map
 
-- [OpenSandbox JavaScript SDK 1.3.1](https://www.npmjs.com/package/@alibaba-group/opensandbox/v/1.3.1) [ref: published README, Sandbox.create, getEndpoint, kill and close]. Compatibility with the deployed server remains **(unverified)**.
+- [OpenSandbox JavaScript SDK 1.3.1](https://www.npmjs.com/package/@alibaba-group/opensandbox/v/1.3.1) [ref: published README, Sandbox.create, getEndpoint, kill and close]. Tested against OpenSandbox server release-1.3.1.
 
 - SPEC-AGSBX-001 [ref: specification/agentic-sandbox/2026-12-07-agentic-sandbox-design.en.md §§6,9,10].
-- Local Rust checkout at ecf8c119fd38092a52619fde7ab69051f32f848dde2a837504652c0f1b041bdb [ref: rust-lightweight-agent/src/wss_stream.rs, src/agent/types.rs, Dockerfile.sandbox]. Verify wire compatibility again at implementation.
+- Local Rust checkout at 266ef36 [ref: rust-lightweight-agent/src/wss_stream.rs, src/agent/types.rs, Dockerfile.sandbox]. Rebuild the image on wire changes.
 - Harness² 6868817518876de8fd170c6a8354daca273b6191 [ref: harness2/benchmarks/lab.py, harness2/cli/_common.py, docs/BENCHMARKS.md] relative to the upstream checkout.

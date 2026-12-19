@@ -539,6 +539,10 @@ struct ParsedEndpoint {
     path_and_query: String,
 }
 
+pub(crate) fn valid_chat_endpoint(url: &str) -> bool {
+    resolve_chat_endpoint(url).is_ok_and(|e| !e.host.is_empty() && e.port != 0)
+}
+
 fn resolve_chat_endpoint(base_url: &str) -> Result<ParsedEndpoint, String> {
     resolve_endpoint_with_suffix(base_url, "/chat/completions", "/v1/chat/completions")
 }

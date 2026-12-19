@@ -18,10 +18,12 @@ interface ChatMessage {
 
 // "slow" with no finish marker streams until the client disconnects (stop scenario).
 // "slow-finish" streams slowly and then completes (reload scenario).
-export function scenarioOf(messages: ChatMessage[]): "tool" | "final" | "slow" | "slow-finish" | "echo" {
+export function scenarioOf(messages: ChatMessage[]): "tool" | "question" | "length" | "final" | "slow" | "slow-finish" | "echo" {
   const last = [...messages].reverse().find((m) => m.role === "user");
   const text = typeof last?.content === "string" ? last.content : "";
   if (messages.some((m) => m.role === "tool")) return "final";
+  if (text.includes("Choose colour")) return "question";
+  if (text.includes("Truncated reply")) return "length";
   if (text.includes("<b>x</b>")) return "echo";
   if (text.includes("slow-finish")) return "slow-finish";
   if (text.includes("slow")) return "slow";
@@ -50,7 +52,13 @@ export async function startScriptedProvider(): Promise<ScriptedProvider> {
       const body = JSON.parse(raw || "{}") as { messages?: ChatMessage[] };
       const scenario = scenarioOf(body.messages ?? []);
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      if (scenario === "tool") return toolCall(res);
+      if (scenario === "length") {
+        sse(res, { ...base("cut"), choices: [{index: 0, delta: {role: "assistant", content: "partial"}, finish_reason: null}] });
+        sse(res, { ...base("cut"), choices: [{index: 0, delta: {}, finish_reason: "length"}] });
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (scenario === "tool" || scenario === "question") return toolCall(res, scenario === "question");
       if (scenario === "final") return finalAnswer(res, body.messages ?? []);
       if (scenario === "echo") return echoAnswer(res);
       return slowStream(res, scenario === "slow-finish");
@@ -69,9 +77,12 @@ export async function startScriptedProvider(): Promise<ScriptedProvider> {
 }
 
 // First response: a harmless workspace write, which the sandbox agent must run through its permission gate.
-function toolCall(res: ServerResponse): void {
+function toolCall(res: ServerResponse, question: boolean): void {
+  const fn = question
+    ? { name: "ask_user", arguments: JSON.stringify({question:"Choose colour",options:[{id:"red",label:"Red"}],allowFreeText:true}) }
+    : { name: "write", arguments: JSON.stringify({path:"hello.txt",content:"hello\n"}) };
   const id = "chatcmpl-tool";
-  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_hello", type: "function", function: { name: "write", arguments: JSON.stringify({ path: "hello.txt", content: "hello\n" }) } }] }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_hello", type: "function", function: fn }] }, finish_reason: null }] });
   sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 } });
   res.end("data: [DONE]\n\n");
 }
@@ -79,7 +90,8 @@ function toolCall(res: ServerResponse): void {
 // Second response: proves the tool result reached the provider, then streams the answer in two chunks.
 function finalAnswer(res: ServerResponse, messages: ChatMessage[]): void {
   const id = "chatcmpl-final";
-  if (!messages.some((m) => m.role === "tool")) {
+  const question = messages.some(m => m.role === "user" && String(m.content).includes("Choose colour"));
+  if (!messages.some((m) => m.role === "tool" && (!question || JSON.stringify(m.content).includes("blue")))) {
     sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "missing tool result" }, finish_reason: "stop" }] });
     res.end("data: [DONE]\n\n");
     return;

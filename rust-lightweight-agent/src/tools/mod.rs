@@ -1,6 +1,9 @@
 //! Code inspection, editing, planning, MCP resource, and shell execution tools.
 
 pub mod ask_user;
+mod business;
+#[cfg(feature = "documents")]
+mod documents;
 pub mod edit;
 pub mod file_mutation_queue;
 pub mod file_times;
@@ -46,6 +49,19 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
 ];
 pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "update_plan", "ask_user"];
 pub const ALL_TOOL_NAMES: &[&str] = &[
+    "calculator",
+    "csv_aggregate",
+    "json_schema",
+    "citation_check",
+    "html_extract",
+    #[cfg(feature = "documents")]
+    "xlsx_read",
+    #[cfg(feature = "documents")]
+    "xlsx_write",
+    #[cfg(feature = "documents")]
+    "docx_write",
+    #[cfg(feature = "documents")]
+    "pdf_extract",
     "read",
     "bash",
     "powershell",
@@ -86,6 +102,7 @@ pub struct ToolMetadata {
 }
 
 const FORBIDDEN_ACHL_TOOLS: &[&str] = &[
+    "web_fetch",
     "bash",
     "powershell",
     "sh",
@@ -134,7 +151,6 @@ pub fn canonical_mcp_tool_sha256(description: &str, input_schema: &Value) -> Str
 /// Immutable ACHL tool visibility and pinned MCP schema policy attached to `ToolRegistry`.
 #[derive(Clone, Debug)]
 pub struct AchlToolPolicy {
-    allowed_canonical: BTreeSet<String>,
     required_active: BTreeSet<String>,
     allowed_deferred: BTreeSet<String>,
     pinned_mcp_schemas: BTreeMap<String, String>,
@@ -193,7 +209,6 @@ impl AchlToolPolicy {
             allowed_deferred.insert(name);
         }
         Ok(Self {
-            allowed_canonical,
             required_active,
             allowed_deferred,
             pinned_mcp_schemas,
@@ -202,7 +217,8 @@ impl AchlToolPolicy {
     }
 
     pub fn allows_tool(&self, name: &str) -> bool {
-        self.allowed_canonical.contains(name)
+        self.required_active.contains(name)
+            || self.allowed_deferred.contains(name)
             || (name == "tool_search" && !self.allowed_deferred.is_empty())
     }
 
@@ -358,6 +374,9 @@ impl ToolRegistry {
 
     /// Attach an immutable ACHL tool ceiling and pinned MCP schema policy.
     pub fn with_achl_policy(mut self, policy: AchlToolPolicy) -> Self {
+        self.order.retain(|name| policy.allows_tool(name));
+        // Retain metadata for known but denied names so validation returns policy_denied.
+        // Only ordered entries are exposed to the model.
         if !policy.allowed_deferred.is_empty() {
             self.ensure_tool_search();
         }
@@ -545,6 +564,13 @@ impl ToolRegistry {
         &self.workspace
     }
 
+    /// Defer only already visible tools. Never alter the assignment allowlist.
+    pub(crate) fn for_task(&self, names: &[String]) -> Self {
+        let mut scoped = self.clone();
+        scoped.deferred = Arc::new(Mutex::new(self.deferred.lock().unwrap().clone()));
+        scoped.with_deferred_tools(names.iter().cloned())
+    }
+
     pub fn selected_names(&self) -> Vec<String> {
         let def = self.deferred.lock().unwrap();
         self.order
@@ -685,7 +711,7 @@ impl ToolRegistry {
         )
     }
 
-    pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
+    fn check_tool_policy(&self, prepared: &ToolCall) -> Result<(), String> {
         if let Some(ref policy) = self.achl_policy {
             if !policy.allows_tool(&prepared.name) {
                 return Err(format!(
@@ -700,6 +726,11 @@ impl ToolRegistry {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
+        self.check_tool_policy(prepared)?;
         let prepared = &*self.repaired(prepared);
         let Some(meta) = self.tools.get(&prepared.name) else {
             return Err(self.not_found(&prepared.name));
@@ -795,6 +826,7 @@ impl ToolRegistry {
                         return Err("read_mcp_resource requires non-empty uri".into());
                     }
                 }
+                other if business::supports(other) => business::validate(meta, &val)?,
                 other if self.mcp_remote.contains_key(other) => {}
                 other => return Err(format!("Unknown tool {other}")),
             }
@@ -837,6 +869,7 @@ impl ToolRegistry {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
+        self.check_tool_policy(call)?;
         let call = &*self.repaired(call);
         let Some(meta) = self.tools.get(&call.name) else {
             return Err(self.not_found(&call.name));
@@ -845,6 +878,26 @@ impl ToolRegistry {
             return Err(format!("Tool {} is disabled in read-only mode", call.name));
         }
         match call.name.as_str() {
+            name if business::supports(name) => {
+                let target = (!meta.read_only)
+                    .then(|| {
+                        let path = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+                        self.workspace.resolve_for_write(path)
+                    })
+                    .transpose()?;
+                let ws = self.workspace.clone();
+                let meta = meta.clone();
+                let args = Value::Object(args.clone());
+                let cancel = cancel.clone();
+                let execute = move || {
+                    run_blocking(move || business::execute(&ws, &meta, args, &cancel))
+                };
+                if let Some(target) = target {
+                    self.mutation_queue.with_file_mutation_queue(&target, execute).await
+                } else {
+                    execute().await
+                }
+            }
             "read" => {
                 let ws = self.workspace.clone();
                 let args = args.clone();
@@ -1498,7 +1551,7 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             read_only: true,
             origin: ToolOrigin::System,
         }),
-        other => Err(format!("Unknown built-in tool: {other}")),
+        other => business::metadata(other).ok_or_else(|| format!("Unknown built-in tool: {other}")),
     }
 }
 

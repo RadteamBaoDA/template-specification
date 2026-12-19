@@ -11,8 +11,6 @@ const DEFAULT_INTERACTION_DEADLINE_MS = 15 * 60_000;
 const DEADLINE_MARGIN_MS = 1000;
 
 // FR-RUN-02 / FR-RUN-03 / Q-1 constants.
-const SANDBOX_TTL_MS = 20 * 60_000;
-const AMBIGUOUS_GRACE_MS = 60_000;
 const STARTUP_MS = 90_000;
 const TOTAL_MS = 15 * 60_000;
 const CLEANUP_RETRY_MS = 30_000;
@@ -76,10 +74,14 @@ export class RunService {
     if (!row || row.status !== "pending") throw new ApiError(409, "stale_request");
     if (typeof body.decision !== "string" || !row.decisions.includes(body.decision)) throw new ApiError(422, "invalid_decision");
     if (body.text !== undefined && body.text !== null && typeof body.text !== "string") throw new ApiError(422, "invalid_text");
-    if (typeof body.text === "string" && body.text !== "" && !row.allowFreeText && row.kind !== "question") throw new ApiError(422, "invalid_text");
+    if (typeof body.text === "string" && body.text !== "" && !row.allowFreeText) throw new ApiError(422, "invalid_text");
     const selected = body.selected ?? [];
     if (!Array.isArray(selected) || !selected.every((s): s is string => typeof s === "string")) throw new ApiError(422, "invalid_selected");
     if (!selected.every((s) => row.choices.some((c) => c.id === s))) throw new ApiError(422, "invalid_selected");
+    if (new Set(selected).size !== selected.length) throw new ApiError(422, "invalid_selected");
+    if (row.kind === "question" && body.decision === "submit" && !selected.length && !body.text?.trim()) {
+      throw new ApiError(422, "answer_required");
+    }
     if (selected.length > 1 && !row.multiSelect) throw new ApiError(422, "invalid_selected");
 
     if (!this.store.moveInteraction(sessionId, requestId, "pending", "claimed")) throw new ApiError(409, "duplicate_reply");
@@ -439,7 +441,7 @@ export class RunLifecycle {
     }
     if (ctx.halt) return ctx.halt;
 
-    // Persisted before create: with no sandbox id it marks the create as ambiguous, and its age bounds the wait.
+    // Persisted before create: with no sandbox id it marks the create as ambiguous, even after the nominal TTL.
     store.setCreateRequestedAt(sessionId, this.clock());
     let created: { id: string };
     try {
@@ -519,12 +521,7 @@ export class RunLifecycle {
   }
 
   // The create was sent but no sandbox id was ever stored: the server may still have made one.
-  private isAmbiguous(session: SessionRecord): boolean {
-    return session.createRequestedAt !== null && session.sandboxId === null;
-  }
-
-  // null when every sandbox carrying the run label is confirmed gone; otherwise the sanitized reason it is not.
-  // An ambiguous create also needs the TTL plus grace to have passed with no label match.
+  // Absence by label alone does not prove a create request has settled.
   private async attempt(sessionId: string): Promise<CleanupReason | null> {
     const { store, sandbox } = this.deps;
     const session = store.getSession(sessionId);
@@ -538,19 +535,17 @@ export class RunLifecycle {
       return "opensandbox_unreachable";
     }
     const targets = new Set<string>([...(session.sandboxId ? [session.sandboxId] : []), ...found]);
+    if (!session.sandboxId && !found.length) return "ambiguous_create_wait";
+    // Persist the recovered identity before deletion so a crash cannot lose the proof.
+    if (!session.sandboxId && found.length === 1) store.setSandboxId(sessionId, found[0]);
     try {
       for (const id of targets) await sandbox.destroy(id);
     } catch {
       return "destroy_unconfirmed";
     }
-    if (!this.isAmbiguous(session)) return null;
-    let left: string[];
-    try {
-      left = await sandbox.findByRun(sessionId);
-    } catch {
-      return "opensandbox_unreachable";
-    }
-    return left.length === 0 && this.clock() > (session.createRequestedAt ?? 0) + SANDBOX_TTL_MS + AMBIGUOUS_GRACE_MS ? null : "ambiguous_create_wait";
+    // destroy() verifies authoritative absence for each ID. More than one
+    // matching ID violates the single-create invariant and needs operator review.
+    return !session.sandboxId && found.length !== 1 ? "ambiguous_create_wait" : null;
   }
 
   private halt(sessionId: string, ctx: RunCtx, outcome: Outcome, errorCode: string | null): void {

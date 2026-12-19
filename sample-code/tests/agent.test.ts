@@ -181,7 +181,7 @@ describe("agent transport and interactions", () => {
     for (const f of scenario("tools")) h.sockets[0].receive(f);
     expect(await done).toEqual({ outcome: "completed", errorCode: null });
 
-    expect(ofType(sid, "tool.finished").map((e) => e.data)).toEqual([
+    expect(ofType(sid, "tool.finished").map((e) => e.data)).toMatchObject([
       { toolCallId: "c1", name: "read", summary: "read: notes.txt", isError: false },
       { toolCallId: "b1", name: "bash", summary: "bash: exit 1", isError: true },
       { toolCallId: "p1", name: "update_plan", summary: "update_plan", isError: false },
@@ -402,7 +402,9 @@ describe("agent transport and interactions", () => {
     await settle();
     expect((await post(sid, { requestId: "q-single", decision: "submit", selected: ["a", "b"] })).status).toBe(422);
     expect((await post(sid, { requestId: "p-notext", decision: "allow_once", text: "hello" })).status).toBe(422);
-    expect((await post(sid, { requestId: "q-single", decision: "submit", selected: ["a"], text: "x" })).status).toBe(202);
+    expect((await post(sid, { requestId: "q-single", decision: "submit", selected: ["a"], text: "x" })).status).toBe(422);
+    expect((await post(sid, { requestId: "q-single", decision: "submit" })).status).toBe(422);
+    expect((await post(sid, { requestId: "q-single", decision: "submit", selected: ["a"] })).status).toBe(202);
   });
 
   it("F4 fails the run when a sent reply is never acknowledged after resume", async () => {
@@ -554,7 +556,7 @@ describe("agent transport and interactions", () => {
       const conn = new AgentConnection();
       await conn.connect(url, { ca: read("ca1.pem"), servername: "localhost" }, TOKEN);
       const first = await conn.outputs().next();
-      expect(first.value).toEqual({ kind: "terminal", outcome: "completed", errorCode: null });
+      expect(first.value).toEqual({ kind: "terminal", outcome: "failed", errorCode: "missing_final_answer" });
       expect(seenAuth).toEqual([`Bearer ${TOKEN}`]);
       expect((conn as unknown as { resumeToken: string }).resumeToken).toBe("0123456789abcdef0123456789abcdef");
     });
@@ -573,7 +575,30 @@ describe("agent transport and interactions", () => {
     expect(fx.store.getSession(sid)?.status).toBe("running");
   });
 
-  it("F10 emits tool.updated once per tool call", async () => {
+  it.each([["length","output_truncated"], ["toolUse","unfinished_tool_turn"], ["pending","missing_final_answer"]])("rejects terminal %s", async (stopReason,errorCode) => {
+    const h = harness();
+    const {done} = await start(h);
+    h.sockets[0].receive({seq:1,type:"event",event:{type:"message_end",message:{role:"assistant",stopReason}}});
+    h.sockets[0].receive({seq:2,type:"event",event:{type:"agent_end"}});
+    expect(await done).toEqual({outcome:"failed",errorCode});
+  });
+
+  it("emits changed progress and bounded shell metrics without raw output", async () => {
+    const h = harness();
+    const {sid,done} = await start(h);
+    const tool = {toolName:"bash",toolCallId:"c"};
+    for (const [i,text] of ["hello","hello","hello SECRET"].entries()) {
+      h.sockets[0].receive({seq:i+1,type:"event",event:{...tool,type:"tool_execution_update",partialResult:{content:[{type:"text",text}]}}});
+    }
+    h.sockets[0].receive({seq:4,type:"event",event:{...tool,type:"tool_execution_end",durationMs:32,result:{details:{exitCode:0},content:[{type:"text",text:"SECRET"}]}}});
+    h.sockets[0].receive({seq:5,type:"event",event:{type:"agent_end"}});
+    await done;
+    expect(ofType(sid,"tool.updated")).toHaveLength(2);
+    expect(ofType(sid,"tool.finished")[0].data).toMatchObject({durationMs:32,exitCode:0,outputBytes:6});
+    expect(JSON.stringify(persisted(sid))).not.toContain("SECRET");
+  });
+
+  it("coalesces identical tool updates", async () => {
     const h = harness();
     const { sid, done } = await start(h);
     for (const f of scenario("tools").slice(0, 5)) h.sockets[0].receive(f);

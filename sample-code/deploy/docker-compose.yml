@@ -7,16 +7,17 @@
 # (agent-base and agent-bench are build-only; they are never run as containers.)
 
 services:
-  # Firewall for sandboxes on the default bridge (docker0). Why: Docker Desktop does not isolate bridge networks,
-  # and host.docker.internal reaches every Windows loopback listener (the published UI gateway, unrelated tools);
-  # on Linux this also keeps sandboxes off the LAN. Rules: sandbox-firewall.sh. FORWARD (DOCKER-USER): private/CGNAT/
-  # link-local destinations dropped, DNS only to the host's resolvers, established replies allowed. INPUT (traffic to the VM itself): only the
-  # proxy port and DNS allowed. The rules affect ALL default-bridge containers on this Docker host. They live until
-  # reboot or Docker restart and are re-applied on every `up`; remove with the fw-off service below.
-  # Because the rules vanish on a Docker/VM restart, the services that depend on them use restart "no": nothing comes
-  # back until the operator runs `docker compose --profile app up -d` (which re-applies the firewall first).
-  # Needs NET_ADMIN in the host netns (operator trust, like the docker socket below).
+  # Compose creates the named bridge before this short-lived dependency runs.
+  sandbox-network:
+    image: agent-sample-firewall:local
+    networks: [sandbox]
+    command: ["true"]
+    restart: "no"
+
   sandbox-firewall:
+    depends_on:
+      sandbox-network:
+        condition: service_completed_successfully
     image: agent-sample-firewall:local
     build:
       dockerfile_inline: |
@@ -29,8 +30,6 @@ services:
       PROXY_PORT: "8788"
     volumes:
       - ./sandbox-firewall.sh:/sandbox-firewall.sh:ro
-      # systemd-resolved hosts: real upstream resolvers (absent elsewhere, e.g. Docker Desktop: empty dir, script falls back)
-      - /run/systemd/resolve:/run/systemd/resolve:ro
     command: ["sh", "/sandbox-firewall.sh"]
 
   # Removes the firewall: docker compose --profile fw-off run --rm sandbox-firewall-off
@@ -82,7 +81,7 @@ services:
 
   # Live E2E runner. Run with: docker compose --profile e2e run --rm e2e
   # network_mode host = the Docker VM's own network namespace, the same one OpenSandbox publishes sandbox ports in.
-  # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the docker0 gateway (bridge sandboxes reach it) and the
+  # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the sandbox gateway (bridge sandboxes reach it) and the
   # management listener stays on loopback (bridge sandboxes cannot). Running this on the Windows/macOS host instead
   # would make host.docker.internal expose the management port to sandboxes.
   # The docker socket gives this runner root-equivalent control of the Docker daemon (same as the server): the runner
@@ -105,17 +104,17 @@ services:
       OPEN_SANDBOX_PROTOCOL: http
       OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:?set OPEN_SANDBOX_API_KEY}
       AGENT_SANDBOX_IMAGE: ${AGENT_SANDBOX_IMAGE:-agent-sample-rust:local}
-      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.17.0.1}
+      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.28.249.1}
       AGENT_PROXY_PORT: "8788"
-      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.17.0.1}:8788/v1
+      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.28.249.1}:8788/v1
       # Placeholder: e2e.ts replaces the allowlist with its own fixture.
       AGENT_PROVIDER_ALLOWLIST: https://allowed.example.test/v1
 
   # Long-running app (management UI + API + model proxy) for MANUAL testing from the host browser:
   #   docker compose --profile app up -d     then open http://127.0.0.1:8790 and log in with AGENT_OPERATOR_TOKEN.
-  # Same image as e2e. Host network = the Docker VM netns, so the proxy binds the docker0 gateway (172.17.0.1:8788)
+  # Same image as e2e. Host network = the Docker VM netns, so the proxy binds the sandbox gateway (172.28.249.1:8788)
   # for sandboxes and the management listener stays on the VM's 127.0.0.1 (bridge sandboxes cannot reach it).
-  # e2e and app both use 172.17.0.1:8788: never run them at the same time.
+  # e2e and app both use 172.28.249.1:8788: never run them at the same time.
   # No docker socket here: the app drives sandboxes only through the OpenSandbox API.
   app:
     profiles: ["app"]
@@ -136,9 +135,9 @@ services:
       AGENT_MGMT_PORT: "8787"
       # Provisioning probe also checks these gateway paths from inside each sandbox (must be unreachable).
       AGENT_MGMT_PROBE_EXTRA: host.docker.internal:${AGENT_UI_PORT:-8790},172.28.250.10:8787
-      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.17.0.1}
+      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.28.249.1}
       AGENT_PROXY_PORT: "8788"
-      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.17.0.1}:8788/v1
+      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.28.249.1}:8788/v1
       OPEN_SANDBOX_DOMAIN: 127.0.0.1:8080
       OPEN_SANDBOX_PROTOCOL: http
       OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:?set OPEN_SANDBOX_API_KEY}
@@ -157,9 +156,9 @@ services:
 
   # Host access to the management port without exposing it to sandboxes. Chain:
   #   Windows browser -> 127.0.0.1:${AGENT_UI_PORT:-8790} (published by mgmt-gateway, loopback only; 8787 may be taken on the Windows host)
-  #   -> mgmt-gateway (own network "mgmt-gw", NOT the default bridge sandboxes use)
+  #   -> mgmt-gateway (own network "mgmt-gw", NOT the sandbox bridge)
   #   -> unix socket on volume mgmt-sock -> mgmt-bridge (host netns) -> app 127.0.0.1:8787.
-  # Sandbox isolation from the gateway (172.28.250.2:8787) and host.docker.internal:8790 is enforced by sandbox-firewall
+  # Sandbox isolation from the gateway (172.28.250.10:8787) and host.docker.internal:8790 is enforced by sandbox-firewall
   # (Docker Desktop does not isolate bridges by itself). Re-check: README section 5 (Manual testing on Docker Desktop).
   mgmt-bridge:
     profiles: ["app"]
@@ -194,6 +193,15 @@ volumes:
   mgmt-sock: {}
 
 networks:
+  sandbox:
+    name: agent-sample-sandbox
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-agent-sample
+    ipam:
+      config:
+        - subnet: 172.28.249.0/24
+          gateway: 172.28.249.1
   mgmt-gw:
     ipam:
       config:

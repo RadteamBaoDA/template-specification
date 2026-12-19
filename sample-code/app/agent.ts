@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 
@@ -73,6 +74,25 @@ const tool = (type: string, toolCallId: string, name: string, summary: string, e
   event(type, { toolCallId, name: clean(name), summary, ...extra });
 
 // Maps Rust frames to public events. Agent seq is handled by the connection, not here.
+// Never put arbitrary file bodies, stdout or environment values into the replay log.
+// Only public, structured measurements and recognizable test summaries are exposed.
+function toolMetrics(name: string, result?: Frame) {
+  const blocks = Array.isArray(result?.content) ? result.content : [];
+  const text = blocks.filter((b: Frame) => b?.type === "text" && typeof b.text === "string")
+    .map((b: Frame) => b.text).join("");
+  const exitCode = result?.details?.exitCode;
+  const total = result?.details?.bytes;
+  const outputBytes = Number.isSafeInteger(total) && total >= 0 ? total : Buffer.byteLength(text);
+  const matches = name === "bash" || name === "powershell"
+    ? text.match(/\b\d{1,8} (?:tests? )?(?:passed|failed|skipped)\b/gi) : null;
+  return {
+    ...(text || outputBytes ? { outputBytes } : {}),
+    ...(Number.isSafeInteger(exitCode) ? {exitCode} : {}),
+    ...(matches ? {preview: matches.slice(-4).join(", ")} : {}),
+    ...(result?.details?.truncated === true ? {truncated:true} : {}),
+  };
+}
+
 class Mapper {
   private messageCount = 0;
   private messageId = "";
@@ -81,7 +101,7 @@ class Mapper {
   private output: number | null = null;
   private readonly previews = new Map<string, string>();
   private readonly kinds = new Map<string, string>();
-  private readonly updated = new Set<string>();
+  private readonly updated = new Map<string, string>();
 
   mapEvent(ev: Frame): Output[] {
     switch (ev.type) {
@@ -103,18 +123,27 @@ class Mapper {
         return out;
       }
       case "tool_execution_update": {
-        // One tool.updated per call: further updates carry nothing new.
-        if (this.updated.has(ev.toolCallId)) return [];
-        this.updated.add(ev.toolCallId);
+        const metrics = toolMetrics(ev.toolName, ev.partialResult);
+        const snapshot = JSON.stringify(metrics);
+        if (this.updated.get(ev.toolCallId) === snapshot) return [];
+        this.updated.set(ev.toolCallId, snapshot);
         const summary = this.previews.get(ev.toolCallId) ?? preview(ev.toolName, ev.args);
-        return [tool("tool.updated", ev.toolCallId, ev.toolName, summary)];
+        return [tool("tool.updated", ev.toolCallId, ev.toolName, summary, metrics)];
       }
       case "tool_execution_end":
         return this.toolEnd(ev);
       case "turn_error":
-        return [terminal("failed", "agent_error")];
-      case "agent_end":
-        return [terminal(this.stopReason === "aborted" ? "cancelled" : "completed", null)];
+        return [terminal("failed", String(ev.error).startsWith("budget_exhausted:") ? "budget_exhausted" : "agent_error")];
+      case "agent_end": {
+        const last = Array.isArray(ev.messages) ? ev.messages.findLast((m: Frame) => m?.role === "assistant") : undefined;
+        const reason = this.stopReason ?? last?.stopReason;
+        if (reason === "aborted") return [terminal("cancelled", null)];
+        if (reason === "length") return [terminal("failed", "output_truncated")];
+        if (reason === "error") return [terminal("failed", "provider_failed")];
+        if (reason === "toolUse") return [terminal("failed", "unfinished_tool_turn")];
+        if (reason !== "stop") return [terminal("failed", "missing_final_answer")];
+        return [terminal("completed", null)];
+      }
       default:
         return [];
     }
@@ -167,7 +196,10 @@ class Mapper {
   private toolEnd(ev: Frame): Output[] {
     const isError = ev.isError === true;
     const summary = this.previews.get(ev.toolCallId) ?? preview(ev.toolName, undefined);
-    const out = [tool("tool.finished", ev.toolCallId, ev.toolName, summary, { isError })];
+    const out = [tool("tool.finished", ev.toolCallId, ev.toolName, summary, {
+      isError, ...toolMetrics(ev.toolName, ev.result),
+      ...(Number.isFinite(ev.durationMs) ? {durationMs:ev.durationMs} : {}),
+    })];
     const details: Frame = ev.result?.details ?? {};
     if (!isError && ev.toolName === "update_plan" && Array.isArray(details.items)) {
       const items: Frame[] = details.items;
@@ -290,7 +322,7 @@ export class AgentConnection {
   private dial(): Promise<AgentSocket> {
     const socket = this.factory(this.endpoint, {
       ca: this.trust.ca,
-      servername: this.trust.servername,
+      servername: this.trust.servername && !isIP(this.trust.servername) ? this.trust.servername : undefined,
       rejectUnauthorized: true,
       headers: { authorization: `Bearer ${this.token}` },
     });
@@ -391,6 +423,7 @@ export class AgentConnection {
       if (typeof ev.resumeToken === "string") this.resumeToken = ev.resumeToken;
       return;
     }
+    if (ev.type === "agent_end" && this.aborted) return this.end("cancelled", null);
     this.emitAll(this.mapper.mapEvent(ev));
   }
 

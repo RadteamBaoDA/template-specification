@@ -114,6 +114,9 @@ COMMON HARNESS OPTIONS:
   --no-skills                  Disable default skill discovery
   --no-instructions            Disable AGENTS.md / CLAUDE.md discovery
   --system-prompt <TEXT>       Override default system prompt preamble
+  --adaptive <MODE>            auto, professional, legal, office, web or code
+  --adaptive-catalog <FILE>    Trusted workflow JSON (requires --adaptive)
+  --adaptive-json              Require a JSON object, allow one tool-free correction
   --append-system-prompt <TXT> Append text to system prompt
   --tools <LIST>               Comma-separated tools (read,bash,powershell,edit,write,grep,find,ls,update_plan,tool_search,delegate_agent)
   --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
@@ -519,6 +522,9 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
 /// `bypass_implies_trust`: local commands trust the workspace when bypass is explicit;
 /// `wss-serve` passes false (remote clients must not get auto-trust).
 fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<CommonOptions, String> {
+    let mut adaptive_mode = None;
+    let mut adaptive_path = None;
+    let mut adaptive_json = false;
     let mut permission_explicit = false;
     let mut trust_explicit = false;
     let mut harness = HarnessConfig::default();
@@ -737,6 +743,18 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
             "--append-system-prompt" => {
                 harness.append_system_prompt = Some(next(i)?.to_owned());
                 i += 2;
+            }
+            "--adaptive" => {
+                adaptive_mode = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--adaptive-catalog" => {
+                adaptive_path = Some(PathBuf::from(next(i)?));
+                i += 2;
+            }
+            "--adaptive-json" => {
+                adaptive_json = true;
+                i += 1;
             }
             "--tools" => {
                 harness.selected_tools = next(i)?
@@ -959,6 +977,16 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
         provider: provider_name.clone(),
     };
 
+    if let Some(mode) = adaptive_mode {
+        let mut cfg = match adaptive_path {
+            Some(path) => crate::adaptive::Adaptive::from_file(&mode, &path)?,
+            None => crate::adaptive::Adaptive::new(&mode)?,
+        };
+        cfg.require_json = adaptive_json;
+        harness.adaptive = Some(cfg);
+    } else if adaptive_path.is_some() || adaptive_json {
+        return Err("adaptive options require --adaptive".into());
+    }
     Ok(CommonOptions {
         harness,
         api_url,
@@ -1294,13 +1322,16 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         provider.auto_retry = false;
         provider.max_retries = 0;
         provider.proxy = crate::net::ProxyConfig::default();
-        if let Some(ref grant_env) = route.scoped_grant_env {
-            provider.api_key = std::env::var(grant_env)
-                .ok()
-                .filter(|v| !v.trim().is_empty());
-        }
         crate::achl::validate_profile(&launch, &provider.active_model_spec())
             .map_err(|e| e.code().to_owned())?;
+        if let Some(ref grant_env) = route.scoped_grant_env {
+            provider.api_key = Some(
+                std::env::var(grant_env)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or("missing scoped grant")?,
+            );
+        }
 
         // Do NOT inject "read" when a launch is MCP-only; Harness::new clears builtins when empty.
         let selected_tools: Vec<String> = launch
@@ -1552,6 +1583,9 @@ async fn stream_events_to_terminal(
                         let _ = write!(stdout, "{delta}");
                         let _ = stdout.flush();
                     }
+                }
+                AgentEvent::AdaptiveProgress { family, stage, .. } => {
+                    let _ = writeln!(stderr, "[adaptive:{family}] {stage}");
                 }
                 AgentEvent::ToolExecutionStart { tool_name, .. } => {
                     let _ = writeln!(stderr, "[tool:start] {tool_name}");

@@ -1,5 +1,5 @@
 // TEST DOUBLE: replaces the OpenSandbox sandbox and the Rust agent transport in the default E2E mode.
-// It emits frames in the rust-lightweight-agent wss-serve shape (see .superpowers/sdd/2026-12-19-agent-sample/rust-wss-protocol.md).
+// It emits frames in the rust-lightweight-agent wss-serve shape (see ../rust-lightweight-agent/src/wss_stream.rs).
 // Model calls go through the real scoped model proxy to the scripted local provider. It is not the agent and proves nothing about model or tool quality. Runtime label: "test-double sandbox+agent".
 import { EventEmitter } from "node:events";
 import type { AgentSocket, SocketFactory, SocketOptions } from "../app/agent.js";
@@ -12,6 +12,7 @@ type Frame = Record<string, any>;
 class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
   private seq = 0;
   private aborted = false;
+  private answer = "";
   private turn: Promise<void> | null = null;
   private controller = new AbortController();
   private readonly waiters = new Map<string, (decision: string) => void>();
@@ -69,6 +70,7 @@ class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
         }
         this.waiters.delete(String(frame.requestId));
         this.respond("interaction_response", frame.id, true, { requestId: frame.requestId, decision: frame.decision, permission: frame.decision });
+        this.answer = frame.text ?? "";
         waiter(String(frame.decision));
         return;
       }
@@ -105,7 +107,7 @@ class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
         if (this.aborted) break;
         messages.push(
           { role: "assistant", content: null, tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }] },
-          { role: "tool", tool_call_id: call.id, content: decision === "deny" ? "denied" : "wrote hello.txt" },
+          { role: "tool", tool_call_id: call.id, content: call.name === "ask_user" ? this.answer : decision === "deny" ? "denied" : "wrote hello.txt" },
         );
       }
     } catch (err) {
@@ -120,7 +122,7 @@ class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
   }
 
   private finishTurn(reply: ModelReply): void {
-    const stopReason = this.aborted ? "aborted" : "stop";
+    const stopReason = this.aborted ? "aborted" : reply.truncated ? "length" : "stop";
     this.event("message_end", {
       message: { role: "assistant", content: reply.text ? [{ type: "text", text: reply.text }] : [], stopReason, ...(this.aborted ? {} : { usage: reply.usage }) },
     });
@@ -152,7 +154,8 @@ class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
           const line = buffer.slice(0, end).replace(/^data: /, "");
           buffer = buffer.slice(end + 2);
           if (line === "[DONE]") continue;
-          const chunk = JSON.parse(line) as { choices?: { delta?: { content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+          const chunk = JSON.parse(line) as { choices?: { finish_reason?: string; delta?: { content?: string; tool_calls?: { index: number; id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+          if (chunk.choices?.[0]?.finish_reason === "length") reply.truncated = true;
           const delta = chunk.choices?.[0]?.delta;
           if (delta?.content) {
             reply.text += delta.content;
@@ -178,7 +181,10 @@ class ScriptedAgentSocket extends EventEmitter implements AgentSocket {
       this.waiters.set("int-0", resolve);
       this.emitFrame({
         type: "interaction_request",
-        request: {
+        request: call.name === "ask_user" ? {
+          requestId: "int-0", kind: "question", title: call.args.question,
+          options: call.args.options, allowFreeText: call.args.allowFreeText,
+        } : {
           requestId: "int-0",
           kind: "permission",
           toolCallId: call.id,
@@ -225,6 +231,7 @@ interface ToolCall {
   args: Frame;
 }
 interface ModelReply {
+  truncated?: boolean;
   text: string;
   toolCalls: ToolCall[];
   usage: { input: number; output: number };

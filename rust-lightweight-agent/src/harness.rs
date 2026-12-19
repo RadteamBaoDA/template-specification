@@ -126,6 +126,7 @@ pub struct HarnessConfig {
     pub sessions_dir: Option<PathBuf>,
     /// Verified immutable ACHL disposable execution launch (`None` = standard agent behavior).
     pub achl: Option<Arc<crate::achl::VerifiedLaunch>>,
+    pub adaptive: Option<crate::adaptive::Adaptive>,
 }
 
 impl HarnessConfig {
@@ -194,6 +195,7 @@ impl Default for HarnessConfig {
             command_wrapper: Vec::new(),
             sessions_dir: None,
             achl: None,
+            adaptive: None,
         }
     }
 }
@@ -239,6 +241,8 @@ pub struct AchlRunMetrics {
     pub turns: u64,
     pub tool_calls: u64,
     pub invalid_calls: u64,
+    #[serde(default)]
+    pub retries: u64,
     pub repairs: u64,
     pub usage_known: bool,
 }
@@ -365,6 +369,7 @@ pub struct AchlRunBudget {
     pub max_prompts: u64,
     pub tool_calls_count: u64,
     pub invalid_calls_count: u64,
+    pub retries: u64,
     pub usage_known: bool,
 }
 
@@ -381,8 +386,30 @@ impl AchlRunBudget {
             max_prompts: 2,
             tool_calls_count: 0,
             invalid_calls_count: 0,
+            retries: 0,
             usage_known: true,
         }
+    }
+
+    pub fn reserve_request(
+        &mut self,
+        cancel: &CancellationToken,
+        retry: bool,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        if self.is_expired() {
+            cancel.cancel();
+            return Err("deadline_expired: assignment TTL elapsed".into());
+        }
+        if !try_reserve_credit(&self.remaining_turns) {
+            return Err("budget_exhausted: no remaining model turns".into());
+        }
+        if retry {
+            self.retries = self.retries.saturating_add(1);
+        }
+        Ok(())
     }
 
     pub fn with_max_prompts(mut self, max_prompts: u64) -> Self {
@@ -471,7 +498,28 @@ impl Drop for Harness {
 }
 
 impl Harness {
-    pub fn new(config: HarnessConfig) -> Result<Self, String> {
+    pub fn new(mut config: HarnessConfig) -> Result<Self, String> {
+        if let Some(launch) = &config.achl {
+            if config.adaptive.is_some() {
+                return Err("ACHL cannot use a local adaptive catalog".into());
+            }
+            config.session_path = None;
+            config.sessions_dir = None;
+            config.auto_discover_mcp = false;
+            config.mcp_servers = launch.mcp_servers().to_vec();
+            config.deferred_tools = launch
+                .deferred_tools()
+                .iter()
+                .filter(|t| !t.starts_with("mcp__"))
+                .cloned()
+                .collect();
+            config.allow_outside_cwd = false;
+            config.auto_compaction = false;
+            config.lock_permissions = true;
+            config.non_interactive = true;
+            config.agent_dir = None;
+            config.permission_mode = PermissionMode::Ask;
+        }
         let base_workspace = WorkspaceRoot::new(&config.cwd, !config.allow_outside_cwd)?;
 
         let (project_trust, trust_diags) = if config.achl.is_some() {
@@ -539,21 +587,25 @@ impl Harness {
             std::process::id(),
             SHELL_OUT_SERIAL.fetch_add(1, Ordering::Relaxed)
         )));
-        let _ = std::fs::create_dir_all(&shell_output_dir);
+        if config.achl.is_none() {
+            let _ = std::fs::create_dir_all(&shell_output_dir);
+        }
 
         let mut read_roots: Vec<PathBuf> = skill_res
             .skills
             .iter()
             .map(|s| s.base_dir.clone())
             .collect();
-        read_roots.push(shell_output_dir.clone());
+        if config.achl.is_none() {
+            read_roots.push(shell_output_dir.clone());
+        }
         let workspace = base_workspace.with_read_roots(read_roots);
 
         let shell_env = ShellSessionEnv {
             provider: Some(config.model.provider.clone()),
             model: Some(config.model.id.clone()),
             reasoning_level: Some(config.thinking_level.clone()),
-            output_dir: Some(shell_output_dir.clone()),
+            output_dir: config.achl.is_none().then_some(shell_output_dir.clone()),
             shell_env_passthrough: config.shell_env_passthrough.clone(),
             command_wrapper: config.command_wrapper.clone(),
         };
@@ -1441,6 +1493,7 @@ impl Harness {
                 turns: self.turns as u64,
                 tool_calls: b.tool_calls_count,
                 invalid_calls: b.invalid_calls_count,
+                retries: b.retries,
                 repairs: b.prompts_started.saturating_sub(1),
                 usage_known: b.usage_known && self.turns > 0,
             }),
@@ -1814,6 +1867,38 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
+        let adaptive = if let Some(cfg) = &self.config.adaptive {
+            let prompts = match &entry {
+                LoopEntry::Prompt(messages) => messages,
+                LoopEntry::Continue => &self.messages,
+            };
+            let input = prompts
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::User {
+                        content: UserContent::Text(t),
+                        ..
+                    } => Some(t.as_str()),
+                    Message::User {
+                        content: UserContent::Blocks(b),
+                        ..
+                    } => match b.first() {
+                        Some(Block::Text { text, .. }) => Some(text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Some(cfg.select(
+                input,
+                &self.config.model.id,
+                self.config.context_window,
+                &self.registry,
+            )?)
+        } else {
+            None
+        };
         if self.config.auto_compaction && self.config.achl.is_none() {
             let threshold = self.effective_auto_compact_at();
             let used = self.context_breakdown().used_tokens;
@@ -1844,7 +1929,13 @@ impl Harness {
         if let Some(ref mcp) = self.mcp_manager {
             mcp.start_sse_listeners(sse_cancel.clone());
         }
-        let declarations = self.registry.declarations();
+        let mut scoped_registry = adaptive
+            .as_ref()
+            .map(|plan| self.registry.for_task(&plan.defer));
+        let declarations = scoped_registry
+            .as_ref()
+            .unwrap_or(&self.registry)
+            .declarations();
         let context = AgentContext {
             messages: self.messages.clone(),
         };
@@ -1857,11 +1948,14 @@ impl Harness {
         let keep_recent_tokens = self.compaction_keep_recent_tokens();
         let checkpoint_header = self.session_header();
         let mut host = HarnessLoopHost {
+            adaptive: adaptive.as_ref(),
+            repair_pending: None,
+            repairing: false,
             config: &self.config,
             shell_env: &self.shell_env,
             hooks: self.hooks.clone(),
             stop_continuations: 0,
-            registry: &mut self.registry,
+            registry: scoped_registry.as_mut().unwrap_or(&mut self.registry),
             custom_agents: &self.custom_agents,
             mcp_manager: self.mcp_manager.as_ref(),
             interactions: self.interactions.clone(),
@@ -1898,6 +1992,16 @@ impl Harness {
             achl_terminate_triggered: false,
         };
 
+        if let Some(plan) = &adaptive {
+            host.emit(plan.progress("selected"))?;
+        } else if let Some(launch) = self.config.achl.as_ref() {
+            host.emit(AgentEvent::AdaptiveProgress {
+                family: launch.manifest().family.clone(),
+                stage: "assigned".into(),
+                compact: self.config.context_window <= 16384,
+                lesson: self.system_sections.iter().any(|(key, _)| key == "lesson"),
+            })?;
+        }
         let result = match entry {
             LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
@@ -1908,6 +2012,9 @@ impl Harness {
         let messages_out = std::mem::take(&mut host.messages_out);
         let compacted_mid_run = host.compacted_mid_run;
         self.max_turns_reached = host.max_turns_hit;
+        if adaptive.is_some() && self.mcp_manager.is_some() {
+            self.registry.sync_mcp_tools();
+        }
         sse_cancel.cancel();
         self.drain_hook_warnings();
         self.is_streaming = false;
@@ -1950,6 +2057,9 @@ enum LoopEntry {
 }
 
 struct HarnessLoopHost<'a, P: ModelProvider> {
+    adaptive: Option<&'a crate::adaptive::Plan>,
+    repair_pending: Option<&'static str>,
+    repairing: bool,
     config: &'a HarnessConfig,
     shell_env: &'a ShellSessionEnv,
     hooks: Arc<Hooks>,
@@ -1997,20 +2107,22 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
         match &event {
-            AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
-                self.pending_tool_calls.insert(tool_call_id.clone());
-            }
-            AgentEvent::ToolExecutionEnd {
+            AgentEvent::ToolExecutionStart {
                 tool_call_id,
-                is_error,
+                tool_name,
                 ..
             } => {
+                if let Some(b) = self.achl_budget.as_mut()
+                    && !self.registry.has_tool(tool_name)
+                {
+                    b.invalid_calls_count = b.invalid_calls_count.saturating_add(1);
+                }
+                self.pending_tool_calls.insert(tool_call_id.clone());
+            }
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
                 self.pending_tool_calls.remove(tool_call_id);
                 if let Some(ref mut budget) = self.achl_budget {
                     budget.tool_calls_count = budget.tool_calls_count.saturating_add(1);
-                    if *is_error {
-                        budget.invalid_calls_count = budget.invalid_calls_count.saturating_add(1);
-                    }
                 }
             }
             AgentEvent::MessageEnd { message } => {
@@ -2155,11 +2267,23 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     }
 
     fn prepare_arguments(&mut self, tool_call: &ToolCall) -> Result<Fields, String> {
-        self.registry.prepare_arguments(tool_call)
+        self.registry.prepare_arguments(tool_call).inspect_err(|_| {
+            if let Some(b) = self.achl_budget.as_mut() {
+                b.invalid_calls_count = b.invalid_calls_count.saturating_add(1);
+            }
+        })
     }
 
     fn validate_arguments(&mut self, prepared: &ToolCall) -> Result<Fields, String> {
-        self.registry.validate_arguments(prepared)
+        self.registry
+            .validate_arguments(prepared)
+            .inspect_err(|err| {
+                if !err.starts_with("policy_denied:")
+                    && let Some(b) = self.achl_budget.as_mut()
+                {
+                    b.invalid_calls_count = b.invalid_calls_count.saturating_add(1);
+                }
+            })
     }
 
     async fn before_tool_call(
@@ -2169,6 +2293,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
+        if self.repairing {
+            return Err("incomplete: tool calls forbidden during response repair".into());
+        }
         if self.config.achl.is_some() {
             if let Some(ref budget) = self.achl_budget
                 && budget.is_expired()
@@ -3246,22 +3373,26 @@ fn achl_effective_budget(
     launch.context_budget().cloned().unwrap_or_else(|| {
         let cw = launch.route().map_or(fallback_cw, |r| r.context_window);
         let response_reserve = launch.route().map_or(512u64, |r| u64::from(r.max_tokens));
-        let remaining = cw.saturating_sub(response_reserve);
-        let observation_reserve = response_reserve.min(remaining / 3);
-        let safety_reserve = (cw / 10)
-            .max(16)
-            .min(remaining.saturating_sub(observation_reserve) / 2);
-        crate::achl::ContextBudgetConfig {
-            context_window: cw,
-            response_reserve,
-            observation_reserve,
-            safety_reserve,
-            ascii_chars_per_token: 4,
-            non_ascii_tokens_per_char: 2,
-            per_message_overhead: 6,
-            per_tool_overhead: 16,
-        }
+        request_budget(cw, response_reserve)
     })
+}
+
+fn request_budget(cw: u64, response_reserve: u64) -> crate::achl::ContextBudgetConfig {
+    let remaining = cw.saturating_sub(response_reserve);
+    let observation_reserve = response_reserve.min(remaining / 3);
+    let safety_reserve = (cw / 10)
+        .max(16)
+        .min(remaining.saturating_sub(observation_reserve) / 2);
+    crate::achl::ContextBudgetConfig {
+        context_window: cw,
+        response_reserve,
+        observation_reserve,
+        safety_reserve,
+        ascii_chars_per_token: 4,
+        non_ascii_tokens_per_char: 2,
+        per_message_overhead: 6,
+        per_tool_overhead: 16,
+    }
 }
 
 /// Progressively fit an ACHL provider request inside the reserved input budget.
@@ -3364,6 +3495,9 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     }
 
     async fn steering(&mut self) -> Result<Vec<Message>, String> {
+        if self.config.achl.is_some() || self.repairing || self.repair_pending.is_some() {
+            return Ok(vec![]);
+        }
         Ok(self.queues.drain_steering(self.config.steering_mode))
     }
 
@@ -3371,6 +3505,15 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if self.config.achl.is_some() {
             // ACHL forbids independent Stop hook continuations; repair is bridge-owned.
             return Ok(Vec::new());
+        }
+        if let Some(reason) = self.repair_pending.take() {
+            self.repairing = true;
+            return Ok(vec![make_user_message(&format!(
+                "Local output check failed ({reason}). Correct the final answer only using existing evidence. No tool calls."
+            ))]);
+        }
+        if self.repairing {
+            return Ok(vec![]);
         }
         let queued = self.queues.drain_follow_up(self.config.follow_up_mode);
         // D-73: the run would end here; a blocking `Stop` hook sends it back to the model.
@@ -3442,15 +3585,6 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        if let Some(ref budget) = self.achl_budget {
-            if budget.is_expired() {
-                self.cancel.cancel();
-                return Err("deadline_expired: assignment TTL elapsed".into());
-            }
-            if !try_reserve_credit(&budget.remaining_turns) {
-                return Err("budget_exhausted: no remaining model turns".into());
-            }
-        }
         // Pick up MCP `tools/list_changed` between turns, and always sync in ACHL mode so
         // tools dropped during a strict pre-dispatch refresh vanish from declarations immediately.
         if let Some(mcp) = self.mcp_manager {
@@ -3474,14 +3608,51 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             tools: self.declarations.clone(),
             thinking_level: self.config.thinking_level.clone(),
         };
+        if let Some(plan) = self.adaptive {
+            if plan
+                .required
+                .iter()
+                .any(|name| !self.registry.has_tool(name))
+            {
+                return Err("unsupported_capability: required adaptive tool unavailable".into());
+            }
+            plan.apply(&mut req.messages)?;
+            if self.repairing {
+                req.tools.clear();
+            }
+        }
         let default_budget = self
             .config
             .achl
             .as_ref()
-            .map(|launch| achl_effective_budget(launch, self.config.context_window));
-        if let (Some(launch), Some(budget)) = (self.config.achl.as_ref(), default_budget.as_ref()) {
-            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
+            .map(|launch| achl_effective_budget(launch, self.config.context_window))
+            .or_else(|| {
+                self.adaptive.map(|_| {
+                    let cw = self.config.context_window;
+                    let response = self
+                        .provider
+                        .active_model()
+                        .and_then(|m| m.max_tokens)
+                        .map(u64::from)
+                        .unwrap_or((cw / 4).min(4096));
+                    request_budget(cw, response)
+                })
+            });
+        let mut required = BTreeSet::new();
+        if let Some(budget) = default_budget.as_ref() {
+            if let Some(launch) = &self.config.achl {
+                required.extend(launch.active_tools().iter().cloned());
+                if !launch.deferred_tools().is_empty() {
+                    required.insert("tool_search".into());
+                }
+            } else {
+                // Standalone selection already deferred optional schemas. Keep discovered tools usable.
+                required.extend(self.registry.selected_names());
+            }
             fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+        }
+        if let Some(b) = self.achl_budget.as_mut() {
+            b.reserve_request(&self.cancel, false)?;
         }
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
             Err(e)
@@ -3505,8 +3676,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         let plan = self.registry.plan_snapshot();
         let compacted =
             compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
-        if let (Some(launch), Some(budget)) = (self.config.achl.as_ref(), default_budget.as_ref()) {
-            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
+        if let Some(budget) = default_budget.as_ref() {
             fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
             let after_tokens = estimate_achl_request_tokens(&req.messages, &req.tools, budget);
             if let Some(before) = before_overflow_tokens
@@ -3517,6 +3687,9 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             }
         } else if !compacted {
             return Err(err);
+        }
+        if let Some(b) = self.achl_budget.as_mut() {
+            b.reserve_request(&self.cancel, true)?;
         }
         self.overflow_retried = true;
         self.force_compact = true;
@@ -3539,6 +3712,45 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<Decision, String> {
         if self.cancel.is_cancelled() || self.achl_terminate_triggered {
             return Ok(Decision::End);
+        }
+        if let Some(plan) = self.adaptive {
+            let Message::Assistant {
+                content,
+                stop_reason,
+                ..
+            } = _assistant
+            else {
+                return Err("missing assistant response".into());
+            };
+            if self.repairing && !tools.is_empty() {
+                return Err("incomplete: unexpected tool during repair".into());
+            }
+            if *stop_reason == StopReason::Length {
+                return Err("incomplete: response truncated".into());
+            }
+            if tools.is_empty() && *stop_reason == StopReason::Stop {
+                if let Err(err) = plan.check_artifacts(self.registry.workspace().root()) {
+                    self.emit(plan.progress("incomplete"))?;
+                    return Err(err);
+                }
+                let failure = plan.check(content).err();
+                let exhausted = self
+                    .config
+                    .max_turns
+                    .is_some_and(|limit| self.turn_count_this_run + 1 >= limit);
+                let stage = match failure {
+                    None => "response_format_passed",
+                    Some(_) if self.repairing || exhausted => "incomplete",
+                    Some(_) => "repair",
+                };
+                self.emit(plan.progress(stage))?;
+                if let Some(reason) = failure
+                    && (self.repairing || exhausted)
+                {
+                    return Err(format!("incomplete: {reason}"));
+                }
+                self.repair_pending = failure;
+            }
         }
         if let Some(limit) = self.config.max_turns
             && self.turn_count_this_run + 1 >= limit

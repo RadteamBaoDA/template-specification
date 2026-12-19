@@ -26,7 +26,7 @@
 {"scenario":"tools","frame":{"seq":11,"type":"event","event":{"type":"tool_execution_end","toolCallId":"p1","toolName":"update_plan","result":{"content":[{"type":"text","text":"plan ok"}],"details":{"revision":1,"summary":"Two steps","items":[{"id":"a","title":"Write","dependencies":[],"state":"done"},{"id":"b","title":"Test","dependencies":["a"],"state":"active"}],"counts":{"done":1,"active":1}}},"isError":false}}}
 {"scenario":"tools","frame":{"seq":12,"type":"event","event":{"type":"tool_execution_start","toolCallId":"d1","toolName":"delegate_agent","args":{"agent":"reviewer","task":"check the diff"}}}}
 {"scenario":"tools","frame":{"seq":13,"type":"event","event":{"type":"tool_execution_end","toolCallId":"d1","toolName":"delegate_agent","result":{"content":[{"type":"text","text":"review text"}],"details":{"agent":"reviewer","model":"m","turns":3,"budgetExhausted":false,"skippedTools":[],"usage":{"input":10,"output":5}}},"isError":false}}}
-{"scenario":"tools","frame":{"seq":14,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"tools","frame":{"seq":14,"type":"event","event":{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}]}}}
 {"scenario":"permission","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"}}}
 {"scenario":"permission","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
 {"scenario":"permission","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
@@ -34,7 +34,7 @@
 {"scenario":"permission","frame":{"seq":5,"type":"event","event":{"type":"tool_execution_start","toolCallId":"b1","toolName":"bash","args":{"command":"echo hi"}}}}
 {"scenario":"permission","frame":{"seq":6,"type":"interaction_request","request":{"requestId":"int-0","kind":"permission","toolCallId":"b1","toolName":"bash","title":"Allow bash?","description":"Run shell command:\necho hi","risk":"high","payload":{"command":"echo hi"},"options":[{"id":"allow_once","label":"Allow once","style":"primary"},{"id":"allow_session","label":"Allow for session","style":"secondary"},{"id":"deny","label":"Deny","style":"danger"}],"allowFreeText":true,"multiSelect":false,"createdAtMs":1}}}
 {"scenario":"permission","frame":{"seq":7,"type":"interaction_resolved","requestId":"int-0","status":"answered","decision":"allow_once"}}
-{"scenario":"permission","frame":{"seq":8,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"permission","frame":{"seq":8,"type":"event","event":{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}]}}}
 {"scenario":"question","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"1111111111111111aaaaaaaaaaaaaaaa"}}}
 {"scenario":"question","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
 {"scenario":"question","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}

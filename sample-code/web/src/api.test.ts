@@ -7,7 +7,7 @@ describe("cleanup operator hints", () => {
   it("maps each sanitized reason to an actionable hint", () => {
     expect(cleanupHint("opensandbox_unreachable")).toBe("OpenSandbox unreachable; retrying cleanup");
     expect(cleanupHint("destroy_unconfirmed")).toBe("Sandbox deletion not yet confirmed; retrying");
-    expect(cleanupHint("ambiguous_create_wait")).toBe("Sandbox creation outcome unknown; waiting up to ~21 min before reuse");
+    expect(cleanupHint("ambiguous_create_wait")).toBe("Sandbox creation outcome unknown; slot held until sandbox deletion or operator verification");
     expect(cleanupHint(null)).toBeNull();
     expect(cleanupHint(undefined)).toBeNull();
     expect(cleanupHint("something_new")).toBeNull();

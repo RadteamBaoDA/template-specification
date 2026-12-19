@@ -335,6 +335,12 @@ export class ProviderStore {
       this.db
         .prepare("UPDATE sessions SET status = ?, outcome = ?, cleanup = ?, cleanup_reason = ?, error_code = ?, finished_at = ? WHERE id = ?")
         .run(status, input.outcome, input.cleanup, input.cleanup === "pending" ? (input.cleanupReason ?? null) : null, input.errorCode, now, sessionId);
+      const open = this.db.prepare(
+        "UPDATE pending_interactions SET status = 'cancelled' WHERE session_id = ? AND status IN ('pending','claimed') RETURNING request_id, kind"
+      ).all(sessionId);
+      for (const row of open) {
+        this.insertEvent(sessionId, "interaction.resolved", { requestId: row.request_id, kind: row.kind, status: "cancelled" });
+      }
       const seq = this.insertEvent(sessionId, "run.finished", {
         outcome: input.outcome,
         cleanup: input.cleanup,

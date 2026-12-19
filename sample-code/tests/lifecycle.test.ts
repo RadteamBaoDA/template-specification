@@ -299,7 +299,7 @@ describe("run lifecycle, cleanup and recovery", () => {
     second.lifecycle.stop(next.body.id);
   });
 
-  it("holds the slot after an ambiguous create, never repeats create, and releases only after TTL plus grace", async () => {
+  it("holds the slot after an ambiguous create, never repeats create, and releases only after verified deletion", async () => {
     sandbox.createImpl = async () => {
       throw new AmbiguousCreateError("create outcome unknown");
     };
@@ -316,11 +316,15 @@ describe("run lifecycle, cleanup and recovery", () => {
 
     now += TTL_MS + GRACE_MS + 1;
     await lifecycle.recover();
-    expect(statusOf(store, sid).cleanup).toBe("done");
+    expect(statusOf(store, sid).cleanup).toBe("pending");
+    sandbox.live.set("late",sid);
+    await lifecycle.recover();
+    expect(statusOf(store,sid).cleanup).toBe("done");
+    expect(sandbox.destroyCalls).toContain("late");
     expect(sandbox.creates).toEqual([sid]);
   });
 
-  it("C1: a crash during create is ambiguous: slot held until TTL plus grace, not released on an empty lookup", async () => {
+  it("C1: a crash during create is ambiguous: slot held even after TTL plus grace, not released on an empty lookup", async () => {
     sandbox.createImpl = () => new Promise(() => {}); // the process dies while create is pending
     const first = boot();
     const sid = first.runs.reserve(providerId, "make hello");
@@ -341,13 +345,15 @@ describe("run lifecycle, cleanup and recovery", () => {
 
     now += TTL_MS + GRACE_MS + 1;
     await second.lifecycle.recover();
-    expect(statusOf(restarted, sid).cleanup).toBe("done");
+    expect(statusOf(restarted, sid).cleanup).toBe("pending");
+    sandbox.live.set("late",sid);
+    await second.lifecycle.recover();
     const next = await request(second.app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "again" });
     expect(next.status).toBe(202);
     second.lifecycle.stop(next.body.id);
   });
 
-  it("C1: Stop during an ambiguous create keeps errorCode null (cancelled) but still waits TTL plus grace", async () => {
+  it("C1: Stop during an ambiguous create keeps errorCode null (cancelled) but still blocks after TTL plus grace", async () => {
     sandbox.createImpl = (_r, signal) =>
       new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new AmbiguousCreateError("aborted"))));
     const { runs, lifecycle, store } = boot();
@@ -358,10 +364,10 @@ describe("run lifecycle, cleanup and recovery", () => {
     expect(statusOf(store, sid)).toMatchObject({ outcome: "cancelled", errorCode: null, cleanup: "pending" });
     now += TTL_MS + GRACE_MS + 1;
     await lifecycle.recover();
-    expect(statusOf(store, sid).cleanup).toBe("done");
+    expect(statusOf(store, sid).cleanup).toBe("pending");
   });
 
-  it("C1: a startup timeout during an ambiguous create keeps errorCode timeout and waits TTL plus grace", async () => {
+  it("C1: a startup timeout during an ambiguous create keeps errorCode timeout and blocks after TTL plus grace", async () => {
     sandbox.createImpl = (_r, signal) =>
       new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new AmbiguousCreateError("aborted"))));
     const { runs, lifecycle, store } = boot(fx.store, { startupMs: 30 });
@@ -370,7 +376,7 @@ describe("run lifecycle, cleanup and recovery", () => {
     expect(statusOf(store, sid)).toMatchObject({ outcome: "failed", errorCode: "timeout", cleanup: "pending" });
     now += TTL_MS + GRACE_MS + 1;
     await lifecycle.recover();
-    expect(statusOf(store, sid).cleanup).toBe("done");
+    expect(statusOf(store, sid).cleanup).toBe("pending");
   });
 
   it("I1/AC-05: Stop right after create returned the id destroys it, releases the slot and never prompts", async () => {

@@ -1,0 +1,190 @@
+"""Paired synthetic evaluation through the shipped Rust CLI. Python 3.12+."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = ROOT / "target/release" / ("rust-lightweight-agent.exe" if os.name == "nt" else "rust-lightweight-agent")
+CATALOG = ROOT / "src/harnesses.json"
+FAMILIES = ("professional", "legal", "office", "web", "code")
+
+
+def fixture(family, seed):
+    rng = random.Random(f"{family}:{seed}")
+    a, b, c = rng.sample(range(101, 900), 3)
+    question, source, expected = {
+        "professional": ("Revenue report. Sum signed sales including refunds, excluding estimates.",
+                         f"sale={a}\nsale={b}\nsale=-{c}\nestimate={b}", a+b-c),
+        "legal": ("Legal contract. How many days of notice apply under the latest amendment?",
+                  f"Original: {a} days\nAmendment 1: {b} days\nAmendment 2: {c} days", c),
+        "office": ("Excel spreadsheet export. Sum detail rows across ALL worksheets.",
+                   f"Sheet A detail={a}\nSheet A subtotal={a}\nHidden Sheet B detail={b}", a+b),
+        "web": ("Website browser snapshots. By how much did the cart quantity change after click?",
+                f"Before: cart={a}, stock={c}\nAfter: cart={a+b}, stock={c-b}", b),
+        "code": ("Python code. Compute the integer returned by f(3).",
+                 f"def f(x):\n    return {a} * x - {b}", 3*a-b),
+    }[family]
+    return (question + ' Use read on input.txt. Reply only with {"answer": N} where N is the integer.',
+            source, expected)
+
+
+def scripted_answer(content):
+    # The stub sees only the model-visible tool observation.
+    def numbers(pattern):
+        return list(map(int, re.findall(pattern, content)))
+    if "sale=" in content:
+        return sum(numbers(r"sale=(-?\d+)"))
+    if "Amendment" in content:
+        return numbers(r"(\d+) days")[-1]
+    if "detail=" in content:
+        return sum(numbers(r"detail=(\d+)"))
+    if "cart=" in content:
+        before, after = numbers(r"cart=(\d+)")
+        return after-before
+    a, b = numbers(r"return (\d+)") + numbers(r"x - (\d+)")
+    return 3*a-b
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        tools = [m for m in request["messages"] if m["role"] == "tool"]
+        if tools:
+            delta = {"content": json.dumps({"answer": scripted_answer(str(tools[-1]["content"]))})}
+            stop = "stop"
+        else:
+            delta = {"tool_calls": [{"index": 0, "id": "read1", "type": "function",
+                                     "function": {"name": "read", "arguments": '{"path":"input.txt"}'}}]}
+            stop = "tool_calls"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for part, reason in [(delta, None), ({}, stop)]:
+            chunk = {"choices": [{"delta": part, "finish_reason": reason}]}
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+@contextmanager
+def provider(args):
+    if args.api_url:
+        yield args.api_url.rstrip("/")
+        return
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1"
+        finally:
+            server.shutdown()
+
+
+def execute(args, url, prompt, source, catalog=None, timeout=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "work"
+        work.mkdir()
+        (work / "input.txt").write_text(source, encoding="utf-8")
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
+        env.update(HOME=tmp, USERPROFILE=tmp, TEMP=tmp, TMP=tmp)
+        if args.api_url and "OPENAI_API_KEY" in os.environ:
+            env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
+        command = [str(args.binary.resolve()), "run", "--api-url", url, "--model", args.model,
+                   "--tools", "read", "--format", "jsonl", "--no-mcp", "--no-skills",
+                   "--no-instructions", "--agent-dir", str(Path(tmp)/"config"),
+                   "--temperature", "0", "--max-turns", "4", "--max-tokens", str(args.max_tokens),
+                   "--no-retry"]
+        if catalog:
+            command += ["--adaptive", "auto", "--adaptive-catalog", str(catalog.resolve())]
+        start = time.monotonic()
+        try:
+            proc = subprocess.run(command + [prompt], cwd=work, env=env, capture_output=True,
+                                  timeout=timeout or args.timeout, stdin=subprocess.DEVNULL)
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            status = proc.returncode
+        except subprocess.TimeoutExpired:
+            events, status = [], "timeout"
+        duration = round(1000*(time.monotonic()-start))
+    messages = [e["message"] for e in events if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
+    usage = [m.get("usage") or {} for m in messages]
+    complete = usage and all("totalTokens" in u and not u.get("usageIncomplete") for u in usage)
+    answer = "".join(b.get("text", "") for b in messages[-1]["content"] if b["type"] == "text") if messages else ""
+    reads = [e for e in events if e["type"] == "tool_execution_end" and e["toolName"] == "read" and not e["isError"]]
+    routes = [e["family"] for e in events if e["type"] == "adaptive_progress"]
+    return dict(exit=status, ms=duration, turns=len(messages), reads=len(reads),
+                route=routes[0] if routes else None, answer=answer,
+                tokens=sum(u["totalTokens"] for u in usage) if complete else None)
+
+
+def grade(result, expected, route):
+    try:
+        value = json.loads(result["answer"], object_pairs_hook=lambda pairs: pairs)
+    except ValueError:
+        return False
+    return (result["exit"] == 0 and result["reads"] > 0 and result["route"] == route
+            and value == [("answer", expected)] and type(value[0][1]) is int)
+
+
+def evaluate(args, url):
+    rows = []
+    for family in ([args.family] if args.family else FAMILIES):
+        prompt, source, expected = fixture(family, args.seed)
+        for arm, catalog in [("baseline", None), ("adaptive", CATALOG)]:
+            result = execute(args, url, prompt, source, catalog)
+            ok = grade(result, expected, family if catalog else None)
+            rows.append(dict(family=family, arm=arm, passed=ok, **result))
+            print(f"{family} {arm} passed={ok} ms={result['ms']} exit={result['exit']}", flush=True)
+    summary = {}
+    for arm in ("baseline", "adaptive"):
+        group = [r for r in rows if r["arm"] == arm]
+        summary[arm] = dict(passed=sum(r["passed"] for r in group), count=len(group),
+                            ms=sum(r["ms"] for r in group),
+                            tokens=sum(r["tokens"] for r in group) if all(r["tokens"] is not None for r in group) else None)
+    return dict(provider="live" if args.api_url else "scripted", model=args.model, seed=args.seed,
+                binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+                catalog_sha256=hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
+                summary=summary, rows=rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api-url")
+    parser.add_argument("--model")
+    parser.add_argument("--family", choices=FAMILIES)
+    parser.add_argument("--seed", type=int, default=713)
+    parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--study", action="store_true")
+    parser.add_argument("--k", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--mode", choices=("parallel", "sequential"), default="parallel")
+    args = parser.parse_args()
+    if bool(args.model) != bool(args.api_url):
+        parser.error("--api-url and --model must be supplied together")
+    args.model = args.model or "scripted"
+    with provider(args) as url:
+        report = evaluate(args, url)
+        if args.study:
+            from study import study
+            report["study"] = study(args, url)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return int(any(not r["passed"] for r in report["rows"] + report.get("study", [])))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

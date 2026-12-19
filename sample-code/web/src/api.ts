@@ -44,7 +44,7 @@ export const ACTIVE = new Set(["starting", "running", "waiting", "cleaning"]);
 const CLEANUP_HINTS: Record<string, string> = {
   opensandbox_unreachable: "OpenSandbox unreachable; retrying cleanup",
   destroy_unconfirmed: "Sandbox deletion not yet confirmed; retrying",
-  ambiguous_create_wait: "Sandbox creation outcome unknown; waiting up to ~21 min before reuse",
+  ambiguous_create_wait: "Sandbox creation outcome unknown; slot held until sandbox deletion or operator verification",
 };
 
 /** Operator-facing text for a pending-cleanup reason; null when there is none or it is unknown. */

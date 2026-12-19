@@ -2950,3 +2950,268 @@ async fn achl_budget_stop() {
         );
     }
 }
+
+#[tokio::test]
+async fn adaptive_routes_five_families_without_leaking_workflows() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive");
+    let cases = [
+        ("Soạn báo cáo doanh thu", "professional"),
+        ("Đối chiếu điều khoản hợp đồng", "legal"),
+        ("Tính tổng Excel và xuất Word", "office"),
+        ("Click button on website", "web"),
+        ("Fix rust compiler error", "code"),
+    ];
+    let (url, rx) = start_mock_openai_server(vec![done_turn(); cases.len()]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(Adaptive::new("auto").unwrap()),
+        selected_tools: vec!["read".into(), "bash".into(), "write".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    for (task, _) in cases {
+        h.prompt(task, &mut p, None, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    for (req, (_, family)) in rx.await.unwrap().iter().zip(cases) {
+        let sys = req["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains(&format!("family={family}")), "{sys}");
+        assert_eq!(sys.matches("<adaptive ").count(), 1);
+        let tools = req["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().any(|t| t["function"]["name"] == "bash"),
+            family == "code"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_json_repair_is_bounded_and_tool_free() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-json");
+    let (url, rx) = start_mock_openai_server(vec![
+        done_turn(),
+        vec![json!({"choices":[{"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]})],
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut cfg = Adaptive::new("office").unwrap();
+    cfg.require_json = true;
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(cfg),
+        ..Default::default()
+    })
+    .unwrap();
+    h.prompt("Excel", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1]["tools"].as_array().is_none_or(Vec::is_empty));
+    assert!(reqs[1].to_string().contains("invalid_json"));
+}
+
+#[test]
+fn adaptive_retry_reserves_turn_and_checks_expiry() {
+    use rust_lightweight_agent::harness::AchlRunBudget;
+    let cancel = CancellationToken::new();
+    let mut budget = AchlRunBudget::new(1, None, None);
+    budget.reserve_request(&cancel, false).unwrap();
+    assert!(
+        budget
+            .reserve_request(&cancel, true)
+            .unwrap_err()
+            .contains("budget_exhausted")
+    );
+    assert_eq!(budget.retries, 0);
+    let mut expired = AchlRunBudget::new(2, None, Some(1));
+    assert!(
+        expired
+            .reserve_request(&cancel, true)
+            .unwrap_err()
+            .contains("deadline_expired")
+    );
+    assert!(cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn adaptive_cli_checks_real_artifact_and_does_not_accept_stale_output() {
+    let tmp = TempDir::new("adaptive-artifact");
+    let path = tmp.path.join("catalog.json");
+    let mut catalog = json!({"professional":{"signals":["report"],"workflow":"Produce a report.","required":["write"],"tools":["write"],"lessons":[],"artifacts":["report.json"]}});
+    fs::write(&path, catalog.to_string()).unwrap();
+    let write = json!({"path":"report.json","content":"{\"total\":1250}"}).to_string();
+    let (url,rx)=start_mock_openai_server(vec![
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a1","type":"function","function":{"name":"write","arguments":write}}]}}]}),json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})],
+        done_turn(),done_turn()
+    ]).await;
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust-lightweight-agent"));
+    cmd.current_dir(&tmp.path)
+        .env("HOME", &tmp.path)
+        .env("USERPROFILE", &tmp.path)
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "run",
+            "--format",
+            "jsonl",
+            "--api-url",
+            &url,
+            "--model",
+            "mock",
+            "--adaptive",
+            "auto",
+            "--adaptive-catalog",
+            "catalog.json",
+            "--tools",
+            "write",
+            "--no-skills",
+            "--no-instructions",
+            "report",
+        ]);
+    let output = cmd.output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = String::from_utf8(output.stdout).unwrap();
+    assert!(events.contains("adaptive_progress") && events.contains("response_format_passed"));
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("report.json")).unwrap(),
+        "{\"total\":1250}"
+    );
+    let stale = cmd.output().await.unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("unchanged artifact"));
+    assert_eq!(rx.await.unwrap().len(), 3);
+    catalog["professional"]["required"] = json!(["mcp__missing__tool"]);
+    fs::write(&path, catalog.to_string()).unwrap();
+    let missing = cmd.output().await.unwrap();
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unsupported_capability"));
+}
+
+#[tokio::test]
+async fn adaptive_ambiguous_task_and_repair_failure_are_explicit() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-ambiguous");
+    let (url, rx) = start_mock_openai_server(vec![done_turn(), done_turn()]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut cfg = Adaptive::new("auto").unwrap();
+    cfg.require_json = true;
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(cfg),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = h
+        .prompt("contract excel", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("incomplete: invalid_json"), "{err}");
+    let reqs = rx.await.unwrap();
+    assert!(
+        reqs[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("family=general")
+    );
+    assert_eq!(reqs.len(), 2);
+}
+
+#[test]
+fn adaptive_manifest_narrows_the_host_tool_ceiling() {
+    use rust_lightweight_agent::tools::AchlToolPolicy;
+    let policy = AchlToolPolicy::new(
+        vec!["read".into(), "write".into(), "ls".into()],
+        vec!["read".into()],
+        vec!["ls".into()],
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(policy.allows_tool("read") && policy.allows_deferred("ls"));
+    assert!(!policy.allows_tool("write"));
+}
+
+#[tokio::test]
+async fn adaptive_compact_lesson_and_discovery_do_not_persist() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-small");
+    let (url, rx) = start_mock_openai_server(vec![done_turn(), done_turn()]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        context_window: 16384,
+        adaptive: Some(Adaptive::new("auto").unwrap()),
+        selected_tools: vec!["read".into(), "bash".into(), "write".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let before = h.registry().selected_names();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    h.prompt(
+        "Tính tổng Excel",
+        &mut p,
+        Some(tx),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(AgentEvent::AdaptiveProgress {
+            compact: true,
+            lesson: true,
+            ..
+        })
+    ));
+    assert_eq!(before, h.registry().selected_names());
+    h.prompt("read contract", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = rx.await.unwrap();
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("sheet ẩn")
+    );
+    assert!(requests[0]["tools"].to_string().contains("tool_search"));
+    assert!(
+        !requests[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("sheet ẩn")
+    );
+}
+
+#[tokio::test]
+async fn adaptive_repair_cannot_execute_a_write() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-write-denied");
+    let call = json!({"path":"forbidden.txt","content":"unexpected"}).to_string();
+    let (url,_rx)=start_mock_openai_server(vec![done_turn(),vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w","type":"function","function":{"name":"write","arguments":call}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    ]]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut cfg = Adaptive::new("auto").unwrap();
+    cfg.require_json = true;
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(cfg),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = h
+        .prompt("write report", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("incomplete"), "{err}");
+    assert!(!tmp.path.join("forbidden.txt").exists());
+}

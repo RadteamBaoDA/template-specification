@@ -218,6 +218,41 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 - **`--client-wrapper "TEMPLATE"`**: the template is split on whitespace into an argv (no shell parsing, no quoting; put anything complex in a script) and `{client}` is replaced in every element. Every shell command (foreground and background), hook command and stdio MCP server of that client is then started as `<wrapper argv> <program> <args>`; for shells `<program>` is the host path of the resolved shell. Example: `--client-wrapper "docker exec -i sbx-{client}"`. Process-group / Job Object cleanup applies to the wrapper process, so the wrapper must forward termination: `docker exec` does not kill the in-container process when the client side dies (use `--init` containers, a `timeout` wrapper inside, or `docker kill`-style cleanup).
 - **What is isolated**: processes only, via the wrapper. File tools (`read`, `edit`, `write`, `grep`, `ls`, `find`), session files and the agent itself run in the server process on the host, jailed to the client's workspace. Combine the wrapper with `--client-workspaces` and keep the sessions dir outside the workspaces. With a wrapper the "shell tools are enabled" start-up warning is not printed; with several clients and no `--client-workspaces` a "share one workspace" warning is. A single shared token with a shell still warns as before.
 
+## Adaptive workflows in the existing binary
+
+Opt in per invocation. No supervisor, learning service or additional model call is needed to select a workflow. The usual provider settings apply.
+
+```sh
+rust-lightweight-agent run --adaptive auto --format jsonl --api-url http://127.0.0.1:8000/v1 --model local "Tính tổng Excel và xuất Word"
+rust-lightweight-agent run --adaptive legal --adaptive-json --api-url http://127.0.0.1:8000/v1 --model local "Review this contract"
+rust-lightweight-agent run --adaptive auto --adaptive-catalog ./approved.json --rpc --api-url http://127.0.0.1:8000/v1 --model local
+```
+
+The common flags also work in chat and on a standalone WSS server. WSS flags are set by the operator. Leave the flags out for the existing interactive defaults. Review the normal workspace trust, shell and permission settings before enabling tools. Deferral controls schema visibility only.
+
+* `auto` counts matching normalized phrases in the current request. A tie or no match uses general guidance. Pin `professional`, `legal`, `office`, `web` or `code` when the task has a known family. This heuristic cannot infer authorization or guarantee intent.
+* [Built-in catalog](src/harnesses.json). A trusted, operator-supplied UTF-8 file replaces it at startup, up to 64 KiB. Keep this file outside writable task directories. Each workflow may specify `required` tool names and `artifacts` file names. Missing required active tools stop dispatch. Preferred tools must already be available. Small contexts (up to 16,384 tokens) start with up to five tools plus discovery, keeping all required tools. Other tools can be discovered through `tool_search`. Configure MCP helpers separately for binary documents or browser automation.
+* The client matches at most one lesson using its trigger phrase, estimated English/Vietnamese language and optional exact `model` ID. It reserves response, observation and safety space, then drops optional guidance or compresses older observations as needed. Selection and tool activation are scoped to the task. Ordinary conversation history still persists.
+* A natural answer must include text. `--adaptive-json` additionally requires one JSON object with unique keys. A single tool-free correction is allowed within the turn limit. Read the last answer and terminal status, since earlier deltas can contain an invalid draft. Declared files must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). JSON files must parse with unique keys. A missing, unsafe, unchanged or invalid artifact ends the run as incomplete without replaying side effects.
+* JSONL emits `adaptive_progress` with family, stage, compact and lesson. Stages include `selected`, `assigned` (ACHL), `repair`, `response_format_passed` and `incomplete`. Local checks cover only the stated properties. Independent business checks and production release decisions remain external.
+
+Minimal standalone catalog for a task that must produce a file
+
+```json
+{
+  "professional": {
+    "signals": ["report", "báo cáo"],
+    "workflow": "Read the supplied figures, reconcile totals and save the report as JSON.",
+    "tools": ["read", "write"],
+    "required": ["write"],
+    "artifacts": ["report.json"],
+    "lessons": []
+  }
+}
+```
+
+Run offline regression tests with `cargo test --locked --test harness_e2e adaptive_` and `cargo test --locked --test achl_prompt`. The CLI test uses a loopback scripted provider and a real workspace write.
+
 ## ACHL Opt-in Disposable Execution Profile
 
 ACHL (`SPEC-ACHL-001`) is an opt-in disposable execution mode activated **only** on JSONL-RPC runs:
@@ -228,7 +263,8 @@ rust-lightweight-agent run --rpc \
   --achl-package /path/to/package-dir
 ```
 
-- **Non-ACHL defaults preserved (emergency baseline fallback):** Omitting `--achl-assignment` and `--achl-package` runs the unmodified baseline CLI/RPC behavior with zero ACHL overhead. Removing these flags immediately restores the approved baseline profile without waiting for cache expiry or queue drain.
+- **Connected selection.** The assignment, contract and package must agree on family. Local adaptive flags cannot override a connected launch. The trusted assignment may provide `adaptiveTriggers`, an array of exact signal IDs. The client selects compatible triggered references and the optional lesson by intersection. An empty array excludes triggered content. Omission retains the original preselected package behavior. Untagged references remain mandatory. One pinned workflow, tool ceiling and route apply throughout repair.
+- **Fallback.** The host must supply a verified compatible baseline when required. Removing ACHL flags returns to standard agent behavior and loses the ACHL restrictions.
 - **Strict CLI & provider boundaries:** ACHL flags are rejected outside `run --rpc`, reject conflicting CLI/environment overrides, and forbid direct vendor API keys or non-Chat-Completions direct provider protocols (all model routes go through the approved Chat Completions proxy bound in the assignment).
 - **Runtime isolation controls:**
   - Immutable in-memory package validation (rejects symlinks/NTFS reparse points, path traversal, duplicate normalized paths, undeclared files, executable/shebang scripts, oversized files, and invalid UTF-8).

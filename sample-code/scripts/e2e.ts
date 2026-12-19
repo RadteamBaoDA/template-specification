@@ -12,6 +12,7 @@ import { startServers } from "../app/main.js";
 import { createSandboxClient, type SandboxClient } from "../app/sandbox.js";
 import { ProviderStore } from "../app/store.js";
 import { existsSync } from "node:fs";
+import { verifyEvidence, type SessionEvidence } from "./evidence.js";
 import { runPreflight } from "./preflight.js";
 import { scriptedSandbox, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
 import { startScriptedProvider, type ScriptedProvider } from "../tests/scripted-provider.js";
@@ -50,25 +51,15 @@ async function waitReady(baseUrl: string, token: string): Promise<void> {
 
 function runPlaywright(env: NodeJS.ProcessEnv): Promise<number> {
   return new Promise((resolveCode, reject) => {
-    const child = spawn("npx", ["playwright", "test", "--config", "playwright.config.ts"], {
+    const child = spawn(process.execPath, [join(ROOT, "web/node_modules/@playwright/test/cli.js"), "test", "--config", "playwright.config.ts"], {
       cwd: join(ROOT, "web"),
       env,
-      shell: true,
       stdio: "inherit",
       windowsHide: true,
     });
     child.once("error", reject);
     child.once("close", (code) => resolveCode(code ?? 1));
   });
-}
-
-interface SessionEvidence {
-  id: string;
-  status: string;
-  outcome: string | null;
-  cleanup: string | null;
-  sandboxId: string | null;
-  remainingSandboxes: string[];
 }
 
 // Live check: every finished run must reach cleanup done and leave no sandbox with its label.
@@ -91,6 +82,7 @@ async function verifyNoSandboxes(
     }
     evidence.push({
       id,
+      prompt: record?.prompt ?? "",
       status: record?.status ?? "unknown",
       outcome: record?.outcome ?? null,
       cleanup: record?.cleanup ?? null,
@@ -198,24 +190,26 @@ async function main(): Promise<number> {
     summary.playwrightHtml = join(runDir, "playwright-html");
     summary.providerRequests = provider.requests();
     // Every model call must have crossed the real scoped proxy; zero means the agent side bypassed it.
-    if (provider.requests() === 0) {
-      process.stderr.write("e2e failed: the scripted provider saw no requests, so the model proxy was not exercised\n");
-      code = code || 1;
-    }
-
     const sessions = await verifyNoSandboxes(reader, verifier, baseUrl, settings.operatorToken);
     summary.sessions = sessions;
     const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
     summary.remainingSandboxes = leftover;
     summary.cleanupVerified = live ? "OpenSandbox findByRun per session label" : "test-double label map";
-    if (leftover > 0) code = code || 1;
+    const failures = verifyEvidence(sessions, provider.requests());
+    summary.failures = failures;
+    if (failures.length) {
+      console.error("E2E evidence failed", failures);
+      code = code || 1;
+    }
+    summary.passed = code === 0;
     if (!live) summary.testDoubleSandboxesLive = scripted.live().length;
   } finally {
     summary.finishedAt = new Date().toISOString();
     try {
       writeFileSync(join(runDir, "summary.json"), JSON.stringify(summary, null, 2));
     } catch {
-      // evidence is best effort; teardown below must still run
+      console.error("Could not save E2E evidence");
+      code = 1;
     }
     reader?.close();
     await running?.close().catch(() => undefined);

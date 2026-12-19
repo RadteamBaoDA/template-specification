@@ -20,6 +20,44 @@ test("send, approve the permission once, and read the answer exactly once", asyn
   await expect(page.getByText("Cleanup: done")).toBeVisible({ timeout: 60_000 });
 });
 
+test("truncated model output fails even after agent_end", async ({ page }) => {
+  await signIn(page);
+  await openChat(page);
+  await sendPrompt(page, "Truncated reply");
+  await expect(answer(page)).toHaveText("partial");
+  await expect(page.getByText("Error: output_truncated")).toBeVisible();
+  await expect(page.getByText("Run finished: failed")).toBeVisible();
+});
+
+test("free text is a valid alternative to an offered choice", async ({ page }) => {
+  await signIn(page);
+  await openChat(page);
+  await sendPrompt(page, "Choose colour");
+  await expect(page.getByLabel("Red")).toBeVisible();
+  await expect(page.getByRole("button", {name:"Submit"})).toBeDisabled();
+  await page.getByLabel("Answer", {exact:true}).fill("blue");
+  await page.getByRole("button", {name:"Submit"}).click();
+  await expect(answer(page)).toHaveText("hello");
+  await expect(page.getByText("Run finished: completed")).toBeVisible();
+});
+
+test("reconnecting permits a manual retry, stopping retires the pending action", async ({page}) => {
+  await signIn(page);
+  await openChat(page);
+  await sendPrompt(page,"Cancel permission");
+  const allow = page.getByRole("button",{name:"allow_once"});
+  await page.route("**/interactions", route => route.fulfill({status:409,json:{error:"agent_reconnecting"}}), {times:1});
+  await allow.click();
+  await expect(page.getByText(/Agent reconnecting/)).toBeVisible();
+  await expect(allow).toBeEnabled();
+  await page.getByRole("button",{name:"Stop",exact:true}).click();
+  await expect(page.getByText("Cleanup: done")).toBeVisible({timeout:60_000});
+  await expect(allow).toHaveCount(0);
+  await page.getByRole("button",{name:"New run"}).click();
+  await page.getByRole("button",{name:/Cancel permission.*cancelled/}).first().click();
+  await expect(allow).toHaveCount(0);
+});
+
 test("two tabs on one permission: one reply reaches the agent, the stale one gets 409", async ({ page }) => {
   await signIn(page);
   await openChat(page);

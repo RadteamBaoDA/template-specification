@@ -40,7 +40,7 @@ AGENT_PROVIDER_ALLOWLIST=https://provider.example/v1
 # Exact http endpoints allowed only for local models (comma separated).
 AGENT_TRUSTED_LOCAL_URLS=
 # Proxy listener, reachable from the sandbox only (see section 6).
-AGENT_PROXY_HOST=127.0.0.1
+AGENT_PROXY_HOST=172.28.249.1
 AGENT_PROXY_PORT=8788
 # Management listener: loopback only. Default 8787 matches the Vite dev proxy in web/vite.config.ts.
 AGENT_MGMT_PORT=8787
@@ -50,7 +50,7 @@ OPEN_SANDBOX_PROTOCOL=http
 OPEN_SANDBOX_API_KEY=
 AGENT_SANDBOX_IMAGE=agent-sample-rust:local
 # URL the sandbox uses to reach the proxy. host.docker.internal is not defined by default on Linux (section 6).
-AGENT_PROXY_PUBLIC_URL=http://172.17.0.1:8788/v1
+AGENT_PROXY_PUBLIC_URL=http://172.28.249.1:8788/v1
 ```
 
 Validation: `loadSettings` rejects a short operator token, a master key that is not 32 bytes, and bad ports. It does not yet validate allowlist entries; a malformed entry only fails when a provider uses it. Secrets are never echoed in errors or logs.
@@ -79,6 +79,7 @@ cd deploy
 (umask 077; printf 'OPEN_SANDBOX_API_KEY=%s\n' "$(openssl rand -hex 32)" > .env)   # Compose reads deploy/.env; gitignored
 set -a; . ./.env; set +a   # exports the key for the smoke test below
 docker compose --profile build build          # agent-sample-rust:local + agent-sample-bench:local
+docker compose build sandbox-firewall
 docker compose up -d opensandbox-server
 curl -sf http://127.0.0.1:8080/health
 ```
@@ -92,8 +93,8 @@ OPEN_SANDBOX_DOMAIN=127.0.0.1:8080
 OPEN_SANDBOX_PROTOCOL=http            # loopback only; a non-loopback host requires https and a key
 OPEN_SANDBOX_API_KEY=<same value as deploy/.env; copy it into sample-code/.env>
 AGENT_SANDBOX_IMAGE=agent-sample-bench:local   # benchmark runs; agent-sample-rust:local otherwise
-AGENT_PROXY_HOST=172.17.0.1                    # docker0 gateway; confirm with: ip -4 addr show docker0
-AGENT_PROXY_PUBLIC_URL=http://172.17.0.1:8788/v1
+AGENT_PROXY_HOST=172.28.249.1                    # br-agent-sample gateway; confirm with: ip -4 addr show br-agent-sample
+AGENT_PROXY_PUBLIC_URL=http://172.28.249.1:8788/v1
 ```
 
 The management listener stays on `127.0.0.1`. Only the proxy is bound to the bridge gateway, so bridge sandboxes can reach it.
@@ -116,19 +117,22 @@ Teardown: `docker compose down` stops the server and keeps its state volume. `do
 
 **Why port 8080:** the OpenSandbox Docker bridge publishes raw host ports only for container ports 8080 and 44772 (execd). Other sandbox ports come back as an HTTP `/proxy/` path, which the TLS client cannot use, so `wss-serve` listens on 8080 in the sandbox.
 
-**Docker Desktop / WSL (verified 2026-12-19, Docker Desktop 29.10.1, Compose v5.8.1):** the compose file works unchanged: the server uses `network_mode: host` inside the Docker VM (127.0.0.1:8080), and sandbox ports publish on the VM's 127.0.0.1 (`getEndpoint(8080)` returned `127.0.0.1:4xxxx`). The docker0 gateway in the VM is `172.17.0.1`. The live E2E must run **in that VM network namespace** too, so it is a compose service (`e2e`, `network_mode: host`, profile `e2e`) and not a process on Windows: from Windows, `host.docker.internal` would expose the management port to sandboxes, which the sandbox probe rejects. The runner gets the docker socket (root-equivalent control of the daemon, like the server; trust the runner image; operator side, preflight only); sandboxes never do. Keep Docker Desktop's "Enable host networking" **disabled**: it may forward VM loopback listeners to Windows, where `host.docker.internal` reaches them (**(unverified)** mechanism).
+**Docker Desktop / WSL (verified 2026-12-19, Docker Desktop 29.10.1, Compose v5.8.1):** the compose file works unchanged: the server uses `network_mode: host` inside the Docker VM (127.0.0.1:8080), and sandbox ports publish on the VM's 127.0.0.1 (`getEndpoint(8080)` returned `127.0.0.1:4xxxx`). The br-agent-sample gateway in the VM is `172.28.249.1`. The live E2E must run **in that VM network namespace** too, so it is a compose service (`e2e`, `network_mode: host`, profile `e2e`) and not a process on Windows: from Windows, `host.docker.internal` would expose the management port to sandboxes, which the sandbox probe rejects. The runner gets the docker socket (root-equivalent control of the daemon, like the server; trust the runner image; operator side, preflight only); sandboxes never do. Keep Docker Desktop's "Enable host networking" **disabled**: it may forward VM loopback listeners to Windows, where `host.docker.internal` reaches them (**(unverified)** mechanism).
 
 ```bash
 cd sample-code/deploy
 (umask 077; printf 'OPEN_SANDBOX_API_KEY=%s\n' "$(openssl rand -hex 32)" > .env)
 docker compose --profile build build          # agent-sample-rust:local (~1 min) and agent-sample-bench:local (~3 min)
 docker compose --profile e2e build e2e        # agent-sample-app:local (first build ~21 min: Chromium + apt deps)
+docker compose build sandbox-firewall
 docker compose up -d opensandbox-server
 docker compose --profile e2e run --rm e2e     # live E2E; evidence in sample-code/reports/e2e-<ts>/
+docker compose stop opensandbox-server        # after all sandboxes have been removed
+docker compose --profile fw-off run --rm sandbox-firewall-off
 docker compose down                           # keeps images and the state volume
 ```
 
-Result of that run: preflight ok, Playwright 6 passed, `providerRequests` 7, 5 sessions all `cleanup: done`, `remainingSandboxes` 0. Git Bash on Windows: prefix docker commands that take `/path` arguments with `MSYS_NO_PATHCONV=1`. The raw smoke test above (create, endpoint `127.0.0.1:4xxxx`, delete, empty list) also passed there.
+Result of that run: preflight ok, Playwright 9 passed, `providerRequests` 11, 8 sessions all `cleanup: done`, `remainingSandboxes` 0. Git Bash on Windows: prefix docker commands that take `/path` arguments with `MSYS_NO_PATHCONV=1`. The raw smoke test above (create, endpoint `127.0.0.1:4xxxx`, delete, empty list) also passed there.
 
 **Warning:** execd has no authentication in the Docker runtime (root in the sandbox, port 44772), and the wss port is raw TLS. Sandbox ports and the server API must never be published on `0.0.0.0` or be reachable from untrusted networks.
 
@@ -147,33 +151,25 @@ Q-1 (server/SDK compatibility, label lookup, deletion semantics) is **open**. Th
 Runs the built app (BE + web UI + model proxy) as a long-lived stack; the browser on the Windows host reaches it at **http://127.0.0.1:8790** (`AGENT_UI_PORT` overrides; 8787 is often taken on the host; URL form `http://127.0.0.1:${AGENT_UI_PORT:-8790}`).
 
 1. `deploy/.env` needs `OPEN_SANDBOX_API_KEY`, `AGENT_OPERATOR_TOKEN` (>= 32 chars), `AGENT_MASTER_KEY_B64` (32 bytes base64; **keep it, the SQLite provider keys are encrypted with it**) and `AGENT_PROVIDER_ALLOWLIST`. Set the allowlist to your real provider base URL (for example `https://api.example.com/v1`); the placeholder `https://provider.example/v1` rejects everything real. Local models: `AGENT_TRUSTED_LOCAL_URLS`.
-2. `docker compose --profile build build && docker compose --profile app up -d --build` (needs `agent-sample-rust:local`).
+2. `docker compose --profile build build agent-base sandbox-firewall && docker compose --profile app up -d --build` (needs `agent-sample-rust:local`).
 3. Open the URL, log in with `AGENT_OPERATOR_TOKEN`, add the provider and its key in the UI, start a session.
-4. Stop: `docker compose --profile app down` (keeps the `app-data` volume: providers and sessions). Do not run the e2e profile at the same time: both bind `172.17.0.1:8788`.
+4. Stop: `docker compose --profile app down` (keeps the `app-data` volume: providers and sessions). Do not run the e2e profile at the same time: both bind `172.28.249.1:8788`.
 
 Chain: browser -> `mgmt-gateway` (socat, own network `mgmt-gw`, published on host loopback only) -> unix socket on volume `mgmt-sock` -> `mgmt-bridge` (socat, Docker VM host netns) -> management listener on the VM's `127.0.0.1:8787`.
 
-**Sandbox isolation (verified 2026-12-19, hardened v0.6).** Docker Desktop does not isolate bridge networks, and `host.docker.internal` reaches every Windows loopback listener. The `sandbox-firewall` compose service (host netns, `NET_ADMIN`, runs before the server; script `deploy/sandbox-firewall.sh`) installs two chains for `docker0`:
+**Sandbox isolation (v0.7).** Reserve the Compose network agent-sample-sandbox for this single deployment. OpenSandbox joins containers to br-agent-sample (172.28.249.0/24). Established replies and TCP to 172.28.249.1:8788 pass. New forwarded connections including public Internet are blocked. Prepare dependencies in the image. Docker embedded DNS may still resolve names. Only use trusted fixtures.
 
-- `SANDBOX-FW` (in `DOCKER-USER`, forwarded traffic): drops private/CGNAT/link-local destinations; established replies and DNS (port 53) to the host's own resolvers pass (from `/run/systemd/resolve/resolv.conf` if present, else `/etc/resolv.conf`; non-loopback IPv4 only).
-- `SANDBOX-IN` (in `INPUT`, traffic to the VM/host itself, e.g. `172.17.0.1:111`): only the proxy (`PROXY_PORT`, 8788), DNS and established replies pass; everything else is dropped.
+The helper requires host NET_ADMIN. IPv4 updates use one filter-table transaction. Globally routed IPv6 prevents startup. IPv6 input and forwarding from this bridge are dropped. The script leaves docker0 untouched. When upgrading, first stop old sandboxes and use v0.6's fw-off command to remove its old rules. Never reuse this subnet or bridge for unrelated containers.
 
-It refuses to run (exit 1) if `docker0` has a global IPv6 address. The provisioning probe additionally checks `AGENT_MGMT_PROBE_EXTRA` (compose sets `host.docker.internal:${AGENT_UI_PORT:-8790}` and the pinned gateway `172.28.250.10:8787`) from inside every sandbox and fails provisioning if any is reachable. Flows already established before the firewall was applied survive (conntrack).
+After stopping all runs, verify that docker network inspect agent-sample-sandbox shows no attached containers. Stop the app and server, run the fw-off command above and bring the stack down. Reapply with Compose up after Docker restarts. Never remove rules while agents are running.
 
-Rules live until the VM/host reboots or Docker restarts and are re-applied on each `up`. Because they vanish then, `opensandbox-server`, `app`, `mgmt-bridge` and `mgmt-gateway` use `restart: "no"`: after a Docker restart nothing comes back until you run `docker compose --profile app up -d` (firewall first).
+Smoke check with the app running. Provisioning also checks AGENT_MGMT_PROBE_EXTRA for UI gateway routes.
 
-**The rules affect ALL default-bridge containers on this Docker host, not only sandboxes** (for example other dev containers using `host.docker.internal` or LAN addresses) until removed. Remove: `docker compose --profile fw-off run --rm sandbox-firewall-off` (re-applied by the next `up`). Negative test (expect only 8788 and egress/DNS open):
-
-```bash
-export MSYS_NO_PATHCONV=1
-docker run --rm alpine sh -c "for t in 172.28.250.10:8787 host.docker.internal:8790 host.docker.internal:8787 172.17.0.1:8787 172.17.0.1:8080 172.17.0.1:111 172.17.0.1:8788 1.1.1.1:443; do nc -z -w2 \${t%:*} \${t#*:} && echo \"\$t OPEN\" || echo \"\$t closed\"; done"
-```
-
-Expected: only `172.17.0.1:8788` and `1.1.1.1:443` open. The operator token still protects `/api`.
+    docker run --rm --network agent-sample-sandbox agent-sample-firewall:local sh -c 'nc -z -w 2 172.28.249.1 8788 && ! nc -z -w 2 172.28.249.1 8787'
 
 ## 6. Proxy bind address on Linux
 
-`host.docker.internal` is not defined on a default Linux Docker host. Use the bridge gateway IP (commonly `172.17.0.1`, confirm with `docker network inspect bridge`):
+`host.docker.internal` is not defined on a default Linux Docker host. Use the bridge gateway IP (commonly `172.28.249.1`, confirm with `docker network inspect agent-sample-sandbox`):
 
 1. Set `AGENT_PROXY_HOST` to the bridge gateway IP so the proxy listens only there, not on all interfaces.
 2. Set `AGENT_PROXY_PUBLIC_URL=http://<gateway-ip>:<AGENT_PROXY_PORT>/v1`.
@@ -199,16 +195,16 @@ Recovery rules:
 
 - **Cleanup pending** (sandbox delete failed or unreachable): the run shows `cleanup pending` in the UI and holds the sole slot. New sends return 409 until cleanup is confirmed. The backend retries on a schedule.
 - **Restart during a run**: runs without a terminal state are marked `failed` with `interrupted`. Their sandboxes are reconciled by label before the slot is released (AC-06).
-- **Ambiguous create** (the create request may have left without an ID): the backend never repeats the create. It releases the slot only after the label lookup is empty and `TTL (20 min) + 60 s` has passed. An empty immediate lookup is inconclusive.
-- **Host inventory when lookup cannot answer** (Q-1): check by label on the Docker host and confirm nothing is left before clearing a stuck slot:
+- **Ambiguous create**. The backend never repeats create. An empty lookup cannot release the slot even after 21 minutes. If a sandbox appears, save its ID, delete and verify absence. Without an ID the slot stays blocked for operator reconciliation.
+- **Offline reconciliation**. Stop the app, quiesce OpenSandbox and verify no queued or in-flight create for the UUID. Check the server inventory and the command below. If a match exists, restart normally for automated cleanup. If absence is uncertain keep admission blocked. Only after authoritative verification and backup may an operator invoke ProviderStore.confirmCleanup(id) on the stopped application's database for that one terminal pending session.
 
-  ```bash
-  docker ps -a --filter "label=<label key the server applies>=<session UUID>"
-  ```
-
-  The label key is **(unverified)**; find it with `docker inspect <container> --format '{{json .Config.Labels}}'` on a sandbox of a known run. Remove leftovers only after confirming the session UUID.
+    docker ps -a --filter "label=agentSampleRun=<session UUID>"
 
 ## 9. Evidence per acceptance criterion
+
+2026-12-19, v0.7. Backend 198/198 with OpenSSL, frontend 16/16, typecheck and Vite build passed. Default and live suites each passed 9/9 in Chromium. Each verified five completed runs, two cancellations and one expected output_truncated failure. The reconnect UI test injects a retryable HTTP 409. Separate transport tests cover WSS disconnect and resume. The live run used the Rust image and OpenSandbox 1.3.1 with a scripted provider.
+
+Tool cards expose sizes, duration, exit code and recognized test counts where available. Raw stdout and file bodies are excluded. A terminal toolUse reports unfinished_tool_turn without guessing which limit stopped execution.
 
 Run the unit suite with `npm test` and the web suite with `npm --prefix web test`. Typecheck with `npm run typecheck`. Default E2E: `npm run e2e` (add `-- --live-sandbox` for live). Evidence lands in `sample-code/reports/e2e-<timestamp>/` (gitignored): `summary.json`, `playwright.json` and `playwright-html/`.
 
@@ -220,18 +216,18 @@ Run the unit suite with `npm test` and the web suite with `npm --prefix web test
 | AC-04 | Tool permission; operator approves twice | `web/e2e/chat.spec.ts` "two tabs on one permission" (one reply, stale reply 409); `tests/agent.test.ts` "forwards one decision, rejects invalid, duplicate and unknown replies" | Verified (default E2E + unit) |
 | AC-05 | Slow create; Stop before readiness | `tests/lifecycle.test.ts` "I1/AC-05: Stop right after create ..." and "cancels and destroys when stop arrives during provision" | Verified (unit with fake sandbox) |
 | AC-06 | Delete failed; backend restarts | `tests/lifecycle.test.ts` "keeps the slot busy after a failed delete ... (AC-06)" and "marks an interrupted running session failed ..." | Verified (unit with fake sandbox) |
-| AC-07 | Real sandbox and scripted provider; browser tool round trip (tool finished, usage 70/17, cleanup done, proxy exercised); verified cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | Verified 2026-12-19 (Docker Desktop, compose `e2e` service: 6 Playwright tests passed, 0 remaining sandboxes) |
+| AC-07 | Real sandbox and scripted provider; browser tool round trip (tool finished, usage 70/17, cleanup done, proxy exercised); verified cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | Verified 2026-12-19 (Docker Desktop, compose `e2e` service: 9 Playwright tests passed, 0 remaining sandboxes) |
 | AC-08 | Missing Docker or OpenSandbox; live start | `tests/e2e-boundary.test.ts` (exit != 0, stderr `preflight failed: ...`, no "mock started") | Verified |
 
-Default E2E output (`npm run e2e`) prints `runtime: test-double sandbox+agent`. That mode uses a fake sandbox and a scripted agent transport (`tests/scripted-agent.ts`), and a local scripted OpenAI-compatible provider (`tests/scripted-provider.ts`). The scripted agent keeps the scoped proxy URL, bearer and model it is provisioned with and streams every model call through the real model proxy to that provider (the launcher fails if the provider saw no request, and records `providerRequests` in `summary.json`). It proves browser behaviour and the proxy path, not agent or model quality.
+Default E2E output (`npm run e2e`) prints `runtime: test-double sandbox+agent`. That mode uses a fake sandbox and a scripted agent transport (`tests/scripted-agent.ts`), and a local scripted OpenAI-compatible provider (`tests/scripted-provider.ts`). The scripted agent keeps the scoped proxy URL, bearer and model it is provisioned with and streams every model call through the real model proxy to that provider (the launcher checks outcomes, distinct identities, minimum provider calls, cleanup and remaining sandboxes, and records `providerRequests` in `summary.json`). It proves browser behaviour and the proxy path, not agent or model quality.
 
 Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonzero on failure with no fallback to a double. On a configured host it starts the real backend, the real Rust agent in a sandbox, and the scripted provider. Both modes run an isolated backend with a fresh per-run operator token and master key, so Playwright traces and reports never contain real credentials; the proxy listens on the port of `AGENT_PROXY_PUBLIC_URL` (or `AGENT_PROXY_PORT`). It records the sandbox IDs in `summary.json` and checks that each run's label has no remaining sandbox.
 
 ## 10. Blocked and unverified
 
-- **Live E2E** passed once on Docker Desktop 29.10.1 (section 5). Linux-host Docker Engine is not re-run.
+- **Live E2E** passed on Docker Desktop 29.10.1 (section 5). Linux-host Docker Engine is not re-run.
 - **Q-1**: label lookup and deletion absence held against server 1.3.1 in that run (`findByRun` empty for all sessions). Other server versions are untested.
-- **Rust wire details** (`write` tool argument names, `wss-serve` flags, trust mode) follow `.superpowers/sdd/2026-12-19-agent-sample/rust-wss-protocol.md`; the live run exercised them against the built image.
+- **Rust wire details** (`write` tool argument names, `wss-serve` flags, trust mode) follow `../rust-lightweight-agent/src/wss_stream.rs`; the live run exercised them against the built image.
 - **Linux bridge reachability** of the proxy and management isolation held on the Docker Desktop VM; a native Linux host is unverified (section 6).
 - **Compose stack** and the port-8080 endpoint shape were verified on Docker Desktop only.
 - **Images**: `agent-sample-rust:local` is built and used by the live run. `agent-sample-bench:local` builds but no bench task was run in it.

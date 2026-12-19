@@ -1493,6 +1493,7 @@ async fn wait_mcp_ready(
                 None => return McpWait::Closed,
                 Some(RpcCommand::Abort { id }) => {
                     send_ok(out_tx, id, "abort", Value::Null);
+                    if achl_mode { *pending=None; }
                     return McpWait::Aborted;
                 }
                 Some(RpcCommand::Shutdown { id }) if !achl_mode => {

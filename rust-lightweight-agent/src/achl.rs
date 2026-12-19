@@ -263,6 +263,9 @@ pub struct AssignmentRecord {
     pub allowed_tools: Vec<String>,
     pub catalog: Vec<CatalogEntry>,
     pub contract: TaskContract,
+    /// Host-approved signals only. Omitted for v1 preselected resources.
+    #[serde(default)]
+    pub adaptive_triggers: Option<Vec<String>>,
     #[serde(default)]
     pub route: Option<RouteBinding>,
     #[serde(default)]
@@ -437,7 +440,7 @@ pub fn load_launch(
     if manifest.policy != assignment.policy {
         return Err(LaunchError::PolicyMismatch);
     }
-    if manifest.family != assignment.family {
+    if manifest.family != assignment.family || assignment.contract.family != assignment.family {
         return Err(LaunchError::InvalidAssignment);
     }
     if manifest.release.trim().is_empty() {
@@ -632,7 +635,7 @@ fn has_forbidden_extension(posix_rel: &str) -> bool {
     false
 }
 
-fn validate_relative_path(raw: &str) -> Result<String, LaunchError> {
+pub(crate) fn validate_relative_path(raw: &str) -> Result<String, LaunchError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(LaunchError::PathTraversal);
     }
@@ -648,7 +651,25 @@ fn validate_relative_path(raw: &str) -> Result<String, LaunchError> {
     let normalized = raw.replace('\\', "/");
     let mut parts = Vec::new();
     for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if seg.is_empty()
+            || seg.contains(':')
+            || seg.ends_with([' ', '.'])
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && matches!(
+                    stem.get(3..),
+                    Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+                )
+        {
             return Err(LaunchError::PathTraversal);
         }
         parts.push(seg);
@@ -733,7 +754,7 @@ fn verify_no_undeclared_or_links(
     Ok(())
 }
 
-fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LaunchError> {
+pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LaunchError> {
     let meta = fs::symlink_metadata(path).map_err(|_| LaunchError::IoError)?;
     if is_symlink_or_reparse(&meta) {
         return Err(LaunchError::SymlinkOrJunction);
@@ -1022,7 +1043,9 @@ pub fn validate_profile(launch: &VerifiedLaunch, model: &ModelSpec) -> Result<()
         || route.reported_revision.trim().is_empty()
         || route.gateway_deployment.trim().is_empty()
         || route.region.trim().is_empty()
-        || route.proxy_url.trim().is_empty()
+        || route.proxy_url.trim() != route.proxy_url
+        || route.proxy_url.contains(['@', '#', '?'])
+        || !crate::provider::valid_chat_endpoint(&route.proxy_url)
     {
         return Err(LaunchError::InvalidRoute);
     }
@@ -1072,7 +1095,9 @@ pub fn validate_profile(launch: &VerifiedLaunch, model: &ModelSpec) -> Result<()
         }
     }
     for param_key in route.optional_params.keys() {
-        if !supported.contains(param_key.as_str()) {
+        if !supported.contains(param_key.as_str())
+            || !route.provider_managed_fields.contains(param_key)
+        {
             return Err(LaunchError::UnsupportedCapability);
         }
     }
@@ -1090,7 +1115,10 @@ fn strip_frontmatter_body(raw: &str) -> &str {
     else {
         return trimmed;
     };
-    if let Some(pos) = rest.find("\n---") {
+    if let Some(pos) = rest.match_indices("\n---").map(|(i, _)| i).find(|i| {
+        let tail = &rest[i + 4..];
+        tail.is_empty() || tail.starts_with("\n") || tail.starts_with("\r\n")
+    }) {
         let after = &rest[pos + 4..];
         let after = after
             .strip_prefix("\r\n")
@@ -1127,31 +1155,29 @@ pub fn trusted_named_sections(
         return Err(LaunchError::InvalidCatalogEntry);
     }
 
-    let prompt_entry = launch
+    launch
         .catalog_entry(&manifest.prompt)
         .ok_or(LaunchError::MissingCatalogRef)?;
-    if let Some(ref lang) = prompt_entry.language
-        && lang != &contract.language
-    {
-        return Err(LaunchError::LanguageMismatch);
+    for entry in launch.catalog_entries() {
+        if entry
+            .profile
+            .as_ref()
+            .is_some_and(|p| p != &manifest.profile)
+        {
+            return Err(LaunchError::ProfileMismatch);
+        }
+        if entry
+            .language
+            .as_ref()
+            .is_some_and(|l| l != &contract.language)
+        {
+            return Err(LaunchError::LanguageMismatch);
+        }
     }
     let prompt_text = launch
         .catalog_text(&manifest.prompt)
         .ok_or(LaunchError::MissingCatalogRef)?;
 
-    let skill_entry = launch
-        .catalog_entry(&manifest.skill)
-        .ok_or(LaunchError::MissingCatalogRef)?;
-    if let Some(ref prof) = skill_entry.profile
-        && prof != &manifest.profile
-    {
-        return Err(LaunchError::ProfileMismatch);
-    }
-    if let Some(ref lang) = skill_entry.language
-        && lang != &contract.language
-    {
-        return Err(LaunchError::LanguageMismatch);
-    }
     let skill_raw = launch
         .catalog_text(&manifest.skill)
         .ok_or(LaunchError::MissingCatalogRef)?;
@@ -1166,7 +1192,13 @@ pub fn trusted_named_sections(
         manifest.policy,
         manifest.release,
         manifest.profile,
-        launch.allowed_tools().join(", ")
+        launch
+            .active_tools()
+            .iter()
+            .chain(launch.deferred_tools())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     let mut contract_lines = vec![
@@ -1194,10 +1226,22 @@ pub fn trusted_named_sections(
         ));
     }
 
+    let triggered = |entry: &CatalogEntry| {
+        launch
+            .assignment()
+            .adaptive_triggers
+            .as_ref()
+            .is_none_or(|signals| {
+                entry
+                    .triggers
+                    .iter()
+                    .any(|t| !t.trim().is_empty() && signals.contains(t))
+            })
+    };
     let mut workflow_parts = vec![skill_body.to_owned()];
     // Resolve declared Reference entries from verified in-memory bytes only (never disk/scripts).
     for entry in launch.catalog_entries() {
-        if entry.kind == CatalogKind::Reference {
+        if entry.kind == CatalogKind::Reference && (entry.triggers.is_empty() || triggered(entry)) {
             let ref_text = launch
                 .catalog_text(&entry.id)
                 .ok_or(LaunchError::MissingCatalogRef)?;
@@ -1225,6 +1269,9 @@ pub fn trusted_named_sections(
             || lesson_entry.triggers.iter().all(|t| t.trim().is_empty())
         {
             return Err(LaunchError::MissingTrigger);
+        }
+        if !triggered(lesson_entry) {
+            return Ok(sections);
         }
         let lesson_raw = launch
             .catalog_text(lesson_id)

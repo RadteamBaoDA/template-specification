@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-ACHL-001 |
-| Version | 1.2 (draft) |
+| Version | 1.3 (draft) |
 | Date | 2026-12-19 |
 | Audience | Agent runtime, backend, worker, evaluation, platform, security and operations engineers |
 | Language | English is normative. Vietnamese translation pending owner approval |
-| Status | Owner selected approach A, D-5 and first-class local and frontier solvers. Implementation and deployment pending approval |
+| Status | Owner selected approach A, D-5 and first-class local and frontier solvers. In-process adaptive execution approved. Deployment qualification pending |
 | Plan | [Rust Lightweight Agent implementation plan](2026-12-19-lightweight-agent-achl-plan.md) |
 | Summary | [Vietnamese implementation summary](2026-12-19-lightweight-agent-summary-report.vi.md) |
-| Change note | 1.2 (2026-12-19). Qualify local and hosted primary solvers including OpenAI GPT, Anthropic Claude, GLM and DeepSeek. Add model-route policy and evaluation isolation. 1.1 (2026-12-19). Adopt D-5 enterprise qualification, evidence precedence, risk tiers and scoped rollout tests. 1.0 (2026-12-19). Define automatic learning from scoped counters, disposable Rust execution, offline Harness² adaptation, release controls and five-family acceptance |
+| Change note | 1.3 (2026-12-19). Add single-binary standalone and connected adaptation under D-7. Keep release authorization and learning external. 1.2 (2026-12-19). Qualify local and hosted primary solvers including OpenAI GPT, Anthropic Claude, GLM and DeepSeek. Add model-route policy and evaluation isolation. 1.1 (2026-12-19). Adopt D-5 enterprise qualification, evidence precedence, risk tiers and scoped rollout tests. 1.0 (2026-12-19). Define automatic learning from scoped counters, disposable Rust execution, offline Harness² adaptation, release controls and five-family acceptance |
 
 ## 0. Conventions
 
@@ -165,6 +165,12 @@ Illustrative manifest content. The external release record binds the package dig
 
 
 **FR-RST-08.** Verified means the exact submitted versions passed all mandatory template checks and the applicable artifact release policy. A blocked scan, unavailable checker, missing required output, unknown result or nonterminal execution cannot be verified. Keep local repair diagnostics separate from the fixed code projection. A successful check certifies only the named properties.
+
+**FR-RST-09.** Per D-7 the same Rust binary MUST support explicit standalone adaptation without a supervisor or learning service. A trusted operator selects a family or automatic routing over a local catalog. Support professional, legal, office, web and code. For tied or absent signals use general guidance. Scope workflow, language and model compatible lesson, context reserves and tool visibility to the task. Discovery MUST NOT grant additional privileges. Reject missing mandatory tools before solver dispatch. Leave the default client unchanged when adaptation is disabled.
+
+**FR-RST-10.** In connected mode FR-RUN-05 remains authoritative. Reject inconsistent family, profile or language bindings and reject local catalog overrides. Rust MAY narrow references and lesson selection using exact authenticated assignment signals (adaptiveTriggers). Omission preserves preselected resources. An empty list excludes all conditional resources. Keep the contract, required workflow, mandatory checks and capability ceiling immutable throughout repair.
+
+**FR-RST-11.** Report selection and local check outcomes separately from worker verification. Standalone execution MAY check declared workspace outputs and require a JSON object response. Allow at most one tool-free answer correction within the turn budget. Reject missing, unsafe or unchanged declared outputs without replaying external actions. Never use a local format check to assert independent verification.
 
 | Boundary | Direction and minimal contract | Failure behavior |
 |---|---|---|
@@ -361,6 +367,9 @@ stateDiagram-v2
 | AC-26 | A fragmented call, malformed arguments, quota rejection and a cancelled stream | Replay the transport cases | Execute the complete call once, no partial side effect, no silent rerouting and no reasoning in the projection. |
 | AC-27 | A GPT release and a new revision, adapter or GLM destination | Resolve the previous qualification | Deny inherited eligibility. Run a new paired comparison with the destination as solver. |
 | AC-28 | A hosted response with overlapping token counters and another without usage | Reconcile cost and evaluate promotion | Count each billable unit once, hold missing usage and mark hidden hardware metrics unavailable. |
+| AC-29 | A standalone client with no learner | Run five family prompts, then an ambiguous task | Each request gets its own workflow, ambiguous input gets general guidance and tools remain within operator permissions. |
+| AC-30 | An assignment with constrained resources | Change family or supply a local override, then test matching and absent signals | Reject overrides and mismatches before dispatch. Only eligible resources enter the request. |
+| AC-31 | A local output contract | Return invalid JSON twice, request a tool during correction or reuse a stale output | Stop incomplete within the original budget. No tool executes during correction and no verified verdict is issued. |
 
 ## 12. Risks, decisions and open points
 
@@ -369,6 +378,7 @@ stateDiagram-v2
 - **D-4.** Treat model and checker drift as a new evaluation identity. Deploy lessons per compatible profile. Never claim improvement for any solver from upstream maxima or runtime unit tests.
 - **D-5. Enterprise Internal Qualification (owner decision, 2026-12-19).** An approved independent enterprise suite may qualify a release for a scoped canary when an external benchmark is unavailable or inapplicable. Require security, deterministic tests, independent holdout, regression, risk review and monitored rollout. Preserve official failures and label internal results separately. See FR-EVL-05..08 and FR-REL-07.
 - **D-6. Primary solver choice (owner decision, 2026-12-19).** Lightweight describes the client footprint. Model selection spans local and frontier services. D-5 governs benchmark evidence only and cannot waive route authorization or capability qualification.
+- **D-7. In-process adaptation (owner decision, 2026-12-19).** Integrate selection and local checks into the existing Rust client. A separate local host is unnecessary. Keep centralized learning and offline Harness² recursion outside the production binary. Matching rules, context thresholds and CLI syntax are **(author's call)**.
 - **Q-1.** Before paid activation, register approved model routes, device limits, scope budgets, minimum effects and evaluation sample sizes. Without them, allow only preapproved local fixtures and observation where authorized.
 - **Q-2.** Confirm licensed datasets, jurisdiction and authorized approvers per deployment. Unresolved rights block use of the affected dataset. Apply D-5 only to independently permitted evidence. No automatic cross-tenant transfer.
 - **Left to the builder.** Choose physical table names, compatible queue client, renderer, isolated browser runner and tokenizer library. Preserve the logical keys, evidence restrictions and tests above.

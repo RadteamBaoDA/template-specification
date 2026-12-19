@@ -1,0 +1,189 @@
+"""Offline Harness² adapter. The upstream checkout stays read-only."""
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from run import ROOT, CATALOG, FAMILIES, execute, fixture, grade
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT.parent / "harness2"))
+from harness2.core import tree
+from harness2.core.proposer import Proposer, Reply
+from harness2.core.schedule import mode_token, run_task
+from harness2.core.spec import BenchPrompts, BenchSpec, ChannelSpec
+from harness2.substrate.base import Install, RunRequest, Substrate
+from harness2.substrate.opencode import OPENCODE_SURFACE
+
+PROMPT = "systemprompt.md"
+GENERAL = ("Read the source before calculating.", "Check the JSON shape before returning.")
+DOMAIN = {
+    "professional": ("Separate actuals and forecasts.", "Preserve transaction signs."),
+    "legal": ("Order the amendments by effective sequence.", "Check which clause supersedes earlier terms."),
+    "office": ("Enumerate hidden worksheets.", "Distinguish derived rows from inputs."),
+    "web": ("Compare the target field across snapshots.", "Ignore unrelated page changes."),
+    "code": ("Substitute the argument into the expression.", "Check operator precedence."),
+}
+
+
+class Editor(Proposer):
+    """Deterministic policy. Only static instructions can enter the catalog."""
+
+    def call(self, mission, context_dir, label, **kwargs):
+        context = Path(context_dir)
+        workspace = None
+        if label.startswith("select."):
+            chosen = sorted((context / "candidates").glob("*.md"))[0].stem
+            text = f"<why>Stable anonymous tie break.</why>\n```choice\n{chosen}\n```"
+        elif label.startswith("experience."):
+            text = "NO_ENTRY"
+        else:
+            workspace = context / "harness"
+            path = workspace / PROMPT
+            stage = label.split(".")[0]
+            index = int(stage[-1])-1
+            lines = path.read_text(encoding="utf-8").splitlines()
+            if stage.startswith(("inv", "dom")):
+                lines.append((GENERAL if stage.startswith("inv") else DOMAIN[self.family])[index])
+            else:
+                # Combine only instructions backed by a read and a nonempty delivery.
+                probes = sorted((context / "pool").iterdir())
+                for probe in (reversed(probes) if index else probes):
+                    trajectory = (probe / "rollout.md").read_text(encoding="utf-8")
+                    if "[ACTION] read input.txt" in trajectory and "[OBSERVATION]" in trajectory:
+                        lines.extend((probe / "harness" / PROMPT).read_text(encoding="utf-8").splitlines())
+                lines.append("Verify the requested field against the source.")
+            path.write_text("\n".join(dict.fromkeys(lines)), encoding="utf-8")
+            text = f"<notes>Applied {stage} guidance.</notes>"
+        reply = Reply(label=label, text=text, ok=True, attempts=1, workspace=workspace)
+        self._calls.append(reply)
+        return reply
+
+
+class RustAgentSubstrate:
+    name = "rust"
+
+    def __init__(self, root, binary, launcher):
+        self.root, self.binary, self.launcher = root, binary, launcher
+
+    def surface(self):
+        # Upstream core.prompts recognizes only two surface dialects.
+        return replace(OPENCODE_SURFACE, always_on=(PROMPT,), plugin_dir=None, stubs=())
+
+    def preflight(self):
+        if not self.binary.is_file():
+            raise RuntimeError(f"Missing Rust binary {self.binary}")
+
+    def materialise(self, tree_dir, spec, ctx):
+        workflow = (tree_dir / PROMPT).read_text(encoding="utf-8")
+        digest = hashlib.sha256(workflow.encode()).hexdigest()
+        staging = Path(tempfile.mkdtemp(dir=self.root))
+        catalog = json.loads(CATALOG.read_bytes())
+        catalog[ctx["family"]]["workflow"] = workflow
+        (staging / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+        return Install(staging, digest)
+
+    def execute(self, task_ref, install, run_ids, timeout):
+        return self.launcher(RunRequest(task_ref, tuple(run_ids), timeout), install)
+
+    def read_trajectory(self, stream_path, *, obs_trunc, max_chars, args_trunc=400):
+        result = json.loads(stream_path.read_bytes())
+        action = "[ACTION] read input.txt\n" if result["reads"] else ""
+        observation = "[OBSERVATION] " + result["answer"][:obs_trunc] if result["answer"] else ""
+        return (action + observation)[:max_chars]
+
+
+class Adapter:
+    def __init__(self, args, url, root, family):
+        self.args, self.url, self.root, self.family = args, url, root, family
+        self.substrate = RustAgentSubstrate(root, args.binary, self.launch)
+        if not isinstance(self.substrate, Substrate):
+            raise TypeError("Incompatible Harness² Substrate protocol")
+        self.substrate.preflight()
+        channel = ChannelSpec("opencode", "local/scripted")
+        self.spec = BenchSpec(name="synthetic", runs_root=root/"runs", install_mode="workspace_config",
+                              prompts=BenchPrompts(work=family), channels={"proposer": channel, "selector": channel},
+                              leak_globs=("rubric*", "expected*", "score*"))
+        self.prompt, source, _ = fixture(family, args.seed+1)
+        self.task_files(family).mkdir()
+        (self.task_files(family)/"input.txt").write_text(source, encoding="utf-8")
+        base = json.loads(CATALOG.read_bytes())[family]["workflow"]
+        tree.write_tree(self.substrate.surface(), {PROMPT: base}, self.base_harness(), stubs=False)
+        self.runs = {}
+
+    def tasks(self, split="all"):
+        return [self.family]
+
+    def domain_of(self, task_id):
+        return self.family
+
+    def task_prompt(self, task_id):
+        return self.prompt
+
+    def task_files(self, task_id):
+        return self.root/"source"
+
+    def base_harness(self):
+        return self.root/"base"
+
+    def validate_tree(self, harness):
+        if set(harness) != {PROMPT} or not 0 < len(harness[PROMPT].encode()) <= 4096:
+            raise ValueError("Only the bounded workflow is editable")
+
+    def launch(self, request, install):
+        source = (self.task_files(request.task_ref)/"input.txt").read_text(encoding="utf-8")
+        directories = []
+        for rid in request.run_ids:
+            path = self.root/"executions"/rid
+            path.mkdir(parents=True)
+            catalog = install.staging_dir/"catalog.json"
+            result = execute(self.args, self.url, self.prompt, source, catalog, request.timeout)
+            (path/"stream.json").write_text(json.dumps(result), encoding="utf-8")
+            self.runs[path.name] = (result, catalog, install.fingerprint)
+            directories.append(path)
+        return directories
+
+    def execute(self, task_id, harness_dir, run_id, *, timeout=None):
+        install = self.substrate.materialise(harness_dir or self.base_harness(), self.spec, {"family": self.family})
+        return self.substrate.execute(task_id, install, [run_id], timeout or self.args.timeout)[0]
+
+    def delivered(self, run_dir):
+        return bool(self.deliverable_text(run_dir))
+
+    def trajectory(self, run_dir, *, obs_trunc):
+        return self.substrate.read_trajectory(run_dir/"stream.json", obs_trunc=obs_trunc, max_chars=8000)
+
+    def deliverable_text(self, run_dir):
+        result = json.loads((run_dir/"stream.json").read_bytes())
+        return result["answer"] if result["exit"] == 0 else ""
+
+    def deliverable_files(self, run_dir):
+        return {"answer.txt": self.deliverable_text(run_dir)}
+
+
+def study(args, url):
+    rows = []
+    for family in ([args.family] if args.family else FAMILIES):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = Adapter(args, url, Path(tmp), family)
+            editor = Editor(adapter.spec.channels["proposer"])
+            editor.family = family
+            mode = mode_token(args.mode)
+            result = run_task(family, args.k, adapter=adapter, prop=editor,
+                              runs_root=adapter.spec.runs_root, modes=(mode,), seed=args.seed)
+            selected = result.selections[mode]
+            if result.status != "ok" or selected.get("chosen_tree_is_base"):
+                raise RuntimeError((result.errors, result.modes, selected))
+            label = selected["chosen_label"]
+            catalog = adapter.runs[label][1]
+            prompt, source, expected = fixture(family, args.seed)
+            final = execute(args, url, prompt, source, catalog)
+            _, _, reference = fixture(family, args.seed+1)
+            probes = {name: dict(**run, workflow_sha256=digest, passed=grade(run, reference, family))
+                      for name, (run, _, digest) in sorted(adapter.runs.items())}
+            rows.append(dict(family=family, k=args.k, mode=args.mode, selected=label, development=probes,
+                             workflow=json.loads(catalog.read_bytes())[family]["workflow"],
+                             passed=grade(final, expected, family), **final))
+    return rows

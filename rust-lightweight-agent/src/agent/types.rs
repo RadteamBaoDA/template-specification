@@ -102,6 +102,30 @@ pub struct AgentToolResult {
     rename_all_fields = "camelCase"
 )]
 pub enum AgentEvent {
+    AdaptiveSelection {
+        analysis:crate::adaptive::Analysis,
+        revision:String,
+        active:usize,
+        deferred:usize,
+        steps:Vec<String>,
+    },
+    AdaptiveMetrics {
+        outcome:String,
+        requests:usize,
+        tool_calls:usize,
+        tool_errors:usize,
+        retries:usize,
+        repairs:usize,
+        checks:usize,
+        compressed_observations:usize,
+        elapsed_ms:u64,
+    },
+    AdaptiveProgress {
+        family: String,
+        stage: String,
+        compact: bool,
+        lesson: bool,
+    },
     AgentStart,
     AgentEnd {
         messages: Vec<Message>,

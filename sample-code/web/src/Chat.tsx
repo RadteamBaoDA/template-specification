@@ -95,6 +95,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
     if (activeId === null) return;
     dispatch({ type: "reset" });
     setConnectionError(null);
+    setActionError(null);
     setLocked([]);
     let closed = false;
     let source: EventSource | null = null;
@@ -117,6 +118,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
           dispatch({ type: "event", event });
           if (event.type === "run.finished") {
             closed = true;
+            setActionError(null);
             source?.close();
             void refreshSessions();
           }
@@ -142,7 +144,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   }, [run.text, run.tools]);
 
   const pending: InteractionView[] = Object.values(run.interactions).filter(
-    (i) => i.status === "pending" && !locked.includes(i.requestId),
+    (i) => !run.finished && run.status !== "cleaning" && i.status === "pending" && !locked.includes(i.requestId),
   );
   const pendingKey = pending.map((i) => i.requestId).join(",");
   // Move focus to a newly pending response so the operator can act on it.
@@ -191,12 +193,19 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
 
   async function reply(i: InteractionView, extra: Partial<InteractionReply>, decision: string) {
     if (activeId === null) return;
+    setActionError(null);
     setLocked((l) => [...l, i.requestId]); // disable now so a double click cannot send twice
     try {
       await respondInteraction(activeId, { requestId: i.requestId, decision, ...extra });
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setActionError("Already answered (another tab or expired).");
+        if (err.message === "agent_reconnecting") {
+          setLocked((l) => l.filter((id) => id !== i.requestId));
+          setActionError("Agent reconnecting. Try your reply again once connected.");
+        } else {
+          setActionError(err.message === "not_live" ? "This run is no longer active." : "Already answered (another tab or expired).");
+          void refreshSessions();
+        }
       } else if (err instanceof ApiError && err.status === 502) {
         setActionError("Delivery uncertain: the reply was not confirmed, so the run will fail.");
       } else {
@@ -298,6 +307,10 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
                   {t.isError ? " · error" : ""}
                 </summary>
                 <p>{t.summary}</p>
+                {t.preview && <pre>{t.preview}</pre>}
+                {t.outputBytes !== undefined && <p>Output: {t.outputBytes} bytes{t.truncated ? " (truncated)" : ""}</p>}
+                {t.exitCode !== undefined && <p>Exit code: {t.exitCode}</p>}
+                {t.durationMs !== undefined && <p>Duration: {t.durationMs} ms</p>}
               </details>
             ))}
           </div>
@@ -358,7 +371,9 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
             ))}
           </ol>
           {run.errorCode && <p>Error: {run.errorCode}</p>}
-          {run.elapsedMs !== undefined && <p>Elapsed: {(run.elapsedMs / 1000).toFixed(1)} s</p>}
+          {run.finished
+            ? run.elapsedMs !== undefined && <p>Elapsed: {(run.elapsedMs / 1000).toFixed(1)} s</p>
+            : activeSession?.createdAt && <Elapsed start={activeSession.createdAt} />}
           <h2>Usage</h2>
           <p>Input tokens: {run.usage?.inputTokens ?? "unknown"}</p>
           <p>Output tokens: {run.usage?.outputTokens ?? "unknown"}</p>
@@ -378,6 +393,15 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
       </div>
     </div>
   );
+}
+
+function Elapsed({ start }: { start: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <p>Elapsed: {Math.max(0, Math.floor((now - start) / 1000))} s</p>;
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -401,8 +425,8 @@ function InteractionCard({
   const multi = interaction.multiSelect === true;
   const freeText = interaction.allowFreeText === true;
   const label = KIND_LABEL[interaction.kind] ?? "Request";
-  // With choices a selection is required; without them the typed answer is required when free text is offered.
-  const missingAnswer = choices.length > 0 ? picked.length === 0 : freeText && text.trim().length === 0;
+  // A question may accept a choice, text or both.
+  const missingAnswer = picked.length === 0 && (!freeText || !text.trim());
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   return (
     <div className="interaction">
@@ -414,6 +438,7 @@ function InteractionCard({
           className="actions"
           onSubmit={(e) => {
             e.preventDefault();
+            if (missingAnswer) return;
             onReply({ text: freeText && text ? text : undefined, selected: picked.length > 0 ? picked : undefined }, "submit");
           }}
         >

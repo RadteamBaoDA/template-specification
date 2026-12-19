@@ -1,0 +1,32 @@
+{
+  "professional": {
+    "signals": ["report","báo cáo","revenue","doanh thu","budget","ngân sách","quarterly","forecast","financial analysis"],
+    "workflow": "Identify the decision and source periods. Reconcile subtotals against the source data. Deliver a concise recommendation with assumptions and a traceable appendix.",
+    "tools": ["read","write","grep","find","edit","ls"],
+    "lessons": [{"trigger":"doanh thu","language":"vi","text":"Đối chiếu tổng doanh thu với các dòng chi tiết, không cộng lại dòng tổng."}]
+  },
+  "legal": {
+    "signals": ["legal","contract","hợp đồng","điều khoản","pháp lý","antitrust","litigation","statute","luật"],
+    "workflow": "Establish jurisdiction and scope. Read authorized primary sources. Map each material claim to a pinpoint citation and verify the cited passage. Distinguish missing authority from contrary evidence.",
+    "tools": ["read","grep","find","write","ls"],
+    "lessons": [{"trigger":"contract","language":"en","text":"Cross-check defined terms and amendments before relying on a clause."}]
+  },
+  "office": {
+    "signals": ["xlsx","docx","pptx","excel","spreadsheet","workbook","worksheet","bảng tính","powerpoint","word document","xuất word"],
+    "workflow": "Inventory inputs, sheets and requested outputs. Use an available document or spreadsheet helper for binary formats. Reconcile formulas and totals, reopen outputs and check coverage. Report missing capabilities instead of fabricating files.",
+    "tools": ["read","write","find","ls","edit"],
+    "lessons": [{"trigger":"excel","language":"vi","text":"Kiểm tra cả sheet ẩn và loại trừ dòng tổng khi cộng dữ liệu."},{"trigger":"excel","language":"en","text":"Inspect hidden sheets and exclude derived totals from aggregation."}]
+  },
+  "web": {
+    "signals": ["website","web","browser","trình duyệt","trang web","click","playwright","url"],
+    "workflow": "Record initial page state. Use authorized browser tools. Check the actual change after an action, not just existing text. Never replay an uncertain external action.",
+    "tools": ["read","web_fetch","write"],
+    "lessons": []
+  },
+  "code": {
+    "signals": ["code","rust","compiler","debug","refactor","cargo","unit test","bug","source code","mã nguồn","lập trình"],
+    "workflow": "Reproduce the issue, inspect the relevant source, make the smallest correct change, run targeted tests and review the diff. Report unrun checks explicitly.",
+    "tools": ["read","grep","edit","bash","powershell","write","find","ls","shell_output","shell_kill"],
+    "lessons": []
+  }
+}

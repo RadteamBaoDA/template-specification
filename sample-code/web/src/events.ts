@@ -12,6 +12,11 @@ export interface ToolView {
   summary: string;
   status: "running" | "finished";
   isError?: boolean;
+  durationMs?: number;
+  exitCode?: number;
+  outputBytes?: number;
+  preview?: string;
+  truncated?: boolean;
 }
 
 export interface Choice {
@@ -119,6 +124,11 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
         name: str(d.name) || prev?.name || "",
         summary: str(d.summary) || prev?.summary || "",
         status: event.type === "tool.finished" ? ("finished" as const) : (prev?.status ?? "running"),
+        durationMs: num(d.durationMs) ?? prev?.durationMs,
+        exitCode: num(d.exitCode) ?? prev?.exitCode,
+        outputBytes: num(d.outputBytes) ?? prev?.outputBytes,
+        preview: str(d.preview) || prev?.preview,
+        truncated: d.truncated === true || prev?.truncated,
         ...(event.type === "tool.finished" ? { isError: d.isError === true } : {}),
       };
       return { ...base, tools: { ...state.tools, [id]: { ...prev, ...next } } };
@@ -174,6 +184,10 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
       return {
         ...base,
         finished: true,
+        status: str(d.outcome),
+        interactions: Object.fromEntries(Object.entries(state.interactions).map(([id, item]) =>
+          [id, item.status === "pending" ? { ...item, status: "resolved", resolution: "cancelled" } : item]
+        )),
         outcome: str(d.outcome),
         cleanup: str(d.cleanup),
         elapsedMs: num(d.elapsedMs) ?? undefined,

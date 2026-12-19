@@ -366,3 +366,38 @@ async fn contract_precedence() {
             .contains("HOSTILE_AGENTS_INJECTION_MARKER")
     );
 }
+
+#[test]
+fn connected_selects_only_approved_resources_and_rejects_family_drift() {
+    let tmp = achl_support::TempDir::new("adaptive-connected");
+    let (assignment, pkg) = write_prompt_fixture(
+        &tmp.path,
+        "http://localhost:9999",
+        Some(("local-q4", "en", vec!["OFFICE_COVERAGE"])),
+        "workflow",
+        vec![
+            json!({"id":"ref@1","kind":"reference","path":"refs/r.md","bytes":5,"sha256":sha256_hex(b"extra"),"triggers":["OFFICE_COVERAGE"]}),
+        ],
+    );
+    let mut a: Value = serde_json::from_slice(&fs::read(&assignment).unwrap()).unwrap();
+    let load = |v: &Value| {
+        fs::write(&assignment, serde_json::to_vec(v).unwrap()).unwrap();
+        load_launch(&assignment, &pkg)
+    };
+    a["adaptiveTriggers"] = json!(["OTHER"]);
+    let sections = trusted_sections(&load(&a).unwrap()).unwrap();
+    assert_eq!(sections.len(), 3);
+    assert!(!sections[2].contains("Reference"));
+    a["adaptiveTriggers"] = json!(["OFFICE_COVERAGE"]);
+    let sections = trusted_sections(&load(&a).unwrap()).unwrap();
+    assert!(sections[2].contains("Reference [ref@1]"));
+    assert_eq!(sections.len(), 4);
+    let mut wrong = a.clone();
+    wrong["contract"]["family"] = json!("legal");
+    assert_eq!(load(&wrong).unwrap_err(), LaunchError::InvalidAssignment);
+    a["catalog"][3]["language"] = json!("vi");
+    assert_eq!(
+        trusted_sections(&load(&a).unwrap()).unwrap_err(),
+        LaunchError::LanguageMismatch
+    );
+}
