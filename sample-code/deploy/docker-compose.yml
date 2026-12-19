@@ -7,10 +7,32 @@
 # (agent-base and agent-bench are build-only; they are never run as containers.)
 
 services:
+  # Egress firewall for sandboxes on the default bridge (docker0). Why: Docker Desktop does not isolate bridge networks,
+  # and host.docker.internal reaches every Windows loopback listener (the published UI gateway, unrelated tools);
+  # on Linux this also keeps sandboxes off the LAN. Rules: sandbox-firewall.sh (private/CGNAT/link-local destinations
+  # dropped, DNS to the VM resolvers and established replies allowed; the proxy on 172.17.0.1 is INPUT, stays reachable).
+  # They live in the VM/host netns until reboot or Docker restart and are re-applied on every `up`.
+  # Needs NET_ADMIN in the host netns (operator trust, like the docker socket below).
+  sandbox-firewall:
+    image: agent-sample-firewall:local
+    build:
+      dockerfile_inline: |
+        FROM alpine:3.21
+        RUN apk add --no-cache iptables
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    restart: "no"
+    volumes:
+      - ./sandbox-firewall.sh:/sandbox-firewall.sh:ro
+    command: ["sh", "/sandbox-firewall.sh"]
+
   opensandbox-server:
     image: opensandbox/server:release-1.3.1
     network_mode: host
     restart: unless-stopped
+    depends_on:
+      sandbox-firewall:
+        condition: service_completed_successfully
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./opensandbox.toml:/etc/opensandbox/config.toml:ro
@@ -45,10 +67,11 @@ services:
   # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the docker0 gateway (bridge sandboxes reach it) and the
   # management listener stays on loopback (bridge sandboxes cannot). Running this on the Windows/macOS host instead
   # would make host.docker.internal expose the management port to sandboxes.
-  # The docker socket is for this operator-side runner only (preflight docker checks); sandboxes never get it.
+  # The docker socket gives this runner root-equivalent control of the Docker daemon (same as the server): the runner
+  # image must be trusted. It is operator-side only (preflight docker checks); sandboxes never get it.
   e2e:
     profiles: ["e2e"]
-    image: agent-sample-e2e:local
+    image: agent-sample-app:local
     build:
       context: ..
       dockerfile: deploy/Dockerfile.e2e
@@ -70,5 +93,86 @@ services:
       # Placeholder: e2e.ts replaces the allowlist with its own fixture.
       AGENT_PROVIDER_ALLOWLIST: https://allowed.example.test/v1
 
+  # Long-running app (management UI + API + model proxy) for MANUAL testing from the host browser:
+  #   docker compose --profile app up -d     then open http://127.0.0.1:8790 and log in with AGENT_OPERATOR_TOKEN.
+  # Same image as e2e. Host network = the Docker VM netns, so the proxy binds the docker0 gateway (172.17.0.1:8788)
+  # for sandboxes and the management listener stays on the VM's 127.0.0.1 (bridge sandboxes cannot reach it).
+  # e2e and app both use 172.17.0.1:8788: never run them at the same time.
+  # No docker socket here: the app drives sandboxes only through the OpenSandbox API.
+  app:
+    profiles: ["app"]
+    image: agent-sample-app:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.e2e
+    command: ["npm", "run", "dev"]
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      opensandbox-server:
+        condition: service_healthy
+    volumes:
+      - app-data:/app/data
+    environment:
+      AGENT_DB_PATH: /app/data/agent.sqlite
+      AGENT_MGMT_PORT: "8787"
+      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.17.0.1}
+      AGENT_PROXY_PORT: "8788"
+      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.17.0.1}:8788/v1
+      OPEN_SANDBOX_DOMAIN: 127.0.0.1:8080
+      OPEN_SANDBOX_PROTOCOL: http
+      OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:?set OPEN_SANDBOX_API_KEY}
+      AGENT_SANDBOX_IMAGE: ${AGENT_SANDBOX_IMAGE:-agent-sample-rust:local}
+      # Persistent: the SQLite provider keys are encrypted with this master key. Empty = app fails fast at startup.
+      AGENT_OPERATOR_TOKEN: ${AGENT_OPERATOR_TOKEN:-}
+      AGENT_MASTER_KEY_B64: ${AGENT_MASTER_KEY_B64:-}
+      AGENT_PROVIDER_ALLOWLIST: ${AGENT_PROVIDER_ALLOWLIST:-}
+      AGENT_TRUSTED_LOCAL_URLS: ${AGENT_TRUSTED_LOCAL_URLS:-}
+    healthcheck:
+      # Any HTTP answer counts; the guard accepts Host 127.0.0.1:8787.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(()=>process.exit(0),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Host access to the management port without exposing it to sandboxes. Chain:
+  #   Windows browser -> 127.0.0.1:${AGENT_UI_PORT:-8790} (published by mgmt-gateway, loopback only; 8787 may be taken on the Windows host)
+  #   -> mgmt-gateway (own network "mgmt-gw", NOT the default bridge sandboxes use)
+  #   -> unix socket on volume mgmt-sock -> mgmt-bridge (host netns) -> app 127.0.0.1:8787.
+  # Sandbox isolation from the gateway (172.28.250.2:8787) and host.docker.internal:8790 is enforced by sandbox-firewall
+  # (Docker Desktop does not isolate bridges by itself). Re-check: README section 7.
+  mgmt-bridge:
+    profiles: ["app"]
+    image: alpine/socat:1.8.0.3
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    volumes:
+      - mgmt-sock:/sock
+    command: ["UNIX-LISTEN:/sock/mgmt.sock,fork,unlink-early,mode=600", "TCP:127.0.0.1:8787"]
+
+  mgmt-gateway:
+    profiles: ["app"]
+    image: alpine/socat:1.8.0.3
+    restart: unless-stopped
+    depends_on:
+      - mgmt-bridge
+    networks: [mgmt-gw]
+    ports:
+      - "127.0.0.1:${AGENT_UI_PORT:-8790}:8787"
+    volumes:
+      - mgmt-sock:/sock
+    command: ["TCP-LISTEN:8787,fork,reuseaddr", "UNIX-CONNECT:/sock/mgmt.sock"]
+
 volumes:
   opensandbox-state: {}
+  app-data: {}
+  mgmt-sock: {}
+
+networks:
+  mgmt-gw:
+    ipam:
+      config:
+        - subnet: 172.28.250.0/24

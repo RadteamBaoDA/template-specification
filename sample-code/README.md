@@ -83,7 +83,7 @@ docker compose up -d opensandbox-server
 curl -sf http://127.0.0.1:8080/health
 ```
 
-The server mounts `/var/run/docker.sock`, which gives it root-equivalent control of the host Docker daemon. Sandboxes get no socket and no host mounts.
+The server mounts `/var/run/docker.sock`, which gives it root-equivalent control of the host Docker daemon. Sandboxes get no socket and no host mounts. The e2e runner (section 5) also mounts the socket: the same root-equivalent control, so its image must be trusted. The `app` service has no socket.
 
 Then set the app environment (same key, loopback management):
 
@@ -98,7 +98,7 @@ AGENT_PROXY_PUBLIC_URL=http://172.17.0.1:8788/v1
 
 The management listener stays on `127.0.0.1`. Only the proxy is bound to the bridge gateway, so bridge sandboxes can reach it.
 
-Smoke test the API (**(unverified)** until run on a host):
+Smoke test the API. On Docker Desktop the server binds the Docker VM's `127.0.0.1`, so run it in the VM netns (`docker run --rm --network host curlimages/curl ...`, key via `--env-file deploy/.env`, never echoed); on Linux the commands below work as written:
 
 ```bash
 KEY=$OPEN_SANDBOX_API_KEY
@@ -116,13 +116,13 @@ Teardown: `docker compose down` stops the server and keeps its state volume. `do
 
 **Why port 8080:** the OpenSandbox Docker bridge publishes raw host ports only for container ports 8080 and 44772 (execd). Other sandbox ports come back as an HTTP `/proxy/` path, which the TLS client cannot use, so `wss-serve` listens on 8080 in the sandbox.
 
-**Docker Desktop / WSL (verified 2026-12-19, Docker Desktop 29.10.1, Compose v5.8.1):** the compose file works unchanged: the server uses `network_mode: host` inside the Docker VM (127.0.0.1:8080), and sandbox ports publish on the VM's 127.0.0.1 (`getEndpoint(8080)` returned `127.0.0.1:4xxxx`). The docker0 gateway in the VM is `172.17.0.1`. The live E2E must run **in that VM network namespace** too, so it is a compose service (`e2e`, `network_mode: host`, profile `e2e`) and not a process on Windows: from Windows, `host.docker.internal` would expose the management port to sandboxes, which the sandbox probe rejects. The runner gets the docker socket (operator side, preflight only); sandboxes never do.
+**Docker Desktop / WSL (verified 2026-12-19, Docker Desktop 29.10.1, Compose v5.8.1):** the compose file works unchanged: the server uses `network_mode: host` inside the Docker VM (127.0.0.1:8080), and sandbox ports publish on the VM's 127.0.0.1 (`getEndpoint(8080)` returned `127.0.0.1:4xxxx`). The docker0 gateway in the VM is `172.17.0.1`. The live E2E must run **in that VM network namespace** too, so it is a compose service (`e2e`, `network_mode: host`, profile `e2e`) and not a process on Windows: from Windows, `host.docker.internal` would expose the management port to sandboxes, which the sandbox probe rejects. The runner gets the docker socket (root-equivalent control of the daemon, like the server; trust the runner image; operator side, preflight only); sandboxes never do. Keep Docker Desktop's "Enable host networking" **disabled**: it may forward VM loopback listeners to Windows, where `host.docker.internal` reaches them (**(unverified)** mechanism).
 
 ```bash
 cd sample-code/deploy
 (umask 077; printf 'OPEN_SANDBOX_API_KEY=%s\n' "$(openssl rand -hex 32)" > .env)
 docker compose --profile build build          # agent-sample-rust:local (~1 min) and agent-sample-bench:local (~3 min)
-docker compose --profile e2e build e2e        # agent-sample-e2e:local (first build ~21 min: Chromium + apt deps)
+docker compose --profile e2e build e2e        # agent-sample-app:local (first build ~21 min: Chromium + apt deps)
 docker compose up -d opensandbox-server
 docker compose --profile e2e run --rm e2e     # live E2E; evidence in sample-code/reports/e2e-<ts>/
 docker compose down                           # keeps images and the state volume
@@ -141,6 +141,26 @@ Result of that run: preflight ok, Playwright 6 passed, `providerRequests` 7, 5 s
 - No network egress control is set in the image. Harness² recommends blocking `huggingface.co`, `hf.co` and `github.com` during runs; enforce that outside the image.
 
 Q-1 (server/SDK compatibility, label lookup, deletion semantics) is **open**. The live check in section 9 is the test for it.
+
+### Manual testing on Docker Desktop
+
+Runs the built app (BE + web UI + model proxy) as a long-lived stack; the browser on the Windows host reaches it at **http://127.0.0.1:8790** (`AGENT_UI_PORT` overrides; 8787 is often taken on the host; URL form `http://127.0.0.1:${AGENT_UI_PORT:-8790}`).
+
+1. `deploy/.env` needs `OPEN_SANDBOX_API_KEY`, `AGENT_OPERATOR_TOKEN` (>= 32 chars), `AGENT_MASTER_KEY_B64` (32 bytes base64; **keep it, the SQLite provider keys are encrypted with it**) and `AGENT_PROVIDER_ALLOWLIST`. Set the allowlist to your real provider base URL (for example `https://api.example.com/v1`); the placeholder `https://provider.example/v1` rejects everything real. Local models: `AGENT_TRUSTED_LOCAL_URLS`.
+2. `docker compose --profile build build && docker compose --profile app up -d --build` (needs `agent-sample-rust:local`).
+3. Open the URL, log in with `AGENT_OPERATOR_TOKEN`, add the provider and its key in the UI, start a session.
+4. Stop: `docker compose --profile app down` (keeps the `app-data` volume: providers and sessions). Do not run the e2e profile at the same time: both bind `172.17.0.1:8788`.
+
+Chain: browser -> `mgmt-gateway` (socat, own network `mgmt-gw`, published on host loopback only) -> unix socket on volume `mgmt-sock` -> `mgmt-bridge` (socat, Docker VM host netns) -> management listener on the VM's `127.0.0.1:8787`.
+
+**Sandbox isolation (verified 2026-12-19).** Docker Desktop does not isolate bridge networks, and `host.docker.internal` reaches every Windows loopback listener. The `sandbox-firewall` compose service (host netns, `NET_ADMIN`, runs before the server; script `deploy/sandbox-firewall.sh`) therefore drops traffic from `docker0` to private/CGNAT/link-local ranges, allowing only established replies and DNS to the VM resolvers. The proxy on `172.17.0.1:8788` is VM-local (INPUT) and stays open. Rules live until reboot or Docker restart and are re-applied on each `up`. The default bridge has no IPv6; `host.docker.internal` over IPv6 (`fdc4:...::254`) was closed too. Negative test (expect only 8788 and egress open):
+
+```bash
+GW=$(docker inspect deploy-mgmt-gateway-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+docker run --rm alpine sh -c "for t in $GW:8787 host.docker.internal:8790 host.docker.internal:8787 172.17.0.1:8787 172.17.0.1:8080 172.17.0.1:8788 1.1.1.1:443; do nc -z -w2 \${t%:*} \${t#*:} && echo \"\$t OPEN\" || echo \"\$t closed\"; done"
+```
+
+Result with the firewall: gateway, `host.docker.internal:8790/8787`, `172.17.0.1:8787/8080` closed; `172.17.0.1:8788`, internet and DNS open; e2e 6/6 green. The operator token still protects `/api`.
 
 ## 6. Proxy bind address on Linux
 

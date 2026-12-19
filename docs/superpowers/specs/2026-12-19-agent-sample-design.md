@@ -3,11 +3,12 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-ASAMPLE-001 |
-| Version | 0.4 |
+| Version | 0.5 |
 | Date | 2026-12-19 |
 | Audience | Application, runtime and evaluation engineers |
 | Language | English (normative) |
 | Status | Draft for owner review |
+| Change note | v0.5 clarifies that AR-2 also lets the operator-side e2e runner mount the Docker socket, and adds a sandbox egress firewall on the default bridge (deploy). |
 | Change note | v0.4 moves wss-serve to container port 8080 (D-5) and clarifies that AR-2 covers agent sandboxes, not the OpenSandbox server. |
 | Change note | v0.3 adopts Node.js and Express for the API, SSE and model proxy. The sample E2E launcher uses TypeScript. |
 | Change note | v0.2 adds design alternatives, data ownership, wire examples and recovery rules. |
@@ -24,7 +25,7 @@ A developer can configure a model, send a prompt, follow the Rust agent and answ
 | ID | Boundary |
 |---|---|
 | AR-1 | A provider key MUST never reach a sandbox, browser response, event, URL or log. |
-| AR-2 | Failure to create a sandbox MUST NOT trigger host execution. No host workspace or Docker socket mounts in agent sandboxes; the OpenSandbox server itself necessarily mounts the Docker socket (`sample-code/deploy/docker-compose.yml`) **(author's call)**. |
+| AR-2 | Failure to create a sandbox MUST NOT trigger host execution. No host workspace or Docker socket mounts in agent sandboxes; the OpenSandbox server and the operator-side e2e runner necessarily mount the Docker socket (`sample-code/deploy/docker-compose.yml`) **(author's call)**. |
 | AR-3 | Tests MUST NOT launch benchmark setup, downloads, paid model calls or grading. |
 | AR-4 | No production tenancy, HA, RAG, workspace restoration, learning loop or shared untrusted execution. Require SPEC-AGSBX-001 §6.5 isolation and egress before any such deployment. |
 
