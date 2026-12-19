@@ -233,6 +233,16 @@ pub struct HarnessUsageSummary {
     pub cost: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AchlRunMetrics {
+    pub turns: u64,
+    pub tool_calls: u64,
+    pub invalid_calls: u64,
+    pub repairs: u64,
+    pub usage_known: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessStateSnapshot {
@@ -267,6 +277,9 @@ pub struct HarnessStateSnapshot {
     pub session_file: Option<String>,
     /// D-22: the last run was stopped by the `max_turns` cap.
     pub max_turns_reached: bool,
+    /// Bounded numeric/boolean counters for ACHL projection (`None` in non-ACHL mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub achl_metrics: Option<AchlRunMetrics>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -350,6 +363,10 @@ pub struct AchlRunBudget {
     pub remaining_tool_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub deadline_unix_secs: Option<u64>,
     failed_actions: Arc<Mutex<BTreeMap<(String, String), usize>>>,
+    pub prompts_started: u64,
+    pub tool_calls_count: u64,
+    pub invalid_calls_count: u64,
+    pub usage_known: bool,
 }
 
 impl AchlRunBudget {
@@ -365,6 +382,10 @@ impl AchlRunBudget {
             )),
             deadline_unix_secs,
             failed_actions: Arc::new(Mutex::new(BTreeMap::new())),
+            prompts_started: 0,
+            tool_calls_count: 0,
+            invalid_calls_count: 0,
+            usage_known: true,
         }
     }
 
@@ -1358,6 +1379,13 @@ impl Harness {
             allowed_commands: perm.allowed_commands,
             pending_interactions: perm.pending_count,
             max_turns_reached: self.max_turns_reached,
+            achl_metrics: self.achl_budget.as_ref().map(|b| AchlRunMetrics {
+                turns: self.turns as u64,
+                tool_calls: b.tool_calls_count,
+                invalid_calls: b.invalid_calls_count,
+                repairs: b.prompts_started.saturating_sub(1),
+                usage_known: b.usage_known && self.turns > 0,
+            }),
             mcp_resources_count: self
                 .mcp_manager
                 .as_ref()
@@ -1494,7 +1522,7 @@ impl Harness {
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
         if self.config.achl.is_some() {
-            if let Some(ref budget) = self.achl_budget {
+            if let Some(ref mut budget) = self.achl_budget {
                 if budget.is_expired() {
                     cancel.cancel();
                     return Err("deadline_expired: assignment TTL elapsed".into());
@@ -1502,6 +1530,7 @@ impl Harness {
                 if budget.remaining_turns.load(Ordering::SeqCst) == 0 {
                     return Err("budget_exhausted: no remaining model turns".into());
                 }
+                budget.prompts_started = budget.prompts_started.saturating_add(1);
             }
             // ACHL: user text is literal data. No slash expansion, hooks, skill grants or model overrides.
             let prompt_msg = make_user_message(input);
@@ -1885,8 +1914,18 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
                 self.pending_tool_calls.insert(tool_call_id.clone());
             }
-            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                is_error,
+                ..
+            } => {
                 self.pending_tool_calls.remove(tool_call_id);
+                if let Some(ref mut budget) = self.achl_budget {
+                    budget.tool_calls_count = budget.tool_calls_count.saturating_add(1);
+                    if *is_error {
+                        budget.invalid_calls_count = budget.invalid_calls_count.saturating_add(1);
+                    }
+                }
             }
             AgentEvent::MessageEnd { message } => {
                 self.messages_out.push(message.clone());
@@ -1898,9 +1937,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     if let Some(err) = metadata.get("errorMessage").and_then(Value::as_str) {
                         *self.error_message = Some(err.to_owned());
                     }
+                    let mut saw_usage = false;
                     if let Some(raw_usage) = metadata.get("usage")
                         && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
                     {
+                        saw_usage = true;
                         let _ = add_usage_to_totals(self.usage, &parsed);
                         let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
                         if total_prompt > 0 {
@@ -1908,6 +1949,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                             let delta_msgs = estimate_context_tokens(&self.messages_out);
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
+                    }
+                    if !saw_usage
+                        && let Some(ref mut budget) = self.achl_budget
+                    {
+                        budget.usage_known = false;
                     }
                 }
                 if let Some((path, header)) = &self.checkpoint {

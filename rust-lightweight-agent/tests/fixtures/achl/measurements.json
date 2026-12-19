@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "valid": [
+    {
+      "schema": 1,
+      "outcome": "incomplete",
+      "code": "OFFICE_COVERAGE",
+      "turns": 8,
+      "toolCalls": 9,
+      "invalidCalls": 1,
+      "inputTokens": 7200,
+      "outputTokens": 840,
+      "durationMs": 18300,
+      "repairs": 1
+    },
+    {
+      "schema": 1,
+      "outcome": "verified",
+      "code": "OK",
+      "turns": 4,
+      "toolCalls": 3,
+      "invalidCalls": 0,
+      "inputTokens": 1200,
+      "outputTokens": 240,
+      "durationMs": 4100,
+      "repairs": 1,
+      "firstCode": "OFFICE_COVERAGE"
+    }
+  ],
+  "invalid": [
+    {
+      "label": "unknown_field",
+      "payload": {
+        "schema": 1,
+        "outcome": "incomplete",
+        "code": "OFFICE_COVERAGE",
+        "turns": 1,
+        "toolCalls": 1,
+        "invalidCalls": 0,
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "durationMs": 500,
+        "repairs": 0,
+        "tenantId": "must-never-appear"
+      }
+    },
+    {
+      "label": "negative_count",
+      "payload": {
+        "schema": 1,
+        "outcome": "incomplete",
+        "code": "OFFICE_COVERAGE",
+        "turns": -1,
+        "toolCalls": 1,
+        "invalidCalls": 0,
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "durationMs": 500,
+        "repairs": 0
+      }
+    },
+    {
+      "label": "unexpected_free_string_code",
+      "payload": {
+        "schema": 1,
+        "outcome": "incomplete",
+        "code": "SECRET_SENTINEL_ACHL_9F3A",
+        "turns": 1,
+        "toolCalls": 1,
+        "invalidCalls": 0,
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "durationMs": 500,
+        "repairs": 0
+      }
+    },
+    {
+      "label": "oversized_tokens",
+      "payload": {
+        "schema": 1,
+        "outcome": "incomplete",
+        "code": "CAPACITY",
+        "turns": 1,
+        "toolCalls": 1,
+        "invalidCalls": 0,
+        "inputTokens": 9999999999,
+        "outputTokens": 10,
+        "durationMs": 500,
+        "repairs": 0
+      }
+    }
+  ]
+}
