@@ -7,6 +7,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,11 +15,16 @@ const CHECK_DIR = process.env.CHECK_DIR || "/check";
 const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
 const SCAN_PY = process.env.CHECKER_SCAN_PY || path.join(CHECKER_DIR, "scan.py");
 const PYTHON = process.env.CHECKER_PYTHON || "python3";
-const SCAN_TIMEOUT_MS = 60_000;
-const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || 90_000;
+// Budget: the host allows 120 s for the whole run (see CHECKER_BUDGET in app/sandbox.ts); scan 15 s + runner 30 s here.
+export const SCAN_TIMEOUT_MS = 15_000;
+export const RUNNER_TIMEOUT_MS_DEFAULT = 30_000;
+const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNER_TIMEOUT_MS_DEFAULT;
 const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
 const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
-const UNPRIVILEGED = 1000;
+export const UNPRIVILEGED = 1000;
+// The scan reads untrusted files, so it runs as its own uid: it cannot signal or ptrace the root run-checks or the
+// uid-1000 runner, and cannot write the root-owned /check.
+export const SCAN_UID = 1001;
 const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
 const VERDICTS = ["pass", "fail", "unavailable"];
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -89,16 +95,33 @@ export function extractTar(tarPath, dest) {
   }
 }
 
-// Scan output is parsed as JSON; spawn error, timeout or non-JSON output all become scan_failed.
+export function scanSpawnOptions(root, tmp) {
+  return {
+    encoding: "utf8",
+    timeout: SCAN_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+    cwd: tmp,
+    env: { PATH: process.env.PATH, HOME: tmp, PYTHONUTF8: "1" },
+    ...(root ? { uid: SCAN_UID, gid: SCAN_UID } : {}),
+  };
+}
+
+// Scan output is parsed as JSON; spawn error, timeout or non-JSON output all become scan_failed. Runs as SCAN_UID
+// with a private tmp dir; any leftover SCAN_UID process is swept afterwards.
 function runScan(outDir) {
   if (!fs.existsSync(SCAN_PY)) return null;
-  const r = spawnSync(PYTHON, [SCAN_PY, outDir], { encoding: "utf8", timeout: SCAN_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
-  if (r.error || r.status === null) return { status: "scan_failed" };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "achl-scan-"));
   try {
+    if (isRoot) fs.chownSync(tmp, SCAN_UID, SCAN_UID);
+    const r = spawnSync(PYTHON, [SCAN_PY, outDir], scanSpawnOptions(isRoot, tmp));
+    if (r.error || r.status === null) return { status: "scan_failed" };
     const parsed = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) && SCAN_STATUSES.includes(parsed.status) ? parsed : { status: "scan_failed" };
   } catch {
     return { status: "scan_failed" };
+  } finally {
+    sweepUid(SCAN_UID);
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -111,22 +134,15 @@ function chownTree(dir) {
   }
 }
 
-// Kills the runner's process group, then sweeps every remaining uid-1000 process (setsid escapees included).
-function killUntrusted(pid) {
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {}
-  }
+// Kills every remaining process of `uid` (setsid escapees included). Needs root and /proc.
+function sweepUid(uid) {
   if (!isRoot || !fs.existsSync("/proc")) return;
   for (let round = 0; round < 5; round++) {
     let found = false;
     for (const name of fs.readdirSync("/proc")) {
       if (!/^\d+$/.test(name)) continue;
       try {
-        if (fs.statSync(`/proc/${name}`).uid !== UNPRIVILEGED) continue;
+        if (fs.statSync(`/proc/${name}`).uid !== uid) continue;
         found = true;
         process.kill(Number(name), "SIGKILL");
       } catch {}
@@ -135,12 +151,26 @@ function killUntrusted(pid) {
   }
 }
 
+// Kills the runner's process group, then sweeps every remaining uid-1000 process.
+function killUntrusted(pid) {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  sweepUid(UNPRIVILEGED);
+}
+
 // Resolves to the runner's single stdout line, or null on any deviation (signal, non-zero exit, timeout, spawn
-// error, oversize, not exactly one non-empty line).
-function runUntrusted(outDir) {
+// error, oversize, not exactly one non-empty line). The result is read on stdout `close` so nothing a pipe holder
+// wrote can be missed; on `exit` the untrusted uid is swept (which closes any inherited pipe), with a short fallback
+// so an escapee we cannot kill (no root) cannot hang the run.
+export function runUntrusted(outDir, execPath = process.execPath) {
   return new Promise((resolve) => {
     const drop = isRoot ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
-    const child = spawn(process.execPath, [RUNNER_PATH], {
+    const child = spawn(execPath, ["--disable-sigusr1", RUNNER_PATH], {
       ...drop,
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
@@ -150,26 +180,38 @@ function runUntrusted(outDir) {
     const chunks = [];
     let size = 0;
     let bad = false;
-    const timer = setTimeout(() => {
+    let exit = null;
+    let settled = false;
+    const timers = [];
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      timers.forEach(clearTimeout);
+      child.stdout.destroy();
+      resolve(value);
+    };
+    timers.push(setTimeout(() => {
       bad = true;
       killUntrusted(child.pid);
-    }, RUNNER_TIMEOUT_MS);
+    }, RUNNER_TIMEOUT_MS));
     child.stdout.on("data", (c) => {
       size += c.length;
       if (size > RUNNER_MAX_STDOUT) bad = true;
       else chunks.push(c);
     });
     child.once("error", () => {
-      bad = true;
+      if (child.pid) killUntrusted(child.pid);
+      finish(null);
     });
     child.once("exit", (code, signal) => {
-      clearTimeout(timer);
+      exit = { code, signal };
       killUntrusted(child.pid);
-      // Output written before the kill is already in the pipe; give the event loop one turn to deliver it.
-      setImmediate(() => {
-        const lines = Buffer.concat(chunks).toString("utf8").split("\n").filter((l) => l.trim() !== "");
-        resolve(!bad && code === 0 && signal === null && lines.length === 1 ? lines[0] : null);
-      });
+      timers.push(setTimeout(() => finish(null), 2000));
+    });
+    child.once("close", (code, signal) => {
+      const e = exit ?? { code, signal };
+      const lines = Buffer.concat(chunks).toString("utf8").split("\n").filter((l) => l.trim() !== "");
+      finish(!bad && e.code === 0 && e.signal === null && lines.length === 1 ? lines[0] : null);
     });
   });
 }
@@ -213,7 +255,9 @@ async function main() {
   process.stdout.write(`${JSON.stringify({ schema: 1, checksVersion, results, limitations, scan })}\n`);
 }
 
-main().catch((err) => {
-  process.stderr.write(`run-checks failed: ${err.message}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    process.stderr.write(`run-checks failed: ${err.message}\n`);
+    process.exit(1);
+  });
+}

@@ -28,7 +28,8 @@ export interface Verdict {
   findings: string[];
 }
 
-const SCAN_FAILED: ScanResult = { status: "scan_failed", files: [], versions: { detectSecrets: "", anydoc: "", rules: "" } };
+// A fresh object each time: callers may mutate what they receive.
+const scanFailed = (): ScanResult => ({ status: "scan_failed", files: [], versions: { detectSecrets: "", anydoc: "", rules: "" } });
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => {
   if (typeof v !== "string") throw new Error("bad scan field");
@@ -43,10 +44,10 @@ const num = (v: unknown): number => {
 function sanitizeScan(raw: unknown): ScanResult | null {
   if (raw === null || raw === undefined) return null;
   try {
-    if (!isObj(raw) || !SCAN_STATUSES.includes(raw.status as never)) return SCAN_FAILED;
+    if (!isObj(raw) || !SCAN_STATUSES.includes(raw.status as never)) return scanFailed();
     const status = raw.status as ScanResult["status"];
-    if (status === "scan_failed" && raw.files === undefined) return SCAN_FAILED;
-    if (!Array.isArray(raw.files) || !isObj(raw.versions)) return SCAN_FAILED;
+    if (status === "scan_failed" && raw.files === undefined) return scanFailed();
+    if (!Array.isArray(raw.files) || !isObj(raw.versions)) return scanFailed();
     return {
       status,
       files: raw.files.map((f) => {
@@ -71,7 +72,7 @@ function sanitizeScan(raw: unknown): ScanResult | null {
       versions: { detectSecrets: str(raw.versions.detectSecrets), anydoc: str(raw.versions.anydoc), rules: str(raw.versions.rules) },
     };
   } catch {
-    return SCAN_FAILED;
+    return scanFailed();
   }
 }
 

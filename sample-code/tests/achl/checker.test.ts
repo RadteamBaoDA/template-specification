@@ -3,12 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createServer } from "node:net";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
 import { generateVariants } from "../../app/achl/fixtures.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
-import { createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
+import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const RUN_CHECKS = fileURLToPath(new URL("../../deploy/checker/run-checks.mjs", import.meta.url));
@@ -290,7 +291,7 @@ describe("run-checks privilege-separated runner", () => {
 
 type RunCall = { command: string[]; opts: unknown };
 function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: AbortSignal) => Promise<{ exitCode: number | null; stdout: string }> } = {}) {
-  const calls = { created: [] as Record<string, unknown>[], runs: [] as RunCall[], files: [] as unknown[], dirs: [] as unknown[], killed: [] as string[] };
+  const calls = { created: [] as Record<string, unknown>[], runs: [] as RunCall[], files: [] as unknown[], dirs: [] as unknown[], killed: [] as string[], connects: [] as number[] };
   const okLine = JSON.stringify({ schema: 1, checksVersion: "v", results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [], scan: null });
   const handle: SdkHandle = {
     id: "chk-1",
@@ -304,7 +305,7 @@ function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: Abort
     run: async (command, opts, signal) => {
       calls.runs.push({ command, opts });
       if (over.run) return over.run(command, opts, signal);
-      return { exitCode: 0, stdout: command[1]?.endsWith("run-checks.mjs") ? `${okLine}\n` : "probe=blocked\n" };
+      return { exitCode: 0, stdout: command.some((c) => c.endsWith("run-checks.mjs")) ? `${okLine}\n` : "blocked\n" };
     },
     close: async () => {},
   };
@@ -313,7 +314,10 @@ function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: Abort
       calls.created.push(o as Record<string, unknown>);
       return handle;
     },
-    connect: async () => handle,
+    connect: async (_id, o) => {
+      calls.connects.push(o.readyTimeoutSeconds);
+      return handle;
+    },
     getState: async () => null,
     list: async () => [],
     kill: async (id) => {
@@ -323,7 +327,9 @@ function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: Abort
   };
   return { sdk, calls };
 }
-const cfgOf = (sdk: SdkFacade) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets: ["10.0.0.1:8080", "10.0.0.2:80"] });
+const cfgOf = (sdk: SdkFacade, probeTargets = ["10.0.0.1:8080", "10.0.0.2:80"]) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets });
+const isProbe = (c: string[]) => c[0] === "node" && c[1] === "-e";
+const isRunChecks = (c: string[]) => c.includes("/opt/checker/run-checks.mjs");
 const emptyInput: CheckerRunInput = { snapshotTar: Buffer.from("tar"), template: {}, requiredChecks: ["prof.artifacts"], env: {} };
 
 describe("createCheckerSandbox lifecycle", () => {
@@ -334,20 +340,20 @@ describe("createCheckerSandbox lifecycle", () => {
     expect(calls.created[0]).toMatchObject({ image: "agent-sample-checker:local", entrypoint: ["sleep", "infinity"], timeoutSeconds: 120, networkPolicy: { defaultAction: "deny" } });
     const written = (calls.files[0] as { path: string; owner: string; mode: number }[]).map((f) => [f.path, f.owner]);
     expect(written).toEqual([["/check/input.json", "root"], ["/check/snapshot.b64", "root"]]);
-    const runChecks = calls.runs.find((r) => r.command[1] === "/opt/checker/run-checks.mjs")!;
+    const runChecks = calls.runs.find((r) => isRunChecks(r.command))!;
     expect(runChecks.opts).toMatchObject({ uid: 0, gid: 0, workingDirectory: "/check" });
     expect(runChecks.opts).not.toHaveProperty("envs");
-    const probe = calls.runs.find((r) => r.command[0] === "bash")!;
+    const probe = calls.runs.find((r) => isProbe(r.command))!;
     expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000 });
-    expect(probe.command.slice(-2)).toEqual(["10.0.0.1:8080", "10.0.0.2:80"]);
+    expect(probe.command.slice(-3)).toEqual(["127.0.0.1:44772", "10.0.0.1:8080", "10.0.0.2:80"]);
     expect(calls.runs.indexOf(probe)).toBeLessThan(calls.runs.indexOf(runChecks));
     expect(calls.killed).toEqual(["chk-1"]);
   });
 
   it("a reachable probe target fails closed before any check runs", async () => {
-    const { sdk, calls } = fakeSdk({ run: async (c) => (c[0] === "bash" ? { exitCode: 4, stdout: "reachable:10.0.0.1:8080\n" } : { exitCode: 0, stdout: "" }) });
+    const { sdk, calls } = fakeSdk({ run: async (c) => (isProbe(c) ? { exitCode: 4, stdout: "reachable:10.0.0.1:8080\n" } : { exitCode: 0, stdout: "" }) });
     await expect(createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal)).rejects.toThrow(/probe/);
-    expect(calls.runs.some((r) => r.command[1] === "/opt/checker/run-checks.mjs")).toBe(false);
+    expect(calls.runs.some((r) => isRunChecks(r.command))).toBe(false);
     expect(calls.killed).toEqual(["chk-1"]);
   });
 
@@ -372,3 +378,136 @@ describe("createCheckerSandbox lifecycle", () => {
     expect(calls.killed).toEqual(["chk-1"]);
   });
 });
+
+describe("round 2 hardening", () => {
+  const RUN_CHECKS_URL = new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href;
+
+  // H-1
+  it("H-1: the execd loopback port is always probed first, before configured targets", async () => {
+    const { sdk, calls } = fakeSdk();
+    await createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal);
+    const probe = calls.runs.find((r) => isProbe(r.command))!;
+    expect(probe.command.slice(3)).toEqual(["127.0.0.1:44772", "10.0.0.1:8080", "10.0.0.2:80"]);
+    expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000 });
+  });
+
+  it("H-1: execd reachable from uid 1000 fails closed before any file is written", async () => {
+    const { sdk, calls } = fakeSdk({ run: async (c) => (isProbe(c) ? { exitCode: 4, stdout: "reachable:127.0.0.1:44772\n" } : { exitCode: 0, stdout: "" }) });
+    await expect(createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal)).rejects.toThrow(/probe/);
+    expect(calls.files).toHaveLength(0);
+    expect(calls.runs.some((r) => isRunChecks(r.command))).toBe(false);
+  });
+
+  // H-5
+  it.each([["no port", "10.0.0.1"], ["empty", ""], ["port 0", "h:0"], ["port too big", "h:70000"], ["path", "h:80/x"], ["no host", ":80"]])("H-5: malformed probe target (%s) throws in the constructor", (_l, t) => {
+    const { sdk, calls } = fakeSdk();
+    expect(() => createCheckerSandbox(cfgOf(sdk, [t]))).toThrow();
+    expect(calls.created).toHaveLength(0);
+  });
+
+  const probeOnce = (...targets: string[]) => execFileAsync(process.execPath, ["-e", CHECKER_PROBE_SCRIPT, ...targets]).then(
+    (r) => ({ code: 0, out: r.stdout }),
+    (e: { code: number; stdout: string }) => ({ code: e.code, out: e.stdout }),
+  );
+  const listen = () =>
+    new Promise<{ target: string; close: () => void }>((resolve) => {
+      const srv = createServer((s) => s.destroy()).listen(0, "127.0.0.1", () => resolve({ target: `127.0.0.1:${(srv.address() as { port: number }).port}`, close: () => srv.close() }));
+    });
+
+  it("H-5: the probe script reports a reachable target (exit 4) and a refused one as blocked (exit 0) after its own positive control", async () => {
+    const l = await listen();
+    try {
+      expect(await probeOnce(l.target)).toMatchObject({ code: 4 });
+      const closed = await listen();
+      closed.close();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(await probeOnce(closed.target)).toMatchObject({ code: 0, out: expect.stringContaining("blocked") });
+    } finally {
+      l.close();
+    }
+  });
+
+  it("H-5: with no working connect mechanism the probe fails closed (control failed), never 'blocked'", async () => {
+    const r = await execFileAsync(process.execPath, ["-e", "require('node:net').Socket.prototype.connect = function () { throw new Error('no net'); };\n" + CHECKER_PROBE_SCRIPT, "127.0.0.1:1"]).then(
+      (x) => ({ code: 0, out: x.stdout }),
+      (e: { code: number; stdout: string }) => ({ code: e.code, out: e.stdout }),
+    );
+    expect(r.code).not.toBe(0);
+    expect(r.out).not.toContain("blocked");
+  });
+
+  // H-2 / H-3 / H-6 via the real run-checks module
+  it("H-2: the runner is spawned with --disable-sigusr1", async () => {
+    const dir = (() => { const d = tempDir(); writeFileSync(join(d, "checks.mjs"), `export async function runPublicChecks() { return { results: [], limitations: process.execArgv }; }`); return d; })();
+    const out = await new LocalCheckerSandbox({ checkerDir: dir }).run({ snapshotTar: snapshotOf({ "a.txt": "a" }), template: {}, requiredChecks: [], env: {} }, new AbortController().signal);
+    expect(out.limitations).toContain("--disable-sigusr1");
+  });
+
+  it("H-3: scan runs as the unprivileged scan uid (1001) with a private cwd/HOME when root, and not at all privileged otherwise", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    const root = m.scanSpawnOptions(true, "/tmp/scan-x");
+    expect(root).toMatchObject({ uid: 1001, gid: 1001, cwd: "/tmp/scan-x" });
+    expect(root.env.HOME).toBe("/tmp/scan-x");
+    expect(Object.keys(root.env).sort()).toEqual(["HOME", "PATH", "PYTHONUTF8"].sort());
+    expect(m.scanSpawnOptions(false, "/tmp/scan-x")).not.toHaveProperty("uid");
+    expect(m.SCAN_UID).toBe(1001);
+    expect(m.SCAN_UID).not.toBe(m.UNPRIVILEGED);
+  });
+
+  // H-4
+  it("H-4: timeout budget fits inside the host total with margin", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    expect(m.SCAN_TIMEOUT_MS).toBeLessThanOrEqual(20_000);
+    expect(m.RUNNER_TIMEOUT_MS_DEFAULT).toBeLessThanOrEqual(30_000);
+    expect(m.SCAN_TIMEOUT_MS).toBeLessThanOrEqual(CHECKER_BUDGET.scan);
+    expect(m.RUNNER_TIMEOUT_MS_DEFAULT).toBeLessThanOrEqual(CHECKER_BUDGET.run);
+    const worst = CHECKER_BUDGET.create + CHECKER_BUDGET.ready + CHECKER_BUDGET.probe + CHECKER_BUDGET.io + CHECKER_BUDGET.scan + CHECKER_BUDGET.run;
+    expect(worst + 10_000).toBeLessThanOrEqual(CHECKER_BUDGET.total);
+    expect(CHECKER_BUDGET.total).toBe(120_000);
+  });
+
+  it("H-4: readiness wait uses the budget", async () => {
+    const { sdk, calls } = fakeSdk();
+    await createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal);
+    expect(calls.connects).toEqual([CHECKER_BUDGET.ready / 1000]);
+  });
+
+  // H-6
+  it("H-6: a spawn error resolves unavailable immediately (no exit event needed)", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    const t = Date.now();
+    expect(await m.runUntrusted(tempDir(), join(tempDir(), "no-such-node"))).toBeNull();
+    expect(Date.now() - t).toBeLessThan(1500);
+  });
+
+  it("H-6: output is read on close; an escaped pipe holder cannot hang the run", async () => {
+    const dir = fakeCheckerDir(`
+      import { spawn } from "node:child_process";
+      export async function runPublicChecks() {
+        spawn(process.execPath, ["-e", "setTimeout(() => {}, 3500)"], { detached: true, stdio: ["ignore", "inherit", "ignore"] }).unref();
+        return { results: [{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }], limitations: [] };
+      }`);
+    const t = Date.now();
+    const out = await new LocalCheckerSandbox({ checkerDir: dir }).run({ snapshotTar: snapshotOf({ "a.txt": "a" }), template: {}, requiredChecks: ["prof.artifacts"], env: {} }, new AbortController().signal);
+    expect(Date.now() - t).toBeLessThan(10_000);
+    expect(out.results[0]).toMatchObject({ checkId: "prof.artifacts" });
+    await new Promise((r) => setTimeout(r, 2500)); // let the escapee exit so Windows can delete the temp dir
+  }, 20_000);
+
+  // H-7
+  it("H-7: scan_failed is a fresh object every time", () => {
+    const bad = JSON.stringify({ schema: 1, checksVersion: "v", results: [], limitations: [], scan: { status: "weird" } });
+    const a = parseCheckerStdout(bad);
+    const b = parseCheckerStdout(bad);
+    expect(a.scan).not.toBe(b.scan);
+    a.scan!.files.push({ path: "x", status: "x", findings: [] });
+    a.scan!.versions.rules = "tampered";
+    expect(b.scan).toEqual({ status: "scan_failed", files: [], versions: { detectSecrets: "", anydoc: "", rules: "" } });
+  });
+});
+
+function fakeCheckerDir(body: string) {
+  const d = tempDir();
+  writeFileSync(join(d, "checks.mjs"), body);
+  return d;
+}
