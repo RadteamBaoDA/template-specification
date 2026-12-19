@@ -59,12 +59,12 @@ describe("model roles and enforce", () => {
     const grant = { providerId: "p", model: "m", achl: { routeRevision: "1" } } as never;
     const body = { model: "m" };
     expect(enforce(db, grant, body)).toMatchObject({ ok: false, code: "route_not_qualified" });
-    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,capabilities,local_only,region,qualification) VALUES ('default','p',1,'[\"json_object\"]',0,'us','live-qualified')").run();
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,capabilities,local_only,region,qualification) VALUES ('local','p',1,'[\"json_object\"]',0,'us','live-qualified')").run();
     expect(enforce(db, grant, body)).toEqual({ ok: true });
     expect(enforce(db, grant, { model: "x" })).toMatchObject({ ok: false, code: "model_not_allowed" });
     expect(enforce(db, grant, { model: "m", response_format: { type: "json_object" } })).toEqual({ ok: true });
     expect(enforce(db, grant, { model: "m", response_format: { type: "json_schema" } })).toMatchObject({ ok: false, code: "unsupported_format" });
-    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,local_only,region,qualification) VALUES ('default','p',2,1,'eu','live-qualified')").run();
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,local_only,region,qualification) VALUES ('local','p',2,1,'eu','live-qualified')").run();
     expect(enforce(db, grant, body)).toMatchObject({ ok: false, code: "route_drift" });
     expect(enforce(db, { ...(grant as object), achl: { routeRevision: "2" } } as never, body)).toMatchObject({ ok: false, code: "unauthorized_region" });
   });
@@ -140,7 +140,7 @@ describe("proxy usage meter", () => {
 describe("fix round 1", () => {
   const mkdb = () => {
     const db = openAchlDb(":memory:");
-    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,qualification) VALUES ('default','p',1,?)").run("live-qualified");
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,qualification) VALUES ('local','p',1,?)").run("live-qualified");
     return db;
   };
   it("judgeRoute no-fault with null cost is held, not promotable", () => {

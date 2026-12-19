@@ -20,9 +20,9 @@ function entry(name: string, body: Buffer, type: "0" | "5"): Buffer {
   h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
   return Buffer.concat([h, body, Buffer.alloc((512 - (body.length % 512)) % 512, 0)]);
 }
-export function bridgeTar(files: Record<string, string>): Buffer {
+export function bridgeTar(files: Record<string, string | Buffer>): Buffer {
   const parts = [entry(".", Buffer.alloc(0), "5")];
-  for (const [p, text] of Object.entries(files)) parts.push(entry(`./${p}`, Buffer.from(text), "0"));
+  for (const [p, text] of Object.entries(files)) parts.push(entry(`./${p}`, typeof text === "string" ? Buffer.from(text) : text, "0"));
   parts.push(Buffer.alloc(1024, 0));
   return Buffer.concat(parts);
 }
@@ -32,7 +32,7 @@ export interface Turn {
   /** Child JSONL lines emitted after the prompt, e.g. {"type":"event","event":{"type":"agent_end"}}. */
   lines: string[];
   /** Files the agent leaves in /workspace after this turn (added to, or replacing, the earlier ones). */
-  files?: Record<string, string>;
+  files?: Record<string, string | Buffer>;
   /** Emit nothing: the agent is still working until the run is stopped. */
   hold?: boolean;
 }
@@ -46,7 +46,7 @@ export class ScriptedBridge implements Bridge {
   snapshots = 0;
   killed = false;
   closed = false;
-  private readonly workspace: Record<string, string> = {};
+  private readonly workspace: Record<string, string | Buffer> = {};
   private readonly queue: BridgeEvent[] = [];
   private wake: (() => void) | null = null;
 

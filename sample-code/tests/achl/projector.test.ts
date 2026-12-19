@@ -17,9 +17,9 @@ function lease(runId: string): Lease {
 }
 
 function run(runId: string, bucket = 0, origin = "user") {
-  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('default', ?, 1, 2, 1, 500)").run(runId);
+  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', ?, 1, 2, 1, 500)").run(runId);
   db.prepare(
-    "INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('default', ?, 'cell-a', ?, 'candidate', ?, ?, 0)",
+    "INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('local', ?, 'cell-a', ?, 'candidate', ?, ?, 0)",
   ).run(runId, REL, bucket, origin);
 }
 
@@ -156,13 +156,13 @@ describe("projector", () => {
 describe("budget charging", () => {
   function study(id = "s1"): string {
     db.prepare(
-      "INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status, spend_micro) VALUES ('default', ?, 'cell-a', ?, 'PROF_TOTAL_MISMATCH', '2026-12-18', 1, 'leased', 0)",
+      "INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status, spend_micro) VALUES ('local', ?, 'cell-a', ?, 'PROF_TOTAL_MISMATCH', '2026-12-18', 1, 'leased', 0)",
     ).run(id, REL);
     return id;
   }
 
   it("a null cost makes the study's remaining budget unknown", () => {
-    setBudget(db, "default", 2);
+    setBudget(db, "local", 2);
     const id = study();
     charge(db, id, "solver", 0.5);
     expect(remaining(db, id)).toBeCloseTo(1.5, 6);
@@ -171,9 +171,9 @@ describe("budget charging", () => {
   });
 
   it("GrantStore usage is charged with route prices; unknown usage is recorded unknown", () => {
-    setBudget(db, "default", 10);
+    setBudget(db, "local", 10);
     const id = study();
-    setRoutePrice(db, "default", "prov-1", 2, 1.0, 2.0);
+    setRoutePrice(db, "local", "prov-1", 2, 1.0, 2.0);
     const grants = new GrantStore();
     wireGrantUsage(db, grants);
     const g = { runId: "r1", providerId: "prov-1", purpose: "run", studyId: id, achl: { routeRevision: "2" } } as never;
@@ -187,15 +187,15 @@ describe("budget charging", () => {
 describe("budget hardening", () => {
   function study(id = "s1"): string {
     db.prepare(
-      "INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status, spend_micro) VALUES ('default', ?, 'cell-a', ?, 'PROF_TOTAL_MISMATCH', '2026-12-18', 1, 'leased', 0)",
+      "INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status, spend_micro) VALUES ('local', ?, 'cell-a', ?, 'PROF_TOTAL_MISMATCH', '2026-12-18', 1, 'leased', 0)",
     ).run(id, REL);
     return id;
   }
 
   it("a failing charge falls back to an unknown charge instead of free spend", () => {
-    setBudget(db, "default", 10);
+    setBudget(db, "local", 10);
     const id = study();
-    setRoutePrice(db, "default", "prov-1", 2, -1, 0); // negative price makes charge() throw
+    setRoutePrice(db, "local", "prov-1", 2, -1, 0); // negative price makes charge() throw
     const grants = new GrantStore();
     wireGrantUsage(db, grants);
     grants.record({ runId: "r1", providerId: "prov-1", purpose: "run", studyId: id, achl: { routeRevision: "2" } } as never, { input: 10, output: 10, known: true });
@@ -214,9 +214,9 @@ describe("budget hardening", () => {
   });
 
   it("eval grants are solver spend", () => {
-    setBudget(db, "default", 10);
+    setBudget(db, "local", 10);
     const id = study();
-    setRoutePrice(db, "default", "prov-1", 2, 1, 1);
+    setRoutePrice(db, "local", "prov-1", 2, 1, 1);
     const grants = new GrantStore();
     wireGrantUsage(db, grants);
     grants.record({ runId: "r1", providerId: "prov-1", purpose: "eval", studyId: id, achl: { routeRevision: "2" } } as never, { input: 1_000_000, output: 0, known: true });
@@ -224,7 +224,7 @@ describe("budget hardening", () => {
   });
 
   it("reconcileUnknown clears a study's unknown rows and records the amount", () => {
-    setBudget(db, "default", 10);
+    setBudget(db, "local", 10);
     const id = study();
     charge(db, id, "judge", null);
     expect(remaining(db, id)).toBeNull();
@@ -240,19 +240,19 @@ describe("retention and erasure", () => {
     const now = Date.UTC(2026, 11, 19);
     const day = (n: number) => new Date(now - n * DAY).toISOString().slice(0, 10);
     for (const [d, n] of [[day(40), 1], [day(3), 1]] as const) {
-      db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('default', 'cell-a', ?, 0, 'user', ?, 'NONE', 'verified', ?)").run(REL, d, n);
+      db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('local', 'cell-a', ?, 0, 'user', ?, 'NONE', 'verified', ?)").run(REL, d, n);
     }
-    db.prepare("INSERT INTO achl_audit(scope, actor, created_at) VALUES ('default', 'u', ?)").run(now - 100 * DAY);
-    db.prepare("INSERT INTO achl_audit(scope, actor, created_at) VALUES ('default', 'u', ?)").run(now - 10 * DAY);
+    db.prepare("INSERT INTO achl_audit(scope, actor, created_at) VALUES ('local', 'u', ?)").run(now - 100 * DAY);
+    db.prepare("INSERT INTO achl_audit(scope, actor, created_at) VALUES ('local', 'u', ?)").run(now - 10 * DAY);
     enforce(db, now);
     expect(db.prepare("SELECT day FROM achl_bucket").all()).toEqual([{ day: day(3) }]);
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_audit").get()).toEqual({ n: 1 });
   });
 
   it("erasing a study suspends dependent releases and keeps nothing it produced", () => {
-    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
-    db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('default', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
-    db.prepare("INSERT INTO achl_release(scope, digest, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('default', ?, 'cell-a', '{}', '[]', 'low', 'qualified', 'st1', 0)").run(REL);
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
+    db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('local', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
+    db.prepare("INSERT INTO achl_release(scope, digest, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('local', ?, 'cell-a', '{}', '[]', 'low', 'qualified', 'st1', 0)").run(REL);
     expect(erase(db, { studyId: "st1" })).toEqual({ suspendedReleases: 1 });
     expect(db.prepare("SELECT status FROM achl_release").get()).toEqual({ status: "suspended" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_study").get()).toEqual({ n: 0 });
@@ -287,12 +287,12 @@ describe("retention and erasure", () => {
   });
 
   it("erasing a fixture suspends the whole lineage, audits each suspension and scrubs lesson refs", () => {
-    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
-    db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('default', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
-    db.prepare("INSERT INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, status, origin_study) VALUES ('default', 'item1', 'lesson', 'x', 1, 'any', 'approved', 'st1')").run();
-    db.prepare("INSERT INTO achl_lesson(scope, item_ref, fixture_refs) VALUES ('default', 'item1', ?)").run(JSON.stringify(["f1", "f2"]));
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
+    db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('local', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
+    db.prepare("INSERT INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, status, origin_study) VALUES ('local', 'item1', 'lesson', 'x', 1, 'any', 'approved', 'st1')").run();
+    db.prepare("INSERT INTO achl_lesson(scope, item_ref, fixture_refs) VALUES ('local', 'item1', ?)").run(JSON.stringify(["f1", "f2"]));
     const rel = (d: string, parent: string | null, items: string[], study: string | null) =>
-      db.prepare("INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('default', ?, ?, 'cell-a', '{}', ?, 'low', 'qualified', ?, 0)").run(d, parent, JSON.stringify(items), study);
+      db.prepare("INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('local', ?, ?, 'cell-a', '{}', ?, 'low', 'qualified', ?, 0)").run(d, parent, JSON.stringify(items), study);
     rel("r1", null, [], "st1");
     rel("r2", null, ["item1"], null); // references suspended item
     rel("r3", "r2", [], null); // parent chain includes a suspended release
@@ -310,15 +310,15 @@ describe("retention and erasure", () => {
   });
 
   it("erasing a study removes its unknown-charge rows", () => {
-    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
     charge(db, "st1", "judge", null);
     erase(db, { studyId: "st1" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown").get()).toEqual({ n: 0 });
   });
 
   it("ordinary expiry keeps qualified evidence", () => {
-    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st2', 'cell-a', ?, 'X', '2026-01-01', 1, 'completed')").run(REL);
-    db.prepare("INSERT INTO achl_release(scope, digest, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('default', ?, 'cell-a', '{}', '[]', 'low', 'qualified', 'st2', 0)").run(REL);
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st2', 'cell-a', ?, 'X', '2026-01-01', 1, 'completed')").run(REL);
+    db.prepare("INSERT INTO achl_release(scope, digest, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('local', ?, 'cell-a', '{}', '[]', 'low', 'qualified', 'st2', 0)").run(REL);
     enforce(db, Date.now() + 365 * DAY);
     expect(db.prepare("SELECT status FROM achl_release").get()).toEqual({ status: "qualified" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_study").get()).toEqual({ n: 1 });

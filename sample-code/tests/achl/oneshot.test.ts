@@ -12,7 +12,8 @@ import { ProviderStore } from "../../app/store.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { storeUpload } from "../../app/achl/files.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
-import { OneShot } from "../../app/achl/oneshot.js";
+import { recordFeedback } from "../../app/achl/feedback.js";
+import { NAMES_NOT_CHECKED, OneShot } from "../../app/achl/oneshot.js";
 import { ACHL_POLICY, ACHL_PROFILE, cellKey, casDeployment, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { readTar } from "../../app/achl/tarpack.js";
 import { loadTemplate } from "../../app/achl/suggest.js";
@@ -99,7 +100,7 @@ describe("OneShot user run", () => {
     h.sandbox.onProvision = (_id, files) => {
       const env = JSON.parse(String(files.find((f) => f.path === "/home/agent/.achl-secret/env.json")!.data)) as { ACHL_GRANT: string };
       grantSeen = h.grants.lookup(env.ACHL_GRANT);
-      seededBeforeDispatch = h.count("achl_run") === 1 && h.count("achl_assignment", "scope = 'local'") === 1;
+      seededBeforeDispatch = h.count("achl_run", "scope = 'local'") === 1 && h.count("achl_assignment", "scope = 'local'") === 1;
     };
     const bridge = new ScriptedBridge([turn(OUT_V1)], { inputs: { "in/ledger.csv": "quarter,amount\nq1,1\n" } });
     const checker = new FakeChecker([checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv", "in/ledger.csv"]) })]);
@@ -110,7 +111,7 @@ describe("OneShot user run", () => {
     expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK", first_code: null });
     expect(JSON.parse(receipt(id)!.projection!)).toMatchObject({ turns: 3, repairs: 0, usageKnown: true });
     expect(h.count("achl_assignment", "scope = 'local' AND origin = 'user'")).toBe(1);
-    expect(h.count("achl_bucket", "outcome = 'verified'")).toBe(1);
+    expect(h.count("achl_bucket", "scope = 'local' AND outcome = 'verified'")).toBe(1);
     expect(seededBeforeDispatch).toBe(true);
 
     // slot released and session completed
@@ -137,9 +138,10 @@ describe("OneShot user run", () => {
 
     // stage events and the result card
     const ev = h.events(id);
-    expect(ev.filter((e) => e.type === "achl.stage").map((e) => e.data.stage)).toEqual(["provisioning", "agent", "checks"]);
+    expect(ev.filter((e) => e.type === "achl.stage").map((e) => e.data.stage)).toEqual(["provisioning", "agent", "checks", "done"]);
     const result = ev.find((e) => e.type === "achl.result")!.data;
-    expect(result).toMatchObject({ status: "verified", releaseId: expect.any(String), checks: [{ checkId: "prof.artifacts", verdict: "pass" }, { checkId: "prof.totals", verdict: "pass" }] });
+    expect(result).toMatchObject({ status: "verified", releaseId: expect.any(String), checks: [{ checkId: "prof.artifacts", verdict: "pass" }] });
+    expect(result.limitations).toEqual(expect.arrayContaining(["NOT_CHECKED:prof.totals"])); // no expected values on a user run (I4)
     expect(result.files.map((f: any) => [f.name, f.scanStatus])).toEqual([["appendix.csv", "clean"], ["report.md", "clean"]]);
     expect(outputs(id)).toEqual({ "appendix.csv": "clean", "report.md": "clean" });
 
@@ -151,31 +153,31 @@ describe("OneShot user run", () => {
 
   it("repair accepted only when v2 passes all checks", async () => {
     const bridge = new ScriptedBridge([turn(OUT_V1), turn(OUT_V2)]);
-    const checker = new FakeChecker([checkerOut(TOTALS_FAIL, { scan: cleanScan(["report.md"]) }), checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv"]) })]);
+    const checker = new FakeChecker([checkerOut(ARTIFACTS_FAIL, { scan: cleanScan(["report.md"]) }), checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv"]) })]);
     const id = await h.run(h.oneshot(bridge, checker));
 
     expect(bridge.prompts.map((p) => p.id)).toEqual([`${id}:primary`, `${id}:repair:1`]);
-    expect(bridge.prompts[1]!.message).toContain("prof.totals: PROF_TOTAL_MISMATCH");
+    expect(bridge.prompts[1]!.message).toContain("prof.artifacts: PROF_MISSING_OUTPUT");
     expect(bridge.prompts[1]!.message).not.toContain("Summarise the ledger");
     expect(checker.calls).toHaveLength(2); // every mandatory check ran again on v2
-    expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK", first_code: "PROF_TOTAL_MISMATCH" });
+    expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK", first_code: "PROF_MISSING_OUTPUT" });
     expect(JSON.parse(receipt(id)!.projection!).repairs).toBe(1);
     const stages = h.events(id).filter((e) => e.type === "achl.stage").map((e) => e.data.stage);
-    expect(stages).toEqual(["provisioning", "agent", "checks", "repair", "recheck"]);
+    expect(stages).toEqual(["provisioning", "agent", "checks", "repair", "recheck", "done"]);
     expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).toBe("verified");
   });
 
   it("failed repair returns v1 incomplete", async () => {
-    // v2 fixes the failure but breaks another mandatory check: not accepted
+    // v2 still fails the mandatory check: not accepted
     const bridge = new ScriptedBridge([turn(OUT_V1), turn(OUT_V2)]);
-    const checker = new FakeChecker([checkerOut(TOTALS_FAIL, { scan: cleanScan(["report.md"]) }), checkerOut(ARTIFACTS_FAIL, { scan: cleanScan(["report.md"]) })]);
+    const checker = new FakeChecker([checkerOut(ARTIFACTS_FAIL, { scan: cleanScan(["report.md", "appendix.csv"]) }), checkerOut(ARTIFACTS_FAIL, { scan: cleanScan(["report.md"]) })]);
     const id = await h.run(h.oneshot(bridge, checker));
 
-    expect(receipt(id)).toMatchObject({ outcome: "incomplete", code: "PROF_TOTAL_MISMATCH", first_code: "PROF_TOTAL_MISMATCH" });
+    expect(receipt(id)).toMatchObject({ outcome: "incomplete", code: "PROF_MISSING_OUTPUT", first_code: "PROF_MISSING_OUTPUT" });
     expect(h.store.getSession(id)).toMatchObject({ status: "completed", cleanup: "done" });
     const result = h.events(id).find((e) => e.type === "achl.result")!.data;
     expect(result.status).toBe("incomplete");
-    expect(result.checks).toEqual([{ checkId: "prof.artifacts", verdict: "pass" }, { checkId: "prof.totals", verdict: "fail" }]); // v1's verdicts
+    expect(result.checks).toEqual([{ checkId: "prof.artifacts", verdict: "fail" }]); // v1's verdicts
     expect(h.count("achl_receipt")).toBe(1);
     expect(h.count("achl_file", "role = 'output'")).toBe(2); // v1's files only
   });
@@ -192,6 +194,7 @@ describe("OneShot user run", () => {
     const bearer = (JSON.parse(String(env.data)) as { ACHL_GRANT: string }).ACHL_GRANT;
     expect(h.grants.lookup(bearer)).toBeDefined();
     oneshot.stop(id, "killed");
+    expect(h.store.getSession(id)!.status).toBe("cleaning"); // M5: visible at once, like RunLifecycle.stop
     expect(h.grants.lookup(bearer)).toBeUndefined(); // access ends immediately
     await done;
 
@@ -232,18 +235,80 @@ describe("OneShot user run", () => {
     expect(JSON.parse(row.scan_findings)).toEqual([{ type: "aws_key", count: 1, ranges: [[0, 4]], lang: "en" }]);
   });
 
-  it("a release that moves during provisioning is never launched", async () => {
+  const moveRelease = (times: number) => {
     const t = loadTemplate(h.db, "jobbench_professional")!;
     const cell = cellKey(seedCellIdentity(t, { image: h.settings.achlImage }));
+    let moved = 0;
     h.sandbox.onProvision = () => {
+      if (moved >= times) return;
+      moved += 1;
       const rev = (h.db.prepare("SELECT revision FROM achl_deployment WHERE cell = ?").get(cell) as { revision: number }).revision;
       expect(casDeployment(h.db, cell, rev, { percent: 0 }).ok).toBe(true);
     };
+  };
+
+  it("a release that moves once during provisioning is re-resolved and verified on the new release", async () => {
+    moveRelease(1);
+    const bridge = new ScriptedBridge([turn(OUT_V1)]);
+    const checker = new FakeChecker([checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv"]) })]);
+    const id = await h.run(h.oneshot(bridge, checker));
+    expect(h.sandbox.provisioned).toHaveLength(2);
+    expect(h.sandbox.destroyed).toEqual(["sbx-1", "sbx-2"]); // the first sandbox is gone before the second launch result
+    expect(bridge.launched).not.toBeNull();
+    expect(receipt(id)).toMatchObject({ outcome: "verified" });
+    expect(h.count("achl_receipt")).toBe(1);
+    expect(h.count("achl_assignment", `run_id = '${id}'`)).toBe(1);
+    expect(h.store.getSession(id)).toMatchObject({ outcome: "completed", cleanup: "done" });
+  });
+
+  it("a release that moves twice fails the run with no receipt and no outbox row", async () => {
+    moveRelease(2);
     const bridge = new ScriptedBridge([turn(OUT_V1)]);
     const id = await h.run(h.oneshot(bridge, new FakeChecker([])));
     expect(bridge.launched).toBeNull();
     expect(h.store.getSession(id)).toMatchObject({ outcome: "failed", errorCode: "release_moved" });
-    expect(h.sandbox.destroyed).toEqual(["sbx-1"]);
+    expect(h.sandbox.destroyed).toEqual(["sbx-1", "sbx-2"]);
+    expect(h.count("achl_receipt")).toBe(0);
+    expect(h.count("achl_outbox")).toBe(0);
+    expect(h.count("achl_bucket")).toBe(0);
+    expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).toBe("failed");
+  });
+
+  it("a user run without expected values verifies on the remaining mandatory checks and lists the rest as limitations", async () => {
+    const bridge = new ScriptedBridge([turn(OUT_V1)]);
+    const checker = new FakeChecker([checkerOut({ "prof.artifacts": "pass" }, { scan: cleanScan(["report.md", "appendix.csv"]) })]);
+    const id = await h.run(h.oneshot(bridge, checker));
+    expect(checker.calls[0]!.requiredChecks).toEqual(["prof.artifacts"]);
+    expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK" });
+    const result = h.events(id).find((e) => e.type === "achl.result")!.data;
+    expect(result.status).toBe("verified");
+    expect(result.limitations).toEqual(["NOT_CHECKED:prof.totals", NAMES_NOT_CHECKED]);
+  });
+
+  it("a file the scanner did not list is scan_failed, a pii_warn file stays pii_warn", async () => {
+    const scan = cleanScan(["report.md"]); // appendix.csv is not listed
+    scan.status = "pii_warn";
+    scan.files[0]!.status = "pii_warn";
+    const id = await h.run(h.oneshot(new ScriptedBridge([turn(OUT_V1)]), new FakeChecker([checkerOut(PASS, { scan })])));
+    expect(outputs(id)).toEqual({ "appendix.csv": "scan_failed", "report.md": "pii_warn" });
+  });
+
+  it("every achl_* row of verified, failed, feedback and upload paths sits in scope local", async () => {
+    const ok = await h.run(h.oneshot(new ScriptedBridge([turn(OUT_V1)]), new FakeChecker([checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv"]) })])));
+    await h.run(h.oneshot(new ScriptedBridge([{ lines: [JSON.stringify({ type: "event", event: { type: "turn_error", error: "x" } })] }]), new FakeChecker([])));
+    recordFeedback(h.db, ok, "up", null);
+    storeUpload(h.db, h.dir, { name: "b.csv", bytes: Buffer.from("a\n1\n") });
+    h.db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES ('local','c','X',0)").run(); // sanity: the sweep sees every table
+    expect(h.count("achl_bucket")).toBeGreaterThan(0);
+    const tables = (h.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'achl_%'").all() as { name: string }[]).map((r) => r.name);
+    const bad: string[] = [];
+    for (const t of tables) {
+      const cols = (h.db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
+      if (cols.includes("scope") && h.count(t, "scope <> 'local'") > 0) bad.push(t);
+    }
+    expect(bad).toEqual([]);
+    expect(h.count("achl_receipt", "scope = 'local'")).toBe(2);
+    expect(h.count("achl_run", "scope = 'local'")).toBe(2);
   });
 
   it("ACHL disabled finishes the session without any sandbox call", async () => {
@@ -306,5 +371,15 @@ describe("OneShot fixture rollout", () => {
     expect(h.sandbox.destroyed).toHaveLength(1);
     // fixture inputs sit at the workspace root where the fixture's checks look for them
     expect(h.sandbox.provisioned[0]!.files.some((f) => f.path === "/workspace/ledger.csv")).toBe(true);
+    expect(r.omittedDeliverables).toBe(0);
+  });
+
+  it("deliverables keep valid UTF-8 files only and count the rest", async () => {
+    const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+    const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+    const bridge = new ScriptedBridge([{ lines: [END], files: { ...OUT_V1, "blob.bin": Buffer.from([0xff, 0xfe, 0x00, 0x80]) } }]);
+    const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: "m1", provider: h.providerId }, origin: "eval", studyId: "st1" });
+    expect(Object.keys(r.deliverables).sort()).toEqual(["appendix.csv", "report.md"]);
+    expect(r.omittedDeliverables).toBe(1);
   });
 });

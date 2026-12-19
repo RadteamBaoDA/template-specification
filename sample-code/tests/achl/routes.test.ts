@@ -80,7 +80,7 @@ describe("POST /api/achl/runs", () => {
 
   it("starts a verified run: 202 {id}, an ACHL-profile session, 409 slot_busy for the user slot only", async () => {
     passive = true;
-    const f = await upload("ledger.csv", Buffer.from("a,b\n1,2\n"), { "x-template-id": "jobbench_professional" });
+    const f = await upload("ledger.csv", Buffer.from("a,b\n1,2\n"), { "x-template-id": "jobbench_professional", "x-conversation-id": "c1" });
     expect(f.status).toBe(201);
     const r = await request(app).post("/api/achl/runs").set(auth()).send(body({ fileIds: [f.body.id] }));
     expect(r.status).toBe(202);
@@ -97,7 +97,7 @@ describe("POST /api/achl/runs", () => {
     expect((await post(body({ params: { task: 1 } }))).status).toBe(422);
     expect((await post(body({ fileIds: ["missing"] }))).status).toBe(422);
     expect((await post(body({ fileIds: Array.from({ length: 11 }, (_, i) => `f${i}`) }))).body).toEqual({ error: "too_many_files" });
-    const csv = storeUpload(db, dir, { name: "a.csv", bytes: Buffer.from("x") });
+    const csv = storeUpload(db, dir, { name: "a.csv", bytes: Buffer.from("x"), conversationId: "c1" });
     const r = await post(body({ templateId: "lab_legal", fileIds: [csv.id] }));
     expect(r.status).toBe(422);
     expect(r.body).toEqual({ error: "file_type_not_permitted" });
@@ -153,6 +153,39 @@ describe("files", () => {
   });
 });
 
+describe("file binding to the conversation", () => {
+  const get = (id: string, conv?: string) => {
+    const r = request(app).get(`/api/achl/files/${id}`).set(auth());
+    return conv === undefined ? r : r.set("x-conversation-id", conv);
+  };
+  const clean = (conversationId?: string) => storeOutput(db, dir, { runId: "r1", conversationId, name: "o.txt", bytes: Buffer.from("p"), scanStatus: "clean", findings: [], versions: null }).id;
+
+  it("a file is downloadable only from its own conversation", async () => {
+    const id = clean("c1");
+    expect((await get(id, "c1")).status).toBe(200);
+    expect((await get(id, "c2")).status).toBe(404);
+    expect((await get(id)).status).toBe(404);
+    expect((await get(id, "bad id!")).status).toBe(404);
+  });
+
+  it("POST /runs refuses file ids from another conversation", async () => {
+    passive = true;
+    const mine = (await upload("a.csv", Buffer.from("a\n1\n"), { "x-template-id": "jobbench_professional", "x-conversation-id": "c1" })).body.id;
+    const other = (await upload("b.csv", Buffer.from("a\n1\n"), { "x-template-id": "jobbench_professional", "x-conversation-id": "c2" })).body.id;
+    const post = (ids: string[]) => request(app).post("/api/achl/runs").set(auth()).send({ conversationId: "c1", templateId: "jobbench_professional", params: { task: "go" }, fileIds: ids, providerId });
+    const bad = await post([other]);
+    expect([bad.status, bad.body]).toEqual([422, { error: "invalid_fileIds" }]);
+    expect(started).toEqual([]);
+    expect((await post([mine])).status).toBe(202);
+  });
+
+  it("an upload with a malformed conversation id is refused", async () => {
+    const r = await upload("a.csv", Buffer.from("a\n1\n"), { "x-conversation-id": "bad id!" });
+    expect([r.status, r.body]).toEqual([422, { error: "invalid_conversationId" }]);
+    expect(count("achl_file")).toBe(0);
+  });
+});
+
 describe("templates and suggestion", () => {
   it("lists templates without their keyword rules", async () => {
     const r = await request(app).get("/api/achl/templates").set(auth());
@@ -174,8 +207,19 @@ describe("feedback", () => {
   const post = (id: string, b: object) => request(app).post(`/api/achl/runs/${id}/feedback`).set(auth()).send(b);
   const daily = () => db.prepare("SELECT vote, reason, n FROM achl_feedback_daily ORDER BY vote, reason").all();
 
+  const finish = (runId: string) =>
+    db.prepare("INSERT INTO achl_receipt(scope, run_id, accepted_attempt, outcome, idempotency_key, created_at) VALUES ('local', ?, 1, 'verified', 'k', 0)").run(runId);
+
+  it("feedback on a run that has not finished is 409", async () => {
+    recordAssignment(db, { runId: "run-1", cell: "cell-a", digest: "d1", arm: "stable", bucket: 3, origin: "user" });
+    const r = await post("run-1", { vote: "up" });
+    expect([r.status, r.body]).toEqual([409, { error: "run_not_finished" }]);
+    expect(count("achl_feedback_daily")).toBe(0);
+  });
+
   it("feedback changes only the counter", async () => {
     recordAssignment(db, { runId: "run-1", cell: "cell-a", digest: "d1", arm: "stable", bucket: 3, origin: "user" });
+    finish("run-1");
     const before = tables.map(count);
     expect((await post("run-1", { vote: "down", reason: "wrong_result" })).status).toBe(204);
     expect(daily()).toEqual([{ vote: "down", reason: "wrong_result", n: 1 }]);
@@ -189,6 +233,7 @@ describe("feedback", () => {
 
   it("rejects free text, unknown reasons and unknown runs", async () => {
     recordAssignment(db, { runId: "run-1", cell: "cell-a", digest: "d1", arm: "stable", bucket: 3, origin: "user" });
+    finish("run-1");
     expect((await post("run-1", { vote: "sideways" })).status).toBe(422);
     expect((await post("run-1", { vote: "down", reason: "my secret text" })).status).toBe(422);
     expect((await post("nope", { vote: "up" })).status).toBe(404);

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -53,6 +54,9 @@ const refuse = (code: string): never => {
   throw new ApiError(422, code);
 };
 
+/** Conversation ids are opaque tokens: [\w.-]{1,200}. */
+export const CONVERSATION_ID = /^[\w.-]{1,200}$/;
+
 export const extOf = (name: string): string => {
   const i = name.lastIndexOf(".");
   return i < 0 ? "" : name.slice(i + 1).toLowerCase();
@@ -70,7 +74,7 @@ export function sanitizeName(raw: string): string {
 }
 
 // Entry names of a zip from its central directory; throws on anything malformed.
-function zipEntries(b: Buffer): { names: string[]; uncompressed: number } {
+function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map<string, { local: number; method: number; csize: number; size: number }> } {
   let eocd = -1;
   for (let i = b.length - 22; i >= Math.max(0, b.length - 22 - 0xffff); i--) {
     if (b.readUInt32LE(i) === 0x06054b50) {
@@ -83,6 +87,7 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number } {
   let off = b.readUInt32LE(eocd + 16);
   if (count > MAX_ZIP_ENTRIES) throw new Error("too many entries");
   const names: string[] = [];
+  const at = new Map<string, { local: number; method: number; csize: number; size: number }>();
   let uncompressed = 0;
   for (let n = 0; n < count; n++) {
     if (off + 46 > b.length || b.readUInt32LE(off) !== 0x02014b50) throw new Error("bad central directory");
@@ -91,10 +96,31 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number } {
     const commentLen = b.readUInt16LE(off + 32);
     uncompressed += b.readUInt32LE(off + 24);
     if (off + 46 + nameLen > b.length) throw new Error("bad central directory");
-    names.push(b.subarray(off + 46, off + 46 + nameLen).toString("utf8"));
+    const name = b.subarray(off + 46, off + 46 + nameLen).toString("utf8");
+    names.push(name);
+    at.set(name, { local: b.readUInt32LE(off + 42), method: b.readUInt16LE(off + 10), csize: b.readUInt32LE(off + 20), size: b.readUInt32LE(off + 24) });
     off += 46 + nameLen + extraLen + commentLen;
   }
-  return { names, uncompressed };
+  return { names, uncompressed, at };
+}
+
+const MAX_CONTENT_TYPES = 1024 * 1024;
+// Office keys off the declared content type, not the part name: a renamed VBA part still declares one of these.
+const MACRO_TYPES = /macroEnabled|vbaProject|activeX/i;
+
+// Text of [Content_Types].xml (stored or deflated); null when it cannot be read safely.
+function contentTypes(b: Buffer, e: { local: number; method: number; csize: number; size: number }): string | null {
+  if (e.size > MAX_CONTENT_TYPES || e.local + 30 > b.length || b.readUInt32LE(e.local) !== 0x04034b50) return null;
+  const start = e.local + 30 + b.readUInt16LE(e.local + 26) + b.readUInt16LE(e.local + 28);
+  if (start + e.csize > b.length) return null;
+  const raw = b.subarray(start, start + e.csize);
+  try {
+    if (e.method === 0) return raw.toString("utf8");
+    if (e.method === 8) return inflateRawSync(raw, { maxOutputLength: MAX_CONTENT_TYPES }).toString("utf8");
+  } catch {
+    // unreadable
+  }
+  return null;
 }
 
 // Magic bytes versus extension, before anything is stored or dispatched.
@@ -116,6 +142,9 @@ function checkContent(ext: string, bytes: Buffer): void {
     if (z.names.some((n) => /(^|\/)vbaProject\.bin$/i.test(n))) refuse("macro_refused");
     if (z.uncompressed > MAX_ZIP_UNCOMPRESSED) refuse("zip_unsafe");
     if (!z.names.includes("[Content_Types].xml") || !z.names.some((n) => n.startsWith(dir))) refuse("file_content_mismatch");
+    const types = contentTypes(bytes, z.at.get("[Content_Types].xml")!);
+    if (types === null) refuse("file_content_mismatch");
+    else if (MACRO_TYPES.test(types)) refuse("macro_refused");
     return;
   }
   if (bytes.length >= 4 && (bytes.readUInt32LE(0) === 0x04034b50 || bytes.readUInt32LE(0) === 0x06054b50)) refuse("archive_refused");

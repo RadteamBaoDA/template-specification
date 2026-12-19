@@ -3,7 +3,7 @@ import express, { Router, type NextFunction, type Request, type RequestHandler, 
 import type { Settings } from "../config.js";
 import { ApiError, type ProviderStore } from "../store.js";
 import { REASONS, VOTES, recordFeedback, type Reason, type Vote } from "./feedback.js";
-import { MAX_FILES_PER_RUN, MAX_FILE_BYTES, canDownload, extOf, getFile, readFileBytes, storeUpload } from "./files.js";
+import { CONVERSATION_ID, MAX_FILES_PER_RUN, MAX_FILE_BYTES, canDownload, extOf, getFile, readFileBytes, storeUpload } from "./files.js";
 import type { UserRunInput } from "./oneshot.js";
 import { loadTemplate, loadTemplates, suggest } from "./suggest.js";
 import { nowMs } from "./db.js";
@@ -81,7 +81,9 @@ export function achlRouter(deps: AchlRouteDeps): Router {
     } catch {
       // the raw header value is used as sent
     }
-    const row = storeUpload(db, settings.dataDir, { name, bytes, templateId: header(req, "x-template-id"), conversationId: header(req, "x-conversation-id") });
+    const conversationId = header(req, "x-conversation-id");
+    if (conversationId !== undefined && !CONVERSATION_ID.test(conversationId)) throw new ApiError(422, "invalid_conversationId");
+    const row = storeUpload(db, settings.dataDir, { name, bytes, templateId: header(req, "x-template-id"), conversationId });
     res.status(201).json({ id: row.id, scanStatus: row.scanStatus });
   });
 
@@ -90,6 +92,8 @@ export function achlRouter(deps: AchlRouteDeps): Router {
     const { db } = need();
     const f = getFile(db, String(req.params.id));
     if (!f || f.expiresAt <= nowMs()) throw new ApiError(404, "not_found");
+    // A file belongs to its conversation: the caller names the same one, or the file has none and the caller names none.
+    if ((header(req, "x-conversation-id") ?? null) !== f.conversationId) throw new ApiError(404, "not_found");
     if (!canDownload(f, { confirmedPii: req.query.confirmPii === "1" })) {
       if (f.scanStatus === "pending") throw new ApiError(409, "scan_pending");
       if (f.scanStatus === "pii_warn") throw new ApiError(409, "pii_confirmation_required");
@@ -111,7 +115,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
     const conversationId = str(b.conversationId, 200);
     const templateId = str(b.templateId, 200);
     const providerId = str(b.providerId, 200);
-    if (!conversationId) throw new ApiError(422, "invalid_conversationId");
+    if (!conversationId || !CONVERSATION_ID.test(conversationId)) throw new ApiError(422, "invalid_conversationId");
     if (!templateId) throw new ApiError(422, "invalid_templateId");
     if (!providerId) throw new ApiError(422, "invalid_providerId");
     const params = (b.params ?? {}) as Record<string, unknown>;
@@ -127,7 +131,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
     const allowed = new Set(template.permittedSources.map((s) => s.replace(/^\./, "").toLowerCase()));
     for (const id of fileIds as string[]) {
       const f = getFile(db, id);
-      if (!f || f.role !== "input" || f.expiresAt <= nowMs()) throw new ApiError(422, "invalid_fileIds");
+      if (!f || f.role !== "input" || f.expiresAt <= nowMs() || f.conversationId !== conversationId) throw new ApiError(422, "invalid_fileIds");
       if (!allowed.has(extOf(f.name))) throw new ApiError(422, "file_type_not_permitted");
     }
     // 409 slot_busy comes from the user slot only; learning work never takes it.

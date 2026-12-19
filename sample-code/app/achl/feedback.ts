@@ -18,6 +18,7 @@ export function recordFeedback(db: DatabaseSync, runId: string, vote: Vote, reas
       .prepare("SELECT cell, release_digest FROM achl_assignment WHERE scope = ? AND run_id = ? AND origin = 'user'")
       .get(SEED_SCOPE, runId) as { cell: string; release_digest: string } | undefined;
     if (!a) throw new ApiError(404, "run_not_found");
+    if (!db.prepare("SELECT 1 FROM achl_receipt WHERE scope = ? AND run_id = ?").get(SEED_SCOPE, runId)) throw new ApiError(409, "run_not_finished");
     const day = utcDay(nowMs());
     const bump = db.prepare(
       `INSERT INTO achl_feedback_daily(scope, cell, release_digest, day, vote, reason, n) VALUES (?, ?, ?, ?, ?, ?, ?)

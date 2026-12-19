@@ -1,9 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
+import { SEED_SCOPE } from "./fixtures.js";
 import { projectOutboxRow } from "./projector.js";
 
-// ponytail: single scope and cell until the multi-tenant learning cells land; callers may pass `cell`.
-const SCOPE = "default";
+// One ACHL scope (`local`, spec §465). DEFAULT_CELL is only the placeholder for callers that pass no `cell` (unit tests); the one-shot always passes its real cell.
+const SCOPE = SEED_SCOPE;
 const DEFAULT_CELL = "default";
 // Raw retention window (plan global constraints: raw 7 d).
 const RAW_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;

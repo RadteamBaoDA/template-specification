@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Grant, PolicyResult } from "../proxy.js";
+import { SEED_SCOPE } from "./fixtures.js";
 
 // Single owner of route decisions. No cross-model fallback: modelUsed is always the profile under test.
 export type RouteFault =
@@ -85,15 +86,14 @@ export function qualifyCell(profile: RouteProfile, _workload: string, probe: Rou
 const QUALIFIED = new Set(["live-qualified", "mocked", "mocked_ok"]);
 
 // Fail closed: a provider with no route row is not allowed through the policy.
-// ponytail: scope is not carried on Grant, so the latest route row for the provider wins.
 export function enforce(db: DatabaseSync, grant: Grant, body: unknown): PolicyResult {
   const deny = (code: string): PolicyResult => ({ ok: false, status: 403, code });
   const b = (typeof body === "object" && body !== null ? body : {}) as { model?: unknown; response_format?: { type?: unknown } };
   if (b.model !== grant.model) return deny("model_not_allowed");
   if (!grant.achl) return deny("route_not_bound");
   const row = db
-    .prepare("SELECT route_revision, capabilities, local_only, region, qualification FROM achl_route WHERE provider_id = ? ORDER BY route_revision DESC LIMIT 1")
-    .get(grant.providerId) as { route_revision: number; capabilities: string | null; local_only: number; region: string | null; qualification: string | null } | undefined;
+    .prepare("SELECT route_revision, capabilities, local_only, region, qualification FROM achl_route WHERE scope = ? AND provider_id = ? ORDER BY route_revision DESC LIMIT 1")
+    .get(SEED_SCOPE, grant.providerId) as { route_revision: number; capabilities: string | null; local_only: number; region: string | null; qualification: string | null } | undefined;
   if (!row) return deny("route_not_qualified");
   if (!QUALIFIED.has(row.qualification ?? "")) return deny("route_not_qualified");
   if (grant.achl.routeRevision !== String(row.route_revision)) return deny("route_drift");

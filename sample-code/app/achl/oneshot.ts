@@ -10,7 +10,7 @@ import { AmbiguousCreateError, type CheckerSandbox, type RunSandbox, type Sandbo
 import type { CleanupReason, ProviderStore } from "../store.js";
 import { BridgeClient, type AchlMetrics, type BridgeEvent } from "./bridge-client.js";
 import { evaluate, type CheckerOutput, type ScanResult, type Verdict } from "./checker.js";
-import { nowMs } from "./db.js";
+import { nowMs, tx } from "./db.js";
 import { getFile, readFileBytes, storeOutput, type ScanStatus } from "./files.js";
 import { SEED_SCOPE } from "./fixtures.js";
 import { roleProvider } from "./model-roles.js";
@@ -69,7 +69,8 @@ export interface RolloutResult {
   code: string;
   metrics: AchlMetrics | null;
   usage: Usage;
-  deliverables: Record<string, string>; // <= 1 MiB total
+  deliverables: Record<string, string>; // valid UTF-8 files only, <= 1 MiB total
+  omittedDeliverables: number; // files left out because they are not valid UTF-8
   trajectory: string; // [ACTION] / [OBSERVATION] / [ERROR] lines, <= 50 000 chars
   chargeUsd: number | null;
 }
@@ -78,6 +79,8 @@ const MAX_DELIVERABLES = 1024 * 1024;
 const MAX_TRAJECTORY = 50_000;
 const MAX_EDITOR_TEXT = 64 * 1024;
 const SECRET_ENV = "/home/agent/.achl-secret/env.json";
+// Checks that compare against fixture expected values; a user run has none, so they are not mandatory there (I4).
+const VALUE_CHECKS: ReadonlySet<string> = new Set(["prof.totals", "legal.pinpoint", "office.coverage", "web.action", "code.boundary", "code.tests"]);
 const NOT_RECOVERABLE = new Set(["OFFICE_HOSTILE"]); // a hostile output is not repaired
 export const NAMES_NOT_CHECKED = "names_not_checked"; // the v1 scan does not detect person or place names (D-13)
 const SCAN_STATUSES: readonly string[] = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
@@ -204,6 +207,12 @@ export class OneShot {
       this.stopBeforeStart.set(runId, how);
       return;
     }
+    try {
+      this.deps.store.setStatus(runId, "cleaning"); // visible at once, like RunLifecycle.stop; eval and editor runs have no session
+      this.deps.hub.notify(runId);
+    } catch {
+      // no session, or already finished
+    }
     this.halt(ctx, { outcome: how, code: how === "killed" ? "KILLED" : "CANCELLED" });
   }
 
@@ -255,42 +264,58 @@ export class OneShot {
     const route = this.routeOf(provider.id);
     if (!route) return early("route_not_qualified");
 
-    // FR-REL-06: the deployment revision is re-read before the lease; a release that moved is resolved again.
-    let res: { digest: string; arm: Arm; revision: number } | null = null;
-    for (let i = 0; i < 3 && res === null; i++) {
-      const r = resolveRelease(db, cell, runId);
-      if ("refused" in r) {
-        db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES ('default', ?, 'NO_AUTHORIZED_RELEASE', ?)").run(cell, nowMs());
+    // I4: a user run carries no fixture expected values, so checks that need them are not mandatory; they are listed as limitations.
+    const skipped = template.requiredChecks.filter((c) => VALUE_CHECKS.has(c));
+    const requiredChecks = template.requiredChecks.filter((c) => !VALUE_CHECKS.has(c));
+
+    // FR-REL-06: the deployment revision is re-read right before launch (after provisioning). A release that moved is resolved again once
+    // within the startup budget; a second move fails the run without a receipt (infrastructure, not a learning signal).
+    let solved: Solved | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = resolveRelease(db, cell, runId);
+      if ("refused" in res) {
+        db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES (?, ?, 'NO_AUTHORIZED_RELEASE', ?)").run(SEED_SCOPE, cell, nowMs());
         return early("no_authorized_release");
       }
-      if (this.revisionOf(cell) === r.revision) res = r;
+      let pkg: PackageData;
+      try {
+        pkg = this.loadPackage(res.digest);
+      } catch {
+        return early("package_unavailable");
+      }
+      const message = [
+        ...Object.entries(input.params).map(([k, v]) => `${k}: ${v}`),
+        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`)] : []),
+      ].join("\n");
+      const rev = res.revision;
+      const plan: Plan = {
+        runId, origin: "user", template, cell, release: res, revisionStill: () => this.revisionOf(cell) === rev, pkg, provider, route, inputs, message,
+        requiredChecks,
+        checkTemplate: { templateId: template.id, family: template.family, outputContract: template.outputContract, permittedSources: template.permittedSources },
+        purpose: "run", session: true, trace: false,
+        stage: (stage) => this.deps.hub.append(runId, "achl.stage", { stage }),
+        deliver: (s) => this.deliverUser(input, s, skipped),
+      };
+      solved = await this.solve(plan, ctx, attempt === 0);
+      if (solved.code !== "RELEASE_MOVED" || attempt === 1) break;
+      if (!solved.cleanup.ok) {
+        try {
+          await plan.deliver?.(solved);
+        } catch {
+          // the result card is best effort
+        }
+        break;
+      }
+      // Sandbox destroyed, grant revoked: drop the aborted attempt's lease and assignment, then resolve again.
+      db.prepare("DELETE FROM achl_run WHERE scope = ? AND run_id = ?").run(SEED_SCOPE, runId);
+      db.prepare("DELETE FROM achl_assignment WHERE scope = ? AND run_id = ?").run(SEED_SCOPE, runId);
+      ctx.sandboxIds.length = 0;
     }
-    if (!res) return early("release_unstable");
-    let pkg: PackageData;
-    try {
-      pkg = this.loadPackage(res.digest);
-    } catch {
-      return early("package_unavailable");
-    }
-    const message = [
-      ...Object.entries(input.params).map(([k, v]) => `${k}: ${v}`),
-      ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`)] : []),
-    ].join("\n");
-    const rev = res.revision;
-    const plan: Plan = {
-      runId, origin: "user", template, cell, release: res, revisionStill: () => this.revisionOf(cell) === rev, pkg, provider, route, inputs, message,
-      requiredChecks: template.requiredChecks,
-      checkTemplate: { templateId: template.id, family: template.family, outputContract: template.outputContract, permittedSources: template.permittedSources },
-      purpose: "run", session: true, trace: false,
-      stage: (stage) => this.deps.hub.append(runId, "achl.stage", { stage }),
-      deliver: (s) => this.deliverUser(input, s),
-    };
-    const solved = await this.solve(plan, ctx);
-    this.finishSession(runId, mapSession(solved), solved.cleanup);
+    this.finishSession(runId, mapSession(solved!), solved!.cleanup);
   }
 
   // Result card data: files with their scan state, authorized findings per check, release id, limitations.
-  private async deliverUser(input: UserRunInput, s: Solved): Promise<void> {
+  private async deliverUser(input: UserRunInput, s: Solved, skipped: string[]): Promise<void> {
     const { db, settings, hub } = this.deps;
     const files: { id: string; name: string; scanStatus: string }[] = [];
     if (s.files && !s.halted) {
@@ -315,13 +340,14 @@ export class OneShot {
       checks: s.verdicts,
       releaseId: s.releaseId,
       files,
-      limitations: [...s.limitations, NAMES_NOT_CHECKED],
+      limitations: [...s.limitations, ...skipped.map((c) => `NOT_CHECKED:${c}`), NAMES_NOT_CHECKED],
     });
   }
 
   private finishSession(runId: string, r: { outcome: "completed" | "failed" | "cancelled"; errorCode: string | null }, cleanup: { ok: boolean; reason: CleanupReason | null }): void {
     const { store, hub } = this.deps;
     try {
+      hub.append(runId, "achl.stage", { stage: "done" });
       store.finish(runId, { outcome: r.outcome, cleanup: cleanup.ok ? "done" : "pending", errorCode: r.errorCode, cleanupReason: cleanup.ok ? null : cleanup.reason });
       hub.notify(runId);
     } catch {
@@ -372,16 +398,25 @@ export class OneShot {
           ctx,
         );
         const deliverables: Record<string, string> = {};
+        const utf8 = new TextDecoder("utf-8", { fatal: true });
+        let omitted = 0;
         let total = 0;
         for (const [path, bytes] of [...(s.files ?? [])].sort(([a], [b]) => (a < b ? -1 : 1))) {
           const original = fixture.inputs[path];
           if (original !== undefined && Buffer.from(original, "utf8").equals(bytes)) continue;
           if (total + bytes.length > MAX_DELIVERABLES) break;
+          let text: string;
+          try {
+            text = utf8.decode(bytes);
+          } catch {
+            omitted += 1; // binary output: counted, never mangled into text
+            continue;
+          }
           total += bytes.length;
-          deliverables[path] = bytes.toString("utf8");
+          deliverables[path] = text;
         }
         return {
-          verdicts: s.verdicts, code: s.code, metrics: s.metrics, usage: s.usage, deliverables,
+          verdicts: s.verdicts, code: s.code, metrics: s.metrics, usage: s.usage, deliverables, omittedDeliverables: omitted,
           trajectory: s.trajectory.slice(0, MAX_TRAJECTORY), chargeUsd: this.chargeOf(provider.id, route.revision, s.usage),
         };
       } finally {
@@ -496,16 +531,16 @@ export class OneShot {
 
   private routeOf(providerId: string): { revision: string; region: string | null; localOnly: boolean } | null {
     const r = this.deps.db
-      .prepare("SELECT route_revision, region, local_only FROM achl_route WHERE provider_id = ? ORDER BY route_revision DESC LIMIT 1")
-      .get(providerId) as { route_revision: number; region: string | null; local_only: number } | undefined;
+      .prepare("SELECT route_revision, region, local_only FROM achl_route WHERE scope = ? AND provider_id = ? ORDER BY route_revision DESC LIMIT 1")
+      .get(SEED_SCOPE, providerId) as { route_revision: number; region: string | null; local_only: number } | undefined;
     return r ? { revision: String(r.route_revision), region: r.region, localOnly: r.local_only === 1 } : null;
   }
 
   private chargeOf(providerId: string, revision: string, u: Usage): number | null {
     if (!u.known) return null;
     const p = this.deps.db
-      .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE provider_id = ? AND route_revision = ? LIMIT 1")
-      .get(providerId, Number(revision)) as { i: number; o: number } | undefined;
+      .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ? LIMIT 1")
+      .get(SEED_SCOPE, providerId, Number(revision)) as { i: number; o: number } | undefined;
     return p ? (u.input * p.i + u.output * p.o) / 1_000_000 : null;
   }
 
@@ -653,7 +688,7 @@ export class OneShot {
   }
 
   /** One verified run: assignment, lease row, agent, checks, at most one repair, receipt, cleanup. Never throws. */
-  private async solve(plan: Plan, ctx: Ctx): Promise<Solved> {
+  private async solve(plan: Plan, ctx: Ctx, retryable = false): Promise<Solved> {
     const { db, grants } = this.deps;
     const started = this.clock();
     const { runId } = plan;
@@ -667,12 +702,10 @@ export class OneShot {
 
     // Recorded before dispatch (FR-REL-05), with the lease row the receipt fence reads.
     const bucket = cohortBucket((db.prepare("SELECT cohort_salt FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, plan.cell) as { cohort_salt: string } | undefined)?.cohort_salt ?? "", runId);
-    recordAssignment(db, { runId, cell: plan.cell, digest: plan.release.digest, arm: plan.release.arm, bucket, origin: plan.origin });
-    // ponytail: receipts, the outbox and the projector join under scope `default` while releases use `local`; mirror the assignment until Task 11 and Task 4 agree on one scope.
-    db.prepare("INSERT OR IGNORE INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('default', ?, ?, ?, ?, ?, ?, ?)").run(
-      runId, plan.cell, plan.release.digest, plan.release.arm, bucket, plan.origin, nowMs(),
-    );
-    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at) VALUES ('default', ?, 1, 1, 1, 'oneshot', ?)").run(runId, deadline);
+    tx(db, () => {
+      recordAssignment(db, { runId, cell: plan.cell, digest: plan.release.digest, arm: plan.release.arm, bucket, origin: plan.origin });
+      db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at) VALUES (?, ?, 1, 1, 1, 'oneshot', ?)").run(SEED_SCOPE, runId, deadline);
+    });
     const lease: Lease = {
       runId, attempt: 1, allocation: "pending", generation: 1, epoch: 1, policyRev: plan.pkg.manifest.policy, deploymentRev: String(plan.release.revision), templateId: plan.template.id,
     };
@@ -713,8 +746,8 @@ export class OneShot {
         ],
         onSandbox: (id) => {
           lease.allocation = id;
-          db.prepare("UPDATE achl_run SET sandbox_ids = ? WHERE scope = 'default' AND run_id = ? AND attempt = 1").run(JSON.stringify(ctx.sandboxIds), runId);
-          if (plan.session) {
+          db.prepare("UPDATE achl_run SET sandbox_ids = ? WHERE scope = ? AND run_id = ? AND attempt = 1").run(JSON.stringify(ctx.sandboxIds), SEED_SCOPE, runId);
+          if (plan.session && !ctx.halt) {
             this.deps.store.setStatus(runId, "running");
             this.deps.hub.notify(runId);
           }
@@ -787,8 +820,10 @@ export class OneShot {
     if (s.usage.known === false) s.usage = grants.usage(runId);
     s.trajectory = trace.join("\n");
 
+    // RELEASE_MOVED is infrastructure, not a learning signal: no receipt and no outbox row.
+    const moved = s.code === "RELEASE_MOVED" && s.halted === null;
     try {
-      commitReceipt(db, {
+      if (!moved) commitReceipt(db, {
         lease, ledger, outcome: s.outcome, code: s.code, firstCode: s.firstCode, oneshot: true, cell: plan.cell,
         deletionConfirmed: false,
         killedBeforeUpload: s.halted !== null && s.halted.outcome !== "expired",
@@ -797,13 +832,14 @@ export class OneShot {
     } catch {
       // the user result does not depend on the receipt
     }
+    const again = moved && retryable;
     try {
-      await plan.deliver?.(s);
+      if (!again) await plan.deliver?.(s);
     } catch {
       // delivery problems never block cleanup
     }
     grants.revoke(runId);
-    if (plan.session) {
+    if (plan.session && !again) {
       try {
         this.deps.store.setStatus(runId, "cleaning");
         this.deps.hub.notify(runId);
@@ -887,12 +923,12 @@ function verdictsOf(out: CheckerOutput | null, required: string[]): RolloutResul
   });
 }
 
-// Per-file scan state: the file's own entry, else the overall status when it blocks (fail closed), else clean.
+// Per-file scan state: the scanner's own entry for that file; no scan or no entry fails closed.
 function scanOf(scan: ScanResult | null, path: string): { status: ScanStatus; findings: unknown } {
   if (!scan) return { status: "scan_failed", findings: null };
   const f = scan.files.find((x) => x.path === path);
   if (f) return { status: (SCAN_STATUSES.includes(f.status) ? f.status : "scan_failed") as ScanStatus, findings: f.findings };
-  return { status: scan.status === "secret_blocked" || scan.status === "scan_failed" ? scan.status : "clean", findings: [] };
+  return { status: "scan_failed", findings: null }; // a file the scanner did not list is never clean
 }
 
 function traceLine(out: string[], e: { type: string; [k: string]: any }): void {

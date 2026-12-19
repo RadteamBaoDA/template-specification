@@ -45,7 +45,7 @@ function commit(db: DatabaseSync, l: Lease, events: LedgerEvent[], over: CommitO
 
 // The lease row exists before any receipt; expiry is recorded against it.
 function seedRun(db: DatabaseSync, l: Lease, leaseExpiresAt: number | null = 500): void {
-  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('default', ?, ?, ?, ?, ?)").run(
+  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', ?, ?, ?, ?, ?)").run(
     l.runId,
     l.attempt,
     l.generation,

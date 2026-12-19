@@ -57,6 +57,14 @@ describe("storeUpload", () => {
     refused(() => up("a.xlsx", Buffer.from("PK\x03\x04 truncated")), "file_content_mismatch");
   });
 
+  it("refuses macro-enabled, vbaProject and ActiveX content types even under an innocent name", () => {
+    const ct = (t: string) => xlsx({ "[Content_Types].xml": t });
+    refused(() => up("a.xlsx", ct('<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/></Types>')), "macro_refused");
+    refused(() => up("a.xlsx", ct('<Types><Override PartName="/xl/x.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')), "macro_refused");
+    refused(() => up("a.xlsx", ct('<Types><Override PartName="/xl/activeX/a.xml" ContentType="application/vnd.ms-office.activeX+xml"/></Types>')), "macro_refused");
+    expect(up("ok.xlsx", ct('<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>')).size).toBeGreaterThan(0);
+  });
+
   it("refuses archives (the only zip allowed is OOXML) and executables", () => {
     refused(() => up("a.zip", zip({ "a.txt": "x" })), "file_type_refused");
     refused(() => up("a.txt", zip({ "a.txt": "x" })), "archive_refused"); // zip bytes under a text name
