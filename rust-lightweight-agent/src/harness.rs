@@ -484,6 +484,16 @@ impl Harness {
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
+        if let Some(ref launch) = config.achl {
+            let policy = crate::tools::AchlToolPolicy::new(
+                launch.allowed_tools().to_vec(),
+                launch.active_tools().to_vec(),
+                launch.deferred_tools().to_vec(),
+                launch.mcp_tool_schemas().clone(),
+                launch.check_entrypoints().clone(),
+            )?;
+            registry = registry.with_achl_policy(policy);
+        }
 
         let (mut custom_agents, agent_load_diags) = if config.achl.is_some() {
             (Vec::new(), Vec::new())
@@ -783,6 +793,11 @@ impl Harness {
         self.mcp_diagnostics = mgr.diagnostics().to_vec();
         self.registry.attach_mcp(mgr.clone());
         self.mcp_manager = Some(mgr);
+        if self.config.achl.is_some() {
+            self.registry
+                .check_achl_required_capabilities()
+                .map_err(str::to_owned)?;
+        }
         self.rebuild_system_message()
     }
 
@@ -2953,6 +2968,11 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             && mcp.refresh_changed_tools(&self.cancel).await
         {
             self.registry.sync_mcp_tools();
+            if self.config.achl.is_some() {
+                self.registry
+                    .check_achl_required_capabilities()
+                    .map_err(str::to_owned)?;
+            }
             self.declarations = self.registry.declarations();
         }
         if self.cancel.is_cancelled() {
