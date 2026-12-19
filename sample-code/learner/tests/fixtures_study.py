@@ -1,0 +1,35 @@
+"""Shared study and fixture data for the container tests (no real content, no keys)."""
+TOKEN = "test-token"
+STUDY = {
+    "studyId": "study-1",
+    "family": "office",
+    "profile": "local",
+    "devFixtureIds": ["d1", "d2"],
+    "holdoutFixtureIds": ["h1", "h2"],
+    "parentRelease": {
+        "digest": "sha256:parent",
+        "items": [
+            {"id": "office-base", "kind": "prompt", "text": "base prompt\n"},
+            {"id": "workbook-enumerate@1", "kind": "skill", "text": "# enumerate\n"},
+        ],
+    },
+    "budgetUsd": 5.0,
+}
+
+
+def _fixture(fid, split, group):
+    row = {"id": fid, "split": split, "family": "office", "group": group,
+           "prompt": "Sum the amounts in ledger.csv.",
+           "inputs": {"ledger.csv": "amount\n1\n-2\n"}}
+    if split == "dev":
+        row["checkTemplate"] = {"kind": "dev-only"}
+        row["requiredChecks"] = ["code.boundary"]
+    return row
+
+
+FIXTURES = [
+    _fixture("d1", "dev", "g-a"),
+    _fixture("d2", "dev", "g-b"),
+    _fixture("h1", "holdout", "g-c"),
+    _fixture("h2", "holdout", "g-d"),
+]
