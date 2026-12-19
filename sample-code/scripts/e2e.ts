@@ -68,6 +68,19 @@ function runPlaywright(env: NodeJS.ProcessEnv): Promise<number> {
   });
 }
 
+/** Verified runs: exactly two (first run + follow-up), each completed, cleanup done, no sandbox left; the scripted sandbox (which owns create/destroy) holds none live. */
+function verifyVerifiedRuns(runs: SessionEvidence[], liveSandboxes: number): string[] {
+  const errors: string[] = [];
+  if (runs.length !== 2) errors.push(`verified runs: expected 2, saw ${runs.length}`);
+  for (const r of runs) {
+    if (r.cleanup !== "done") errors.push(`${r.id}: verified run cleanup is ${r.cleanup}`);
+    if (r.remainingSandboxes.length) errors.push(`${r.id}: verified run left sandboxes`);
+    if (r.outcome !== "completed") errors.push(`${r.id}: verified run outcome is ${r.outcome}`);
+  }
+  if (liveSandboxes) errors.push(`test-double holds ${liveSandboxes} live sandboxes`);
+  return errors;
+}
+
 // Live check: every finished run must reach cleanup done and leave no sandbox with its label.
 async function verifyNoSandboxes(
   store: ProviderStore,
@@ -180,7 +193,8 @@ async function main(): Promise<number> {
     const achlFake = fakeSandbox();
     const verifiedDeps = achlScripted
       ? {
-          // Verified runs provision through the fake; create, destroy and labels stay with the scripted sandbox so the launcher still proves cleanup.
+          // Verified runs provision through the fake (it only records files); create, destroy and findByRun stay with the scripted sandbox,
+          // so verifyNoSandboxes sees verified sandboxes and the launcher checks their cleanup below.
           sandbox: { ...scripted, provisionAchl: achlFake.provisionAchl },
           checker: { run: async (input) => checkerOut(Object.fromEntries(input.requiredChecks.map((c) => [c, "pass" as const])), { scan: cleanScan(VERIFIED_FILES) }) } satisfies CheckerSandbox,
           bridgeFactory: () => new ScriptedBridge([{ lines: [END], files: VERIFIED_OUTPUT }]),
@@ -229,7 +243,7 @@ async function main(): Promise<number> {
     const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
     summary.remainingSandboxes = leftover;
     summary.cleanupVerified = live ? "OpenSandbox findByRun per session label" : "test-double label map";
-    // Verified runs have their own evidence (cleanup above, feedback below); the chat scenarios cover the rest.
+    // Verified runs are checked here (cleanup, sandboxes, outcome) and by the feedback counter below; the chat scenarios cover the rest.
     const achlIds = new Set(sessions.filter((s) => reader?.getSession(s.id)?.profile === "achl").map((s) => s.id));
     const failures = verifyEvidence(
       sessions.filter((s) => !achlIds.has(s.id)),
@@ -237,6 +251,7 @@ async function main(): Promise<number> {
       achlScripted ? [VERIFIED_EXTRA_SCENARIO] : [],
     );
     if (achlScripted) {
+      failures.push(...verifyVerifiedRuns(sessions.filter((s) => achlIds.has(s.id)), live ? 0 : scripted.live().length));
       // Thumbs-down with missing_part must reach the daily feedback counter and nothing else (the card and receipts are unchanged).
       const achlDb = openAchlDb(settings.dbPath);
       try {

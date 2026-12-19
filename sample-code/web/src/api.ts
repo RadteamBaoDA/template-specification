@@ -172,6 +172,7 @@ export async function downloadFile(id: string, conversationId: string, confirmPi
   const path = `/api/achl/files/${encodeURIComponent(id)}${confirmPii ? "?confirmPii=1" : ""}`;
   const res = await fetch(path, { credentials: "same-origin", headers: { "x-conversation-id": conversationId } });
   if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     const data = (await res.json().catch(() => undefined)) as { error?: unknown } | undefined;
     throw new ApiError(res.status, typeof data?.error === "string" ? data.error : `Request failed (${res.status})`);
   }
@@ -232,6 +233,7 @@ export interface AdminAuditRow {
   created_at: number;
 }
 
+export const adminProfile = () => admin<{ profile: string }>("GET", "/profile");
 export const adminCells = () => admin<AdminCell[]>("GET", "/cells");
 export const adminRelease = (digest: string) => admin<AdminRelease>("GET", `/releases/${encodeURIComponent(digest)}`);
 export const adminApprove = (digest: string, expectedRevision: number) =>

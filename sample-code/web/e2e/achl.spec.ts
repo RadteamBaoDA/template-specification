@@ -4,11 +4,22 @@ import { openChat, signIn } from "./helpers";
 // Runs only under scripts/e2e.ts with E2E_ACHL_SCRIPTED=1: the launcher swaps in a scripted bridge and checker,
 // and qualifies the seeded provider for the learning route. The default suite has ACHL off and skips this file.
 const scripted = process.env.E2E_ACHL_SCRIPTED === "1";
-test.skip(!scripted, "ACHL scripted mode is off");
 
 const card = (page: import("@playwright/test").Page) => page.getByRole("region", { name: "Verified result" });
 
+test("admin is read-only and Attach is hidden while ACHL is off", async ({ page }) => {
+  test.skip(scripted, "needs ACHL off (the default suite)");
+  await signIn(page);
+  await openChat(page);
+  await expect(page.getByRole("button", { name: "Attach" })).toHaveCount(0);
+  await page.getByRole("button", { name: "ACHL admin" }).click();
+  await expect(page.getByText("ACHL is disabled: this view is read-only.")).toBeVisible();
+  await expect(page.getByLabel("File id")).toBeDisabled();
+  await expect(page.getByLabel("Digest")).toBeEnabled(); // the release lookup is a GET and stays usable
+});
+
 test("verified run: attach, suggest, stream, download, follow-up, normal chat, feedback", async ({ page }) => {
+  test.skip(!scripted, "ACHL scripted mode is off");
   await signIn(page);
   await openChat(page);
 
@@ -40,7 +51,17 @@ test("verified run: attach, suggest, stream, download, follow-up, normal chat, f
   const [file] = await Promise.all([page.waitForEvent("download"), download.click()]);
   expect(file.suggestedFilename()).toBe("report.md");
 
-  // 5. A second message starts a new verified run (template stays selected).
+  // 4b. Leaving Chat remounts it: the card is rebuilt from the replay and still downloads with the run's own conversation id.
+  await page.getByRole("button", { name: "ACHL admin" }).click();
+  await expect(page.getByRole("heading", { name: "ACHL admin" })).toBeVisible();
+  await openChat(page);
+  await page.getByRole("button", { name: /Verified run: jobbench_professional/ }).click(); // open the finished run from history
+  await expect(card(page)).toBeVisible({ timeout: 30_000 });
+  const [again] = await Promise.all([page.waitForEvent("download"), card(page).getByRole("button", { name: "Download report.md" }).click()]);
+  expect(again.suggestedFilename()).toBe("report.md");
+
+  // 5. A second message starts a new verified run (the remount reset the template picker, so select it again).
+  await page.getByLabel("Template").selectOption("jobbench_professional");
   await page.getByLabel("Message").fill("Second pass");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByRole("button", { name: /Verified run: jobbench_professional/ })).toHaveCount(2, { timeout: 30_000 });
@@ -57,6 +78,7 @@ test("verified run: attach, suggest, stream, download, follow-up, normal chat, f
   await page.getByLabel("Template").selectOption("");
   await page.getByLabel("Message").fill("Verified text: <b>x</b>");
   await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("You: Verified text: <b>x</b>")).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("Run finished: completed")).toBeVisible({ timeout: 60_000 });
   await expect(card(page)).toHaveCount(0);
 });

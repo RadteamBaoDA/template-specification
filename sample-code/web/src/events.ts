@@ -54,11 +54,15 @@ export interface AchlFile {
   scanStatus: string;
 }
 
-/** Verified-run result card data (achl.result). Limitations are fixed codes: NOT_CHECKED:<checkId> or names_not_checked. */
+/**
+ * Verified-run result card data (achl.result). The checker may also report free-text limitations; the card renders only
+ * NOT_CHECKED:<checkId> and names_not_checked as such and maps anything else to a fixed phrase. conversationId is the run's own.
+ */
 export interface AchlResult {
   status: string;
   checks: { checkId: string; verdict: string }[];
   releaseId: string | null;
+  conversationId: string | null;
   files: AchlFile[];
   limitations: string[];
 }
@@ -231,6 +235,7 @@ function achlResult(d: Json): AchlResult {
       .filter((c) => typeof c.checkId === "string")
       .map((c) => ({ checkId: str(c.checkId), verdict: str(c.verdict) })),
     releaseId: str(d.releaseId) || null,
+    conversationId: str(d.conversationId) || null,
     files: items(d.files)
       .filter((f) => typeof f.id === "string")
       .map((f) => ({ id: str(f.id), name: str(f.name), scanStatus: str(f.scanStatus) })),

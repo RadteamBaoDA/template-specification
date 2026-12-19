@@ -7,9 +7,9 @@ export const DISCLAIMER = "Checks prove structure, not business or legal correct
 export const NAMES_NOT_CHECKED = "names_not_checked";
 const NOT_CHECKED_PREFIX = "NOT_CHECKED:";
 
-const STATUS_TEXT: Record<string, string> = { verified: "Verified", incomplete: "Incomplete", failed: "Failed", cancelled: "Cancelled" };
+export const STATUS_TEXT: Record<string, string> = { verified: "Verified", incomplete: "Incomplete", failed: "Failed", cancelled: "Cancelled" };
 const VERDICT_TEXT: Record<string, string> = { pass: "passed", fail: "failed", unavailable: "unavailable" };
-const SCAN_TEXT: Record<string, string> = {
+export const SCAN_TEXT: Record<string, string> = {
   clean: "Clean",
   pii_warn: "Personal data found: confirm to download",
   pending: "Scanning",
@@ -29,7 +29,7 @@ export const headline = (status: string): string => STATUS_TEXT[status] ?? "Inco
 export function limitationText(limitation: string): string {
   if (limitation === NAMES_NOT_CHECKED) return "Names not checked";
   if (limitation.startsWith(NOT_CHECKED_PREFIX)) return `Not checked: ${limitation.slice(NOT_CHECKED_PREFIX.length)}`;
-  return `Limitation: ${limitation}`;
+  return "Other limitation reported by the checker"; // checker prose is never shown verbatim
 }
 
 /** clean downloads; pii_warn asks first; pending, blocked and failed scans cannot be downloaded. */
@@ -45,6 +45,7 @@ export function resultText(r: AchlResult): string {
     headline(r.status),
     ...r.checks.map((c) => `${c.checkId} ${VERDICT_TEXT[c.verdict] ?? "unavailable"}`),
     ...r.limitations.map(limitationText),
+    ...r.files.map((f) => SCAN_TEXT[f.scanStatus] ?? "Unavailable"),
   ].join("\n");
 }
 
@@ -60,6 +61,8 @@ export function StageList({ stages }: { stages: string[] }) {
 }
 
 export function VerifiedResultCard({ runId, conversationId, result }: { runId: string; conversationId: string; result: AchlResult }) {
+  // The run's own id (it survives remounts and history); the chat's id only covers a result without one.
+  const owner = result.conversationId ?? conversationId;
   return (
     <section className="verified-card" aria-label="Verified result">
       <p>
@@ -77,15 +80,15 @@ export function VerifiedResultCard({ runId, conversationId, result }: { runId: s
       )}
       {result.limitations.length > 0 && (
         <ul aria-label="Limitations">
-          {result.limitations.map((l) => (
-            <li key={l}>{limitationText(l)}</li>
+          {result.limitations.map((l, i) => (
+            <li key={`${l}-${i}`}>{limitationText(l)}</li>
           ))}
         </ul>
       )}
       {result.files.length > 0 && (
         <ul aria-label="Outputs">
           {result.files.map((f) => (
-            <FileRow key={f.id} file={f} conversationId={conversationId} />
+            <FileRow key={f.id} file={f} conversationId={owner} />
           ))}
         </ul>
       )}

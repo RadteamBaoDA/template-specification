@@ -56,6 +56,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   const fileRef = useRef<HTMLInputElement>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   // Verified-run mode: one conversation id binds uploads and runs; a selected template makes sends verified runs.
+  // ponytail: randomUUID needs a secure context (loopback-only sample); fall back to getRandomValues if remote http is ever allowed.
   const [conversationId] = useState(() => crypto.randomUUID());
   const [templates, setTemplates] = useState<TemplateSummary[]>([]);
   const [templateId, setTemplateId] = useState("");
@@ -248,7 +249,8 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
     if (!text || !selectedProviderId || running) return;
     if (templateId !== "") return startVerified(templateId, text);
     setSending(true);
-    setActionError(null);
+    setActionError(attachments.length > 0 ? "Attachments are only used by verified runs; they were cleared." : null);
+    if (attachments.length > 0) setAttachments([]);
     try {
       const { id } = await startSession(selectedProviderId, text);
       setPrompt("");
@@ -431,6 +433,8 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
             }}
           >
             <div className="attachments">
+              {templates.length > 0 && (
+                <>
               <button type="button" disabled={running} onClick={() => fileRef.current?.click()}>
                 📎 Attach
               </button>
@@ -446,6 +450,8 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
                   void attach(files);
                 }}
               />
+                </>
+              )}
               {templates.length > 0 && (
                 <label>
                   Template

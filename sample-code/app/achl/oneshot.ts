@@ -349,6 +349,7 @@ export class OneShot {
       status,
       checks: s.verdicts,
       releaseId: s.releaseId,
+      conversationId: input.conversationId ?? null,
       files,
       limitations: [...s.limitations, ...skipped.map((c) => `NOT_CHECKED:${c}`), NAMES_NOT_CHECKED],
     });

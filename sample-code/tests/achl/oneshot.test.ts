@@ -71,7 +71,7 @@ function setup(): H {
     run: async (oneshot) => {
       const id = store.reserveSession(provider.id, "Verified run: jobbench_professional");
       store.setAchlRun(id, id);
-      await oneshot.startUserRun({ sessionId: id, templateId: "jobbench_professional", params: { task: "Summarise the ledger" }, fileIds: [file.id], providerId: provider.id });
+      await oneshot.startUserRun({ sessionId: id, templateId: "jobbench_professional", params: { task: "Summarise the ledger" }, fileIds: [file.id], providerId: provider.id, conversationId: "conv-1" });
       return id;
     },
     events: (id) => store.readEvents(id, 0, 1000) as { type: string; data: any }[],
@@ -142,6 +142,7 @@ describe("OneShot user run", () => {
     const result = ev.find((e) => e.type === "achl.result")!.data;
     expect(result).toMatchObject({ status: "verified", releaseId: expect.any(String), checks: [{ checkId: "prof.artifacts", verdict: "pass" }] });
     expect(result.limitations).toEqual(expect.arrayContaining(["NOT_CHECKED:prof.totals"])); // no expected values on a user run (I4)
+    expect(result.conversationId).toBe("conv-1"); // the card downloads with the run's own conversation id (T17 I-1)
     expect(result.files.map((f: any) => [f.name, f.scanStatus])).toEqual([["appendix.csv", "clean"], ["report.md", "clean"]]);
     expect(outputs(id)).toEqual({ "appendix.csv": "clean", "report.md": "clean" });
 

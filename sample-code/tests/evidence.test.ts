@@ -14,6 +14,14 @@ it("requires the complete set of scenarios and provider calls", () => {
   expect(verifyEvidence(sessions, 10)).not.toEqual([]);
 });
 
+it("counts extra scenarios in the required set and the provider-call floor", () => {
+  const extra: [string, string][] = [["Verified text: <b>x</b>", "completed"]];
+  const withExtra = [...sessions, { id: "8", sandboxId: "sandbox-8", prompt: extra[0]![0], status: "completed", outcome: "completed", cleanup: "done", remainingSandboxes: [] }];
+  expect(verifyEvidence(withExtra, 12, extra)).toEqual([]);
+  expect(verifyEvidence(sessions, 12, extra)).toEqual(["Missing scenarios: 1"]); // extra never ran
+  expect(verifyEvidence(withExtra, 11, extra)).not.toEqual([]); // floor rises with the extra scenario
+});
+
 it.each([
   {cleanup: null}, {cleanup: "pending"}, {status: "running"}, {outcome: "failed"},
   {sandboxId: null}, {sandboxId: "sandbox-1"}, {remainingSandboxes: ["leak"]},

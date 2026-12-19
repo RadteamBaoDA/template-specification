@@ -4,6 +4,7 @@ import {
   adminApprove,
   adminAudit,
   adminCells,
+  adminProfile,
   adminFixtureApprove,
   adminFixtureRevoke,
   adminFixtures,
@@ -25,6 +26,9 @@ const errorCode = (err: unknown): string => (err instanceof ApiError ? err.messa
 const pct = (rate: number | null): string => (rate === null ? "—" : `${(rate * 100).toFixed(1)}%`);
 const when = (ms: number | null): string => (ms === null ? "—" : new Date(ms).toISOString());
 
+/** Read-only until the probe says ACHL is on: null (probe pending) and false (disabled or unreachable) both lock the controls. */
+export const isReadOnly = (achlOn: boolean | null): boolean => achlOn !== true;
+
 function ProfileBadge({ profile }: { profile: string }) {
   return <span className="badge profile" title="Threshold profile of this decision">{profile}</span>;
 }
@@ -42,7 +46,10 @@ export function Admin() {
   const [budget, setBudget] = useState("");
   const [fileId, setFileId] = useState("");
   // ACHL off (boot flag or emergency switch): the user routes answer 503 achl_disabled, so the view is read-only.
-  const [achlOff, setAchlOff] = useState(false);
+  // null until the probe settles; the controls start locked rather than assumed live.
+  const [achlOn, setAchlOn] = useState<boolean | null>(null);
+  const [profile, setProfile] = useState<string | null>(null);
+  const readOnly = isReadOnly(achlOn);
 
   const reload = useCallback(async () => {
     try {
@@ -54,7 +61,8 @@ export function Admin() {
     } catch (err) {
       setLoadError(`Could not load: ${errorCode(err)}`);
     }
-    setAchlOff(await listTemplates().then(() => false, (err: unknown) => errorCode(err) === "achl_disabled"));
+    setProfile(await adminProfile().then((p) => p.profile, () => null));
+    setAchlOn(await listTemplates().then(() => true, () => false));
   }, []);
 
   useEffect(() => {
@@ -73,7 +81,6 @@ export function Admin() {
     await reload();
   }
 
-  const profile = cells.find((c) => c.deployment.profile)?.deployment.profile ?? null;
   const badge = profile ? <ProfileBadge profile={profile} /> : null;
 
   async function loadRelease(e: FormEvent) {
@@ -93,9 +100,52 @@ export function Admin() {
       {profile && <p>Active threshold profile: {badge}</p>}
       {loadError && <p role="alert">{loadError}</p>}
       {notice && <p role="status">{notice}</p>}
-      {achlOff && <p role="status">ACHL is disabled: this view is read-only.</p>}
+      {achlOn === false && <p role="status">ACHL is disabled: this view is read-only.</p>}
+      <section aria-label="Release detail">
+        <h3>Release</h3>
+        <form onSubmit={(e) => void loadRelease(e)}>
+          <label>
+            Digest
+            <input value={digest} onChange={(e) => setDigest(e.target.value)} />
+          </label>
+          <button type="submit" disabled={digest.trim().length === 0}>Load release</button>
+        </form>
+        {release && (
+          <div>
+            <dl>
+              <dt>Digest</dt>
+              <dd><code>{release.digest}</code></dd>
+              <dt>Cell</dt>
+              <dd><code>{release.cell}</code></dd>
+              <dt>Status</dt>
+              <dd>{release.status}</dd>
+              <dt>Risk class</dt>
+              <dd>{release.riskClass}</dd>
+              <dt>Parent</dt>
+              <dd>{release.parent ?? "—"}</dd>
+              <dt>Items</dt>
+              <dd>{release.itemIds.length}</dd>
+              <dt>Created</dt>
+              <dd>{when(release.createdAt)}</dd>
+            </dl>
+            <button
+              type="button"
+              disabled={readOnly || !cells.some((c) => c.cell === release.cell)}
+              onClick={() => {
+                const cell = cells.find((c) => c.cell === release.cell);
+                if (cell) void act("Approve", () => adminApprove(release.digest, cell.deployment.revision));
+              }}
+            >
+              Approve to canary
+            </button>
+            {badge}
+          </div>
+        )}
+      </section>
+
+
       {/* A disabled fieldset disables every control inside it, so nothing can be sent while ACHL is off. */}
-      <fieldset disabled={achlOff} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+      <fieldset disabled={readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
 
       <section aria-label="Cells">
         <h3>Cells</h3>
@@ -136,48 +186,6 @@ export function Admin() {
             ))}
           </tbody>
         </table>
-      </section>
-
-      <section aria-label="Release detail">
-        <h3>Release</h3>
-        <form onSubmit={(e) => void loadRelease(e)}>
-          <label>
-            Digest
-            <input value={digest} onChange={(e) => setDigest(e.target.value)} />
-          </label>
-          <button type="submit" disabled={digest.trim().length === 0}>Load release</button>
-        </form>
-        {release && (
-          <div>
-            <dl>
-              <dt>Digest</dt>
-              <dd><code>{release.digest}</code></dd>
-              <dt>Cell</dt>
-              <dd><code>{release.cell}</code></dd>
-              <dt>Status</dt>
-              <dd>{release.status}</dd>
-              <dt>Risk class</dt>
-              <dd>{release.riskClass}</dd>
-              <dt>Parent</dt>
-              <dd>{release.parent ?? "—"}</dd>
-              <dt>Items</dt>
-              <dd>{release.itemIds.length}</dd>
-              <dt>Created</dt>
-              <dd>{when(release.createdAt)}</dd>
-            </dl>
-            <button
-              type="button"
-              disabled={!cells.some((c) => c.cell === release.cell)}
-              onClick={() => {
-                const cell = cells.find((c) => c.cell === release.cell);
-                if (cell) void act("Approve", () => adminApprove(release.digest, cell.deployment.revision));
-              }}
-            >
-              Approve to canary
-            </button>
-            {badge}
-          </div>
-        )}
       </section>
 
       <section aria-label="Fixtures">
