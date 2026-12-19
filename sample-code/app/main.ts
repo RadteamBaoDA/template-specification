@@ -15,6 +15,7 @@ export type { Settings } from "./config.js";
 export interface AppOptions {
   startRun?: (sessionId: string) => unknown;
   heartbeatMs?: number;
+  interactionDeadlineMs?: number;
 }
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -65,7 +66,7 @@ export function createApp(
 ): Express {
   const sessions = new Set<string>();
   const hub = new EventHub(store, options.heartbeatMs);
-  const runs = new RunService(store, hub, options.startRun ?? (() => undefined));
+  const runs = new RunService(store, hub, options.startRun ?? (() => undefined), options.interactionDeadlineMs);
   const app = express();
   app.disable("x-powered-by");
   app.use(hostAndOriginGuard);

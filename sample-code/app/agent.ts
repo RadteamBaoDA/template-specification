@@ -1,0 +1,349 @@
+import { EventEmitter } from "node:events";
+import WebSocket from "ws";
+
+export type Outcome = "completed" | "failed" | "cancelled";
+export type Output =
+  | { kind: "event"; type: string; data: Record<string, unknown> }
+  | { kind: "terminal"; outcome: Outcome; errorCode: string | null };
+
+export interface Trust {
+  ca: string | Buffer;
+  servername?: string;
+}
+
+// The subset of ws.WebSocket this module uses. Tests inject a scripted fake.
+export interface AgentSocket extends EventEmitter {
+  send(data: string): void;
+  close(): void;
+}
+
+export interface SocketOptions {
+  ca: string | Buffer;
+  servername?: string;
+  rejectUnauthorized: true;
+  headers: Record<string, string>;
+}
+
+export type SocketFactory = (url: string, options: SocketOptions) => AgentSocket;
+
+// Untrusted agent frames: fields are checked where they are used.
+type Frame = Record<string, any>;
+
+const MAX_RECONNECTS = 3;
+const SUMMARY_MAX = 200;
+const defaultFactory: SocketFactory = (url, options) => new WebSocket(url, options) as unknown as AgentSocket;
+
+function clean(text: string): string {
+  const flat = text.replace(/[\x00-\x1f\x7f]/g, " ");
+  return flat.length > SUMMARY_MAX ? flat.slice(0, SUMMARY_MAX - 1) + "…" : flat;
+}
+
+// Tool name plus a truncated argument preview. Results never enter a summary.
+function preview(name: string, args: unknown): string {
+  let json = "";
+  try {
+    json = JSON.stringify(args ?? {}) ?? "";
+  } catch {
+    json = "";
+  }
+  return clean(`${name}: ${json}`);
+}
+
+const event = (type: string, data: Record<string, unknown>): Output => ({ kind: "event", type, data });
+const terminal = (outcome: Outcome, errorCode: string | null): Output => ({ kind: "terminal", outcome, errorCode });
+const tool = (type: string, toolCallId: string, name: string, summary: string, extra: Record<string, unknown> = {}): Output =>
+  event(type, { toolCallId, name: clean(name), summary, ...extra });
+
+// Maps Rust frames to public events. Agent seq is handled by the connection, not here.
+class Mapper {
+  private messageCount = 0;
+  private messageId = "";
+  private stopReason: string | null = null;
+  private input: number | null = null;
+  private output: number | null = null;
+  private readonly previews = new Map<string, string>();
+  private readonly kinds = new Map<string, string>();
+
+  mapEvent(ev: Frame): Output[] {
+    switch (ev.type) {
+      case "message_start":
+        if (ev.message?.role === "assistant") this.messageId = `m${++this.messageCount}`;
+        return [];
+      case "message_update": {
+        const u = ev.assistantMessageEvent;
+        if (u?.type !== "text_delta") return [];
+        return [event("message.delta", { messageId: this.messageId, contentIndex: u.contentIndex, delta: String(u.delta ?? "") })];
+      }
+      case "message_end":
+        return ev.message?.role === "assistant" ? this.assistantEnd(ev.message) : [];
+      case "tool_execution_start": {
+        const summary = preview(ev.toolName, ev.args);
+        this.previews.set(ev.toolCallId, summary);
+        const out = [tool("tool.started", ev.toolCallId, ev.toolName, summary)];
+        if (ev.toolName === "delegate_agent") out.push(event("subagent.updated", { id: ev.toolCallId, status: "running", summary }));
+        return out;
+      }
+      case "tool_execution_update": {
+        const summary = this.previews.get(ev.toolCallId) ?? preview(ev.toolName, ev.args);
+        return [tool("tool.updated", ev.toolCallId, ev.toolName, summary)];
+      }
+      case "tool_execution_end":
+        return this.toolEnd(ev);
+      case "turn_error":
+        return [terminal("failed", "agent_error")];
+      case "agent_end":
+        return [terminal(this.stopReason === "aborted" ? "cancelled" : "completed", null)];
+      default:
+        return [];
+    }
+  }
+
+  mapInteraction(frame: Frame): Output[] {
+    if (frame.type === "interaction_resolved") {
+      const kind = this.kinds.get(frame.requestId) ?? "unknown";
+      const data: Record<string, unknown> = { requestId: frame.requestId, kind, status: frame.status };
+      if (typeof frame.decision === "string") data.decision = frame.decision;
+      return [event("interaction.resolved", data)];
+    }
+    const r: Frame = frame.request ?? {};
+    this.kinds.set(String(r.requestId), String(r.kind));
+    const options: Frame[] = Array.isArray(r.options) ? r.options : [];
+    const ids = options.map((o) => String(o.id));
+    const decisions =
+      r.kind === "question" ? ["submit", "cancel"] : ids.length > 0 ? ids : r.kind === "confirm" ? ["confirm", "cancel"] : ["allow_once", "deny"];
+    const data: Record<string, unknown> = {
+      requestId: String(r.requestId),
+      kind: String(r.kind),
+      summary: clean(String(r.title ?? r.kind)),
+      decisions,
+    };
+    if (r.kind === "question" || r.kind === "confirm") {
+      data.choices = options.map((o) => ({ id: String(o.id), label: clean(String(o.label ?? o.id)) }));
+    }
+    return [event("interaction.requested", data)];
+  }
+
+  private assistantEnd(msg: Frame): Output[] {
+    const out: Output[] = [];
+    const content: Frame[] = Array.isArray(msg.content) ? msg.content : [];
+    content.forEach((block, index) => {
+      if (block?.type === "text") {
+        out.push(event("message.completed", { messageId: this.messageId, contentIndex: index, text: String(block.text ?? "") }));
+      }
+    });
+    // Usage is per assistant message; missing usage adds nothing, so totals stay null until seen.
+    if (typeof msg.usage?.input === "number") this.input = (this.input ?? 0) + msg.usage.input;
+    if (typeof msg.usage?.output === "number") this.output = (this.output ?? 0) + msg.usage.output;
+    out.push(event("usage.updated", { inputTokens: this.input, outputTokens: this.output }));
+    this.stopReason = typeof msg.stopReason === "string" ? msg.stopReason : null;
+    if (this.stopReason === "error") out.push(terminal("failed", "provider_failed"));
+    return out;
+  }
+
+  private toolEnd(ev: Frame): Output[] {
+    const isError = ev.isError === true;
+    const summary = this.previews.get(ev.toolCallId) ?? preview(ev.toolName, undefined);
+    const out = [tool("tool.finished", ev.toolCallId, ev.toolName, summary, { isError })];
+    const details: Frame = ev.result?.details ?? {};
+    if (!isError && ev.toolName === "update_plan" && Array.isArray(details.items)) {
+      const items: Frame[] = details.items;
+      const states = items.map((i) => i?.state);
+      const done = states.filter((s) => s === "done" || s === "skipped").length;
+      const status = states.includes("blocked")
+        ? "blocked"
+        : states.includes("active")
+          ? "active"
+          : items.length > 0 && done === items.length
+            ? "done"
+            : "pending";
+      const planSummary = typeof details.summary === "string" ? clean(details.summary) : `${done}/${items.length} done`;
+      out.push(event("plan.updated", { id: "plan", status, summary: planSummary }));
+    }
+    if (ev.toolName === "delegate_agent") {
+      const status = isError ? "failed" : details.budgetExhausted === true ? "budget_exhausted" : "completed";
+      const agent = typeof details.agent === "string" ? details.agent : "subagent";
+      const turns = typeof details.turns === "number" ? details.turns : 0;
+      out.push(event("subagent.updated", { id: ev.toolCallId, status, summary: clean(`${agent}, ${turns} turns`) }));
+    }
+    return out;
+  }
+}
+
+// One agent run over WSS. Owns resume, duplicate suppression and the public output queue.
+export class AgentConnection {
+  private socket: AgentSocket | null = null;
+  private open = false;
+  private finished = false;
+  private endpoint = "";
+  private trust: Trust = { ca: "" };
+  private token = "";
+  private factory: SocketFactory = defaultFactory;
+  private resumeToken: string | null = null;
+  private lastAgentSeq = 0;
+  private promptSent = false;
+  private readonly mapper = new Mapper();
+  private readonly queue: Output[] = [];
+  private wake: (() => void) | null = null;
+
+  async connect(endpoint: string, trust: Trust, token: string, opts: { socketFactory?: SocketFactory } = {}): Promise<void> {
+    this.endpoint = endpoint;
+    this.trust = trust;
+    this.token = token;
+    this.factory = opts.socketFactory ?? defaultFactory;
+    this.adopt(await this.dial());
+    this.write({ type: "set_event_mode", id: "mode", mode: "delta" });
+  }
+
+  // Exactly once per run: a reconnect resumes the stream and never resends the prompt.
+  prompt(message: string): void {
+    if (this.promptSent) throw new Error("prompt already sent");
+    this.promptSent = true;
+    this.write({ type: "prompt", id: "prompt", message });
+  }
+
+  respond(requestId: string, decision: string, text?: string, selected?: string[]): void {
+    this.write({
+      type: "interaction_response",
+      id: `resp-${requestId}`,
+      requestId,
+      decision,
+      selected: selected ?? [],
+      text: text ?? null,
+      remember: false,
+    });
+  }
+
+  abort(): void {
+    this.write({ type: "abort", id: "abort" });
+  }
+
+  // Ends the run from outside (e.g. a reply whose delivery is uncertain). Emits one terminal output.
+  fail(errorCode: string): void {
+    this.end("failed", errorCode);
+  }
+
+  async *outputs(): AsyncGenerator<Output> {
+    for (;;) {
+      while (this.queue.length === 0) await new Promise<void>((resolve) => (this.wake = resolve));
+      const next = this.queue.shift()!;
+      yield next;
+      if (next.kind === "terminal") return;
+    }
+  }
+
+  private write(frame: object): void {
+    if (this.socket === null || !this.open) throw new Error("agent socket not open");
+    this.socket.send(JSON.stringify(frame));
+  }
+
+  private dial(): Promise<AgentSocket> {
+    const socket = this.factory(this.endpoint, {
+      ca: this.trust.ca,
+      servername: this.trust.servername,
+      rejectUnauthorized: true,
+      headers: { authorization: `Bearer ${this.token}` },
+    });
+    return new Promise((resolve, reject) => {
+      socket.once("open", () => resolve(socket));
+      socket.once("error", () => reject(new Error("agent_connect_failed")));
+      socket.once("close", () => reject(new Error("agent_connect_failed")));
+    });
+  }
+
+  private adopt(socket: AgentSocket): void {
+    this.socket = socket;
+    this.open = true;
+    socket.on("error", () => undefined);
+    socket.on("message", (data: unknown) => this.onRaw(String(data)));
+    socket.on("close", () => this.onClose(socket));
+  }
+
+  private onClose(socket: AgentSocket): void {
+    if (socket !== this.socket) return;
+    this.socket = null;
+    this.open = false;
+    if (!this.finished) void this.reconnect();
+  }
+
+  // Resume is the first frame on the new socket; afterSeq is the last agent seq applied.
+  private async reconnect(): Promise<void> {
+    if (this.resumeToken === null) return this.end("failed", "agent_replay_gap");
+    for (let attempt = 0; attempt < MAX_RECONNECTS && !this.finished; attempt++) {
+      let socket: AgentSocket;
+      try {
+        socket = await this.dial();
+      } catch {
+        continue;
+      }
+      if (this.finished) {
+        socket.close();
+        return;
+      }
+      this.adopt(socket);
+      this.write({ type: "resume", id: "resume", resumeToken: this.resumeToken, afterSeq: this.lastAgentSeq });
+      return;
+    }
+    this.end("failed", "agent_disconnected");
+  }
+
+  private onRaw(raw: string): void {
+    if (this.finished) return;
+    let frame: Frame;
+    try {
+      frame = JSON.parse(raw) as Frame;
+    } catch {
+      return;
+    }
+    try {
+      if (typeof frame.seq === "number") {
+        if (frame.seq <= this.lastAgentSeq) return;
+        this.lastAgentSeq = frame.seq;
+      }
+      if (frame.type === "response") this.onResponse(frame);
+      else if (frame.type === "event") this.onEvent(frame.event as Frame);
+      else if (frame.type === "interaction_request" || frame.type === "interaction_resolved") this.emitAll(this.mapper.mapInteraction(frame));
+    } catch {
+      this.end("failed", "agent_error");
+    }
+  }
+
+  private onResponse(frame: Frame): void {
+    if (frame.command === "resume") {
+      if (frame.success !== true) return this.end("failed", "agent_replay_gap");
+      this.write({ type: "set_event_mode", id: "mode", mode: "delta" });
+      return;
+    }
+    if (frame.command === "prompt" && frame.success !== true) return this.end("failed", "prompt_rejected");
+    if (frame.command === "parse") return this.end("failed", "agent_error");
+  }
+
+  private onEvent(ev: Frame): void {
+    if (ev.type === "session_started") {
+      if (typeof ev.resumeToken === "string") this.resumeToken = ev.resumeToken;
+      return;
+    }
+    this.emitAll(this.mapper.mapEvent(ev));
+  }
+
+  private emitAll(outs: Output[]): void {
+    for (const o of outs) {
+      if (this.finished) return;
+      if (o.kind === "terminal") this.end(o.outcome, o.errorCode);
+      else this.push(o);
+    }
+  }
+
+  private end(outcome: Outcome, errorCode: string | null): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.push(terminal(outcome, errorCode));
+    this.socket?.close();
+  }
+
+  private push(o: Output): void {
+    this.queue.push(o);
+    const wake = this.wake;
+    this.wake = null;
+    wake?.();
+  }
+}

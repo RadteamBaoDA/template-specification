@@ -1,8 +1,13 @@
 import { Router } from "express";
+import { type AgentConnection, type Outcome, type Output } from "./agent.js";
 import { EventHub, streamEvents } from "./events.js";
 import { ApiError, type Cleanup, type ProviderStore, type RunStatus } from "./store.js";
 
 const LIVE_STATUSES: ReadonlySet<RunStatus> = new Set(["starting", "running", "waiting"]);
+const DEFAULT_INTERACTION_DEADLINE_MS = 15 * 60_000;
+
+// Deny for permission/trust, cancel for question/confirm.
+const DENY_DECISION: Record<string, string> = { permission: "deny", trust: "deny", question: "cancel", confirm: "cancel" };
 
 // Proxy admission: a run is live only while its session is non-terminal.
 export function isLiveRun(store: ProviderStore, runId: string): boolean {
@@ -11,11 +16,111 @@ export function isLiveRun(store: ProviderStore, runId: string): boolean {
 }
 
 export class RunService {
+  // Live connections for runs being driven; the interactions route answers through these.
+  private readonly connections = new Map<string, AgentConnection>();
+
   constructor(
     private readonly store: ProviderStore,
     private readonly hub: EventHub,
     private readonly startRun: (sessionId: string) => unknown,
+    private readonly interactionDeadlineMs = DEFAULT_INTERACTION_DEADLINE_MS,
   ) {}
+
+  // Pumps mapped agent output into storage until the agent reports a terminal result. Cleanup is the caller's job.
+  drive(sessionId: string, conn: AgentConnection): Promise<{ outcome: Outcome; errorCode: string | null }> {
+    this.connections.set(sessionId, conn);
+    return (async () => {
+      try {
+        this.setStatus(sessionId, "running");
+        for await (const out of conn.outputs()) {
+          if (out.kind === "terminal") return { outcome: out.outcome, errorCode: out.errorCode };
+          this.apply(sessionId, out);
+        }
+        return { outcome: "failed" as const, errorCode: "agent_disconnected" };
+      } catch {
+        conn.fail("agent_error");
+        return { outcome: "failed" as const, errorCode: "agent_error" };
+      } finally {
+        this.connections.delete(sessionId);
+      }
+    })();
+  }
+
+  // Forwards a decision exactly once. Validation happens before the claim so a bad body consumes nothing.
+  answer(sessionId: string, body: { requestId?: unknown; decision?: unknown; text?: unknown; selected?: unknown }): void {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new ApiError(404, "not_found");
+    const conn = this.connections.get(sessionId);
+    if (session.finishedAt !== null || !(session.status === "waiting" || session.status === "running") || !conn) {
+      throw new ApiError(409, "not_live");
+    }
+    if (typeof body.requestId !== "string" || body.requestId.length === 0) throw new ApiError(422, "invalid_requestId");
+    const requestId = body.requestId;
+    const row = this.store.getInteraction(sessionId, requestId);
+    if (!row || row.status !== "pending") throw new ApiError(409, "stale_request");
+    if (typeof body.decision !== "string" || !row.decisions.includes(body.decision)) throw new ApiError(422, "invalid_decision");
+    if (body.text !== undefined && body.text !== null && typeof body.text !== "string") throw new ApiError(422, "invalid_text");
+    const selected = body.selected ?? [];
+    if (!Array.isArray(selected) || !selected.every((s): s is string => typeof s === "string")) throw new ApiError(422, "invalid_selected");
+    if (!selected.every((s) => row.choices.some((c) => c.id === s))) throw new ApiError(422, "invalid_selected");
+
+    if (!this.store.moveInteraction(sessionId, requestId, "pending", "claimed")) throw new ApiError(409, "duplicate_reply");
+    try {
+      conn.respond(requestId, body.decision, typeof body.text === "string" ? body.text : undefined, selected);
+    } catch {
+      // Delivery is uncertain: never retry the decision. The run fails and enters cleanup.
+      conn.fail("agent_error");
+      throw new ApiError(502, "delivery_uncertain");
+    }
+  }
+
+  private apply(sessionId: string, out: Extract<Output, { kind: "event" }>): void {
+    if (out.type === "interaction.requested") {
+      const d = out.data;
+      this.store.insertInteraction(sessionId, String(d.requestId), String(d.kind), d.decisions as string[], (d.choices as unknown[]) ?? []);
+      this.hub.append(sessionId, out.type, out.data);
+      this.scheduleExpiry(sessionId, String(d.requestId));
+      this.refreshStatus(sessionId);
+      return;
+    }
+    if (out.type === "interaction.resolved") {
+      // Ignored when the backend already expired or answered this request, so nothing is emitted twice.
+      if (!this.store.resolveInteraction(sessionId, String(out.data.requestId))) return;
+      this.hub.append(sessionId, out.type, out.data);
+      this.refreshStatus(sessionId);
+      return;
+    }
+    this.hub.append(sessionId, out.type, out.data);
+  }
+
+  private scheduleExpiry(sessionId: string, requestId: string): void {
+    const timer = setTimeout(() => this.expire(sessionId, requestId), this.interactionDeadlineMs);
+    timer.unref();
+  }
+
+  private expire(sessionId: string, requestId: string): void {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.finishedAt !== null) return;
+    const row = this.store.getInteraction(sessionId, requestId);
+    if (!row || !this.store.moveInteraction(sessionId, requestId, "pending", "expired")) return;
+    const decision = DENY_DECISION[row.kind] ?? "deny";
+    const conn = this.connections.get(sessionId);
+    try {
+      if (!conn) throw new Error("no live connection");
+      conn.respond(requestId, decision);
+    } catch {
+      conn?.fail("agent_error");
+      return;
+    }
+    this.hub.append(sessionId, "interaction.resolved", { requestId, kind: row.kind, status: "expired", decision });
+    this.refreshStatus(sessionId);
+  }
+
+  // Waiting while any request is open, running otherwise.
+  private refreshStatus(sessionId: string): void {
+    const next = this.store.hasOpenInteraction(sessionId) ? "waiting" : "running";
+    if (this.store.getSession(sessionId)?.status !== next) this.setStatus(sessionId, next);
+  }
 
   reserve(providerId: unknown, message: unknown): string {
     if (typeof providerId !== "string") throw new ApiError(422, "invalid_providerId");
@@ -67,6 +172,11 @@ export function sessionRouter(runs: RunService, store: ProviderStore, hub: Event
   router.post("/", (req, res) => {
     const body = (req.body ?? {}) as { providerId?: unknown; message?: unknown };
     res.status(202).json({ id: runs.reserve(body.providerId, body.message) });
+  });
+
+  router.post("/:id/interactions", (req, res) => {
+    runs.answer(String(req.params.id), (req.body ?? {}) as Record<string, unknown>);
+    res.status(202).end();
   });
 
   router.get("/", (_req, res) => {

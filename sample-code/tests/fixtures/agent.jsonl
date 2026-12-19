@@ -1,0 +1,64 @@
+{"scenario":"text","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"0123456789abcdef0123456789abcdef"}}}
+{"scenario":"text","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"text","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"text","frame":{"seq":4,"type":"event","event":{"type":"turn_start"}}}
+{"scenario":"text","frame":{"seq":5,"type":"event","event":{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"make hello"}]}}}}
+{"scenario":"text","frame":{"seq":6,"type":"event","event":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"make hello"}]}}}}
+{"scenario":"text","frame":{"seq":7,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"text","frame":{"seq":8,"type":"event","event":{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"secret reasoning"}}}}
+{"scenario":"text","frame":{"seq":9,"type":"event","event":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"hel"}}}}
+{"scenario":"text","frame":{"seq":10,"type":"event","event":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"lo"}}}}
+{"scenario":"text","frame":{"seq":11,"type":"event","event":{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret reasoning"},{"type":"text","text":"hello"}],"stopReason":"stop","model":"m","usage":{"input":40,"output":12,"cacheRead":0,"cacheWrite":0,"totalTokens":52}}}}}
+{"scenario":"text","frame":{"seq":12,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"resume_ok","frame":{"type":"response","command":"resume","success":true,"id":"resume","data":{"seq":9}}}
+{"scenario":"resume_gap","frame":{"type":"response","command":"resume","success":false,"id":"resume","error":"resume_gap","data":{"seq":9,"oldestSeq":5}}}
+{"scenario":"resume_rejected","frame":{"type":"response","command":"resume","success":false,"id":"resume","error":"unknown or expired resume token"}}
+{"scenario":"tools","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"fedcba9876543210fedcba9876543210"}}}
+{"scenario":"tools","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"tools","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"tools","frame":{"seq":4,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"tools","frame":{"seq":5,"type":"event","event":{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"notes.txt"}}}}
+{"scenario":"tools","frame":{"seq":6,"type":"event","event":{"type":"tool_execution_update","toolCallId":"c1","toolName":"read","args":{"path":"notes.txt"},"partialResult":{"content":[{"type":"text","text":"partial SECRET-PARTIAL"}]}}}}
+{"scenario":"tools","frame":{"seq":7,"type":"event","event":{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","result":{"content":[{"type":"text","text":"file body SECRET-RESULT"}],"details":{}},"isError":false,"durationMs":4}}}
+{"scenario":"tools","frame":{"seq":8,"type":"event","event":{"type":"tool_execution_start","toolCallId":"b1","toolName":"bash","args":{"command":"exit 1"}}}}
+{"scenario":"tools","frame":{"seq":9,"type":"event","event":{"type":"tool_execution_end","toolCallId":"b1","toolName":"bash","result":{"content":[{"type":"text","text":"SECRET-ERR-OUTPUT"}],"details":{}},"isError":true}}}
+{"scenario":"tools","frame":{"seq":10,"type":"event","event":{"type":"tool_execution_start","toolCallId":"p1","toolName":"update_plan","args":{"items":[]}}}}
+{"scenario":"tools","frame":{"seq":11,"type":"event","event":{"type":"tool_execution_end","toolCallId":"p1","toolName":"update_plan","result":{"content":[{"type":"text","text":"plan ok"}],"details":{"revision":1,"summary":"Two steps","items":[{"id":"a","title":"Write","dependencies":[],"state":"done"},{"id":"b","title":"Test","dependencies":["a"],"state":"active"}],"counts":{"done":1,"active":1}}},"isError":false}}}
+{"scenario":"tools","frame":{"seq":12,"type":"event","event":{"type":"tool_execution_start","toolCallId":"d1","toolName":"delegate_agent","args":{"agent":"reviewer","task":"check the diff"}}}}
+{"scenario":"tools","frame":{"seq":13,"type":"event","event":{"type":"tool_execution_end","toolCallId":"d1","toolName":"delegate_agent","result":{"content":[{"type":"text","text":"review text"}],"details":{"agent":"reviewer","model":"m","turns":3,"budgetExhausted":false,"skippedTools":[],"usage":{"input":10,"output":5}}},"isError":false}}}
+{"scenario":"tools","frame":{"seq":14,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"permission","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"}}}
+{"scenario":"permission","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"permission","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"permission","frame":{"seq":4,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"permission","frame":{"seq":5,"type":"event","event":{"type":"tool_execution_start","toolCallId":"b1","toolName":"bash","args":{"command":"echo hi"}}}}
+{"scenario":"permission","frame":{"seq":6,"type":"interaction_request","request":{"requestId":"int-0","kind":"permission","toolCallId":"b1","toolName":"bash","title":"Allow bash?","description":"Run shell command:\necho hi","risk":"high","payload":{"command":"echo hi"},"options":[{"id":"allow_once","label":"Allow once","style":"primary"},{"id":"allow_session","label":"Allow for session","style":"secondary"},{"id":"deny","label":"Deny","style":"danger"}],"allowFreeText":true,"multiSelect":false,"createdAtMs":1}}}
+{"scenario":"permission","frame":{"seq":7,"type":"interaction_resolved","requestId":"int-0","status":"answered","decision":"allow_once"}}
+{"scenario":"permission","frame":{"seq":8,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"question","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"1111111111111111aaaaaaaaaaaaaaaa"}}}
+{"scenario":"question","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"question","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"question","frame":{"seq":4,"type":"event","event":{"type":"tool_execution_start","toolCallId":"q1","toolName":"ask_user","args":{"question":"Pick one"}}}}
+{"scenario":"question","frame":{"seq":5,"type":"interaction_request","request":{"requestId":"int-1","kind":"question","toolCallId":"q1","toolName":"ask_user","title":"Ask user","payload":{"question":"Pick one","defaultValue":null},"options":[{"id":"a","label":"Alpha"},{"id":"b","label":"Beta"}],"allowFreeText":true,"multiSelect":true,"createdAtMs":2}}}
+{"scenario":"turn_error","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"2222222222222222bbbbbbbbbbbbbbbb"}}}
+{"scenario":"turn_error","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"turn_error","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"turn_error","frame":{"seq":4,"type":"event","event":{"type":"turn_error","error":"internal SECRET-TURN-ERROR"}}}
+{"scenario":"provider_error","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"3333333333333333cccccccccccccccc"}}}
+{"scenario":"provider_error","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"provider_error","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"provider_error","frame":{"seq":4,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"provider_error","frame":{"seq":5,"type":"event","event":{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"upstream 500 detail","usage":{"input":5,"output":0}}}}}
+{"scenario":"provider_error","frame":{"seq":6,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"no_usage","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"4444444444444444dddddddddddddddd"}}}
+{"scenario":"no_usage","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"no_usage","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"no_usage","frame":{"seq":4,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"no_usage","frame":{"seq":5,"type":"event","event":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}}}
+{"scenario":"no_usage","frame":{"seq":6,"type":"event","event":{"type":"agent_end","messages":[]}}}
+{"scenario":"aborted","frame":{"seq":1,"type":"event","event":{"type":"session_started","resumeToken":"5555555555555555eeeeeeeeeeeeeeee"}}}
+{"scenario":"aborted","frame":{"seq":2,"type":"response","command":"prompt","success":true,"id":"prompt","data":{"disposition":"started"}}}
+{"scenario":"aborted","frame":{"seq":3,"type":"event","event":{"type":"agent_start"}}}
+{"scenario":"aborted","frame":{"seq":4,"type":"event","event":{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}}}
+{"scenario":"aborted","frame":{"seq":5,"type":"event","event":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"part"}],"stopReason":"aborted"}}}}
+{"scenario":"aborted","frame":{"seq":6,"type":"event","event":{"type":"agent_end","messages":[]}}}

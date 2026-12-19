@@ -85,7 +85,25 @@ CREATE TABLE IF NOT EXISTS events (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (session_id, seq)
 );
+CREATE TABLE IF NOT EXISTS pending_interactions (
+  session_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  decisions TEXT NOT NULL,
+  choices TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, request_id)
+);
 `;
+
+export interface InteractionRecord {
+  requestId: string;
+  kind: string;
+  status: string;
+  decisions: string[];
+  choices: { id: string; label: string }[];
+}
 
 export type RunStatus = "starting" | "running" | "waiting" | "cleaning" | "completed" | "failed" | "cancelled";
 export type Cleanup = "pending" | "done";
@@ -273,6 +291,48 @@ export class ProviderStore {
       this.db.prepare("UPDATE sessions SET cleanup = 'done' WHERE id = ?").run(sessionId);
       this.db.prepare("DELETE FROM active_slot WHERE sessionId = ?").run(sessionId);
     });
+  }
+
+  insertInteraction(sessionId: string, requestId: string, kind: string, decisions: string[], choices: unknown[]): void {
+    this.db
+      .prepare("INSERT INTO pending_interactions (session_id, request_id, kind, decisions, choices, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)")
+      .run(sessionId, requestId, kind, JSON.stringify(decisions), JSON.stringify(choices), Date.now());
+  }
+
+  getInteraction(sessionId: string, requestId: string): InteractionRecord | undefined {
+    const row = this.db
+      .prepare("SELECT request_id, kind, status, decisions, choices FROM pending_interactions WHERE session_id = ? AND request_id = ?")
+      .get(sessionId, requestId) as
+      | { request_id: string; kind: string; status: string; decisions: string; choices: string }
+      | undefined;
+    if (row === undefined) return undefined;
+    return {
+      requestId: row.request_id,
+      kind: row.kind,
+      status: row.status,
+      decisions: JSON.parse(row.decisions) as string[],
+      choices: JSON.parse(row.choices) as { id: string; label: string }[],
+    };
+  }
+
+  // Single-statement compare-and-set: of two racing callers exactly one sees changes === 1.
+  moveInteraction(sessionId: string, requestId: string, from: string, to: string): boolean {
+    const result = this.db
+      .prepare("UPDATE pending_interactions SET status = ? WHERE session_id = ? AND request_id = ? AND status = ?")
+      .run(to, sessionId, requestId, from);
+    return Number(result.changes) === 1;
+  }
+
+  // Agent-reported resolution applies only while the request is still open.
+  resolveInteraction(sessionId: string, requestId: string): boolean {
+    const result = this.db
+      .prepare("UPDATE pending_interactions SET status = 'resolved' WHERE session_id = ? AND request_id = ? AND status IN ('pending', 'claimed')")
+      .run(sessionId, requestId);
+    return Number(result.changes) === 1;
+  }
+
+  hasOpenInteraction(sessionId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM pending_interactions WHERE session_id = ? AND status IN ('pending', 'claimed') LIMIT 1").get(sessionId) !== undefined;
   }
 
   readEvents(sessionId: string, after: number, limit: number): StoredEvent[] {
