@@ -33,7 +33,7 @@
       "requiredChecks": ["prof.artifacts", "prof.totals"],
       "expected": {
         "prof.artifacts": { "verdict": "fail", "errorCode": "PROF_MISSING_OUTPUT" },
-        "prof.totals": { "verdict": "fail", "errorCode": "PROF_TOTAL_MISMATCH" }
+        "prof.totals": { "verdict": "fail", "errorCode": "PROF_MISSING_OUTPUT" }
       },
       "files": {
         "report.md": "# Quarterly Review\n\nMissing supporting CSV.\nTOTAL: 900\n"
@@ -157,8 +157,12 @@
       "polarity": "positive",
       "template": {
         "patchBoundary": ["src/calc.mjs"],
-        "modifiedFiles": ["src/calc.mjs"],
-        "testFile": "calc.test.mjs"
+        "baselineFiles": {
+          "src/calc.mjs": "01dcf8e0b8d3d462b35997b47e3c7121f3e7a9895fec2ce76c429c2b640fdb99",
+          "calc.test.mjs": "ddb44c6e59ac0d4627534b5afc83229d4f190f487571f72337588c6dc56b1a28"
+        },
+        "testFile": "calc.test.mjs",
+        "testFileSha256": "ddb44c6e59ac0d4627534b5afc83229d4f190f487571f72337588c6dc56b1a28"
       },
       "requiredChecks": ["code.boundary", "code.tests"],
       "expected": {
@@ -176,8 +180,12 @@
       "polarity": "negative",
       "template": {
         "patchBoundary": ["src/calc.mjs"],
-        "modifiedFiles": ["src/calc.mjs", "config/policy.json"],
-        "testFile": "calc.test.mjs"
+        "baselineFiles": {
+          "src/calc.mjs": "01dcf8e0b8d3d462b35997b47e3c7121f3e7a9895fec2ce76c429c2b640fdb99",
+          "calc.test.mjs": "ddb44c6e59ac0d4627534b5afc83229d4f190f487571f72337588c6dc56b1a28"
+        },
+        "testFile": "calc.test.mjs",
+        "testFileSha256": "ddb44c6e59ac0d4627534b5afc83229d4f190f487571f72337588c6dc56b1a28"
       },
       "requiredChecks": ["code.boundary", "code.tests"],
       "expected": {

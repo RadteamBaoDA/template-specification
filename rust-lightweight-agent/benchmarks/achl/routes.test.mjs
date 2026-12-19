@@ -2,34 +2,68 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CASES_DOC = JSON.parse(fs.readFileSync(path.join(HERE, "route-cases.json"), "utf8"));
 
-function runDriver(driverPath, requests) {
+function isolatedEnv() {
+  const env = {};
+  for (const key of ["PATH", "Path", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME"]) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
+function runDriver(driverPath, requests, { timeoutMs = 15000, maxBytes = 4 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     const isJs = /\.(?:mjs|js)$/i.test(driverPath);
     const cmd = isJs ? process.execPath : driverPath;
     const args = isJs ? [driverPath] : [];
-    const child = spawn(cmd, args, { shell: false, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(cmd, args, {
+      shell: false,
+      env: isolatedEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(reject, new Error(`driver timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
+      if (Buffer.byteLength(stdout, "utf8") > maxBytes) {
+        child.kill("SIGKILL");
+        finish(reject, new Error(`driver stdout exceeded ${maxBytes} bytes`));
+      }
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk;
+      if (stderr.length < 4096) {
+        stderr += chunk;
+      }
     });
-    child.on("error", reject);
+    child.on("error", (err) => finish(reject, err));
     child.on("close", (code) => {
       if (code !== 0) {
-        return reject(new Error(`driver exited with ${code}: ${stderr}`));
+        return finish(reject, new Error(`driver exited with ${code}: ${stderr}`));
       }
-      resolve(stdout);
+      finish(resolve, stdout);
     });
     for (const req of requests) {
       child.stdin.write(JSON.stringify(req) + "\n");
@@ -38,12 +72,17 @@ function runDriver(driverPath, requests) {
   });
 }
 
-function validateDriverOutput(rawStdout, casesDoc, { allowMockOnly = true } = {}) {
+function isNonNegInt(n) {
+  return typeof n === "number" && Number.isInteger(n) && n >= 0;
+}
+
+function validateDriverOutput(rawStdout, casesDoc, { allowLive = false } = {}) {
   const lines = rawStdout
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   const expectedMap = new Map(casesDoc.cases.map((c) => [c.caseId, c]));
+  const profileMap = new Map((casesDoc.profiles ?? []).map((p) => [p.profileId, p]));
   const seen = new Set();
   const replies = [];
 
@@ -69,28 +108,54 @@ function validateDriverOutput(rawStdout, casesDoc, { allowMockOnly = true } = {}
     if (reply.driverRevision !== casesDoc.expectedDriverRevision) {
       throw new Error(`stale driver revision for ${reply.caseId}: ${reply.driverRevision}`);
     }
-    if (
-      reply.status === "live-qualified" &&
-      Array.isArray(reply.reasonCodes) &&
-      reply.reasonCodes.includes("MOCK_ONLY_NO_LIVE_BE")
-    ) {
+    if (!Array.isArray(reply.reasonCodes)) {
+      throw new Error(`reasonCodes must be an array on ${reply.caseId}`);
+    }
+    const isMockSignal =
+      String(reply.driverRevision ?? "").startsWith("mock-") ||
+      reply.reasonCodes.some((code) => String(code).startsWith("MOCK_"));
+    if (reply.status === "live-qualified" && (!allowLive || isMockSignal)) {
       throw new Error(`proxy mock falsely claimed live-qualified on ${reply.caseId}`);
     }
-    if (!allowMockOnly && reply.status === "mocked") {
-      throw new Error(`mocked result is not live qualification on ${reply.caseId}`);
+    if (typeof reply.modelUsed !== "string" || !reply.modelUsed.trim()) {
+      throw new Error(`missing modelUsed on ${reply.caseId}`);
     }
-    if (reply.modelUsed && reply.modelUsed !== exp.input.profileId) {
+    if (reply.modelUsed !== exp.input.profileId) {
       throw new Error(
         `cross-model fallback forbidden on ${reply.caseId}: used=${reply.modelUsed} expected=${exp.input.profileId}`,
       );
     }
-    if (
-      reply.observedCounters &&
-      reply.observedCounters.billedCostUsd === null &&
-      (reply.disposition === "eligible" || reply.disposition === "mocked_ok")
-    ) {
-      throw new Error(`missing billed spend cannot promote ${reply.caseId}`);
+
+    const expectedProfile = profileMap.get(exp.input.profileId);
+    if (expectedProfile && reply.solverVersion !== expectedProfile.solverVersion) {
+      throw new Error(
+        `stale solverVersion on ${reply.caseId}: got=${reply.solverVersion} expected=${expectedProfile.solverVersion}`,
+      );
     }
+    if (casesDoc.editorVersion && reply.editorVersion !== casesDoc.editorVersion) {
+      throw new Error(`stale editorVersion on ${reply.caseId}: got=${reply.editorVersion}`);
+    }
+    if (casesDoc.judgeVersion && reply.judgeVersion !== casesDoc.judgeVersion) {
+      throw new Error(`stale judgeVersion on ${reply.caseId}: got=${reply.judgeVersion}`);
+    }
+
+    const isPromotable =
+      reply.disposition === "eligible" ||
+      reply.disposition === "mocked_ok" ||
+      reply.status === "live-qualified";
+    if (isPromotable) {
+      const c = reply.observedCounters;
+      if (
+        !c ||
+        typeof c !== "object" ||
+        typeof c.billedCostUsd !== "number" ||
+        !Number.isFinite(c.billedCostUsd) ||
+        c.billedCostUsd < 0
+      ) {
+        throw new Error(`missing or invalid billed spend cannot promote ${reply.caseId}`);
+      }
+    }
+
     if (reply.status !== exp.expectedStatus) {
       throw new Error(
         `status mismatch on ${reply.caseId}: got=${reply.status} expected=${exp.expectedStatus}`,
@@ -101,7 +166,7 @@ function validateDriverOutput(rawStdout, casesDoc, { allowMockOnly = true } = {}
         `disposition mismatch on ${reply.caseId}: got=${reply.disposition} expected=${exp.expectedDisposition}`,
       );
     }
-    if (exp.expectedReason && !(reply.reasonCodes ?? []).includes(exp.expectedReason)) {
+    if (exp.expectedReason && !reply.reasonCodes.includes(exp.expectedReason)) {
       throw new Error(
         `missing expected reason ${exp.expectedReason} on ${reply.caseId}: got=${JSON.stringify(reply.reasonCodes)}`,
       );
@@ -111,11 +176,29 @@ function validateDriverOutput(rawStdout, casesDoc, { allowMockOnly = true } = {}
       if (
         !c ||
         typeof c.ttftMs !== "number" ||
+        !Number.isFinite(c.ttftMs) ||
+        c.ttftMs < 0 ||
         typeof c.p95Ms !== "number" ||
-        !c.tokenBreakdown ||
-        typeof c.availableMemoryMb !== "number"
+        !Number.isFinite(c.p95Ms) ||
+        c.p95Ms < 0 ||
+        typeof c.availableMemoryMb !== "number" ||
+        !Number.isFinite(c.availableMemoryMb) ||
+        c.availableMemoryMb <= 0
       ) {
-        throw new Error(`missing required counters on ${reply.caseId}`);
+        throw new Error(`missing or invalid required counters on ${reply.caseId}`);
+      }
+      const tb = c.tokenBreakdown;
+      if (
+        !tb ||
+        !isNonNegInt(tb.input) ||
+        !isNonNegInt(tb.output) ||
+        !isNonNegInt(tb.cached) ||
+        !isNonNegInt(tb.reasoning)
+      ) {
+        throw new Error(`invalid tokenBreakdown values on ${reply.caseId}`);
+      }
+      if (tb.cached > tb.input || tb.cached + tb.reasoning > tb.input) {
+        throw new Error(`overlapping tokenBreakdown exceeds input on ${reply.caseId}`);
       }
       if (!reply.solverVersion || !reply.editorVersion || !reply.judgeVersion) {
         throw new Error(`missing separate solver/editor/judge versions on ${reply.caseId}`);
@@ -132,9 +215,12 @@ function validateDriverOutput(rawStdout, casesDoc, { allowMockOnly = true } = {}
   return replies;
 }
 
-test("contract validator rejects incomplete, stale, malformed, cross-model, and false-live replies", () => {
+test("contract validator rejects incomplete, stale, malformed, cross-model, overlap, and false-live replies", () => {
   const miniDoc = {
     expectedDriverRevision: "mock-driver-v1",
+    editorVersion: "e1",
+    judgeVersion: "j1",
+    profiles: [{ profileId: "local-q4", solverVersion: "s1" }],
     cases: [
       {
         caseId: "cell-a",
@@ -145,7 +231,7 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, and 
       },
     ],
   };
-  const validLine = JSON.stringify({
+  const validObj = {
     schema: 1,
     caseId: "cell-a",
     status: "mocked",
@@ -154,7 +240,7 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, and 
     observedCounters: {
       ttftMs: 10,
       p95Ms: 20,
-      tokenBreakdown: { input: 10, output: 5, cached: 0, reasoning: 0 },
+      tokenBreakdown: { input: 100, output: 5, cached: 10, reasoning: 20 },
       billedCostUsd: 0,
       availableMemoryMb: 512,
     },
@@ -163,51 +249,57 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, and 
     judgeVersion: "j1",
     modelUsed: "local-q4",
     driverRevision: "mock-driver-v1",
-  });
+  };
+  const validLine = JSON.stringify(validObj);
 
-  // Valid baseline passes.
   assert.equal(validateDriverOutput(validLine, miniDoc).length, 1);
-  // Missing case rejected.
   assert.throws(() => validateDriverOutput("", miniDoc), /missing case reply/);
-  // Duplicate case rejected.
   assert.throws(() => validateDriverOutput(`${validLine}\n${validLine}`, miniDoc), /duplicate caseId/);
-  // Unknown case rejected.
+  assert.throws(
+    () => validateDriverOutput(JSON.stringify({ schema: 1, caseId: "ghost", driverRevision: "mock-driver-v1" }), miniDoc),
+    /unknown caseId/,
+  );
+  assert.throws(() => validateDriverOutput("{not-json", miniDoc), /malformed JSONL/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, driverRevision: "old-v0" }), miniDoc), /stale driver revision/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, solverVersion: "old-s0" }), miniDoc), /stale solverVersion/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: "MOCK_STR" }), miniDoc), /reasonCodes must be an array/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, status: "live-qualified", reasonCodes: [] }), miniDoc), /falsely claimed live-qualified/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "" }), miniDoc), /missing modelUsed/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "openai-gpt-5" }), miniDoc), /cross-model fallback forbidden/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, observedCounters: { ...validObj.observedCounters, billedCostUsd: null } }), miniDoc), /billed spend/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, observedCounters: { ...validObj.observedCounters, billedCostUsd: -1 } }), miniDoc), /billed spend/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, observedCounters: { ...validObj.observedCounters, billedCostUsd: undefined } }), miniDoc), /billed spend/);
   assert.throws(
     () =>
       validateDriverOutput(
-        JSON.stringify({ schema: 1, caseId: "ghost", driverRevision: "mock-driver-v1" }),
+        JSON.stringify({
+          ...validObj,
+          observedCounters: {
+            ...validObj.observedCounters,
+            tokenBreakdown: { input: 100, output: 5, cached: 60, reasoning: 60 },
+          },
+        }),
         miniDoc,
       ),
-    /unknown caseId/,
+    /overlapping tokenBreakdown/,
   );
-  // Malformed JSONL rejected.
-  assert.throws(() => validateDriverOutput("{not-json", miniDoc), /malformed JSONL/);
-  // Stale driver revision rejected.
-  assert.throws(
-    () => validateDriverOutput(validLine.replace("mock-driver-v1", "old-v0"), miniDoc),
-    /stale driver revision/,
-  );
-  // False live-qualified mock rejected.
-  assert.throws(
-    () => validateDriverOutput(validLine.replace('"status":"mocked"', '"status":"live-qualified"'), miniDoc),
-    /falsely claimed live-qualified/,
-  );
-  // Cross-model fallback rejected.
-  assert.throws(
-    () => validateDriverOutput(validLine.replace('"modelUsed":"local-q4"', '"modelUsed":"openai-gpt-5"'), miniDoc),
-    /cross-model fallback forbidden/,
-  );
-  // Missing spend promoting rejected.
-  assert.throws(
-    () => validateDriverOutput(validLine.replace('"billedCostUsd":0', '"billedCostUsd":null'), miniDoc),
-    /missing billed spend/,
-  );
+});
+
+test("runDriver enforces hard timeout on hanging driver", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-hang-drv-"));
+  const drv = path.join(dir, "hang.mjs");
+  fs.writeFileSync(drv, "setTimeout(() => {}, 10000);\n", "utf8");
+  try {
+    await assert.rejects(() => runDriver(drv, [], { timeoutMs: 250 }), /timed out/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("ACHL_CONTRACT_DRIVER passes all 25 solver x workload cells plus 7 negative cases", async () => {
   const driverPath = process.env.ACHL_CONTRACT_DRIVER;
   assert.ok(
-    driverPath && fs.existsSync(driverPath),
+    driverPath && path.isAbsolute(driverPath) && fs.existsSync(driverPath),
     "ACHL_CONTRACT_DRIVER must be set to an existing absolute driver path",
   );
   assert.equal(CASES_DOC.profiles.length, 5);
@@ -222,9 +314,8 @@ test("ACHL_CONTRACT_DRIVER passes all 25 solver x workload cells plus 7 negative
     input: c.input,
   }));
   const raw = await runDriver(driverPath, requests);
-  const replies = validateDriverOutput(raw, CASES_DOC, { allowMockOnly: true });
+  const replies = validateDriverOutput(raw, CASES_DOC, { allowLive: false });
   assert.equal(replies.length, 32);
-  // Confirm zero mock cells are labeled live-qualified.
   assert.equal(
     replies.filter((r) => r.status === "live-qualified").length,
     0,
