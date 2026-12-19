@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS achl_run (
   PRIMARY KEY (scope, run_id, attempt)
 );
 CREATE TABLE IF NOT EXISTS achl_receipt (
-  scope TEXT NOT NULL, run_id TEXT NOT NULL, accepted_attempt INTEGER NOT NULL, outcome TEXT NOT NULL, code TEXT,
+  scope TEXT NOT NULL, run_id TEXT NOT NULL, accepted_attempt INTEGER NOT NULL, generation INTEGER, outcome TEXT NOT NULL, code TEXT,
   first_code TEXT, projection TEXT, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (scope, run_id)
 );
@@ -134,6 +134,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS achl_study_live ON achl_study(scope, cell) WHE
 CREATE UNIQUE INDEX IF NOT EXISTS achl_evaluation_natural ON achl_evaluation(scope, study_id, arm, fixture_id, seed, attempt);
 CREATE TRIGGER IF NOT EXISTS achl_audit_append_only BEFORE UPDATE ON achl_audit
 BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+CREATE TABLE IF NOT EXISTS achl_projection_expiry (
+  scope TEXT NOT NULL, run_id TEXT NOT NULL, expired_at INTEGER NOT NULL,
+  PRIMARY KEY (scope, run_id)
+);
 CREATE TABLE IF NOT EXISTS achl_meta (
   key TEXT PRIMARY KEY, value TEXT NOT NULL
 );
