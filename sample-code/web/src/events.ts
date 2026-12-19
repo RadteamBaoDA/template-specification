@@ -14,13 +14,20 @@ export interface ToolView {
   isError?: boolean;
 }
 
+export interface Choice {
+  id: string;
+  label: string;
+}
+
 export interface InteractionView {
   requestId: string;
   kind: string;
   summary: string;
   decisions: string[];
-  choices?: string[];
+  choices?: Choice[];
   status: "pending" | "resolved";
+  /** Backend resolution: answered | cancelled | expired. */
+  resolution?: string;
 }
 
 export interface TrackerView {
@@ -48,6 +55,8 @@ export interface UiState {
   subagents: Record<string, TrackerView>;
   usage?: Usage;
   status?: string;
+  /** run.status history in arrival order. */
+  timeline: { seq: number; status: string }[];
   cleanup?: string;
   finished: boolean;
   outcome?: string;
@@ -64,6 +73,7 @@ export const initialState: UiState = {
   interactions: {},
   plan: {},
   subagents: {},
+  timeline: [],
   finished: false,
 };
 
@@ -88,12 +98,12 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
   switch (event.type) {
     case "message.delta": {
       // Partial text is keyed by message and content index; the final snapshot replaces it.
-      const key = `${str(d.messageId)}#${str(d.contentIndex)}`;
+      const key = `${str(d.messageId)}#${num(d.contentIndex) ?? 0}`;
       const parts = { ...state.parts, [key]: (state.parts[key] ?? "") + str(d.delta) };
       return withText(base, parts);
     }
     case "message.completed": {
-      const key = `${str(d.messageId)}#${str(d.contentIndex)}`;
+      const key = `${str(d.messageId)}#${num(d.contentIndex) ?? 0}`;
       const parts = { ...state.parts, [key]: str(d.text) };
       return withText(base, parts);
     }
@@ -121,7 +131,7 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
             kind: str(d.kind),
             summary: str(d.summary),
             decisions: Array.isArray(d.decisions) ? (d.decisions as string[]) : [],
-            choices: Array.isArray(d.choices) ? (d.choices as string[]) : undefined,
+            choices: Array.isArray(d.choices) ? d.choices.filter(isChoice) : undefined,
             status: "pending",
           },
         },
@@ -130,7 +140,7 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
       const id = str(d.requestId);
       const prev = state.interactions[id];
       if (!prev) return base;
-      return { ...base, interactions: { ...state.interactions, [id]: { ...prev, status: "resolved" } } };
+      return { ...base, interactions: { ...state.interactions, [id]: { ...prev, status: "resolved", resolution: str(d.status) || undefined } } };
     }
     case "plan.updated":
       return { ...base, plan: upsert(state.plan, tracker(d)) };
@@ -153,6 +163,7 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
       return {
         ...base,
         status: str(d.status),
+        timeline: [...state.timeline, { seq: event.seq, status: str(d.status) }],
         cleanup: str(d.cleanup) || state.cleanup,
       };
     case "run.finished":
@@ -169,10 +180,24 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
   }
 }
 
+function isChoice(c: unknown): c is Choice {
+  const o = c as Choice | null;
+  return typeof o === "object" && o !== null && typeof o.id === "string" && typeof o.label === "string";
+}
+
 function tracker(d: Json): TrackerView {
   return { id: str(d.id), status: str(d.status), summary: str(d.summary) };
 }
 
 function withText(state: UiState, parts: Record<string, string>): UiState {
-  return { ...state, parts, text: Object.values(parts).join("") };
+  // Content blocks of one message join directly; separate messages get a blank line.
+  let text = "";
+  let prev: string | null = null;
+  for (const [key, part] of Object.entries(parts)) {
+    const msg = key.slice(0, key.lastIndexOf("#"));
+    if (prev !== null && msg !== prev) text += "\n\n";
+    text += part;
+    prev = msg;
+  }
+  return { ...state, parts, text };
 }

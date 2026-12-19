@@ -257,9 +257,16 @@ function ProviderForm({
 
 function describe(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
-    if (err.status === 409) return "This provider is used by an active run. Try again after it finishes.";
-    if (err.status === 404) return "This provider no longer exists.";
-    if (err.status === 422) return "Check the highlighted fields and try again.";
+    // The backend puts its error code in the message.
+    switch (err.message) {
+      case "duplicate_name": return "Name already used";
+      case "provider_in_use": return "Provider is used by an active run";
+      case "invalid_baseUrl": return "Base URL must exactly match a configured endpoint";
+      case "key_decision_required": return "Replace or clear the key when changing the URL";
+      case "not_found": return "Provider no longer exists";
+    }
+    const field = /^invalid_(\w+)$/.exec(err.message)?.[1];
+    if (field) return `Invalid ${field}. Check it and try again.`;
     return `${fallback} (HTTP ${err.status})`;
   }
   return fallback;

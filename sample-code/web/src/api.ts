@@ -28,12 +28,13 @@ export interface ProviderInput {
 
 export interface SessionSummary {
   id: string;
-  providerId?: string | null;
   modelLabel?: string;
   prompt: string;
   status: string;
+  outcome?: string | null;
   cleanup?: string;
-  createdAt?: string;
+  /** Epoch milliseconds. */
+  createdAt?: number;
 }
 
 /** Fired on any 401 from the management API so the shell can show the login screen. */
@@ -74,6 +75,7 @@ export const updateProvider = (id: string, input: ProviderInput) =>
 export const deleteProvider = (id: string) => request<void>("DELETE", `/api/providers/${encodeURIComponent(id)}`);
 
 export const listSessions = () => request<SessionSummary[]>("GET", "/api/agent/sessions");
+export const getSession = (id: string) => request<SessionSummary>("GET", `/api/agent/sessions/${encodeURIComponent(id)}`);
 export const startSession = (providerId: string, message: string) =>
   request<{ id: string }>("POST", "/api/agent/sessions", { providerId, message });
 export const stopSession = (id: string) => request<void>("POST", `/api/agent/sessions/${encodeURIComponent(id)}/stop`);
@@ -81,7 +83,7 @@ export interface InteractionReply {
   requestId: string;
   decision: string;
   text?: string;
-  selected?: string;
+  selected?: string[];
 }
 export const respondInteraction = (id: string, reply: InteractionReply) =>
   request<void>("POST", `/api/agent/sessions/${encodeURIComponent(id)}/interactions`, reply);

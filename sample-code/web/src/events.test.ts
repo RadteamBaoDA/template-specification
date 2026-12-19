@@ -74,11 +74,11 @@ describe("applyEvent", () => {
     const state = applyEvent(initialState, {
       seq: 1,
       type: "run.finished",
-      data: { outcome: "completed", cleanup: "verified", elapsedMs: 1200, errorCode: null },
+      data: { outcome: "completed", cleanup: "done", elapsedMs: 1200, errorCode: null },
     });
     expect(state.finished).toBe(true);
     expect(state.outcome).toBe("completed");
-    expect(state.cleanup).toBe("verified");
+    expect(state.cleanup).toBe("done");
     expect(state.elapsedMs).toBe(1200);
     expect(state.errorCode).toBeNull();
   });
@@ -93,5 +93,50 @@ describe("applyEvent", () => {
     expect(Object.keys(state.plan)).toEqual(["step-1"]);
     expect(state.plan["step-1"].status).toBe("done");
     expect(state.subagents.sa1.status).toBe("running");
+  });
+
+  it("keeps content indexes separate within one message", () => {
+    const state = [
+      { seq: 1, type: "message.completed", data: { messageId: "m1", contentIndex: 0, text: "A" } },
+      { seq: 2, type: "message.completed", data: { messageId: "m1", contentIndex: 1, text: "B" } },
+    ].reduce(applyEvent, initialState);
+    expect(state.text).toBe("AB");
+  });
+
+  it("joins separate assistant messages with a blank line", () => {
+    const state = [
+      { seq: 1, type: "message.completed", data: { messageId: "m1", contentIndex: 0, text: "A" } },
+      { seq: 2, type: "message.completed", data: { messageId: "m2", contentIndex: 0, text: "B" } },
+    ].reduce(applyEvent, initialState);
+    expect(state.text).toBe("A\n\nB");
+  });
+
+  it("stores object choices from the backend", () => {
+    const state = applyEvent(initialState, {
+      seq: 1,
+      type: "interaction.requested",
+      data: {
+        requestId: "q1",
+        kind: "question",
+        summary: "Pick",
+        decisions: ["submit", "cancel"],
+        choices: [{ id: "a", label: "Option A" }, "bad", { id: 3 }],
+      },
+    });
+    expect(state.interactions.q1.choices).toEqual([{ id: "a", label: "Option A" }]);
+  });
+
+  it("keeps the resolved status and records run.status timeline", () => {
+    const state = [
+      { seq: 1, type: "run.status", data: { status: "running", cleanup: "pending" } },
+      { seq: 2, type: "interaction.requested", data: { requestId: "p1", kind: "permission", decisions: ["allow_once", "deny"], summary: "x" } },
+      { seq: 3, type: "run.status", data: { status: "waiting" } },
+      { seq: 4, type: "interaction.resolved", data: { requestId: "p1", kind: "permission", status: "expired", decision: "deny" } },
+    ].reduce(applyEvent, initialState);
+    expect(state.timeline).toEqual([
+      { seq: 1, status: "running" },
+      { seq: 3, status: "waiting" },
+    ]);
+    expect(state.interactions.p1.resolution).toBe("expired");
   });
 });

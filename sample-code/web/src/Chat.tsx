@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import {
   ApiError,
+  getSession,
   listSessions,
   openEvents,
   respondInteraction,
@@ -43,17 +44,46 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   const atBottomRef = useRef(true);
   const pendingRef = useRef<HTMLDivElement>(null);
 
-  const refreshSessions = () =>
+  const refreshSessions = (adoptActive = false) =>
     listSessions()
       .then((list) => {
         setSessions(list);
         setSessionsError(null);
+        // Reload during an active run: reattach to the newest run (list is newest first).
+        if (adoptActive && list[0] && ACTIVE.has(list[0].status)) setActiveId((cur) => cur ?? list[0].id);
       })
       .catch((err: unknown) => setSessionsError(err instanceof Error ? err.message : "Could not load runs."));
 
   useEffect(() => {
-    void refreshSessions();
+    void refreshSessions(true);
   }, []);
+
+  // After run.finished, cleanup may still be pending: poll the session until it is done.
+  const [polledCleanup, setPolledCleanup] = useState<string | null>(null);
+  useEffect(() => {
+    setPolledCleanup(null);
+    if (activeId === null || !run.finished || run.cleanup === "done") return;
+    const id = activeId;
+    let stopped = false;
+    const timer = setInterval(() => {
+      getSession(id)
+        .then((s) => {
+          if (stopped || !s.cleanup) return;
+          setPolledCleanup(s.cleanup);
+          if (s.cleanup === "done") {
+            clearInterval(timer);
+            void refreshSessions();
+          }
+        })
+        .catch(() => undefined); // transient; try again on the next tick
+    }, 3000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [activeId, run.finished, run.cleanup]);
+  const cleanup = polledCleanup ?? run.cleanup;
+  const cleanupPending = run.finished && cleanup !== "done";
 
   // Stream one run. Replays from seq 0 (or the last contiguous seq) and tails until run.finished.
   useEffect(() => {
@@ -117,7 +147,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
 
   const activeSession = sessions.find((s) => s.id === activeId);
   // Locked while sending, or while the selected run has not reached run.finished and the list still shows it active.
-  const running = sending || (activeId !== null && !run.finished && (activeSession === undefined || ACTIVE.has(activeSession.status)));
+  const running = sending || cleanupPending || (activeId !== null && !run.finished && (activeSession === undefined || ACTIVE.has(activeSession.status)));
   const hasProvider = providers.length > 0 && selectedProviderId !== null;
 
   async function send() {
@@ -157,14 +187,22 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
     try {
       await respondInteraction(activeId, { requestId: i.requestId, decision, ...extra });
     } catch (err) {
-      if (!(err instanceof ApiError && err.status === 409)) {
+      if (err instanceof ApiError && err.status === 409) {
+        setActionError("Already answered (another tab or expired).");
+      } else if (err instanceof ApiError && err.status === 502) {
+        setActionError("Delivery uncertain: the reply was not confirmed, so the run will fail.");
+      } else {
         setActionError("Reply failed. The request may still be pending.");
         setLocked((l) => l.filter((id) => id !== i.requestId));
       }
     }
   }
 
-  const statusText = actionError ?? connectionError ?? (run.finished ? `Run finished: ${run.outcome ?? "unknown"}` : running ? "Run in progress." : "");
+  const statusText = actionError ?? connectionError ?? (run.finished
+      ? `Run finished: ${run.outcome ?? "unknown"}${cleanupPending ? ". Waiting for sandbox cleanup before a new run can start." : ""}`
+      : running
+        ? "Run in progress."
+        : "");
 
   return (
     <div className="chat">
@@ -194,7 +232,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
                   onClick={() => setActiveId(s.id)}
                 >
                   <span>{s.prompt}</span>
-                  <span className="muted">{s.modelLabel ?? "model"} · {s.status}</span>
+                  <span className="muted">{s.modelLabel ?? "model"} · {s.status}{s.outcome ? ` · ${s.outcome}` : ""}{s.cleanup ? ` · cleanup ${s.cleanup}` : ""}</span>
                 </button>
               </li>
             ))}
@@ -240,6 +278,11 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
           >
             {activeSession && <p className="prompt"><strong>You:</strong> {activeSession.prompt}</p>}
             {run.text && <div className="answer">{run.text}</div>}
+            {Object.values(run.interactions)
+              .filter((i) => i.resolution === "expired")
+              .map((i) => (
+                <p key={i.requestId} className="muted">{i.summary}: expired — denied</p>
+              ))}
             {Object.values(run.tools).map((t) => (
               <details key={t.toolCallId} className="tool">
                 <summary>
@@ -294,7 +337,13 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
         <aside id="details-panel" className={`panel side ${detailsOpen ? "open" : ""}`} aria-label="Run details">
           <h2>Sandbox</h2>
           <p>Outcome: {run.finished ? (run.outcome ?? "unknown") : "pending"}</p>
-          <p>Cleanup: {run.cleanup ?? (run.finished ? "unknown" : "pending")}</p>
+          <p>Cleanup: {cleanup ?? (run.finished ? "unknown" : "pending")}</p>
+          <p>Status: {run.status ?? "pending"}</p>
+          <ol aria-label="Status timeline">
+            {run.timeline.map((t) => (
+              <li key={t.seq}>{t.status}</li>
+            ))}
+          </ol>
           {run.errorCode && <p>Error: {run.errorCode}</p>}
           {run.elapsedMs !== undefined && <p>Elapsed: {(run.elapsedMs / 1000).toFixed(1)} s</p>}
           <h2>Usage</h2>
@@ -318,6 +367,13 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   );
 }
 
+const KIND_LABEL: Record<string, string> = {
+  permission: "Permission request",
+  trust: "Trust request",
+  confirm: "Confirmation",
+  question: "Question",
+};
+
 function InteractionCard({
   interaction,
   onReply,
@@ -326,14 +382,54 @@ function InteractionCard({
   onReply: (extra: Partial<InteractionReply>, decision: string) => void;
 }) {
   const [text, setText] = useState("");
-  const decision = interaction.decisions[0] ?? "answer";
+  const [picked, setPicked] = useState<string | null>(null);
   const choices = interaction.choices ?? [];
+  const isQuestion = interaction.kind === "question";
+  const label = KIND_LABEL[interaction.kind] ?? "Request";
   return (
     <div className="interaction">
       <p>
-        <strong>{interaction.kind === "permission" ? "Permission request" : "Question"}:</strong> {interaction.summary}
+        <strong>{label}:</strong> {interaction.summary}
       </p>
-      {interaction.kind === "permission" ? (
+      {isQuestion ? (
+        <form
+          className="actions"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onReply({ text: text || undefined, selected: picked ? [picked] : undefined }, "submit");
+          }}
+        >
+          {choices.length > 0 && (
+            <fieldset>
+              <legend>Choices</legend>
+              {choices.map((c) => (
+                <label key={c.id}>
+                  <input type="radio" name={`q-${interaction.requestId}`} checked={picked === c.id} onChange={() => setPicked(c.id)} />
+                  {c.label}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <label>
+            Answer
+            <input value={text} onChange={(e) => setText(e.target.value)} />
+          </label>
+          <button type="submit" disabled={text.trim().length === 0 && picked === null}>
+            Submit
+          </button>
+          <button type="button" onClick={() => onReply({}, "cancel")}>
+            Cancel
+          </button>
+        </form>
+      ) : choices.length > 0 ? (
+        <div className="actions">
+          {choices.map((c) => (
+            <button key={c.id} type="button" onClick={() => onReply({ selected: [c.id] }, c.id)}>
+              {c.label}
+            </button>
+          ))}
+        </div>
+      ) : (
         <div className="actions">
           {interaction.decisions.map((d) => (
             <button key={d} type="button" onClick={() => onReply({}, d)}>
@@ -341,30 +437,6 @@ function InteractionCard({
             </button>
           ))}
         </div>
-      ) : choices.length > 0 ? (
-        <div className="actions">
-          {choices.map((c) => (
-            <button key={c} type="button" onClick={() => onReply({ selected: c }, decision)}>
-              {c}
-            </button>
-          ))}
-        </div>
-      ) : (
-        <form
-          className="actions"
-          onSubmit={(e) => {
-            e.preventDefault();
-            onReply({ text }, decision);
-          }}
-        >
-          <label>
-            Answer
-            <input value={text} onChange={(e) => setText(e.target.value)} />
-          </label>
-          <button type="submit" disabled={text.trim().length === 0}>
-            Send answer
-          </button>
-        </form>
       )}
     </div>
   );

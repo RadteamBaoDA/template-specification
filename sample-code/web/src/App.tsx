@@ -39,7 +39,19 @@ export function App() {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [loadProviders]);
 
-  if (authed === null) return <main className="shell"><p role="status">Loading…</p></main>;
+  if (authed === null)
+    return (
+      <main className="shell">
+        {loadError ? (
+          <>
+            <p role="alert">{loadError}</p>
+            <button type="button" onClick={() => void loadProviders()}>Retry</button>
+          </>
+        ) : (
+          <p role="status">Loading…</p>
+        )}
+      </main>
+    );
   if (!authed) return <LoginScreen onLoggedIn={() => void loadProviders()} />;
 
   return (
