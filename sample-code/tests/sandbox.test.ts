@@ -234,7 +234,7 @@ describe("SandboxClient.provision", () => {
     expect(serve?.cmd).toEqual(
       expect.arrayContaining([
         "--listen",
-        "0.0.0.0:8443",
+        "0.0.0.0:8080",
         "--lock-permissions",
         "--permission-mode",
         "ask",

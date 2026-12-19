@@ -1,0 +1,44 @@
+# Linux host only. Mounting /var/run/docker.sock gives the OpenSandbox SERVER root-equivalent
+# control of the host Docker daemon. That is the server, not the agent sandboxes: sandboxes get
+# no socket and no host mounts. On Docker Desktop or WSL see the README.
+#
+# Build the sandbox images on the same daemon the server uses:
+#   docker compose --profile build build
+# (agent-base and agent-bench are build-only; they are never run as containers.)
+
+services:
+  opensandbox-server:
+    image: opensandbox/server:release-1.3.1
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./opensandbox.toml:/etc/opensandbox/config.toml:ro
+      - opensandbox-state:/root/.opensandbox
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+      OPENSANDBOX_SERVER_API_KEY: ${OPEN_SANDBOX_API_KEY:?set OPEN_SANDBOX_API_KEY}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  agent-base:
+    profiles: ["build"]
+    image: ${AGENT_SANDBOX_BASE_IMAGE:-agent-sample-rust:local}
+    build:
+      context: ../../rust-lightweight-agent
+      dockerfile: Dockerfile.sandbox
+
+  agent-bench:
+    profiles: ["build"]
+    image: ${AGENT_BENCH_IMAGE:-agent-sample-bench:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.bench
+      additional_contexts:
+        agent-base: "service:agent-base"
+
+volumes:
+  opensandbox-state: {}

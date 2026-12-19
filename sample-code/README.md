@@ -64,18 +64,65 @@ Validation: `loadSettings` rejects a short operator token, a master key that is 
 ## 4. Image build
 
 ```bash
-AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh
+AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh          # base image
+AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh bench    # base + benchmark image
 ```
 
-The script builds `Dockerfile.sandbox` from the read-only `rust-lightweight-agent` checkout at the repository root (`../rust-lightweight-agent` relative to `sample-code/`, as `scripts/build-image.sh` resolves it). It needs Docker. The image runs `wss-serve` as an isolated, non-root workspace; the backend overrides the default `--help` command per run.
+The script builds `Dockerfile.sandbox` from the read-only `rust-lightweight-agent` checkout at the repository root (`../rust-lightweight-agent` relative to `sample-code/`, as `scripts/build-image.sh` resolves it). It needs Docker. The image runs `wss-serve` as an isolated, non-root workspace; the backend overrides the default `--help` command per run. The `bench` argument also builds `deploy/Dockerfile.bench` on top of it as `agent-sample-bench:local` (override with `AGENT_BENCH_IMAGE`).
 
-## 5. OpenSandbox server prerequisites (unverified)
+## 5. Stand up OpenSandbox with Docker Compose
 
-`deploy/opensandbox.example.toml` is a sample for one Linux Docker host. Every key in it is **(unverified)** against the server release you install. Check the server's own configuration reference, pin a server version compatible with `@alibaba-group/opensandbox@1.3.1`, and then:
+Prerequisites: a Linux host with Docker Engine and Compose v2.17+ (needed for `additional_contexts`). The server is `opensandbox/server:release-1.3.1`; the config is `deploy/opensandbox.toml` **(unverified: not run end to end; Docker engine was unavailable at authoring)**.
 
-- Serve the API on the host at the `OPEN_SANDBOX_DOMAIN` address.
-- Keep sandboxes on a bridge network; do not use host networking or mount the Docker socket.
-- Make sure the sandbox can reach the proxy at `AGENT_PROXY_PUBLIC_URL` and cannot reach the management port.
+```bash
+cd deploy
+export OPEN_SANDBOX_API_KEY=$(openssl rand -hex 32)
+docker compose --profile build build          # agent-sample-rust:local + agent-sample-bench:local
+docker compose up -d opensandbox-server
+curl -sf http://127.0.0.1:8080/health
+```
+
+The server mounts `/var/run/docker.sock`, which gives it root-equivalent control of the host Docker daemon. Sandboxes get no socket and no host mounts.
+
+Then set the app environment (same key, loopback management):
+
+```dotenv
+OPEN_SANDBOX_DOMAIN=127.0.0.1:8080
+OPEN_SANDBOX_PROTOCOL=http            # loopback only; a non-loopback host requires https and a key
+OPEN_SANDBOX_API_KEY=<same value as above>
+AGENT_SANDBOX_IMAGE=agent-sample-bench:local   # benchmark runs; agent-sample-rust:local otherwise
+AGENT_PROXY_HOST=172.17.0.1                    # docker0 gateway; confirm with: ip -4 addr show docker0
+AGENT_PROXY_PUBLIC_URL=http://172.17.0.1:8788/v1
+```
+
+The management listener stays on `127.0.0.1`. Only the proxy is bound to the bridge gateway, so bridge sandboxes can reach it.
+
+Smoke test the API (**(unverified)** until run on a host):
+
+```bash
+KEY=$OPEN_SANDBOX_API_KEY
+H="OPEN-SANDBOX-API-KEY: $KEY"
+ID=$(curl -sf -H "$H" -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/sandboxes \
+  -d '{"image":{"uri":"ubuntu:24.04"},"entrypoint":["sleep","infinity"],"timeout":300}' \
+  | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes?pageSize=20" >/dev/null
+curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID/endpoints/8080"   # expect 127.0.0.1:4xxxx
+curl -sf -X DELETE -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID"
+```
+
+Teardown: `docker compose down` stops the server and keeps its state volume. `docker compose down -v` also drops the server state (sandbox records in `opensandbox-state`).
+
+**Why port 8080:** the OpenSandbox Docker bridge publishes raw host ports only for container ports 8080 and 44772 (execd). Other sandbox ports come back as an HTTP `/proxy/` path, which the TLS client cannot use, so `wss-serve` listens on 8080 in the sandbox.
+
+**Docker Desktop / WSL (unverified):** the server must sit on a bridge network with `ports: ["8080:8080"]` and `extra_hosts: ["host.docker.internal:host-gateway"]` instead of host networking. The TOML would need `[server] host="0.0.0.0"`, `eip="127.0.0.1"`, `[docker] host_ip="host.docker.internal"`, `publish_host="0.0.0.0"`, and `[proxy] resolve_internal=false`. None of this has been run.
+
+### Benchmarks (`agent-sample-bench:local`)
+
+`deploy/Dockerfile.bench` is a sandbox image with the task-side toolchain of the Harness² LAB sandbox (harvey-labs@b58a28a) plus office and web tooling: Python 3.12 with document/data libraries, Node 22 with `docx` and `pptxgenjs`, LibreOffice Writer/Calc/Impress, pandoc, poppler, tesseract, ripgrep, and Playwright Chromium. Python and npm packages are unpinned **(unverified: pin before comparing results)**.
+
+- Harness² orchestration, judges, rubrics and credentials stay on the host. Never bake them into the image.
+- WB-code tasks need a per-task image; the generic image lacks repo toolchains.
+- No network egress control is set in the image. Harness² recommends blocking `huggingface.co`, `hf.co` and `github.com` during runs; enforce that outside the image.
 
 Q-1 (server/SDK compatibility, label lookup, deletion semantics) is **open**. The live check in section 9 is the test for it.
 
@@ -141,4 +188,7 @@ Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonze
 - **Q-1 (SDK/server compatibility, label lookup, deletion absence)** is unverified against a real server. Until verified, treat cleanup as unproven.
 - **Rust wire details** (`write` tool argument names, `wss-serve` flags, trust mode) follow `.superpowers/sdd/2026-12-19-agent-sample/rust-wss-protocol.md` and are unverified against the built image.
 - **Linux bridge reachability** of the proxy and management isolation is unverified (section 6).
+- **Compose stack** (`deploy/docker-compose.yml`, `deploy/opensandbox.toml`), the smoke-test curl block, and the port-8080 endpoint shape are unverified: Docker Engine was not running at authoring. `docker compose config` was the only check run.
+- **Images** `agent-sample-rust:local` (with the `wss-serve` contract on port 8080) and `agent-sample-bench:local` (`deploy/Dockerfile.bench`) are not built or smoke-tested here.
+- **Docker Desktop / WSL** variant (section 5) is unverified.
 - **Benchmark (FR-E2E-02 to FR-E2E-04)** is deferred. Nothing here downloads datasets, calls a paid model or grades output.

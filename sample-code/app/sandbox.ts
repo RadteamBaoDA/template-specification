@@ -250,7 +250,8 @@ export async function waitForWss(host: string, port: number, ca: string, servern
 const TTL_SECONDS = 1200;
 const READY_TIMEOUT_SECONDS = 60;
 const IDLE_ENTRYPOINT = ["sleep", "infinity"]; // image ENTRYPOINT is tini; wss-serve is started via exec, not CMD
-const WSS_PORT = 8443;
+// OpenSandbox Docker bridge maps only container port 8080 (and execd 44772) as raw host ports; other ports come back as an HTTP /proxy/ path.
+const WSS_PORT = 8080;
 const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";

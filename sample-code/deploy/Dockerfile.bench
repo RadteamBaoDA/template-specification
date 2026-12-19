@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1
+#
+# Benchmark-capable sandbox image for sample-code. Purpose: run agent tasks from the Harness²
+# benchmark suites inside an OpenSandbox sandbox, with the task-side toolchain mirrored from the
+# LAB sandbox image (harvey-labs@b58a28a sandbox/Dockerfile), plus the office/web tooling the
+# JB/WB task families need.
+#
+# Scope and limits:
+# - Generic image. WB-code tasks need their own per-task image: it lacks repo-specific toolchains.
+# - Network egress control is NOT set here. Harness² recommends blocking huggingface.co, hf.co and
+#   github.com during runs; enforce that at the network layer, not in this image.
+# - Grading, judges, rubrics and credentials stay on the HOST. Never bake them into this image.
+#
+# Build (compose handles the agent-base context; see deploy/docker-compose.yml):
+#   docker compose --profile build build
+# Standalone:
+#   docker build -f Dockerfile.bench --build-context agent-base=docker-image://agent-sample-rust:local .
+
+# resolved by compose additional_contexts (service:agent-base); standalone: --build-context agent-base=docker-image://agent-sample-rust:local
+FROM agent-base AS agent
+FROM node:22-bookworm-slim AS node
+FROM python:3.12-slim-bookworm
+
+# libreoffice component packages instead of the full libreoffice metapackage (smaller image).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        wget \
+        file \
+        findutils \
+        gawk \
+        sed \
+        grep \
+        procps \
+        jq \
+        git \
+        gcc \
+        g++ \
+        make \
+        unzip \
+        zip \
+        xz-utils \
+        ripgrep \
+        sqlite3 \
+        tini \
+        libreoffice-writer \
+        libreoffice-calc \
+        libreoffice-impress \
+        pandoc \
+        poppler-utils \
+        tesseract-ocr \
+        fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node 22 from the node stage, copied without touching python's /usr/local layout.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node --version && npm --version
+
+RUN npm install -g docx pptxgenjs && npm cache clean --force
+ENV NODE_PATH=/usr/local/lib/node_modules
+
+# Python packages are unpinned, as in the upstream lab-sandbox image. Pin via a constraints file
+# before using results from this image for comparison.
+RUN pip install --no-cache-dir defusedxml diff-match-patch docxtpl lxml markitdown openpyxl pandas pdf2image pdfplumber pillow pypdf python-docx python-pptx mammoth xlrd matplotlib numpy reportlab pytest playwright
+
+# ENV must come before the install so the browsers land in the shared path.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
+
+# uid 1000 + name `agent` are required by app/sandbox.ts.
+RUN useradd -m -u 1000 -s /bin/bash agent \
+    && mkdir -p /workspace/documents /workspace/output \
+    && chown -R agent:agent /workspace
+
+COPY --from=agent /usr/local/bin/rust-lightweight-agent /usr/local/bin/rust-lightweight-agent
+COPY --from=agent /usr/share/licenses/earendil/LICENSE /usr/share/licenses/earendil/LICENSE
+
+# Smoke check (last root step): fails the build if the toolchain is broken.
+RUN rust-lightweight-agent --help >/dev/null \
+    && python -c "import docx, pptx, openpyxl, pandas, pdfplumber" \
+    && pandoc --version >/dev/null \
+    && soffice --version >/dev/null \
+    && rg --version >/dev/null
+
+USER agent
+WORKDIR /workspace
+EXPOSE 8080
+# tini is PID 1 (Debian package path /usr/bin/tini): reaps children and forwards signals.
+ENTRYPOINT ["/usr/bin/tini", "--", "rust-lightweight-agent"]
+CMD ["wss-serve", "--help"]
