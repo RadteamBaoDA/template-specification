@@ -64,8 +64,8 @@ Validation: `loadSettings` rejects a short operator token, a master key that is 
 ## 4. Image build
 
 ```bash
-AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh          # base image
-AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh bench    # base + benchmark image
+AGENT_SANDBOX_BASE_IMAGE=agent-sample-rust:local scripts/build-image.sh          # base image
+AGENT_SANDBOX_BASE_IMAGE=agent-sample-rust:local scripts/build-image.sh bench    # base + benchmark image
 ```
 
 The script builds `Dockerfile.sandbox` from the read-only `rust-lightweight-agent` checkout at the repository root (`../rust-lightweight-agent` relative to `sample-code/`, as `scripts/build-image.sh` resolves it). It needs Docker. The image runs `wss-serve` as an isolated, non-root workspace; the backend overrides the default `--help` command per run. The `bench` argument also builds `deploy/Dockerfile.bench` on top of it as `agent-sample-bench:local` (override with `AGENT_BENCH_IMAGE`).
@@ -76,7 +76,8 @@ Prerequisites: a Linux host with Docker Engine and Compose v2.17+ (needed for `a
 
 ```bash
 cd deploy
-export OPEN_SANDBOX_API_KEY=$(openssl rand -hex 32)
+(umask 077; printf 'OPEN_SANDBOX_API_KEY=%s\n' "$(openssl rand -hex 32)" > .env)   # Compose reads deploy/.env; gitignored
+set -a; . ./.env; set +a   # exports the key for the smoke test below
 docker compose --profile build build          # agent-sample-rust:local + agent-sample-bench:local
 docker compose up -d opensandbox-server
 curl -sf http://127.0.0.1:8080/health
@@ -89,7 +90,7 @@ Then set the app environment (same key, loopback management):
 ```dotenv
 OPEN_SANDBOX_DOMAIN=127.0.0.1:8080
 OPEN_SANDBOX_PROTOCOL=http            # loopback only; a non-loopback host requires https and a key
-OPEN_SANDBOX_API_KEY=<same value as above>
+OPEN_SANDBOX_API_KEY=<same value as deploy/.env; copy it into sample-code/.env>
 AGENT_SANDBOX_IMAGE=agent-sample-bench:local   # benchmark runs; agent-sample-rust:local otherwise
 AGENT_PROXY_HOST=172.17.0.1                    # docker0 gateway; confirm with: ip -4 addr show docker0
 AGENT_PROXY_PUBLIC_URL=http://172.17.0.1:8788/v1
@@ -103,18 +104,21 @@ Smoke test the API (**(unverified)** until run on a host):
 KEY=$OPEN_SANDBOX_API_KEY
 H="OPEN-SANDBOX-API-KEY: $KEY"
 ID=$(curl -sf -H "$H" -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/sandboxes \
-  -d '{"image":{"uri":"ubuntu:24.04"},"entrypoint":["sleep","infinity"],"timeout":300}' \
+  -d '{"image":{"uri":"ubuntu:24.04"},"entrypoint":["sleep","infinity"],"timeout":300,"resourceLimits":{"cpu":"1","memory":"1Gi"}}' \
   | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
-curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes?pageSize=20" >/dev/null
-curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID/endpoints/8080"   # expect 127.0.0.1:4xxxx
-curl -sf -X DELETE -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID"
+test -n "$ID" || echo "create failed (empty ID): stop here"
+test -n "$ID" && curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes?pageSize=20" >/dev/null \
+  && curl -sf -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID/endpoints/8080" \
+  && curl -sf -X DELETE -H "$H" "http://127.0.0.1:8080/v1/sandboxes/$ID"   # endpoint: expect 127.0.0.1:4xxxx
 ```
 
 Teardown: `docker compose down` stops the server and keeps its state volume. `docker compose down -v` also drops the server state (sandbox records in `opensandbox-state`).
 
 **Why port 8080:** the OpenSandbox Docker bridge publishes raw host ports only for container ports 8080 and 44772 (execd). Other sandbox ports come back as an HTTP `/proxy/` path, which the TLS client cannot use, so `wss-serve` listens on 8080 in the sandbox.
 
-**Docker Desktop / WSL (unverified):** the server must sit on a bridge network with `ports: ["8080:8080"]` and `extra_hosts: ["host.docker.internal:host-gateway"]` instead of host networking. The TOML would need `[server] host="0.0.0.0"`, `eip="127.0.0.1"`, `[docker] host_ip="host.docker.internal"`, `publish_host="0.0.0.0"`, and `[proxy] resolve_internal=false`. None of this has been run.
+**Docker Desktop / WSL (unverified):** put the server on a bridge network with `ports: ["127.0.0.1:8080:8080"]` (never `"8080:8080"`) and `extra_hosts: ["host.docker.internal:host-gateway"]` instead of host networking. The TOML would need `[server] host="0.0.0.0"` (only reachable through the loopback-published port), `eip="127.0.0.1"`, `[docker] host_ip="host.docker.internal"`, `publish_host="127.0.0.1"` (never `0.0.0.0`), and `[proxy] resolve_internal=false`. Whether the bridged server reaches loopback-published sandbox ports via `host.docker.internal` on Docker Desktop is (unverified); on a Linux bridge setup the docker0 gateway IP is the alternative. None of this has been run.
+
+**Warning:** execd has no authentication in the Docker runtime (root in the sandbox, port 44772), and the wss port is raw TLS. Sandbox ports and the server API must never be published on `0.0.0.0` or be reachable from untrusted networks.
 
 ### Benchmarks (`agent-sample-bench:local`)
 

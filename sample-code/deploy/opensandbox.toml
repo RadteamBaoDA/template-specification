@@ -20,7 +20,12 @@ network_mode = "bridge"     # never "host": sandboxes would see the management p
 publish_host = "127.0.0.1"  # sandbox ports published on host loopback only; endpoints come back as 127.0.0.1:<port>
 port_range_min = 40000
 port_range_max = 60000
-drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+# Not ["ALL"]: execd runs as root in the sandbox and must chown files and switch to uid/gid 1000.
+# Drops every Docker default capability except CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL.
+# The kept set is (unverified) against execd: if sandbox provisioning fails, compare with the upstream
+# default list (AUDIT_WRITE MKNOD NET_ADMIN NET_RAW SYS_ADMIN SYS_MODULE SYS_PTRACE SYS_TIME SYS_TTY_CONFIG).
+# The agent runs as uid 1000 with no_new_privileges, so capabilities left in the bounding set are not usable by it.
+drop_capabilities = ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_ADMIN", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_ADMIN", "SYS_CHROOT", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
 no_new_privileges = true
 pids_limit = 4096
 

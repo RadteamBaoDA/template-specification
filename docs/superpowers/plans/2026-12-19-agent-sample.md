@@ -8,13 +8,13 @@
 
 **Tech Stack:** Node.js 24 LTS, Express 5, TypeScript, node:sqlite, node:crypto, fetch, ws, @alibaba-group/opensandbox, React, Vite, Vitest, Supertest and Playwright.
 
-**Spec:** [SPEC-ASAMPLE-001 v0.3](../specs/2026-12-19-agent-sample-design.md)
+**Spec:** [SPEC-ASAMPLE-001 v0.4](../specs/2026-12-19-agent-sample-design.md)
 
 ## Global Constraints
 
 - Planning only. All tasks remain pending. Implementation requires a later instruction. No commits without owner approval.
 - Commands use PowerShell 7 on Windows. On the Linux host use npm in place of npm.cmd. All paths below are relative to sample-code/. Keep ../rust-lightweight-agent and ../harness2 read-only. Recheck their revisions and local changes first.
-- One operator, one worker, one reserved sandbox. 20-minute TTL, 90-second startup deadline, 15-minute total deadline. Locked ask mode on verified WSS port 8443. Use 256-bit proxy tokens, 200-event replay pages and 15-second idle heartbeats. No host fallback.
+- One operator, one worker, one reserved sandbox. 20-minute TTL, 90-second startup deadline, 15-minute total deadline. Locked ask mode on verified WSS port 8080 (was 8443; see spec D-5). Use 256-bit proxy tokens, 200-event replay pages and 15-second idle heartbeats. No host fallback.
 - Enforce AR-1 through AR-4. Use disposable test databases and synthetic secrets. No benchmark downloads, judging or chargeable calls in E2E.
 - Read every test command from sample-code/. Run the focused test before implementation to see the missing behavior, then rerun until green. Keep each task independently reviewable.
 
@@ -213,7 +213,7 @@ Inspect only the files listed in this task with `git status --short -- .` and `g
 
 ### Task 5: OpenSandbox lifecycle and recovery
 
-**Files:** Create app/sandbox.ts, deploy/opensandbox.example.toml, scripts/build-image.sh, scripts/preflight.ts and tests/lifecycle.test.ts. Modify app/runs.ts, app/main.ts, app/store.ts, package.json and package-lock.json.
+**Files:** Create app/sandbox.ts, deploy/opensandbox.toml, scripts/build-image.sh, scripts/preflight.ts and tests/lifecycle.test.ts. Modify app/runs.ts, app/main.ts, app/store.ts, package.json and package-lock.json.
 
 **Interfaces:**
 - Consumes: Tasks 2–4 grants, reservation, event log and AgentConnection. Use label lookup after ambiguous create.
@@ -221,7 +221,7 @@ Inspect only the files listed in this task with `git status --short -- .` and `g
 
 - [ ] **Step 1: Prepare fixtures and dependencies**
 
-Prepare deploy/opensandbox.example.toml and document a single-host Linux launch with the operator-installed server. Verify the installed server version, SDK lifecycle methods, label lookup, exec/file support and 8443 connectivity. Start with `npm.cmd install --save-exact @alibaba-group/opensandbox@1.3.1` and verify server compatibility before retaining the pin. Use Sandbox.create and getEndpoint(8443) to resolve the WSS authority. Call kill for deletion, verify absence independently and release SDK resources with close. Build from ../rust-lightweight-agent/Dockerfile.sandbox with the Rust directory as build context. Do not modify that checkout.
+Prepare deploy/opensandbox.toml and document a single-host Linux launch with the operator-installed server. Verify the installed server version, SDK lifecycle methods, label lookup, exec/file support and 8080 connectivity. Start with `npm.cmd install --save-exact @alibaba-group/opensandbox@1.3.1` and verify server compatibility before retaining the pin. Use Sandbox.create and getEndpoint(8080) to resolve the WSS authority. Call kill for deletion, verify absence independently and release SDK resources with close. Build from ../rust-lightweight-agent/Dockerfile.sandbox with the Rust directory as build context. Do not modify that checkout.
 
 - [ ] **Step 2: Write the failing tests**
 

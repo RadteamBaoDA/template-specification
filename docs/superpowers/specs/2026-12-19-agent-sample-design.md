@@ -3,11 +3,12 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-ASAMPLE-001 |
-| Version | 0.3 |
+| Version | 0.4 |
 | Date | 2026-12-19 |
 | Audience | Application, runtime and evaluation engineers |
 | Language | English (normative) |
 | Status | Draft for owner review |
+| Change note | v0.4 moves wss-serve to container port 8080 (D-5) and clarifies that AR-2 covers agent sandboxes, not the OpenSandbox server. |
 | Change note | v0.3 adopts Node.js and Express for the API, SSE and model proxy. The sample E2E launcher uses TypeScript. |
 | Change note | v0.2 adds design alternatives, data ownership, wire examples and recovery rules. |
 | Change note | v0.1 defines the local application, E2E gates and deferred benchmark boundary. |
@@ -23,7 +24,7 @@ A developer can configure a model, send a prompt, follow the Rust agent and answ
 | ID | Boundary |
 |---|---|
 | AR-1 | A provider key MUST never reach a sandbox, browser response, event, URL or log. |
-| AR-2 | Failure to create a sandbox MUST NOT trigger host execution. No host workspace or Docker socket mounts. |
+| AR-2 | Failure to create a sandbox MUST NOT trigger host execution. No host workspace or Docker socket mounts in agent sandboxes; the OpenSandbox server itself necessarily mounts the Docker socket (`sample-code/deploy/docker-compose.yml`) **(author's call)**. |
 | AR-3 | Tests MUST NOT launch benchmark setup, downloads, paid model calls or grading. |
 | AR-4 | No production tenancy, HA, RAG, workspace restoration, learning loop or shared untrusted execution. Require SPEC-AGSBX-001 §6.5 isolation and egress before any such deployment. |
 
@@ -104,7 +105,7 @@ Keep bearer digests, live sockets, TLS material and Rust resume tokens in proces
 | ID | Contract |
 |---|---|
 | FR-RUN-01 | POST /api/agent/sessions accepts providerId and a nonblank message. Atomically pin provider and reserve the sole slot before returning 202 with id. A competing send returns 409. GET collection returns newest first. GET /{id} under this collection returns status, prompt, model label and cleanup state. |
-| FR-RUN-02 | Create via OpenSandbox with a unique session label, 20-minute TTL, 90-second startup deadline and 15-minute total deadline. Override the sandbox image help command, start wss-serve on 8443 with ephemeral TLS, separate auth token, locked ask mode and isolated /workspace. Verify TLS against run-specific trust material. |
+| FR-RUN-02 | Create via OpenSandbox with a unique session label, 20-minute TTL, 90-second startup deadline and 15-minute total deadline. Override the sandbox image help command, start wss-serve on 8080 with ephemeral TLS, separate auth token, locked ask mode and isolated /workspace. Verify TLS against run-specific trust material. |
 | FR-RUN-03 | Transition starting → running ↔ waiting → cleaning → completed, failed or cancelled. Any active state may enter cleaning. POST /{id}/stop is idempotent. Abort, revoke and clean up even if create returns late. Never repeat an ambiguous create. Retry failed deletion, show cleanup pending and hold the slot until confirmed absent or expired. On restart reconcile by label before admission. |
 | FR-RUN-04 | POST /{id}/interactions accepts requestId, decision and optional text/selected. Validate against the pending kind and offered choices. Forward once. Reject duplicate, stale or foreign replies with 409. Deny or cancel unanswered requests at deadline. |
 | FR-EVT-01 | GET /{id}/events?after=N MUST replay then tail SSE. Each frame has id equal to seq and JSON {seq,type,data}. Persist public events before delivery with unique (sessionId,seq), starting at 1. Use the higher of after and Last-Event-ID. A closed browser does not stop a run. End after terminal delivery. |
@@ -214,6 +215,8 @@ D-2 **(author's call)**. Restrict the local sample to trusted fixtures. Containe
 D-3 **(author's call)**. Target one Linux Docker host. Supply a sample server configuration and launch instructions for an operator-installed OpenSandbox server. The backend runs on the host and connects directly to the SDK-resolved WSS address. Use a per-run CA and a certificate with a matching DNS or IP subject alternative name. Restrict the proxy listener to the sandbox bridge and expose management only on loopback. Verify traffic in both directions using a disposable probe before AC-07. Windows Docker Desktop is an optional compatibility check.
 
 D-4 **(author's call)**. The proxy authenticates possession of the short-lived bearer and verifies the associated live session, sandbox ID, expiry and model in backend state. The sandbox ID is server-owned metadata. No client-supplied ID can select a binding. The token alone cannot prove the identity of a network peer. Trusted local fixtures are the limit of this design.
+
+D-5 **(author's call)**. `wss-serve` listens on container port 8080 (was 8443). OpenSandbox 1.3.1 Docker bridge mode maps only 8080 (plus execd 44772) as raw host ports; other ports are returned as an HTTP `/proxy/N` path, unusable for raw TLS [ref: OpenSandbox release-1.3.1 server/opensandbox_server/services/docker/networking.py `_resolve_host_mapped_endpoint`, services/docker/docker_service.py:835].
 
 Q-1. Which OpenSandbox release is installed? The live deployment is **(unverified)**. Pin compatible server and SDK versions during preflight. Verify label lookup and deletion using the lifecycle API. Require an authoritative absent or expired result for a known ID. For ambiguous creation without an ID, reconcile by label and require server confirmation that no create is pending. If the API cannot establish this, keep admission blocked and document operator reconciliation against the host inventory.
 
