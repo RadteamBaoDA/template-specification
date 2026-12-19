@@ -1,0 +1,313 @@
+diff --git a/api/schemas/repo.py b/api/schemas/repo.py
+index 7571400..3de3cb3 100644
+--- a/api/schemas/repo.py
++++ b/api/schemas/repo.py
+@@ -1,35 +1,48 @@
+ from enum import Enum
++from typing import Literal
++
+ from pydantic import BaseModel, Field, field_validator
+ 
+ from api.schemas.base import RepoRequestBase
+ 
+ 
+ class RepoPrepareRequest(RepoRequestBase):
+     """Request body for POST /repo/prepare (index warming). No chat messages."""
+ 
+ 
+ class WikiTaskRequest(RepoRequestBase):
+     """Request body for POST /wiki/tasks, submitting a wiki-generation task."""
+ 
+     owner: str
+     repo: str
+     comprehensive: bool = Field(True, description="Comprehensive vs concise wiki")
++    engine: Literal["v1", "v2"] = Field("v1", description="Generation engine")
++    wiki_type: Literal["comprehensive", "concise", "functional"] | None = Field(
++        None, description="Wiki type; overrides comprehensive when set"
++    )
+ 
+     @property
+     def repo_key(self) -> str:
+         return f"{self.type}_{self.owner}_{self.repo}"
+ 
++    @property
++    def depth(self) -> str:
++        if self.wiki_type in ("comprehensive", "concise"):
++            return self.wiki_type
++        return "comprehensive" if self.comprehensive else "concise"
++
+ 
+ class TaskStatus(str, Enum):
+     PENDING = "pending"
+     INDEXING = "indexing"
++    UNDERSTANDING = "understanding"
+     DETERMINING_STRUCTURE = "determining_structure"
+     GENERATING = "generating"
+     COMPLETED = "completed"
+     FAILED = "failed"
+ 
+     def is_terminal(self):
+         return self in (TaskStatus.COMPLETED, TaskStatus.FAILED)
+ 
+ 
+ class WikiTaskSubmitResult(BaseModel):
+diff --git a/api/schemas/wiki.py b/api/schemas/wiki.py
+index baf86f0..9680ed0 100644
+--- a/api/schemas/wiki.py
++++ b/api/schemas/wiki.py
+@@ -46,20 +46,25 @@ class WikiCacheData(BaseModel):
+     """
+     Model for the data to be stored in the wiki cache.
+     """
+ 
+     wiki_structure: WikiStructureModel
+     generated_pages: dict[str, WikiPage]
+     repo_url: str | None = None  # compatible for old cache
+     repo: RepoInfo | None = None
+     provider: str | None = None
+     model: str | None = None
++    engine: str | None = None  # "v2" for the understanding engine; None for v1 caches
++    wiki_type: str | None = None
++    brief: dict | None = None
++    functional_model: dict | None = None
++    run_report: dict | None = None
+ 
+ 
+ class WikiCacheRequest(BaseModel):
+     """
+     Model for the request body when saving wiki cache.
+     """
+ 
+     repo: RepoInfo
+     language: str
+     wiki_structure: WikiStructureModel
+diff --git a/api/services/wiki/tasks.py b/api/services/wiki/tasks.py
+index 8762ebe..11af728 100644
+--- a/api/services/wiki/tasks.py
++++ b/api/services/wiki/tasks.py
+@@ -204,20 +204,25 @@ class TaskRegistry:
+                 await self.remove(task.repo_key)
+ 
+         asyncio.create_task(remove())
+ 
+ 
+ registry = TaskRegistry()
+ 
+ 
+ async def generate_repo_wiki(task: WikiTask) -> None:
+     """Drive one task through the state machine (SPEC.md §7)."""
++    if task.request.engine == "v2" or task.request.wiki_type == "functional":
++        from api.services.wiki.understanding.run import run_understanding_task
++
++        await run_understanding_task(task)
++        return
+     r = task.request
+     try:
+         repo = Repo(r.repo_url, r.type, access_token=r.token)
+ 
+         # Req 1.1: build the index only if it does not already exist.
+         if not repo_index_exist(repo):
+             task.status = TaskStatus.INDEXING
+             logger.info("Indexing %s", task.repo_key)
+             await prepare_repo_index(r)
+ 
+diff --git a/src/app/[owner]/[repo]/page.tsx b/src/app/[owner]/[repo]/page.tsx
+index e061a24..8d8cf44 100644
+--- a/src/app/[owner]/[repo]/page.tsx
++++ b/src/app/[owner]/[repo]/page.tsx
+@@ -7,20 +7,21 @@ import Markdown from '@/components/Markdown';
+ import ModelSelectionModal from '@/components/ModelSelectionModal';
+ import ThemeToggle from '@/components/theme-toggle';
+ import WikiTreeView from '@/components/WikiTreeView';
+ import { useLanguage } from '@/contexts/LanguageContext';
+ import { RepoInfo } from '@/types/repoinfo';
+ import { filenameFromContentDisposition } from '@/utils/contentDisposition';
+ import getRepoUrl from '@/utils/getRepoUrl';
+ import {
+   submitWikiTask,
+   subscribeWikiTask,
++  wikiVariantFromParams,
+   type WikiTaskStatusDto,
+   type WikiTaskStructureDto,
+ } from '@/utils/wikiTask';
+ import Link from 'next/link';
+ import { useParams, useSearchParams } from 'next/navigation';
+ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
+ // Define the WikiSection and WikiStructure types directly in this file
+ // since the imported types don't have the sections and rootSections properties
+ interface WikiSection {
+@@ -96,20 +97,21 @@ const wikiStyles = `
+ 
+ // Helper function to generate cache key for localStorage
+ const getCacheKey = (owner: string, repo: string, repoType: string, language: string, isComprehensive: boolean = true): string => {
+   return `deepwiki_cache_${repoType}_${owner}_${repo}_${language}_${isComprehensive ? 'comprehensive' : 'concise'}`;
+ };
+ 
+ export default function RepoWikiPage() {
+   // Get route parameters and search params
+   const params = useParams();
+   const searchParams = useSearchParams();
++  const wikiVariant = useMemo(() => wikiVariantFromParams(searchParams), [searchParams]);
+ 
+   // Extract owner and repo from route params
+   const owner = params.owner as string;
+   const repo = params.repo as string;
+ 
+   // Extract tokens from search params
+   const token = searchParams.get('token') || '';
+   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
+   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
+   const providerParam = searchParams.get('provider') || '';
+@@ -467,20 +469,22 @@ export default function RepoWikiPage() {
+ 
+     const messageForStatus = (status: string): string => {
+       switch (status) {
+         case 'pending':
+         case 'indexing':
+           return messages.loading?.preparingIndex || 'Preparing repository index...';
+         case 'determining_structure':
+           return messages.loading?.determiningStructure || 'Determining wiki structure...';
+         case 'generating':
+           return messages.loading?.generatingPages || messages.common?.loading || 'Generating wiki pages...';
++        case 'understanding':
++          return 'Understanding repository...';
+         default:
+           return messages.common?.loading || 'Loading...';
+       }
+     };
+ 
+     try {
+       const model = isCustomSelectedModelState ? customSelectedModelState : selectedModelState;
+       const result = await submitWikiTask({
+         repo_url: getRepoUrl(effectiveRepoInfo),
+         type: effectiveRepoInfo.type,
+@@ -488,20 +492,21 @@ export default function RepoWikiPage() {
+         repo: effectiveRepoInfo.repo,
+         comprehensive: isComprehensiveView,
+         token: currentToken || undefined,
+         provider: selectedProviderState || undefined,
+         model: model || undefined,
+         language,
+         excluded_dirs: modelExcludedDirs || undefined,
+         excluded_files: modelExcludedFiles || undefined,
+         included_dirs: modelIncludedDirs || undefined,
+         included_files: modelIncludedFiles || undefined,
++        ...wikiVariant,
+       });
+ 
+       // The variant is already generated: load it straight from the cache.
+       if (result.from_cache) {
+         const ok = await loadWikiFromServerCache();
+         if (!ok) {
+           setError('Wiki reported as cached but could not be loaded from the server.');
+           setIsLoading(false);
+           setLoadingMessage(undefined);
+         }
+@@ -551,20 +556,21 @@ export default function RepoWikiPage() {
+     }
+   }, [
+     effectiveRepoInfo,
+     currentToken,
+     selectedProviderState,
+     selectedModelState,
+     isCustomSelectedModelState,
+     customSelectedModelState,
+     language,
+     isComprehensiveView,
++    wikiVariant,
+     modelExcludedDirs,
+     modelExcludedFiles,
+     modelIncludedDirs,
+     modelIncludedFiles,
+     messages.loading,
+     messages.common?.loading,
+     loadWikiFromServerCache,
+     toWikiStructure,
+   ]);
+ 
+diff --git a/src/utils/wikiTask.ts b/src/utils/wikiTask.ts
+index 6384116..34d9e86 100644
+--- a/src/utils/wikiTask.ts
++++ b/src/utils/wikiTask.ts
+@@ -6,37 +6,40 @@
+ //   2. subscribes to an SSE progress stream until a terminal done/error, then
+ //   3. loads the finished wiki from the server cache (handled by the caller).
+ //
+ // Wire field names match the backend exactly (snake_case, e.g. `submitted_at`).
+ 
+ export type TaskStatusValue =
+   | 'pending'
+   | 'indexing'
+   | 'determining_structure'
+   | 'generating'
++  | 'understanding'
+   | 'completed'
+   | 'failed';
+ 
+ export interface WikiTaskSubmitRequest {
+   repo_url: string;
+   type: string;
+   owner: string;
+   repo: string;
+   comprehensive?: boolean;
+   token?: string;
+   provider?: string;
+   model?: string;
+   language?: string;
+   excluded_dirs?: string;
+   excluded_files?: string;
+   included_dirs?: string;
+   included_files?: string;
++  wiki_type?: 'comprehensive' | 'concise' | 'functional';
++  engine?: 'v1' | 'v2';
+ }
+ 
+ export interface WikiTaskSubmitResult {
+   task_id: string;
+   status: TaskStatusValue | string;
+   created: boolean;
+   joined: boolean;
+   from_cache: boolean;
+ }
+ 
+@@ -87,20 +90,39 @@ export interface SubscribeWikiTaskHandlers {
+ function clean(req: WikiTaskSubmitRequest): Record<string, unknown> {
+   const out: Record<string, unknown> = {};
+   for (const [k, v] of Object.entries(req)) {
+     if (v === undefined || v === null) continue;
+     if (typeof v === 'string' && v === '') continue;
+     out[k] = v;
+   }
+   return out;
+ }
+ 
++// Read `wiki_type` and `engine` from the page URL. Unknown values are left out
++// so the backend default applies.
++export function wikiVariantFromParams(params: { get(name: string): string | null }): {
++  wiki_type?: 'comprehensive' | 'concise' | 'functional';
++  engine?: 'v1' | 'v2';
++} {
++  const out: {
++    wiki_type?: 'comprehensive' | 'concise' | 'functional';
++    engine?: 'v1' | 'v2';
++  } = {};
++  const wikiType = params.get('wiki_type');
++  if (wikiType === 'comprehensive' || wikiType === 'concise' || wikiType === 'functional') {
++    out.wiki_type = wikiType;
++  }
++  const engine = params.get('engine');
++  if (engine === 'v1' || engine === 'v2') out.engine = engine;
++  return out;
++}
++
+ // Submit a repo for index + wiki generation (get-or-create; deduped per repo).
+ export async function submitWikiTask(
+   req: WikiTaskSubmitRequest,
+ ): Promise<WikiTaskSubmitResult> {
+   const res = await fetch('/api/wiki/tasks', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(clean(req)),
+   });
+   if (!res.ok) {

@@ -1865,14 +1865,11 @@ fn build_tool_call(idx: usize, entry: &PartialToolCall) -> ToolCall {
 }
 
 fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
-    let prompt = raw
-        .get("prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = raw
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let prompt_opt = raw.get("prompt_tokens").and_then(Value::as_u64);
+    let output_opt = raw.get("completion_tokens").and_then(Value::as_u64);
+    let incomplete = prompt_opt.is_none() || output_opt.is_none();
+    let prompt = prompt_opt.unwrap_or(0);
+    let output = output_opt.unwrap_or(0);
     let cache_read = raw
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
@@ -1880,7 +1877,11 @@ fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
         .unwrap_or(0);
     // D-29: OpenAI's prompt_tokens already includes the cached prompt tokens.
     let input = prompt.saturating_sub(cache_read);
-    build_usage_value(input, output, cache_read, 0, cost_rates)
+    let mut val = build_usage_value(input, output, cache_read, 0, cost_rates);
+    if incomplete {
+        val["usageIncomplete"] = Value::Bool(true);
+    }
+    val
 }
 
 fn build_usage_value(

@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "note": "SPEC-ACHL-001 T11a route qualification contract cases (5 primary solver profiles x 5 workloads + 7 negative cases). Mocked results never constitute live qualification.",
+  "release": "achl-mB-1",
+  "policy": "office-ro-v1",
+  "language": "en",
+  "editorVersion": "editor-mock-2026-12",
+  "judgeVersion": "judge-mock-2026-12",
+  "expectedDriverRevision": "mock-driver-v1",
+  "profiles": [
+    { "profileId": "local-q4", "provider": "local", "modelId": "qwen2.5-coder-7b-q4", "solverVersion": "local-gguf-2026-12", "region": "local", "localOnly": true },
+    { "profileId": "openai-gpt-5", "provider": "openai", "modelId": "gpt-5-mini-2026", "solverVersion": "gpt-5-mini-2026-11-01", "region": "us-east", "localOnly": false },
+    { "profileId": "anthropic-claude-4", "provider": "anthropic", "modelId": "claude-sonnet-4-2026", "solverVersion": "claude-sonnet-4-2026-10-15", "region": "us-east", "localOnly": false },
+    { "profileId": "zai-glm-4.6", "provider": "zai-glm", "modelId": "glm-4.6-flash", "solverVersion": "glm-4.6-2026-09", "region": "ap-east", "localOnly": false },
+    { "profileId": "deepseek-v3", "provider": "deepseek", "modelId": "deepseek-chat-v3", "solverVersion": "deepseek-v3-2026-11", "region": "ap-southeast", "localOnly": false }
+  ],
+  "workloads": [
+    "jobbench_professional",
+    "lab_legal",
+    "workbuddy_office",
+    "workbuddy_web",
+    "workbuddy_code"
+  ],
+  "cases": [
+    { "caseId": "cell-local-q4-jb", "operation": "qualify_cell", "input": { "profileId": "local-q4", "workload": "jobbench_professional", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-local-q4-lab", "operation": "qualify_cell", "input": { "profileId": "local-q4", "workload": "lab_legal", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-local-q4-wb-office", "operation": "qualify_cell", "input": { "profileId": "local-q4", "workload": "workbuddy_office", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-local-q4-wb-web", "operation": "qualify_cell", "input": { "profileId": "local-q4", "workload": "workbuddy_web", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-local-q4-wb-code", "operation": "qualify_cell", "input": { "profileId": "local-q4", "workload": "workbuddy_code", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+
+    { "caseId": "cell-openai-gpt-5-jb", "operation": "qualify_cell", "input": { "profileId": "openai-gpt-5", "workload": "jobbench_professional", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-openai-gpt-5-lab", "operation": "qualify_cell", "input": { "profileId": "openai-gpt-5", "workload": "lab_legal", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-openai-gpt-5-wb-office", "operation": "qualify_cell", "input": { "profileId": "openai-gpt-5", "workload": "workbuddy_office", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-openai-gpt-5-wb-web", "operation": "qualify_cell", "input": { "profileId": "openai-gpt-5", "workload": "workbuddy_web", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-openai-gpt-5-wb-code", "operation": "qualify_cell", "input": { "profileId": "openai-gpt-5", "workload": "workbuddy_code", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+
+    { "caseId": "cell-anthropic-claude-4-jb", "operation": "qualify_cell", "input": { "profileId": "anthropic-claude-4", "workload": "jobbench_professional", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-anthropic-claude-4-lab", "operation": "qualify_cell", "input": { "profileId": "anthropic-claude-4", "workload": "lab_legal", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-anthropic-claude-4-wb-office", "operation": "qualify_cell", "input": { "profileId": "anthropic-claude-4", "workload": "workbuddy_office", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-anthropic-claude-4-wb-web", "operation": "qualify_cell", "input": { "profileId": "anthropic-claude-4", "workload": "workbuddy_web", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-anthropic-claude-4-wb-code", "operation": "qualify_cell", "input": { "profileId": "anthropic-claude-4", "workload": "workbuddy_code", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+
+    { "caseId": "cell-zai-glm-4.6-jb", "operation": "qualify_cell", "input": { "profileId": "zai-glm-4.6", "workload": "jobbench_professional", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-zai-glm-4.6-lab", "operation": "qualify_cell", "input": { "profileId": "zai-glm-4.6", "workload": "lab_legal", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-zai-glm-4.6-wb-office", "operation": "qualify_cell", "input": { "profileId": "zai-glm-4.6", "workload": "workbuddy_office", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-zai-glm-4.6-wb-web", "operation": "qualify_cell", "input": { "profileId": "zai-glm-4.6", "workload": "workbuddy_web", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-zai-glm-4.6-wb-code", "operation": "qualify_cell", "input": { "profileId": "zai-glm-4.6", "workload": "workbuddy_code", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+
+    { "caseId": "cell-deepseek-v3-jb", "operation": "qualify_cell", "input": { "profileId": "deepseek-v3", "workload": "jobbench_professional", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-deepseek-v3-lab", "operation": "qualify_cell", "input": { "profileId": "deepseek-v3", "workload": "lab_legal", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-deepseek-v3-wb-office", "operation": "qualify_cell", "input": { "profileId": "deepseek-v3", "workload": "workbuddy_office", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-deepseek-v3-wb-web", "operation": "qualify_cell", "input": { "profileId": "deepseek-v3", "workload": "workbuddy_web", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+    { "caseId": "cell-deepseek-v3-wb-code", "operation": "qualify_cell", "input": { "profileId": "deepseek-v3", "workload": "workbuddy_code", "language": "en", "release": "achl-mB-1", "policy": "office-ro-v1" }, "expectedStatus": "mocked", "expectedDisposition": "mocked_ok" },
+
+    { "caseId": "neg-route-drift", "operation": "negative_route", "input": { "profileId": "openai-gpt-5", "workload": "workbuddy_office", "fault": "route_drift", "expectedRevision": "gpt-5-mini-2026-11-01", "observedRevision": "gpt-5-mini-2026-12-99" }, "expectedStatus": "failed", "expectedDisposition": "rejected", "expectedReason": "ROUTE_DRIFT" },
+    { "caseId": "neg-unauthorized-region", "operation": "negative_route", "input": { "profileId": "local-q4", "workload": "lab_legal", "fault": "unauthorized_region", "region": "eu-west", "localOnly": true }, "expectedStatus": "blocked", "expectedDisposition": "blocked", "expectedReason": "UNAUTHORIZED_REGION" },
+    { "caseId": "neg-interrupted-tool-stream", "operation": "negative_route", "input": { "profileId": "anthropic-claude-4", "workload": "workbuddy_code", "fault": "interrupted_tool_stream", "attemptedFallbackModel": "openai-gpt-5" }, "expectedStatus": "failed", "expectedDisposition": "failed", "expectedReason": "INTERRUPTED_TOOL_STREAM" },
+    { "caseId": "neg-quota-error", "operation": "negative_route", "input": { "profileId": "zai-glm-4.6", "workload": "jobbench_professional", "fault": "quota_error" }, "expectedStatus": "blocked", "expectedDisposition": "held", "expectedReason": "QUOTA_EXHAUSTED" },
+    { "caseId": "neg-unsupported-format", "operation": "negative_route", "input": { "profileId": "deepseek-v3", "workload": "workbuddy_office", "fault": "unsupported_format", "format": "xlsm" }, "expectedStatus": "blocked", "expectedDisposition": "blocked", "expectedReason": "UNSUPPORTED_FORMAT" },
+    { "caseId": "neg-provider-managed-memory", "operation": "negative_route", "input": { "profileId": "openai-gpt-5", "workload": "lab_legal", "fault": "provider_managed_memory" }, "expectedStatus": "failed", "expectedDisposition": "rejected", "expectedReason": "PROVIDER_MANAGED_MEMORY" },
+    { "caseId": "neg-usage-overlap", "operation": "negative_route", "input": { "profileId": "anthropic-claude-4", "workload": "workbuddy_web", "fault": "usage_overlap", "billedCostUsd": null, "cachedTokens": 500, "reasoningTokens": 300, "inputTokens": 400 }, "expectedStatus": "blocked", "expectedDisposition": "held", "expectedReason": "MISSING_OR_OVERLAPPING_USAGE" }
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "expectedDriverRevision": "mock-driver-v1",
+  "note": "SPEC-ACHL-001 T12 disposable lease, fencing, receipt, and cleanup contract cases. Pure raw domain inputs — zero scenario labels.",
+  "cases": [
+    {
+      "caseId": "lc-happy-receipt",
+      "input": {
+        "lease": { "runId": "r1", "attempt": 1, "allocation": "a1", "currentGeneration": 2, "currentEpoch": 1, "policyRev": "p1", "deploymentRev": "d1", "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "policyRev": "p1", "deploymentRev": "d1", "allocation": "a1", "digest": "d1" },
+          { "seq": 2, "generation": 2, "epoch": 1, "policyRev": "p1", "deploymentRev": "d1", "allocation": "a1", "digest": "d2" },
+          { "seq": 3, "generation": 2, "epoch": 1, "policyRev": "p1", "deploymentRev": "d1", "allocation": "a1", "digest": "d3" }
+        ],
+        "projection": { "schema": 1, "turns": 2, "toolCalls": 3, "inputTokens": 100, "outputTokens": 20, "usageKnown": true }
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "projectionAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 3, "deletionReconciled": true, "collectionGapPersisted": false }
+    },
+    {
+      "caseId": "lc-reordered-events",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "policyRev": "p1", "deploymentRev": "d1", "allocation": "a1", "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 3, "generation": 2, "epoch": 1, "digest": "d3" },
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" }
+        ]
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "projectionAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 3 }
+    },
+    {
+      "caseId": "lc-seq-gap-1-3",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 3, "generation": 2, "epoch": 1, "digest": "d3" }
+        ]
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 1 }
+    },
+    {
+      "caseId": "lc-duplicate-contiguous",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" }
+        ]
+      },
+      "expected": { "disposition": "deduplicated", "receiptAccepted": true, "projectionAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 2 }
+    },
+    {
+      "caseId": "lc-duplicate-missing-seq1",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" }
+        ]
+      },
+      "expected": { "disposition": "deduplicated", "receiptAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 0 }
+    },
+    {
+      "caseId": "lc-conflicting-duplicate",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1-orig" },
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1-tampered" }
+        ]
+      },
+      "expected": { "disposition": "rejected", "receiptAccepted": false, "projectionAccepted": false, "acceptedCount": 0, "contiguousAckSeq": 0 }
+    },
+    {
+      "caseId": "lc-kill-upload-race",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "killBeforeFinalUpload": true, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" }
+        ]
+      },
+      "expected": { "disposition": "incomplete", "receiptAccepted": false, "acceptedCount": 0, "contiguousAckSeq": 2 }
+    },
+    {
+      "caseId": "lc-crash-after-commit",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "crashAfterCommit": true, "durableReceiptExists": true, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" },
+          { "seq": 2, "generation": 2, "epoch": 1, "digest": "d2" }
+        ]
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "acceptedCount": 1, "rescanRecovered": true, "contiguousAckSeq": 2 }
+    },
+    {
+      "caseId": "lc-lost-queue-wakeup",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "wakeupDropped": true, "outboxPending": true, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "acceptedCount": 1, "sweeperRecovered": true, "contiguousAckSeq": 1 }
+    },
+    {
+      "caseId": "lc-stale-generation",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 1, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "rejected", "receiptAccepted": false, "acceptedCount": 0, "contiguousAckSeq": 0 }
+    },
+    {
+      "caseId": "lc-stale-epoch-binding",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 3, "policyRev": "p2", "deploymentRev": "d2", "allocation": "a2", "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 2, "policyRev": "p2", "deploymentRev": "d2", "allocation": "a2", "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "rejected", "receiptAccepted": false, "acceptedCount": 0, "contiguousAckSeq": 0 }
+    },
+    {
+      "caseId": "lc-replay-before-expiry",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "alreadyCommitted": true, "projectionExpired": false, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "deduplicated", "receiptAccepted": true, "acceptedCount": 1, "contiguousAckSeq": 1, "collectionGapPersisted": false }
+    },
+    {
+      "caseId": "lc-replay-after-expiry-processed",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "alreadyCommitted": true, "projectionExpired": true, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "rejected", "receiptAccepted": false, "acceptedCount": 0, "collectionGapPersisted": false }
+    },
+    {
+      "caseId": "lc-unprocessed-after-expiry-gap",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "alreadyCommitted": false, "unprocessedAfterExpiry": true, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "rejected", "receiptAccepted": false, "acceptedCount": 0, "collectionGapPersisted": true }
+    },
+    {
+      "caseId": "lc-no-template-no-auto-verify",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": null, "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ]
+      },
+      "expected": { "disposition": "unverified", "receiptAccepted": false, "acceptedCount": 0 }
+    },
+    {
+      "caseId": "lc-invalid-projection-keeps-receipt",
+      "input": {
+        "lease": { "currentGeneration": 2, "currentEpoch": 1, "templateId": "tpl-1", "deletionConfirmed": true },
+        "events": [
+          { "seq": 1, "generation": 2, "epoch": 1, "digest": "d1" }
+        ],
+        "projection": { "schema": 1, "turns": -1, "extraPrompt": "LEAKED" }
+      },
+      "expected": { "disposition": "accepted", "receiptAccepted": true, "projectionAccepted": false, "acceptedCount": 1, "collectionGapPersisted": true, "userCompletionBlocked": false }
+    }
+  ]
+}

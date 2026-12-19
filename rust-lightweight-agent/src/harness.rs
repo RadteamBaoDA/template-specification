@@ -124,6 +124,8 @@ pub struct HarnessConfig {
     pub command_wrapper: Vec<String>,
     /// D-76: per-client sessions dir (`wss-serve` token names); overrides the default lookup.
     pub sessions_dir: Option<PathBuf>,
+    /// Verified immutable ACHL disposable execution launch (`None` = standard agent behavior).
+    pub achl: Option<Arc<crate::achl::VerifiedLaunch>>,
 }
 
 impl HarnessConfig {
@@ -191,6 +193,7 @@ impl Default for HarnessConfig {
             shell_env_passthrough: Vec::new(),
             command_wrapper: Vec::new(),
             sessions_dir: None,
+            achl: None,
         }
     }
 }
@@ -230,6 +233,16 @@ pub struct HarnessUsageSummary {
     pub cost: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AchlRunMetrics {
+    pub turns: u64,
+    pub tool_calls: u64,
+    pub invalid_calls: u64,
+    pub repairs: u64,
+    pub usage_known: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessStateSnapshot {
@@ -264,6 +277,9 @@ pub struct HarnessStateSnapshot {
     pub session_file: Option<String>,
     /// D-22: the last run was stopped by the `max_turns` cap.
     pub max_turns_reached: bool,
+    /// Bounded numeric/boolean counters for ACHL projection (`None` in non-ACHL mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub achl_metrics: Option<AchlRunMetrics>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -330,6 +346,86 @@ impl QueueHandle {
     }
 }
 
+/// Atomically reserve one credit from a shared budget counter before spawning work.
+pub fn try_reserve_credit(counter: &std::sync::atomic::AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_sub(1))
+        .is_ok()
+}
+
+/// Shared immutable ACHL attempt budget persisted across primary and repair prompts
+/// within one disposable child process. Never written to disk.
+#[derive(Clone, Debug)]
+pub struct AchlRunBudget {
+    pub remaining_turns: Arc<std::sync::atomic::AtomicUsize>,
+    pub remaining_tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub deadline_unix_secs: Option<u64>,
+    pub failed_actions: Arc<Mutex<BTreeMap<(String, String), usize>>>,
+    pub prompts_started: u64,
+    pub max_prompts: u64,
+    pub tool_calls_count: u64,
+    pub invalid_calls_count: u64,
+    pub usage_known: bool,
+}
+
+impl AchlRunBudget {
+    pub fn new(turns: usize, tool_calls: Option<usize>, deadline_unix_secs: Option<u64>) -> Self {
+        Self {
+            remaining_turns: Arc::new(std::sync::atomic::AtomicUsize::new(turns)),
+            remaining_tool_calls: Arc::new(std::sync::atomic::AtomicUsize::new(
+                tool_calls.unwrap_or(usize::MAX),
+            )),
+            deadline_unix_secs,
+            failed_actions: Arc::new(Mutex::new(BTreeMap::new())),
+            prompts_started: 0,
+            max_prompts: 2,
+            tool_calls_count: 0,
+            invalid_calls_count: 0,
+            usage_known: true,
+        }
+    }
+
+    pub fn with_max_prompts(mut self, max_prompts: u64) -> Self {
+        self.max_prompts = max_prompts;
+        self
+    }
+
+    pub fn remaining_deadline(&self) -> Option<std::time::Duration> {
+        let deadline = self.deadline_unix_secs?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now >= deadline {
+            Some(std::time::Duration::ZERO)
+        } else {
+            Some(std::time::Duration::from_secs(deadline - now))
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        let Some(deadline) = self.deadline_unix_secs else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now >= deadline
+    }
+
+    /// Record a failed tool call on unchanged inputs. Returns `true` when the 2nd identical
+    /// failure is reached and the run should stop retrying that identical action.
+    pub fn record_failure(&mut self, tool_name: &str, canonical_args: &str) -> bool {
+        let mut guard = self.failed_actions.lock().unwrap();
+        let entry = guard
+            .entry((tool_name.to_owned(), canonical_args.to_owned()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry >= 2
+    }
+}
+
 pub struct Harness {
     config: HarnessConfig,
     workspace: WorkspaceRoot,
@@ -364,6 +460,8 @@ pub struct Harness {
     compaction_indices: BTreeSet<usize>,
     /// D-22: the last run was cut short by `max_turns` while the model still wanted tool turns.
     max_turns_reached: bool,
+    /// Shared immutable ACHL budget across primary + repair prompts (`None` in normal mode).
+    achl_budget: Option<AchlRunBudget>,
 }
 
 impl Drop for Harness {
@@ -376,16 +474,29 @@ impl Harness {
     pub fn new(config: HarnessConfig) -> Result<Self, String> {
         let base_workspace = WorkspaceRoot::new(&config.cwd, !config.allow_outside_cwd)?;
 
-        let (project_trust, trust_diags) = resolve_project_trust(
-            base_workspace.root(),
-            config.agent_dir.as_deref(),
-            config.trust_override,
-            config.default_project_trust,
-        );
+        let (project_trust, trust_diags) = if config.achl.is_some() {
+            (
+                ProjectTrustDecisionInfo {
+                    trusted: false,
+                    source: "achl".into(),
+                    has_project_resources: false,
+                    gated_resources: Vec::new(),
+                    store_path: None,
+                },
+                Vec::new(),
+            )
+        } else {
+            resolve_project_trust(
+                base_workspace.root(),
+                config.agent_dir.as_deref(),
+                config.trust_override,
+                config.default_project_trust,
+            )
+        };
         let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
         interactions.set_locked(config.lock_permissions);
 
-        let mut context_files = if config.load_instructions {
+        let mut context_files = if config.achl.is_none() && config.load_instructions {
             load_project_context_files(base_workspace.root(), config.agent_dir.as_deref())
         } else {
             Vec::new()
@@ -407,7 +518,9 @@ impl Harness {
             })
             .collect();
 
-        let mut skill_res = if config.include_default_skills || !config.skill_paths.is_empty() {
+        let mut skill_res = if config.achl.is_none()
+            && (config.include_default_skills || !config.skill_paths.is_empty())
+        {
             load_skills(
                 base_workspace.root(),
                 config.agent_dir.as_deref(),
@@ -454,23 +567,44 @@ impl Harness {
             .agent_dir
             .clone()
             .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")));
-        let (hooks, hook_diags) = Hooks::load(
-            hooks_user_dir.as_deref(),
-            workspace.root(),
-            project_trust.explicitly_trusted(),
-            shell_env.clone(),
-            session_id,
-        );
+        let (hooks, hook_diags) = if config.achl.is_some() {
+            (Hooks::empty(), Vec::new())
+        } else {
+            Hooks::load(
+                hooks_user_dir.as_deref(),
+                workspace.root(),
+                project_trust.explicitly_trusted(),
+                shell_env.clone(),
+                session_id,
+            )
+        };
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
+        if let Some(ref launch) = config.achl {
+            if config.selected_tools.is_empty() {
+                registry.clear_builtin_tools();
+            }
+            let policy = crate::tools::AchlToolPolicy::new(
+                launch.allowed_tools().to_vec(),
+                launch.active_tools().to_vec(),
+                launch.deferred_tools().to_vec(),
+                launch.mcp_tool_schemas().clone(),
+                launch.check_entrypoints().clone(),
+            )?;
+            registry = registry.with_achl_policy(policy);
+        }
 
-        let (mut custom_agents, agent_load_diags) = load_custom_agents_with_diagnostics(
-            workspace.root(),
-            config.agent_dir.as_deref(),
-            &config.custom_agent_paths,
-            config.include_default_skills,
-        );
+        let (mut custom_agents, agent_load_diags) = if config.achl.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            load_custom_agents_with_diagnostics(
+                workspace.root(),
+                config.agent_dir.as_deref(),
+                &config.custom_agent_paths,
+                config.include_default_skills,
+            )
+        };
         if !project_trust.trusted {
             custom_agents.retain(|a| a.source != "project");
         }
@@ -542,12 +676,16 @@ impl Harness {
             registry = registry.with_deferred_tools(config.deferred_tools.clone());
         }
 
-        let (mut templates, shadowed_templates) = load_prompt_templates_with_diagnostics(
-            workspace.root(),
-            config.agent_dir.as_deref(),
-            &config.prompt_paths,
-            config.include_default_skills,
-        );
+        let (mut templates, shadowed_templates) = if config.achl.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            load_prompt_templates_with_diagnostics(
+                workspace.root(),
+                config.agent_dir.as_deref(),
+                &config.prompt_paths,
+                config.include_default_skills,
+            )
+        };
         diagnostics.extend(
             shadowed_templates
                 .into_iter()
@@ -572,28 +710,50 @@ impl Harness {
         // `git status` can run repo-configured programs (clean filters), so it needs an
         // explicit trust decision, not the default that trusts every workspace.
         let env_extra = collect_env_extra(workspace.root(), project_trust.explicitly_trusted());
-        let prompt_opts = BuildSystemPromptOptions {
-            custom_prompt: config.custom_prompt.clone(),
-            force_system_prompt: None,
-            selected_tools: registry.selected_names(),
-            hidden_tools: Vec::new(),
-            tool_snippets: registry.snippets(),
-            tool_guidelines: registry.guidelines(),
-            prompt_guidelines: Vec::new(),
-            append_system_prompt: config.append_system_prompt.clone(),
-            sections: Vec::new(),
-            model: Some(config.model.clone()),
-            cwd: workspace.root().to_path_buf(),
-            context_files: context_files.clone(),
-            skills: skill_res.skills.clone(),
-            custom_agents: custom_agents.clone(),
-            mcp_instructions: Vec::new(),
-            env_extra: env_extra.clone(),
+        let (prompt_state, system_prompt, system_sections) = if let Some(ref launch) = config.achl {
+            let named =
+                crate::achl::trusted_named_sections(launch).map_err(|e| e.code().to_owned())?;
+            let wrapped: Vec<(String, String)> = named
+                .into_iter()
+                .map(|(k, v)| {
+                    let tag = format!("<{k}>\n{v}\n</{k}>");
+                    (k, tag)
+                })
+                .collect();
+            let joined = wrapped
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let state = crate::agent::prompt::SystemPromptState {
+                content: joined.clone(),
+                sections: Some(wrapped.clone()),
+            };
+            (state, joined, wrapped)
+        } else {
+            let prompt_opts = BuildSystemPromptOptions {
+                custom_prompt: config.custom_prompt.clone(),
+                force_system_prompt: None,
+                selected_tools: registry.selected_names(),
+                hidden_tools: Vec::new(),
+                tool_snippets: registry.snippets(),
+                tool_guidelines: registry.guidelines(),
+                prompt_guidelines: Vec::new(),
+                append_system_prompt: config.append_system_prompt.clone(),
+                sections: Vec::new(),
+                model: Some(config.model.clone()),
+                cwd: workspace.root().to_path_buf(),
+                context_files: context_files.clone(),
+                skills: skill_res.skills.clone(),
+                custom_agents: custom_agents.clone(),
+                mcp_instructions: Vec::new(),
+                env_extra: env_extra.clone(),
+            };
+            let state = build_system_prompt_state(&prompt_opts)?;
+            let prompt = build_system_prompt(&prompt_opts)?;
+            let sections = state.sections.clone().unwrap_or_default();
+            (state, prompt, sections)
         };
-
-        let prompt_state = build_system_prompt_state(&prompt_opts)?;
-        let system_prompt = build_system_prompt(&prompt_opts)?;
-        let system_sections = prompt_state.sections.clone().unwrap_or_default();
 
         let mut sys_meta = Fields::new();
         if let Some(ref sections) = prompt_state.sections {
@@ -606,6 +766,15 @@ impl Harness {
             metadata: sys_meta,
         };
 
+        let achl_budget = config.achl.as_ref().map(|launch| {
+            let max_prompts = 1u64.saturating_add(launch.limits().repairs.min(1) as u64);
+            AchlRunBudget::new(
+                launch.limits().turns,
+                launch.effective_tool_call_limit(),
+                Some(launch.assignment().expires_at),
+            )
+            .with_max_prompts(max_prompts)
+        });
         let mut h = Self {
             config,
             workspace,
@@ -639,6 +808,7 @@ impl Harness {
             interactions,
             compaction_indices: BTreeSet::new(),
             max_turns_reached: false,
+            achl_budget,
         };
         if let Some(ref session_file) = h.config.session_path.clone()
             && session_file.is_file()
@@ -729,6 +899,31 @@ impl Harness {
     /// Adopt a connected manager: instructions, diagnostics, tools, system message.
     pub fn attach_mcp(&mut self, mgr: McpManager) -> Result<(), String> {
         let mgr = Arc::new(mgr);
+        if self.config.achl.is_some() {
+            let statuses = mgr.server_statuses();
+            for srv in &self.config.mcp_servers {
+                if srv.enabled
+                    && !statuses
+                        .iter()
+                        .any(|st| st.name == srv.name && st.connected)
+                {
+                    return Err(format!(
+                        "unsupported_capability: MCP server '{}' failed to connect",
+                        srv.name
+                    ));
+                }
+            }
+            let mut probe = self.registry.clone();
+            probe.attach_mcp(mgr.clone());
+            probe
+                .check_achl_required_capabilities()
+                .map_err(str::to_owned)?;
+            self.registry = probe;
+            self.mcp_instructions = mgr.instructions().to_vec();
+            self.mcp_diagnostics = mgr.diagnostics().to_vec();
+            self.mcp_manager = Some(mgr);
+            return self.rebuild_system_message();
+        }
         self.mcp_instructions = mgr.instructions().to_vec();
         self.mcp_diagnostics = mgr.diagnostics().to_vec();
         self.registry.attach_mcp(mgr.clone());
@@ -1014,7 +1209,7 @@ impl Harness {
     }
 
     pub fn context_breakdown(&self) -> ContextBreakdown {
-        compute_context_breakdown(
+        let mut breakdown = compute_context_breakdown(
             self.config.context_window,
             self.config.auto_compaction,
             self.effective_autocompact_buffer(),
@@ -1029,7 +1224,24 @@ impl Harness {
             &self.messages,
             self.last_reported_input_tokens,
             self.last_estimated_at_report,
-        )
+        );
+        if let Some(ref launch) = self.config.achl {
+            let budget = achl_effective_budget(launch, self.config.context_window);
+            let decls = self.registry.declarations();
+            let used = estimate_achl_request_tokens(&self.messages, &decls, &budget);
+            let reserved = budget
+                .response_reserve
+                .saturating_add(budget.observation_reserve)
+                .saturating_add(budget.safety_reserve);
+            let cw = budget.context_window.max(1);
+            breakdown.used_tokens = used;
+            breakdown.used_percent = ((used as f64 / cw as f64) * 1000.0).round() / 10.0;
+            breakdown.autocompact_buffer = reserved;
+            breakdown.free_tokens = cw.saturating_sub(used).saturating_sub(reserved);
+            breakdown.free_percent =
+                ((breakdown.free_tokens as f64 / cw as f64) * 1000.0).round() / 10.0;
+        }
+        breakdown
     }
 
     fn session_header(&self) -> SessionHeader {
@@ -1119,6 +1331,39 @@ impl Harness {
     }
 
     fn rebuild_system_message(&mut self) -> Result<(), String> {
+        if let Some(ref launch) = self.config.achl {
+            let named =
+                crate::achl::trusted_named_sections(launch).map_err(|e| e.code().to_owned())?;
+            let wrapped: Vec<(String, String)> = named
+                .into_iter()
+                .map(|(k, v)| {
+                    let tag = format!("<{k}>\n{v}\n</{k}>");
+                    (k, tag)
+                })
+                .collect();
+            let joined = wrapped
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut sys_meta = Fields::new();
+            let ordered: Vec<Value> = wrapped.iter().map(|(k, v)| json!([k, v])).collect();
+            sys_meta.insert("sections".into(), Value::Array(ordered));
+            sys_meta.insert("timestamp".into(), now_unix_ms().into());
+            let sys_msg = Message::System {
+                content: UserContent::Text(joined.clone()),
+                metadata: sys_meta,
+            };
+            self.system_prompt = joined;
+            self.system_sections = wrapped;
+            self.baseline_system = sys_msg.clone();
+            if let Some(first) = self.messages.first_mut()
+                && matches!(first, Message::System { .. })
+            {
+                *first = sys_msg;
+            }
+            return Ok(());
+        }
         let prompt_opts = BuildSystemPromptOptions {
             custom_prompt: self.config.custom_prompt.clone(),
             force_system_prompt: None,
@@ -1192,6 +1437,13 @@ impl Harness {
             allowed_commands: perm.allowed_commands,
             pending_interactions: perm.pending_count,
             max_turns_reached: self.max_turns_reached,
+            achl_metrics: self.achl_budget.as_ref().map(|b| AchlRunMetrics {
+                turns: self.turns as u64,
+                tool_calls: b.tool_calls_count,
+                invalid_calls: b.invalid_calls_count,
+                repairs: b.prompts_started.saturating_sub(1),
+                usage_known: b.usage_known && self.turns > 0,
+            }),
             mcp_resources_count: self
                 .mcp_manager
                 .as_ref()
@@ -1327,6 +1579,34 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
+        if self.config.achl.is_some() {
+            self.registry
+                .check_achl_required_capabilities()
+                .map_err(str::to_owned)?;
+            if let Some(ref mut budget) = self.achl_budget {
+                if budget.is_expired() {
+                    cancel.cancel();
+                    return Err("deadline_expired: assignment TTL elapsed".into());
+                }
+                if budget.prompts_started >= budget.max_prompts {
+                    return Err("repair_limit_exceeded: max authorized prompts reached".into());
+                }
+                if budget.remaining_turns.load(Ordering::SeqCst) == 0 {
+                    return Err("budget_exhausted: no remaining model turns".into());
+                }
+                budget.prompts_started = budget.prompts_started.saturating_add(1);
+            }
+            // ACHL: user text is literal data. No slash expansion, hooks, skill grants or model overrides.
+            let prompt_msg = make_user_message(input);
+            return self
+                .run_with_loop(
+                    LoopEntry::Prompt(vec![prompt_msg]),
+                    provider,
+                    events_tx,
+                    cancel,
+                )
+                .await;
+        }
         let expanded = if let Some(mcp_text) = self.expand_mcp_prompt_command(input).await? {
             mcp_text
         } else {
@@ -1534,7 +1814,7 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
-        if self.config.auto_compaction {
+        if self.config.auto_compaction && self.config.achl.is_none() {
             let threshold = self.effective_auto_compact_at();
             let used = self.context_breakdown().used_tokens;
             if used >= threshold {
@@ -1546,7 +1826,21 @@ impl Harness {
         self.is_streaming = true;
         self.error_message = None;
         self.max_turns_reached = false;
-        let sse_cancel = cancel.child_token();
+        let run_cancel = cancel.child_token();
+        let deadline_task = self
+            .achl_budget
+            .as_ref()
+            .and_then(|b| b.remaining_deadline())
+            .map(|wait| {
+                let tok = run_cancel.clone();
+                tokio::spawn(async move {
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    tok.cancel();
+                })
+            });
+        let sse_cancel = run_cancel.child_token();
         if let Some(ref mcp) = self.mcp_manager {
             mcp.start_sse_listeners(sse_cancel.clone());
         }
@@ -1574,7 +1868,7 @@ impl Harness {
             declarations,
             provider,
             events_tx,
-            cancel,
+            cancel: run_cancel,
             started_at: Instant::now(),
             queues: self.queues.clone(),
             usage: &mut self.usage,
@@ -1600,12 +1894,17 @@ impl Harness {
                 .as_deref()
                 .map(|path| (path, checkpoint_header)),
             base_messages: &self.messages,
+            achl_budget: self.achl_budget.as_mut(),
+            achl_terminate_triggered: false,
         };
 
         let result = match entry {
             LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
         };
+        if let Some(task) = deadline_task {
+            task.abort();
+        }
         let messages_out = std::mem::take(&mut host.messages_out);
         let compacted_mid_run = host.compacted_mid_run;
         self.max_turns_reached = host.max_turns_hit;
@@ -1626,6 +1925,9 @@ impl Harness {
                 Ok(new_msgs)
             }
             Err(err) => {
+                if let Some(ref mut budget) = self.achl_budget {
+                    budget.usage_known = false;
+                }
                 // D-11: keep the completed prefix of this run so `continue` works.
                 let keep = complete_prefix_len(&messages_out);
                 self.messages.extend(messages_out.into_iter().take(keep));
@@ -1688,6 +1990,8 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     checkpoint: Option<(&'a Path, SessionHeader)>,
     /// History before this run; prefix of every checkpoint.
     base_messages: &'a [Message],
+    achl_budget: Option<&'a mut AchlRunBudget>,
+    achl_terminate_triggered: bool,
 }
 
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
@@ -1696,8 +2000,18 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
                 self.pending_tool_calls.insert(tool_call_id.clone());
             }
-            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                is_error,
+                ..
+            } => {
                 self.pending_tool_calls.remove(tool_call_id);
+                if let Some(ref mut budget) = self.achl_budget {
+                    budget.tool_calls_count = budget.tool_calls_count.saturating_add(1);
+                    if *is_error {
+                        budget.invalid_calls_count = budget.invalid_calls_count.saturating_add(1);
+                    }
+                }
             }
             AgentEvent::MessageEnd { message } => {
                 self.messages_out.push(message.clone());
@@ -1709,9 +2023,15 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     if let Some(err) = metadata.get("errorMessage").and_then(Value::as_str) {
                         *self.error_message = Some(err.to_owned());
                     }
+                    let mut saw_usage = false;
                     if let Some(raw_usage) = metadata.get("usage")
                         && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
                     {
+                        let incomplete =
+                            raw_usage.get("usageIncomplete") == Some(&Value::Bool(true));
+                        if !incomplete {
+                            saw_usage = true;
+                        }
                         let _ = add_usage_to_totals(self.usage, &parsed);
                         let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
                         if total_prompt > 0 {
@@ -1719,6 +2039,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                             let delta_msgs = estimate_context_tokens(&self.messages_out);
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
+                    }
+                    if !saw_usage && let Some(ref mut budget) = self.achl_budget {
+                        budget.usage_known = false;
                     }
                 }
                 if let Some((path, header)) = &self.checkpoint {
@@ -1824,6 +2147,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             }
         });
         let out = join_all(futs).await;
+        if self.config.achl.is_some() && self.mcp_manager.is_some() {
+            self.registry.sync_mcp_tools();
+        }
         self.declarations = self.registry.declarations();
         Ok(out)
     }
@@ -1843,6 +2169,40 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
+        if self.config.achl.is_some() {
+            if let Some(ref budget) = self.achl_budget
+                && budget.is_expired()
+            {
+                self.achl_terminate_triggered = true;
+                self.cancel.cancel();
+                return Ok(Some(ToolBlock {
+                    reason: Some("deadline_expired: assignment TTL elapsed".into()),
+                    terminate: true,
+                }));
+            }
+            let allowed = self
+                .registry
+                .achl_policy()
+                .is_some_and(|p| p.allows_tool(&tool_call.name));
+            if !allowed {
+                return Ok(Some(ToolBlock {
+                    reason: Some(format!(
+                        "policy_denied: tool '{}' is not permitted in ACHL mode",
+                        tool_call.name
+                    )),
+                    terminate: false,
+                }));
+            }
+            if let Some(ref budget) = self.achl_budget
+                && !try_reserve_credit(&budget.remaining_tool_calls)
+            {
+                return Ok(Some(ToolBlock {
+                    reason: Some("budget_exhausted: no remaining tool credits".into()),
+                    terminate: false,
+                }));
+            }
+            return Ok(None);
+        }
         hooked_authorize(
             &self.hooks,
             &self.interactions,
@@ -1863,6 +2223,19 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         result: &AgentToolResult,
         is_error: bool,
     ) -> Result<Option<ToolResultPatch>, String> {
+        if self.config.achl.is_some() {
+            if is_error && let Some(ref mut budget) = self.achl_budget {
+                let canon_args = serde_json::to_string(args).unwrap_or_default();
+                if budget.record_failure(&tool_call.name, &canon_args) {
+                    self.achl_terminate_triggered = true;
+                    return Ok(Some(ToolResultPatch {
+                        terminate: Some(true),
+                        ..Default::default()
+                    }));
+                }
+            }
+            return Ok(None);
+        }
         Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
@@ -1923,7 +2296,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
             }
         };
-        // Refresh declared tool schemas in case `tool_search` (or direct call) activated deferred tools.
+        // Refresh declared tool schemas in case `tool_search` activated deferred tools
+        // or ACHL strict pre-dispatch refresh dropped a drifted MCP tool.
+        if self.config.achl.is_some() && self.mcp_manager.is_some() {
+            self.registry.sync_mcp_tools();
+        }
         self.declarations = self.registry.declarations();
         res
     }
@@ -2759,6 +3136,224 @@ fn compute_context_breakdown(
     }
 }
 
+/// Conservative text token estimator for ACHL profiles (handles multibyte UTF-8 such as Vietnamese).
+pub fn estimate_achl_text_tokens(text: &str, budget: &crate::achl::ContextBudgetConfig) -> u64 {
+    let mut ascii_bytes = 0u64;
+    let mut non_ascii_chars = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes = ascii_bytes.saturating_add(1);
+        } else {
+            non_ascii_chars = non_ascii_chars.saturating_add(1);
+        }
+    }
+    let denom = budget.ascii_chars_per_token.max(1);
+    ascii_bytes
+        .div_ceil(denom)
+        .saturating_add(non_ascii_chars.saturating_mul(budget.non_ascii_tokens_per_char.max(1)))
+}
+
+pub fn estimate_achl_request_tokens(
+    messages: &[Message],
+    tools: &[Value],
+    budget: &crate::achl::ContextBudgetConfig,
+) -> u64 {
+    let mut total = 0u64;
+    for msg in messages {
+        total = total.saturating_add(budget.per_message_overhead);
+        let text = match msg {
+            Message::System { content, metadata } => {
+                crate::provider::render_system_message_text(content, metadata)
+            }
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        total = total.saturating_add(estimate_achl_text_tokens(&text, budget));
+    }
+    for tool in tools {
+        total = total.saturating_add(budget.per_tool_overhead);
+        let serialized = serde_json::to_string(tool).unwrap_or_default();
+        total = total.saturating_add(estimate_achl_text_tokens(&serialized, budget));
+    }
+    total
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FitReport {
+    pub estimated_tokens: u64,
+    pub input_budget: u64,
+    pub dropped_lesson: bool,
+    pub dropped_examples: bool,
+    pub dropped_unused_tools: usize,
+    pub compressed_observations: usize,
+}
+
+fn strip_xml_section(text: &str, tag: &str) -> (String, bool) {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = text.find(&open) else {
+        return (text.to_owned(), false);
+    };
+    let Some(rel_end) = text[start..].find(&close) else {
+        return (text.to_owned(), false);
+    };
+    let end = start + rel_end + close.len();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(text[..start].trim_end());
+    let tail = text[end..].trim_start();
+    if !out.is_empty() && !tail.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(tail);
+    (out, true)
+}
+
+fn remove_system_section(msg: &mut Message, tag: &str) -> bool {
+    let Message::System { content, metadata } = msg else {
+        return false;
+    };
+    let mut removed_any = false;
+    if let UserContent::Text(text) = content {
+        let (next, removed) = strip_xml_section(text, tag);
+        if removed {
+            *text = next;
+            removed_any = true;
+        }
+    }
+    if let Some(sections) = metadata.get_mut("sections") {
+        match sections {
+            Value::Array(items) => {
+                let before = items.len();
+                items.retain(|item| item.get(0).and_then(Value::as_str) != Some(tag));
+                if items.len() < before {
+                    removed_any = true;
+                }
+            }
+            Value::Object(map) => {
+                if map.remove(tag).is_some() {
+                    removed_any = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    removed_any
+}
+
+fn achl_effective_budget(
+    launch: &crate::achl::VerifiedLaunch,
+    fallback_cw: u64,
+) -> crate::achl::ContextBudgetConfig {
+    launch.context_budget().cloned().unwrap_or_else(|| {
+        let cw = launch.route().map_or(fallback_cw, |r| r.context_window);
+        let response_reserve = launch.route().map_or(512u64, |r| u64::from(r.max_tokens));
+        let remaining = cw.saturating_sub(response_reserve);
+        let observation_reserve = response_reserve.min(remaining / 3);
+        let safety_reserve = (cw / 10)
+            .max(16)
+            .min(remaining.saturating_sub(observation_reserve) / 2);
+        crate::achl::ContextBudgetConfig {
+            context_window: cw,
+            response_reserve,
+            observation_reserve,
+            safety_reserve,
+            ascii_chars_per_token: 4,
+            non_ascii_tokens_per_char: 2,
+            per_message_overhead: 6,
+            per_tool_overhead: 16,
+        }
+    })
+}
+
+/// Progressively fit an ACHL provider request inside the reserved input budget.
+/// Never drops `host_guardrails`, `task_contract`, `workflow`, or `required_tools`.
+pub fn fit_achl_request(
+    messages: &mut Vec<Message>,
+    tools: &mut Vec<Value>,
+    budget: &crate::achl::ContextBudgetConfig,
+    required_tools: &BTreeSet<String>,
+) -> Result<FitReport, String> {
+    let input_budget = budget
+        .effective_input_budget()
+        .map_err(|_| "capacity_exceeded: invalid reserved context budget".to_owned())?;
+    let mut report = FitReport {
+        input_budget,
+        ..Default::default()
+    };
+
+    report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+    if report.estimated_tokens <= input_budget {
+        return Ok(report);
+    }
+
+    // Step A: drop optional `<lesson>` section from both content and metadata["sections"].
+    if let Some(first) = messages.first_mut()
+        && remove_system_section(first, "lesson")
+    {
+        report.dropped_lesson = true;
+        report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+        if report.estimated_tokens <= input_budget {
+            return Ok(report);
+        }
+    }
+
+    // Step B: drop optional `<examples>` section from both content and metadata["sections"].
+    if let Some(first) = messages.first_mut()
+        && remove_system_section(first, "examples")
+    {
+        report.dropped_examples = true;
+        report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+        if report.estimated_tokens <= input_budget {
+            return Ok(report);
+        }
+    }
+
+    // Step C: drop optional/unused activated tool declarations (never required_tools).
+    let before_tools = tools.len();
+    tools.retain(|decl| {
+        let name = decl["name"]
+            .as_str()
+            .or_else(|| decl["function"]["name"].as_str())
+            .unwrap_or("");
+        required_tools.contains(name)
+    });
+    if tools.len() < before_tools {
+        report.dropped_unused_tools = before_tools - tools.len();
+        report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+        if report.estimated_tokens <= input_budget {
+            return Ok(report);
+        }
+    }
+
+    // Step D: compress older tool observation messages (keeping latest message & system intact).
+    let last_idx = messages.len().saturating_sub(1);
+    for idx in 1..last_idx {
+        let mut modified = false;
+        if let Message::ToolResult { content, .. } = &mut messages[idx] {
+            for block in content.iter_mut() {
+                if let Block::Text { text, .. } = block
+                    && text.chars().count() > 80
+                {
+                    let kept: String = text.chars().take(48).collect();
+                    *text = format!("{kept}... [observation truncated]");
+                    report.compressed_observations += 1;
+                    modified = true;
+                }
+            }
+        }
+        if modified {
+            report.estimated_tokens = estimate_achl_request_tokens(messages, tools, budget);
+            if report.estimated_tokens <= input_budget {
+                return Ok(report);
+            }
+        }
+    }
+
+    Err(format!(
+        "capacity_exceeded: request ({} est tokens) exceeds reserved input budget ({input_budget})",
+        report.estimated_tokens
+    ))
+}
+
 impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     fn thinking_level(&self) -> &str {
         &self.config.thinking_level
@@ -2773,6 +3368,10 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     }
 
     async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
+        if self.config.achl.is_some() {
+            // ACHL forbids independent Stop hook continuations; repair is bridge-owned.
+            return Ok(Vec::new());
+        }
         let queued = self.queues.drain_follow_up(self.config.follow_up_mode);
         // D-73: the run would end here; a blocking `Stop` hook sends it back to the model.
         if !queued.is_empty()
@@ -2805,25 +3404,32 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<Vec<Message>, String> {
         // D-12: deterministic summarizer (no model call in the loop). `messages_out`
         // keeps the full run output; the harness re-compacts its history after the run.
-        let decl_tokens = serde_json::to_string(&self.declarations)
-            .map_or(0, |s| s.len() as u64)
-            .div_ceil(4);
-        if let Some(at) = self.compact_at {
-            let tokens = decl_tokens + estimate_context_tokens(&context.messages);
-            if self.force_compact || tokens >= at.max(self.rearm_at) {
-                self.force_compact = false;
-                let plan = self.registry.plan_snapshot();
-                let res =
-                    compact_messages(&mut context.messages, &plan, self.keep_recent_tokens, None);
-                if res.compacted {
-                    self.compacted_mid_run = true;
+        // ACHL mode uses `fit_achl_request` exclusively instead of naive byte-based compaction.
+        if self.config.achl.is_none() {
+            let decl_tokens = serde_json::to_string(&self.declarations)
+                .map_or(0, |s| s.len() as u64)
+                .div_ceil(4);
+            if let Some(at) = self.compact_at {
+                let tokens = decl_tokens + estimate_context_tokens(&context.messages);
+                if self.force_compact || tokens >= at.max(self.rearm_at) {
+                    self.force_compact = false;
+                    let plan = self.registry.plan_snapshot();
+                    let res = compact_messages(
+                        &mut context.messages,
+                        &plan,
+                        self.keep_recent_tokens,
+                        None,
+                    );
+                    if res.compacted {
+                        self.compacted_mid_run = true;
+                    }
+                    // Ineffective firing: wait for growth instead of firing every turn or never again.
+                    self.rearm_at = if !res.compacted || decl_tokens + res.after_tokens >= at {
+                        tokens + self.keep_recent_tokens / 4
+                    } else {
+                        0
+                    };
                 }
-                // Ineffective firing: wait for growth instead of firing every turn or never again.
-                self.rearm_at = if !res.compacted || decl_tokens + res.after_tokens >= at {
-                    tokens + self.keep_recent_tokens / 4
-                } else {
-                    0
-                };
             }
         }
         Ok(vec![])
@@ -2836,12 +3442,28 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        // Pick up MCP `tools/list_changed` between turns.
-        if let Some(mcp) = self.mcp_manager
-            && mcp.refresh_changed_tools(&self.cancel).await
-        {
-            self.registry.sync_mcp_tools();
-            self.declarations = self.registry.declarations();
+        if let Some(ref budget) = self.achl_budget {
+            if budget.is_expired() {
+                self.cancel.cancel();
+                return Err("deadline_expired: assignment TTL elapsed".into());
+            }
+            if !try_reserve_credit(&budget.remaining_turns) {
+                return Err("budget_exhausted: no remaining model turns".into());
+            }
+        }
+        // Pick up MCP `tools/list_changed` between turns, and always sync in ACHL mode so
+        // tools dropped during a strict pre-dispatch refresh vanish from declarations immediately.
+        if let Some(mcp) = self.mcp_manager {
+            let refreshed = mcp.refresh_changed_tools(&self.cancel).await;
+            if refreshed || self.config.achl.is_some() {
+                self.registry.sync_mcp_tools();
+                self.declarations = self.registry.declarations();
+            }
+        }
+        if self.config.achl.is_some() {
+            self.registry
+                .check_achl_required_capabilities()
+                .map_err(str::to_owned)?;
         }
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
@@ -2852,28 +3474,61 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             tools: self.declarations.clone(),
             thinking_level: self.config.thinking_level.clone(),
         };
+        let default_budget = self
+            .config
+            .achl
+            .as_ref()
+            .map(|launch| achl_effective_budget(launch, self.config.context_window));
+        if let (Some(launch), Some(budget)) = (self.config.achl.as_ref(), default_budget.as_ref()) {
+            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
+            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+        }
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
             Err(e)
-                if self.compact_at.is_some()
+                if (self.compact_at.is_some() || self.config.achl.is_some())
                     && !self.overflow_retried
                     && is_context_overflow(&e) =>
             {
                 e
+            }
+            Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                return Err(format!("capacity_exceeded: {e}"));
             }
             other => return other,
         };
         // D-24: an overflow rejected before the body started — compact the outgoing messages
         // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
         // have `prepare_next_turn` compact the loop's own context the same way.
-        // ponytail: overflow retried once per run; per-turn retry if providers shrink windows mid-run
+        let before_overflow_tokens = default_budget
+            .as_ref()
+            .map(|b| estimate_achl_request_tokens(&req.messages, &req.tools, b));
         let plan = self.registry.plan_snapshot();
-        if !compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted {
+        let compacted =
+            compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
+        if let (Some(launch), Some(budget)) = (self.config.achl.as_ref(), default_budget.as_ref()) {
+            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
+            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+            let after_tokens = estimate_achl_request_tokens(&req.messages, &req.tools, budget);
+            if let Some(before) = before_overflow_tokens
+                && after_tokens >= before
+                && !compacted
+            {
+                return Err(format!("capacity_exceeded: {err}"));
+            }
+        } else if !compacted {
             return Err(err);
         }
         self.overflow_retried = true;
         self.force_compact = true;
-        self.compacted_mid_run = true;
-        self.provider.stream(req, self.cancel.clone()).await
+        if compacted {
+            self.compacted_mid_run = true;
+        }
+        match self.provider.stream(req, self.cancel.clone()).await {
+            Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                Err(format!("capacity_exceeded: {e}"))
+            }
+            other => other,
+        }
     }
 
     async fn finish_turn(
@@ -2882,7 +3537,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         _assistant: &Message,
         tools: &[Message],
     ) -> Result<Decision, String> {
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || self.achl_terminate_triggered {
             return Ok(Decision::End);
         }
         if let Some(limit) = self.config.max_turns

@@ -5,10 +5,11 @@ WeKnora/
 node_modules/
 litellm/
 OmniRoute/
-.superpowers/
+
 deepwiki-open/
+
 .env
 .env.local
-rust-lightweight-agent/mock-ui/.env
-rust-lightweight-agent/mock-ui/.env.local
-rust-lightweight-agent/mock-ui/.workspaces/
+sample-code/.env
+sample-code/.env.local
+sample-code/.workspaces/

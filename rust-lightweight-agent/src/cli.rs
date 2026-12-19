@@ -406,6 +406,7 @@ async fn run_stdin_rpc(
     provider: OpenAiCompatibleProvider,
     cancel: CancellationToken,
 ) {
+    let achl_mode = harness.config().achl.is_some();
     let (cmd_tx, cmd_rx) = mpsc::channel::<RpcCommand>(32);
     let (out_tx, mut out_rx) = line_channel();
     let rpc_cancel = cancel.clone();
@@ -456,6 +457,19 @@ async fn run_stdin_rpc(
         }
         match parse_rpc_command(trimmed) {
             Ok(cmd) => {
+                if achl_mode && !crate::wss_stream::is_achl_allowed_command(&cmd) {
+                    let mut resp = json!({
+                        "type": "response",
+                        "command": crate::wss_stream::rpc_cmd_name(&cmd),
+                        "success": false,
+                        "error": "command denied in ACHL mode",
+                    });
+                    if let Some(id) = crate::wss_stream::rpc_cmd_id(&cmd) {
+                        resp["id"] = serde_json::Value::String(id);
+                    }
+                    let _ = out_tx.send(resp.to_string());
+                    continue;
+                }
                 let is_shutdown = matches!(cmd, RpcCommand::Shutdown { .. });
                 if cmd_tx.send(cmd).await.is_err() || is_shutdown {
                     break;
@@ -1165,6 +1179,180 @@ fn parse_chat(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_run(args: &[String]) -> Result<Command, String> {
+    let mut achl_assignment: Option<PathBuf> = None;
+    let mut achl_package: Option<PathBuf> = None;
+    let mut has_rpc = false;
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut j = 0;
+    while j < args.len() {
+        match args[j].as_str() {
+            "--achl-assignment" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "Flag --achl-assignment requires a value".to_owned())?;
+                achl_assignment = Some(PathBuf::from(val));
+                j += 2;
+            }
+            "--achl-package" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "Flag --achl-package requires a value".to_owned())?;
+                achl_package = Some(PathBuf::from(val));
+                j += 2;
+            }
+            "--rpc" => {
+                has_rpc = true;
+                j += 1;
+            }
+            "--cwd" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "Flag --cwd requires a value".to_owned())?;
+                cwd_override = Some(PathBuf::from(val));
+                j += 2;
+            }
+            _ => {
+                j += 1;
+            }
+        }
+    }
+
+    if achl_assignment.is_some() || achl_package.is_some() {
+        if !has_rpc {
+            return Err("ACHL flags require run --rpc".to_owned());
+        }
+        let (Some(assign_path), Some(pkg_dir)) = (achl_assignment, achl_package) else {
+            return Err(
+                "Both --achl-assignment and --achl-package are required together".to_owned(),
+            );
+        };
+        // Strict flag allowlist in ACHL mode (rejects all unlisted flags including --flag=val forms).
+        let mut k = 0;
+        while k < args.len() {
+            match args[k].as_str() {
+                "--rpc" => k += 1,
+                "--achl-assignment" | "--achl-package" | "--cwd" => {
+                    if args.get(k + 1).is_none() {
+                        return Err(format!("Flag {} requires a value", args[k]));
+                    }
+                    k += 2;
+                }
+                other => {
+                    return Err(format!("Flag {other} is forbidden in ACHL mode"));
+                }
+            }
+        }
+        const FORBIDDEN_ENVS: &[&str] = &[
+            "OPENAI_BASE_URL",
+            "AGENT_API_URL",
+            "AGENT_MODEL",
+            "AGENT_PROVIDER",
+            "AGENT_API_PROTOCOL",
+            "AGENT_API_KEY_ENV",
+            "AGENT_EXTRA_HEADERS",
+            "AGENT_BYPASS_PERMISSIONS",
+            "AGENT_PERMISSION_MODE",
+            "AGENT_TRUST_PROJECT",
+            "AGENT_PROJECT_TRUST",
+            "AGENT_MCP_SERVERS_JSON",
+            "AGENT_MODELS_JSON",
+            "AGENT_DEFER_TOOLS",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "ZAI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ];
+        for key in FORBIDDEN_ENVS {
+            if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+                return Err(format!(
+                    "Environment override {key} is forbidden in ACHL mode"
+                ));
+            }
+        }
+
+        let launch =
+            crate::achl::load_launch(&assign_path, &pkg_dir).map_err(|e| e.code().to_owned())?;
+        let route = launch
+            .route()
+            .ok_or_else(|| crate::achl::LaunchError::InvalidRoute.code().to_owned())?
+            .clone();
+
+        let mut provider =
+            OpenAiCompatibleConfig::new(route.proxy_url.clone(), route.model_id.clone());
+        provider.provider_name = route.provider.clone();
+        provider.api_protocol = ApiProtocol::OpenaiCompletions;
+        provider.context_window = route.context_window;
+        provider.max_tokens = Some(route.max_tokens);
+        provider.auto_retry = false;
+        provider.max_retries = 0;
+        provider.proxy = crate::net::ProxyConfig::default();
+        if let Some(ref grant_env) = route.scoped_grant_env {
+            provider.api_key = std::env::var(grant_env)
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+        }
+        crate::achl::validate_profile(&launch, &provider.active_model_spec())
+            .map_err(|e| e.code().to_owned())?;
+
+        // Do NOT inject "read" when a launch is MCP-only; Harness::new clears builtins when empty.
+        let selected_tools: Vec<String> = launch
+            .active_tools()
+            .iter()
+            .chain(launch.deferred_tools().iter())
+            .filter(|t| !t.starts_with("mcp__"))
+            .cloned()
+            .collect();
+        let deferred_tools: Vec<String> = launch
+            .deferred_tools()
+            .iter()
+            .filter(|t| !t.starts_with("mcp__"))
+            .cloned()
+            .collect();
+
+        let mut harness = HarnessConfig::default();
+        if let Some(cwd) = cwd_override {
+            harness.cwd = cwd;
+        }
+        harness.agent_dir = None;
+        harness.session_path = None;
+        harness.include_default_skills = false;
+        harness.load_instructions = false;
+        harness.auto_discover_mcp = false;
+        harness.auto_compaction = false;
+        harness.mcp_servers = launch.mcp_servers().to_vec();
+        harness.selected_tools = selected_tools;
+        harness.deferred_tools = deferred_tools;
+        harness.trust_override = Some(false);
+        harness.default_project_trust = DefaultProjectTrust::Never;
+        harness.permission_mode = PermissionMode::Ask;
+        harness.non_interactive = true;
+        harness.lock_permissions = true;
+        harness.max_turns = Some(launch.limits().turns);
+        harness.context_window = route.context_window;
+        harness.model = SystemPromptModel {
+            id: route.model_id,
+            name: route.profile_id,
+            provider: route.provider,
+        };
+        harness.achl = Some(std::sync::Arc::new(launch));
+
+        return Ok(Command::Run {
+            harness,
+            provider,
+            format: OutputFormat::Jsonl,
+            rpc: true,
+            prompt: None,
+        });
+    }
+
     let mut common = parse_common(args)?;
     let mut format = OutputFormat::Text;
     let mut rpc = false;

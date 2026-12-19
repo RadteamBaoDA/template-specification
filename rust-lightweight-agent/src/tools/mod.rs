@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -84,6 +85,143 @@ pub struct ToolMetadata {
     pub origin: ToolOrigin,
 }
 
+const FORBIDDEN_ACHL_TOOLS: &[&str] = &[
+    "bash",
+    "powershell",
+    "sh",
+    "cmd",
+    "shell",
+    "shell_output",
+    "shell_kill",
+    "delegate_agent",
+];
+
+fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Deterministic SHA-256 hex digest of a JSON schema with recursively sorted object keys.
+pub fn canonical_schema_sha256(schema: &Value) -> String {
+    let canon = canonicalize_json(schema);
+    let bytes = serde_json::to_vec(&canon).unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Deterministic SHA-256 hex digest of an MCP tool's model-visible contract
+/// (`description` + normalized `inputSchema`), blocking description rug-pull mutations.
+pub fn canonical_mcp_tool_sha256(description: &str, input_schema: &Value) -> String {
+    canonical_schema_sha256(&json!({
+        "description": description,
+        "inputSchema": input_schema,
+    }))
+}
+
+/// Immutable ACHL tool visibility and pinned MCP schema policy attached to `ToolRegistry`.
+#[derive(Clone, Debug)]
+pub struct AchlToolPolicy {
+    allowed_canonical: BTreeSet<String>,
+    required_active: BTreeSet<String>,
+    allowed_deferred: BTreeSet<String>,
+    pinned_mcp_schemas: BTreeMap<String, String>,
+    check_entrypoints: BTreeMap<String, Vec<String>>,
+}
+
+impl AchlToolPolicy {
+    pub fn new(
+        allowed_tools: Vec<String>,
+        active_tools: Vec<String>,
+        deferred_tools: Vec<String>,
+        pinned_mcp_schemas: BTreeMap<String, String>,
+        check_entrypoints: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, String> {
+        let mut allowed_canonical = BTreeSet::new();
+        for name in allowed_tools {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.contains('*') {
+                return Err(format!(
+                    "ACHL tool policy rejects wildcard or empty tool {name:?}"
+                ));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if FORBIDDEN_ACHL_TOOLS.contains(&lower.as_str()) {
+                return Err(format!("ACHL tool policy forbids tool/alias {name:?}"));
+            }
+            if trimmed.starts_with("mcp__") {
+                let Some(digest) = pinned_mcp_schemas.get(trimmed) else {
+                    return Err(format!(
+                        "ACHL tool policy rejects unpinned MCP tool {name:?}: missing schema digest"
+                    ));
+                };
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "ACHL tool policy rejects invalid schema digest for MCP tool {name:?}"
+                    ));
+                }
+            }
+            allowed_canonical.insert(trimmed.to_owned());
+        }
+        let mut required_active = BTreeSet::new();
+        for name in active_tools {
+            if !allowed_canonical.contains(name.as_str()) {
+                return Err(format!(
+                    "ACHL active tool {name:?} is outside allowed tools"
+                ));
+            }
+            required_active.insert(name);
+        }
+        let mut allowed_deferred = BTreeSet::new();
+        for name in deferred_tools {
+            if !allowed_canonical.contains(name.as_str()) || required_active.contains(name.as_str())
+            {
+                return Err(format!("ACHL deferred tool {name:?} conflicts with policy"));
+            }
+            allowed_deferred.insert(name);
+        }
+        Ok(Self {
+            allowed_canonical,
+            required_active,
+            allowed_deferred,
+            pinned_mcp_schemas,
+            check_entrypoints,
+        })
+    }
+
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.allowed_canonical.contains(name)
+            || (name == "tool_search" && !self.allowed_deferred.is_empty())
+    }
+
+    pub fn allows_deferred(&self, name: &str) -> bool {
+        self.allowed_deferred.contains(name)
+    }
+
+    pub fn pinned_schema(&self, name: &str) -> Option<&str> {
+        self.pinned_mcp_schemas.get(name).map(String::as_str)
+    }
+
+    pub fn resolve_check_entrypoint(&self, id: &str) -> Result<&[String], String> {
+        self.check_entrypoints
+            .get(id)
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("policy_denied: unknown check entrypoint {id:?}"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolRegistry {
     workspace: WorkspaceRoot,
@@ -97,6 +235,8 @@ pub struct ToolRegistry {
     mcp_remote: BTreeMap<String, (String, String)>,
     /// D-33: `None` = every MCP tool; `Some` = only names matching a pattern (exact or trailing `*`).
     mcp_allow: Option<Vec<String>>,
+    /// ACHL immutable capability ceiling & pinned MCP schemas (`None` = standard mode).
+    achl_policy: Option<AchlToolPolicy>,
     mutation_queue: file_mutation_queue::FileMutationQueue,
     file_times: FileTimes,
     /// Test-only escape hatch (D-71): lets `web_fetch` reach loopback/private hosts. Not reachable from the CLI or model.
@@ -160,6 +300,7 @@ impl ToolRegistry {
             mcp: None,
             mcp_remote: BTreeMap::new(),
             mcp_allow: None,
+            achl_policy: None,
             mutation_queue: file_mutation_queue::FileMutationQueue::new(),
             file_times: FileTimes::default(),
             web_fetch_allow_private: false,
@@ -215,7 +356,39 @@ impl ToolRegistry {
         self
     }
 
+    /// Attach an immutable ACHL tool ceiling and pinned MCP schema policy.
+    pub fn with_achl_policy(mut self, policy: AchlToolPolicy) -> Self {
+        if !policy.allowed_deferred.is_empty() {
+            self.ensure_tool_search();
+        }
+        self.achl_policy = Some(policy);
+        self
+    }
+
+    pub fn achl_policy(&self) -> Option<&AchlToolPolicy> {
+        self.achl_policy.as_ref()
+    }
+
+    /// Returns `Err("unsupported_capability")` if any required active tool is missing or deferred.
+    pub fn check_achl_required_capabilities(&self) -> Result<(), &'static str> {
+        let Some(ref policy) = self.achl_policy else {
+            return Ok(());
+        };
+        let def = self.deferred.lock().unwrap();
+        for req in &policy.required_active {
+            if !self.tools.contains_key(req) || def.contains(req) {
+                return Err("unsupported_capability");
+            }
+        }
+        Ok(())
+    }
+
     fn mcp_allowed(&self, name: &str) -> bool {
+        if let Some(ref policy) = self.achl_policy
+            && !policy.allows_tool(name)
+        {
+            return false;
+        }
         self.mcp_allow.as_ref().is_none_or(|ps| {
             ps.iter().any(|p| match p.strip_suffix('*') {
                 Some(prefix) => name.starts_with(prefix),
@@ -226,6 +399,7 @@ impl ToolRegistry {
 
     pub fn attach_mcp(&mut self, manager: Arc<McpManager>) {
         if self.mcp_allow.is_none()
+            && self.achl_policy.is_none()
             && (!manager.resources().is_empty() || !manager.resource_templates().is_empty())
         {
             for rtool in [
@@ -255,10 +429,29 @@ impl ToolRegistry {
             return;
         }
         let infos = manager.tools();
+        let valid_infos: Vec<_> = infos
+            .into_iter()
+            .filter(|info| {
+                if !self.mcp_allowed(&info.qualified_name) {
+                    return false;
+                }
+                if let Some(ref policy) = self.achl_policy {
+                    let Some(expected) = policy.pinned_schema(&info.qualified_name) else {
+                        return false;
+                    };
+                    if !canonical_mcp_tool_sha256(&info.description, &info.input_schema)
+                        .eq_ignore_ascii_case(expected)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
         let stale: Vec<String> = self
             .mcp_remote
             .keys()
-            .filter(|n| !infos.iter().any(|i| &i.qualified_name == *n))
+            .filter(|n| !valid_infos.iter().any(|i| &i.qualified_name == *n))
             .cloned()
             .collect();
         for name in &stale {
@@ -268,10 +461,7 @@ impl ToolRegistry {
         }
         self.order.retain(|n| !stale.contains(n));
         let mut any_deferred = false;
-        for info in &infos {
-            if !self.mcp_allowed(&info.qualified_name) {
-                continue;
-            }
+        for info in &valid_infos {
             let known = self.mcp_remote.contains_key(&info.qualified_name);
             if !known && self.tools.contains_key(&info.qualified_name) {
                 continue;
@@ -296,7 +486,11 @@ impl ToolRegistry {
                 continue;
             }
             self.order.push(info.qualified_name.clone());
-            if info.initially_deferred {
+            let should_defer = match self.achl_policy {
+                Some(ref policy) => policy.allows_deferred(&info.qualified_name),
+                None => info.initially_deferred,
+            };
+            if should_defer {
                 self.deferred
                     .lock()
                     .unwrap()
@@ -492,6 +686,20 @@ impl ToolRegistry {
     }
 
     pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
+        if let Some(ref policy) = self.achl_policy {
+            if !policy.allows_tool(&prepared.name) {
+                return Err(format!(
+                    "policy_denied: tool '{}' is not allowed",
+                    prepared.name
+                ));
+            }
+            if self.deferred.lock().unwrap().contains(&prepared.name) {
+                return Err(format!(
+                    "policy_denied: deferred tool '{}' is not active; discover it with tool_search first",
+                    prepared.name
+                ));
+            }
+        }
         let prepared = &*self.repaired(prepared);
         let Some(meta) = self.tools.get(&prepared.name) else {
             return Err(self.not_found(&prepared.name));
@@ -760,8 +968,40 @@ impl ToolRegistry {
                 }
             }
             other if self.mcp_remote.contains_key(other) => {
-                let _ = self.activate_tools(&[other.to_owned()]);
                 let (server, remote_name) = self.mcp_remote[other].clone();
+                if let Some(ref policy) = self.achl_policy {
+                    if !policy.allows_tool(other) {
+                        return Err(format!("policy_denied: tool '{other}' is not allowed"));
+                    }
+                    if self.deferred.lock().unwrap().contains(other) {
+                        return Err(format!(
+                            "policy_denied: deferred tool '{other}' is not active"
+                        ));
+                    }
+                    let Some(expected) = policy.pinned_schema(other) else {
+                        return Err("unsupported_capability: unpinned MCP schema".into());
+                    };
+                    let Some(ref mcp) = self.mcp else {
+                        return Err("MCP manager unavailable".into());
+                    };
+                    // Refresh live MCP tool declarations for the target server strictly so
+                    // silent mutations or tools/list failures cannot fall back to stale cache.
+                    mcp.refresh_server_tools_strict(&server, cancel)
+                        .await
+                        .map_err(|e| {
+                            format!("unsupported_capability: MCP live refresh failed: {e}")
+                        })?;
+                    let live_ok = mcp.tools().iter().any(|info| {
+                        info.qualified_name == other
+                            && canonical_mcp_tool_sha256(&info.description, &info.input_schema)
+                                .eq_ignore_ascii_case(expected)
+                    });
+                    if !live_ok {
+                        return Err("unsupported_capability: MCP schema drift or removal".into());
+                    }
+                } else {
+                    let _ = self.activate_tools(&[other.to_owned()]);
+                }
                 let Some(ref mcp) = self.mcp else {
                     return Err("MCP manager unavailable".into());
                 };
@@ -781,7 +1021,15 @@ impl ToolRegistry {
     fn execute_tool_search(&self, args: &Fields) -> Result<AgentToolResult, String> {
         let input: ToolSearchInput = serde_json::from_value(Value::Object(args.clone()))
             .map_err(|e| format!("Invalid tool_search args: {e}"))?;
-        let deferred_list = self.deferred_names();
+        let deferred_list: Vec<String> = self
+            .deferred_names()
+            .into_iter()
+            .filter(|name| {
+                self.achl_policy
+                    .as_ref()
+                    .is_none_or(|p| p.allows_deferred(name))
+            })
+            .collect();
         let query = input.query.unwrap_or_default().to_ascii_lowercase();
         // Terms shorter than 2 chars are ignored. An empty query or `*` lists everything;
         // a query made only of short terms is matched whole, as before.
@@ -818,7 +1066,15 @@ impl ToolRegistry {
         let matched: Vec<String> = scored.into_iter().map(|(_, name)| name).collect();
 
         let to_activate: Vec<String> = if !input.activate.is_empty() {
-            input.activate
+            input
+                .activate
+                .into_iter()
+                .filter(|name| {
+                    self.achl_policy
+                        .as_ref()
+                        .is_none_or(|p| p.allows_deferred(name) && self.tools.contains_key(name))
+                })
+                .collect()
         } else {
             matched.iter().take(10).cloned().collect()
         };

@@ -1,3 +1,4 @@
+pub mod achl;
 pub mod agent;
 pub mod cli;
 pub mod harness;

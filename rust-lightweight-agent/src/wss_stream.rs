@@ -1372,6 +1372,7 @@ async fn socket_loop(
 }
 
 struct ActiveTurn<P: ModelProvider> {
+    prompt_id: Option<String>,
     cancel: CancellationToken,
     done_rx: oneshot::Receiver<(Harness, P, Result<(), String>)>,
     /// Forwards events; withholds `agent_end` and returns its line (D-14).
@@ -1403,20 +1404,26 @@ async fn await_mcp(p: &mut Option<PendingMcp>) -> Result<McpManager, tokio::task
 }
 
 /// Attach a finished connect to `harness` and emit `mcp_ready` (D-15). A failed connect
-/// leaves the session running without MCP.
+/// leaves a non-ACHL session running without MCP; returns the error so ACHL mode can fail closed.
 fn attach_ready(
     harness: &mut Harness,
     res: Result<McpManager, tokio::task::JoinError>,
     out_tx: &impl LineSink,
-) {
+) -> Result<(), String> {
     let mut extra = Vec::new();
+    let mut attach_err = None;
     match res {
         Ok(mgr) => {
             if let Err(err) = harness.attach_mcp(mgr) {
                 extra.push(format!("mcp attach failed: {err}"));
+                attach_err = Some(err);
             }
         }
-        Err(err) => extra.push(format!("mcp connect failed: {err}")),
+        Err(err) => {
+            let msg = format!("mcp connect failed: {err}");
+            extra.push(msg.clone());
+            attach_err = Some(msg);
+        }
     }
     let mut diagnostics = harness.mcp_diagnostics().to_vec();
     diagnostics.extend(extra);
@@ -1431,6 +1438,10 @@ fn attach_ready(
         })
         .to_string(),
     );
+    match attach_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 const MCP_WAIT_REPLAY_CAP: usize = 64;
@@ -1457,7 +1468,9 @@ async fn next_cmd(
 
 /// Wait for the pending MCP connect while a prompt is parked on it. `abort` and `get_state`
 /// are answered immediately; other commands are queued in `replay` (capped) and handled
-/// once the wait ends.
+/// once the wait ends. In ACHL mode only `abort`, `get_state`, and `get_context_breakdown`
+/// are accepted; any second `prompt` or forbidden command is rejected immediately.
+#[allow(clippy::too_many_arguments)]
 async fn wait_mcp_ready(
     pending: &mut Option<PendingMcp>,
     cmd_rx: &mut mpsc::Receiver<RpcCommand>,
@@ -1466,6 +1479,7 @@ async fn wait_mcp_ready(
     out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
+    achl_mode: bool,
 ) -> McpWait {
     loop {
         tokio::select! {
@@ -1481,7 +1495,7 @@ async fn wait_mcp_ready(
                     send_ok(out_tx, id, "abort", Value::Null);
                     return McpWait::Aborted;
                 }
-                Some(RpcCommand::Shutdown { id }) => {
+                Some(RpcCommand::Shutdown { id }) if !achl_mode => {
                     send_ok(out_tx, id, "shutdown", Value::Null);
                     return McpWait::Closed;
                 }
@@ -1490,6 +1504,20 @@ async fn wait_mcp_ready(
                     snap.is_streaming = false;
                     apply_live_permissions(&mut snap, interactions);
                     send_ok(out_tx, id, "get_state", serde_json::to_value(snap).unwrap());
+                }
+                Some(RpcCommand::GetContextBreakdown { id }) if achl_mode => {
+                    send_ok(
+                        out_tx,
+                        id,
+                        "get_context_breakdown",
+                        serde_json::to_value(&snapshot.context).unwrap(),
+                    );
+                }
+                Some(RpcCommand::Prompt { id, .. }) if achl_mode => {
+                    send_err(out_tx, id, "prompt", "Agent is already waiting for MCP connect");
+                }
+                Some(other) if achl_mode => {
+                    send_err(out_tx, rpc_cmd_id(&other), rpc_cmd_name(&other), "command denied in ACHL mode");
                 }
                 Some(other) if replay.len() < MCP_WAIT_REPLAY_CAP => replay.push_back(other),
                 Some(_) => send_err(out_tx, None, "rpc", "busy: waiting for MCP connect"),
@@ -1509,6 +1537,8 @@ async fn wait_and_attach(
     out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
+    achl_mode: bool,
+    mcp_attach_error: &mut Option<String>,
 ) -> Option<McpWait> {
     match wait_mcp_ready(
         pending,
@@ -1518,15 +1548,112 @@ async fn wait_and_attach(
         out_tx,
         snapshot,
         interactions,
+        achl_mode,
     )
     .await
     {
         McpWait::Ready(res) => {
-            attach_ready(harness, res, out_tx);
+            if let Err(err) = attach_ready(harness, res, out_tx)
+                && achl_mode
+            {
+                *mcp_attach_error = Some(err);
+            }
             None
         }
         other => Some(other),
     }
+}
+
+pub fn rpc_cmd_name(cmd: &RpcCommand) -> &'static str {
+    match cmd {
+        RpcCommand::Prompt { .. } => "prompt",
+        RpcCommand::Steer { .. } => "steer",
+        RpcCommand::FollowUp { .. } => "follow_up",
+        RpcCommand::Continue { .. } => "continue",
+        RpcCommand::Abort { .. } => "abort",
+        RpcCommand::GetState { .. } => "get_state",
+        RpcCommand::GetMessages { .. } => "get_messages",
+        RpcCommand::GetCommands { .. } => "get_commands",
+        RpcCommand::GetPlan { .. } => "get_plan",
+        RpcCommand::GetAvailableModels { .. } => "get_available_models",
+        RpcCommand::GetContextBreakdown { .. } => "get_context_breakdown",
+        RpcCommand::SetAutoCompactThreshold { .. } => "set_auto_compact_threshold",
+        RpcCommand::GetCacheStats { .. } => "get_cache_stats",
+        RpcCommand::GetProjectTrust { .. } => "get_project_trust",
+        RpcCommand::SetProjectTrust { .. } => "set_project_trust",
+        RpcCommand::GetMcpResources { .. } => "get_mcp_resources",
+        RpcCommand::ReadMcpResource { .. } => "read_mcp_resource",
+        RpcCommand::GetMcpPrompt { .. } => "get_mcp_prompt",
+        RpcCommand::DrainMcpNotifications { .. } => "drain_mcp_notifications",
+        RpcCommand::GetMcpStatus { .. } => "get_mcp_status",
+        RpcCommand::SetModel { .. } => "set_model",
+        RpcCommand::SetThinkingLevel { .. } => "set_thinking_level",
+        RpcCommand::Compact { .. } => "compact",
+        RpcCommand::SetAutoCompaction { .. } => "set_auto_compaction",
+        RpcCommand::SetAutoRetry { .. } => "set_auto_retry",
+        RpcCommand::SaveSession { .. } => "save_session",
+        RpcCommand::LoadSession { .. } => "load_session",
+        RpcCommand::ClearPermissionGrants { .. } => "clear_permission_grants",
+        RpcCommand::GetPendingInteractions { .. } => "get_pending_interactions",
+        RpcCommand::GetPermissionState { .. } => "get_permission_state",
+        RpcCommand::InteractionResponse { .. } => "interaction_response",
+        RpcCommand::SetPermissionMode { .. } => "set_permission_mode",
+        RpcCommand::Reset { .. } => "reset",
+        RpcCommand::SetEventMode { .. } => "set_event_mode",
+        RpcCommand::Resume { .. } => "resume",
+        RpcCommand::Shutdown { .. } => "shutdown",
+    }
+}
+
+pub fn rpc_cmd_id(cmd: &RpcCommand) -> Option<String> {
+    match cmd {
+        RpcCommand::Prompt { id, .. }
+        | RpcCommand::Steer { id, .. }
+        | RpcCommand::FollowUp { id, .. }
+        | RpcCommand::Continue { id }
+        | RpcCommand::Abort { id }
+        | RpcCommand::GetState { id }
+        | RpcCommand::GetMessages { id }
+        | RpcCommand::GetCommands { id }
+        | RpcCommand::GetPlan { id }
+        | RpcCommand::GetAvailableModels { id }
+        | RpcCommand::GetContextBreakdown { id }
+        | RpcCommand::SetAutoCompactThreshold { id, .. }
+        | RpcCommand::GetCacheStats { id }
+        | RpcCommand::GetProjectTrust { id }
+        | RpcCommand::SetProjectTrust { id, .. }
+        | RpcCommand::GetMcpResources { id }
+        | RpcCommand::ReadMcpResource { id, .. }
+        | RpcCommand::GetMcpPrompt { id, .. }
+        | RpcCommand::DrainMcpNotifications { id }
+        | RpcCommand::GetMcpStatus { id }
+        | RpcCommand::SetModel { id, .. }
+        | RpcCommand::SetThinkingLevel { id, .. }
+        | RpcCommand::Compact { id, .. }
+        | RpcCommand::SetAutoCompaction { id, .. }
+        | RpcCommand::SetAutoRetry { id, .. }
+        | RpcCommand::SaveSession { id, .. }
+        | RpcCommand::LoadSession { id, .. }
+        | RpcCommand::ClearPermissionGrants { id }
+        | RpcCommand::GetPendingInteractions { id }
+        | RpcCommand::GetPermissionState { id }
+        | RpcCommand::InteractionResponse { id, .. }
+        | RpcCommand::SetPermissionMode { id, .. }
+        | RpcCommand::Reset { id }
+        | RpcCommand::SetEventMode { id, .. }
+        | RpcCommand::Resume { id, .. }
+        | RpcCommand::Shutdown { id } => id.clone(),
+    }
+}
+
+pub fn is_achl_allowed_command(cmd: &RpcCommand) -> bool {
+    matches!(
+        cmd,
+        RpcCommand::Prompt { .. }
+            | RpcCommand::GetState { .. }
+            | RpcCommand::GetContextBreakdown { .. }
+            | RpcCommand::Abort { .. }
+    )
 }
 
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
@@ -1577,6 +1704,11 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
     let permissions_locked = idle
         .as_ref()
         .is_some_and(|(h, _)| h.config().lock_permissions);
+    let achl_mode = idle
+        .as_ref()
+        .is_some_and(|(h, _)| h.config().achl.is_some());
+    let mut seen_prompt_ids = std::collections::BTreeSet::<String>::new();
+    let mut mcp_attach_error: Option<String> = None;
 
     macro_rules! refresh_caches {
         ($h:expr) => {
@@ -1609,26 +1741,50 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         emit_interaction_request(&turn.lines, &req);
                     }
                     drop(turn.lines);
+                    let turn_prompt_id = turn.prompt_id.clone();
                     if let Ok((h, p, run_res)) = res {
                         let end = turn.forwarder.await.ok().flatten();
                         cached_snapshot = h.state_snapshot();
                         idle = Some((h, p));
                         if let Err(err) = run_res {
-                            let _ = out_tx.send(
-                                json!({
-                                    "type": "event",
-                                    "event": {
-                                        "type": "turn_error",
-                                        "error": err,
-                                    }
-                                })
-                                .to_string(),
-                            );
+                            let mut err_env = json!({
+                                "type": "event",
+                                "event": {
+                                    "type": "turn_error",
+                                    "error": err,
+                                }
+                            });
+                            if achl_mode && let Some(ref pid) = turn_prompt_id {
+                                err_env["promptId"] = Value::String(pid.clone());
+                            }
+                            let _ = out_tx.send(err_env.to_string());
                         }
                         if let Some(end) = end {
-                            let _ = out_tx.send(end);
+                            if achl_mode && let Some(ref pid) = turn_prompt_id {
+                                if let Ok(mut parsed) = serde_json::from_str::<Value>(&end) {
+                                    parsed["promptId"] = Value::String(pid.clone());
+                                    let _ = out_tx.send(parsed.to_string());
+                                } else {
+                                    let _ = out_tx.send(end);
+                                }
+                            } else {
+                                let _ = out_tx.send(end);
+                            }
                         }
                     } else {
+                        if achl_mode {
+                            let mut err_env = json!({
+                                "type": "event",
+                                "event": {
+                                    "type": "turn_error",
+                                    "error": "turn worker terminated unexpectedly",
+                                }
+                            });
+                            if let Some(ref pid) = turn_prompt_id {
+                                err_env["promptId"] = Value::String(pid.clone());
+                            }
+                            let _ = out_tx.send(err_env.to_string());
+                        }
                         break;
                     }
                 }
@@ -1640,6 +1796,14 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         break;
                     };
                     match cmd {
+                        ref c if achl_mode && !is_achl_allowed_command(c) => {
+                            send_err(
+                                &out_tx,
+                                rpc_cmd_id(c),
+                                rpc_cmd_name(c),
+                                "command denied in ACHL mode",
+                            );
+                        }
                         RpcCommand::Abort { id } => {
                             cancel_all_interactions(&interactions, &turn.lines);
                             turn.cancel.cancel();
@@ -1904,7 +2068,11 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             res = await_mcp(&mut mcp_pending), if mcp_pending.is_some() => {
                 mcp_pending = None;
                 if let Some((h, _)) = idle.as_mut() {
-                    attach_ready(h, res, &out_tx);
+                    if let Err(err) = attach_ready(h, res, &out_tx)
+                        && achl_mode
+                    {
+                        mcp_attach_error = Some(err);
+                    }
                     refresh_caches!(h);
                 }
                 continue;
@@ -1919,8 +2087,31 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             break;
         };
 
+        if achl_mode && !is_achl_allowed_command(&cmd) {
+            send_err(
+                &out_tx,
+                rpc_cmd_id(&cmd),
+                rpc_cmd_name(&cmd),
+                "command denied in ACHL mode",
+            );
+            idle = Some((harness, provider));
+            continue;
+        }
+
         match cmd {
             RpcCommand::Prompt { id, message } => {
+                if achl_mode {
+                    let Some(pid) = id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                        send_err(&out_tx, id, "prompt", "ACHL prompt requires a non-empty id");
+                        idle = Some((harness, provider));
+                        continue;
+                    };
+                    if !seen_prompt_ids.insert(pid.to_owned()) {
+                        send_err(&out_tx, id, "prompt", "duplicate prompt id");
+                        idle = Some((harness, provider));
+                        continue;
+                    }
+                }
                 if mcp_pending.is_some() {
                     match wait_and_attach(
                         &mut harness,
@@ -1931,6 +2122,8 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &out_tx,
                         &cached_snapshot,
                         &interactions,
+                        achl_mode,
+                        &mut mcp_attach_error,
                     )
                     .await
                     {
@@ -1962,6 +2155,18 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     && harness.project_trust().has_project_resources
                     && !trust_prompted
                     && !interactions.is_non_interactive();
+                if achl_mode && let Some(ref err) = mcp_attach_error {
+                    idle = Some((harness, provider));
+                    send_err(&out_tx, id, "prompt", err);
+                    continue;
+                }
+                if achl_mode
+                    && let Err(cap_err) = harness.registry().check_achl_required_capabilities()
+                {
+                    idle = Some((harness, provider));
+                    send_err(&out_tx, id, "prompt", cap_err);
+                    continue;
+                }
                 if trust_needs_ask {
                     let mut req = build_trust_request(
                         harness.workspace().root(),
@@ -1979,11 +2184,13 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     emit_interaction_request(&out_tx, &req);
                     idle = Some((harness, provider));
                 } else {
+                    let turn_id = id.clone();
                     send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
                     active = Some(start_prompt_turn(
                         harness,
                         provider,
                         TurnEntry::Prompt(message),
+                        turn_id,
                         &out_tx,
                         &cancel,
                         delta_mode.clone(),
@@ -2001,6 +2208,8 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &out_tx,
                         &cached_snapshot,
                         &interactions,
+                        achl_mode,
+                        &mut mcp_attach_error,
                     )
                     .await
                     {
@@ -2030,6 +2239,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     harness,
                     provider,
                     TurnEntry::Continue,
+                    None,
                     &out_tx,
                     &cancel,
                     delta_mode.clone(),
@@ -2511,6 +2721,8 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             &out_tx,
                             &cached_snapshot,
                             &interactions,
+                            achl_mode,
+                            &mut mcp_attach_error,
                         )
                         .await
                         {
@@ -2554,6 +2766,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         harness,
                         provider,
                         TurnEntry::Prompt(deferred_msg),
+                        None,
                         &out_tx,
                         &cancel,
                         delta_mode.clone(),
@@ -2651,6 +2864,8 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 &out_tx,
                                 &cached_snapshot,
                                 &interactions,
+                                achl_mode,
+                                &mut mcp_attach_error,
                             )
                             .await
                             {
@@ -2684,6 +2899,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 harness,
                                 provider,
                                 TurnEntry::Prompt(deferred_msg),
+                                None,
                                 &out_tx,
                                 &cancel,
                                 delta_mode.clone(),
@@ -2744,6 +2960,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     mut harness: Harness,
     mut provider: P,
     entry: TurnEntry,
+    prompt_id: Option<String>,
     out_tx: &LineTx,
     cancel: &CancellationToken,
     delta_mode: Arc<AtomicBool>,
@@ -2786,6 +3003,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     });
 
     ActiveTurn {
+        prompt_id,
         cancel: turn_cancel,
         done_rx,
         forwarder,

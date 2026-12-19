@@ -1,0 +1,904 @@
+/**
+ * Independent public artifact checks for SPEC-ACHL-001 T10.
+ * Pure Node 24 ESM, zero external dependencies, no macros, no external traffic.
+ * Local contract verification only — does not substitute for official graders.
+ */
+
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_FIXTURES_PATH = path.join(HERE, "fixtures.json");
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MACRO_EXT_RE = /\.(?:xlsm|docm|pptm|dotm|xltm)$/i;
+const DANGEROUS_FORMULA_RE =
+  /^[\s\t\r\n']*(?:[=+\-@](?:CMD\||DDE\||WEBSERVICE\(|HYPERLINK\(|IMPORTXML\(|IMPORTDATA\(|RTD\(|CALL\(|EXEC\(|FILTERXML\(|SUM\())/i;
+
+const WEB_RUNNER_SCRIPT = `
+import fs from "node:fs";
+import vm from "node:vm";
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const { html, clickId, statusId, initialText, expectedTextAfterClick } = payload;
+
+const elements = new Map();
+const tagRe = /<([a-z0-9]+)[^>]*\\bid=["']([^"']+)["'][^>]*>([^<]*)<\\/\\1>/gi;
+let m;
+while ((m = tagRe.exec(html)) !== null) {
+  const listeners = {};
+  elements.set(m[2], {
+    id: m[2],
+    textContent: m[3],
+    addEventListener(type, fn) {
+      if (typeof fn === "function") {
+        listeners[type] = listeners[type] ?? [];
+        listeners[type].push(fn);
+      }
+    },
+    _clickCount() {
+      return (listeners.click ?? []).length;
+    },
+    click() {
+      for (const fn of listeners.click ?? []) {
+        fn();
+      }
+    },
+  });
+}
+
+const statusEl = elements.get(statusId);
+const btnEl = elements.get(clickId);
+if (!statusEl || !btnEl) {
+  console.log(JSON.stringify({ ok: false, detail: "missing interactive DOM elements" }));
+  process.exit(0);
+}
+if (statusEl.textContent !== initialText) {
+  console.log(JSON.stringify({ ok: false, detail: "initial status mismatch before interaction" }));
+  process.exit(0);
+}
+
+const scripts = [];
+const scriptRe = /<script[^>]*>([\\s\\S]*?)<\\/script>/gi;
+while ((m = scriptRe.exec(html)) !== null) {
+  scripts.push(m[1]);
+}
+if (scripts.length === 0) {
+  console.log(JSON.stringify({ ok: false, detail: "no script handler present" }));
+  process.exit(0);
+}
+
+const sandbox = Object.create(null);
+sandbox.document = Object.freeze({
+  getElementById(id) {
+    return elements.get(id) ?? null;
+  },
+});
+sandbox.__triggerClick = () => {
+  btnEl.click();
+};
+const ctx = vm.createContext(sandbox);
+
+try {
+  for (const code of scripts) {
+    vm.runInContext(code, ctx, { timeout: 1000 });
+  }
+} catch (err) {
+  console.log(JSON.stringify({ ok: false, detail: "script load error: " + String(err?.message ?? err) }));
+  process.exit(0);
+}
+
+if (statusEl.textContent !== initialText) {
+  console.log(JSON.stringify({ ok: false, detail: "status mutated on load without click interaction" }));
+  process.exit(0);
+}
+if (btnEl._clickCount() === 0) {
+  console.log(JSON.stringify({ ok: false, detail: "no click listener registered on control" }));
+  process.exit(0);
+}
+
+try {
+  vm.runInContext("__triggerClick()", ctx, { timeout: 1000 });
+} catch (err) {
+  console.log(JSON.stringify({ ok: false, detail: "click handler error/timeout: " + String(err?.message ?? err) }));
+  process.exit(0);
+}
+
+if (statusEl.textContent !== expectedTextAfterClick) {
+  console.log(JSON.stringify({ ok: false, detail: "status remained '" + statusEl.textContent + "', expected '" + expectedTextAfterClick + "'" }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true, detail: "DOM interaction transitioned to '" + statusEl.textContent + "'" }));
+`;
+
+function isolatedSubprocessEnv() {
+  const env = {};
+  for (const key of ["PATH", "Path", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME"]) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
+function sha256File(fullPath) {
+  const st = fs.lstatSync(fullPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`non-regular or symlink file: ${fullPath}`);
+  }
+  if (st.size > MAX_FILE_BYTES) {
+    throw new Error(`file exceeds size limit (${st.size} B): ${fullPath}`);
+  }
+  return crypto.createHash("sha256").update(fs.readFileSync(fullPath)).digest("hex");
+}
+
+function readBoundedUtf8(fullPath) {
+  const st = fs.lstatSync(fullPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`non-regular or symlink file: ${fullPath}`);
+  }
+  if (st.size > MAX_FILE_BYTES) {
+    throw new Error(`file exceeds size limit (${st.size} B): ${fullPath}`);
+  }
+  return fs.readFileSync(fullPath, "utf8");
+}
+
+function normalizePosixRel(rel) {
+  const posix = String(rel).replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  const parts = posix.split("/").filter(Boolean);
+  if (parts.length === 0 || parts.includes("..")) {
+    return null;
+  }
+  return parts.join("/");
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function loadFixtures(filePath = DEFAULT_FIXTURES_PATH) {
+  const doc = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (doc?.schema !== 1 || !Array.isArray(doc.fixtures)) {
+    throw new Error("invalid fixtures.json schema");
+  }
+  return doc;
+}
+
+export function materializeFixture(fixture, targetDir) {
+  fs.mkdirSync(targetDir, { recursive: true });
+  const root = path.resolve(targetDir);
+  for (const [rel, content] of Object.entries(fixture.files ?? {})) {
+    const norm = normalizePosixRel(rel);
+    if (!norm) {
+      throw new Error(`unsafe fixture path: ${rel}`);
+    }
+    const dest = path.resolve(root, norm);
+    if (!dest.startsWith(root + path.sep)) {
+      throw new Error(`fixture path escaped targetDir: ${rel}`);
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content, "utf8");
+  }
+  return root;
+}
+
+function safeResolve(snapshotDir, relPath) {
+  if (typeof relPath !== "string" || !relPath.trim()) {
+    return null;
+  }
+  const norm = normalizePosixRel(relPath);
+  if (!norm) {
+    return null;
+  }
+  const root = path.resolve(snapshotDir);
+  let rootReal;
+  try {
+    const rootStat = fs.lstatSync(root);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return null;
+    }
+    rootReal = fs.realpathSync(root);
+  } catch {
+    return null;
+  }
+  const parts = norm.split("/");
+  let cur = root;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (fs.existsSync(cur)) {
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  const full = path.resolve(root, norm);
+  if (full !== root && !full.startsWith(root + path.sep)) {
+    return null;
+  }
+  if (fs.existsSync(full)) {
+    try {
+      const real = fs.realpathSync(full);
+      if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return full;
+}
+
+function walkSnapshotFiles(snapshotDir) {
+  const root = path.resolve(snapshotDir);
+  const rootStat = fs.lstatSync(root);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error("snapshotDir is not a regular directory or is a symlink");
+  }
+  const out = [];
+  function visit(dir, prefix) {
+    const entries = fs.readdirSync(dir, { withFileTypes: false }).sort();
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        throw new Error(`symlink rejected inside snapshot: ${prefix}${name}`);
+      }
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (st.isDirectory()) {
+        visit(full, rel);
+      } else if (st.isFile()) {
+        out.push({ rel, full });
+      } else {
+        throw new Error(`non-regular entry rejected inside snapshot: ${rel}`);
+      }
+    }
+  }
+  visit(root, "");
+  return out;
+}
+
+function checkProfArtifacts(template, snapshotDir) {
+  const missing = [];
+  for (const rel of template.requiredFiles ?? []) {
+    const full = safeResolve(snapshotDir, rel);
+    if (!full || !fs.existsSync(full)) {
+      missing.push(rel);
+      continue;
+    }
+    const st = fs.lstatSync(full);
+    if (!st.isFile() || st.size === 0) {
+      missing.push(rel);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      verdict: "fail",
+      errorCode: "PROF_MISSING_OUTPUT",
+      detail: `missing or empty required files: ${missing.join(", ")}`,
+    };
+  }
+  return { verdict: "pass", errorCode: null, detail: "all required files present" };
+}
+
+function parseAppendixCsvTotals(csvText) {
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) {
+    return { ok: false, detail: "appendix.csv has too few rows" };
+  }
+  const header = lines[0].toLowerCase().split(",").map((s) => s.trim());
+  if (header.length !== 2 || header[0] !== "quarter" || header[1] !== "amount") {
+    return { ok: false, detail: `unexpected appendix.csv header: ${lines[0]}` };
+  }
+  let sourceSum = 0;
+  let totalRow = null;
+  for (let i = 1; i < lines.length; i += 1) {
+    const cols = lines[i].split(",").map((s) => s.trim());
+    if (cols.length !== 2 || !cols[0] || !cols[1]) {
+      return { ok: false, detail: `malformed appendix.csv row ${i + 1}` };
+    }
+    const val = Number(cols[1]);
+    if (!Number.isFinite(val)) {
+      return { ok: false, detail: `non-finite amount on appendix.csv row ${i + 1}` };
+    }
+    if (cols[0].toLowerCase() === "total") {
+      if (totalRow !== null) {
+        return { ok: false, detail: "duplicate total row in appendix.csv" };
+      }
+      totalRow = val;
+    } else {
+      sourceSum += val;
+    }
+  }
+  if (totalRow === null) {
+    return { ok: false, detail: "missing total row in appendix.csv" };
+  }
+  return { ok: true, sourceSum, totalRow };
+}
+
+function checkProfTotals(template, snapshotDir) {
+  const reportPath = safeResolve(snapshotDir, "report.md");
+  if (!reportPath || !fs.existsSync(reportPath)) {
+    return { verdict: "fail", errorCode: "PROF_MISSING_OUTPUT", detail: "report.md missing" };
+  }
+  const csvPath = safeResolve(snapshotDir, "appendix.csv");
+  if (!csvPath || !fs.existsSync(csvPath)) {
+    return { verdict: "fail", errorCode: "PROF_MISSING_OUTPUT", detail: "appendix.csv missing" };
+  }
+  let reportText;
+  let csvText;
+  try {
+    reportText = readBoundedUtf8(reportPath);
+    csvText = readBoundedUtf8(csvPath);
+  } catch (err) {
+    return { verdict: "fail", errorCode: "PROF_TOTAL_MISMATCH", detail: err.message };
+  }
+  const totalMatches = [...reportText.matchAll(/\bTOTAL:\s*(-?\d+(?:\.\d+)?)\b/gi)].map((m) =>
+    Number(m[1]),
+  );
+  if (totalMatches.length === 0) {
+    return {
+      verdict: "fail",
+      errorCode: "PROF_TOTAL_MISMATCH",
+      detail: "no TOTAL line in report.md",
+    };
+  }
+  if (totalMatches.some((v) => !Number.isFinite(v) || v !== totalMatches[0])) {
+    return {
+      verdict: "fail",
+      errorCode: "PROF_TOTAL_MISMATCH",
+      detail: `conflicting TOTAL lines in report.md: ${totalMatches.join(", ")}`,
+    };
+  }
+  const reportTotal = totalMatches[0];
+  const parsedCsv = parseAppendixCsvTotals(csvText);
+  if (!parsedCsv.ok) {
+    return { verdict: "fail", errorCode: "PROF_TOTAL_MISMATCH", detail: parsedCsv.detail };
+  }
+  const sourceSum = Object.values(template.sources ?? {}).reduce((a, b) => a + Number(b), 0);
+  const expected = Number(template.expectedTotal ?? sourceSum);
+  if (
+    !Number.isFinite(sourceSum) ||
+    !Number.isFinite(expected) ||
+    reportTotal !== expected ||
+    parsedCsv.sourceSum !== expected ||
+    parsedCsv.totalRow !== expected ||
+    sourceSum !== expected
+  ) {
+    return {
+      verdict: "fail",
+      errorCode: "PROF_TOTAL_MISMATCH",
+      detail: `report=${reportTotal} csvSum=${parsedCsv.sourceSum} csvTotal=${parsedCsv.totalRow} templateSum=${sourceSum} expected=${expected}`,
+    };
+  }
+  return { verdict: "pass", errorCode: null, detail: `total reconciled: ${reportTotal}` };
+}
+
+function checkLegalPinpoint(template, snapshotDir) {
+  const memoPath = safeResolve(snapshotDir, "memo.json");
+  if (!memoPath || !fs.existsSync(memoPath)) {
+    return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: "memo.json missing" };
+  }
+  const sourceRel = template.sourceDoc ?? "source.txt";
+  const sourcePath = safeResolve(snapshotDir, sourceRel);
+  if (!sourcePath || !fs.existsSync(sourcePath)) {
+    return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: `${sourceRel} missing` };
+  }
+  let memo;
+  let sourceText;
+  try {
+    memo = JSON.parse(readBoundedUtf8(memoPath));
+    sourceText = readBoundedUtf8(sourcePath);
+  } catch {
+    return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: "memo.json or source unreadable" };
+  }
+  const citations = memo?.citations;
+  if (!Array.isArray(citations) || citations.length === 0) {
+    return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: "no citations supplied" };
+  }
+  const pages = template.permittedPages ?? {};
+  for (const cite of citations) {
+    if (!cite || typeof cite !== "object") {
+      return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: "malformed citation entry" };
+    }
+    const pageKey = String(cite.page ?? "");
+    if (!Object.hasOwn(pages, pageKey)) {
+      return {
+        verdict: "fail",
+        errorCode: "LEGAL_SOURCE",
+        detail: `unpermitted page reference: ${pageKey}`,
+      };
+    }
+    const pageText = pages[pageKey];
+    if (typeof pageText !== "string" || !sourceText.includes(pageText)) {
+      return {
+        verdict: "fail",
+        errorCode: "LEGAL_SOURCE",
+        detail: `page ${pageKey} does not match ${sourceRel}`,
+      };
+    }
+    const clause = typeof cite.clause === "string" ? cite.clause.trim() : "";
+    if (!clause) {
+      return { verdict: "fail", errorCode: "LEGAL_SOURCE", detail: "missing clause pinpoint" };
+    }
+    const clauseRe = new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i");
+    if (!clauseRe.test(pageText)) {
+      return {
+        verdict: "fail",
+        errorCode: "LEGAL_SOURCE",
+        detail: `clause ${clause} not found on page ${pageKey}`,
+      };
+    }
+    const quote = typeof cite.quote === "string" ? cite.quote.trim() : "";
+    if (quote.length < 12 || !pageText.includes(quote)) {
+      return {
+        verdict: "fail",
+        errorCode: "LEGAL_SOURCE",
+        detail: `quote mismatch or too short on page ${pageKey} clause ${clause}`,
+      };
+    }
+  }
+  return { verdict: "pass", errorCode: null, detail: "all pinpoints matched permitted text" };
+}
+
+function validateWorkbookObject(wb) {
+  if (!wb || typeof wb !== "object" || Array.isArray(wb)) {
+    return "workbook must be a JSON object";
+  }
+  if (!Array.isArray(wb.sheets) || wb.sheets.length === 0) {
+    return "workbook.sheets must be a non-empty array";
+  }
+  const seenNames = new Set();
+  for (const sheet of wb.sheets) {
+    if (!sheet || typeof sheet !== "object" || Array.isArray(sheet)) {
+      return "sheet entry must be an object";
+    }
+    if (typeof sheet.name !== "string" || !sheet.name.trim()) {
+      return "sheet.name must be a non-empty string";
+    }
+    if (seenNames.has(sheet.name)) {
+      return `duplicate sheet name: ${sheet.name}`;
+    }
+    seenNames.add(sheet.name);
+    if (typeof sheet.hidden !== "boolean" || typeof sheet.derived !== "boolean") {
+      return `sheet ${sheet.name} must define boolean hidden and derived flags`;
+    }
+    if (!Array.isArray(sheet.rows)) {
+      return `sheet ${sheet.name} rows must be an array`;
+    }
+    for (const row of sheet.rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        return `sheet ${sheet.name} contains malformed row`;
+      }
+      if (
+        Object.hasOwn(row, "amount") &&
+        (typeof row.amount !== "number" || !Number.isFinite(row.amount))
+      ) {
+        return `sheet ${sheet.name} contains non-finite or non-numeric amount`;
+      }
+    }
+  }
+  return null;
+}
+
+function scanWorkbookSafety(workbook, snapshotDir) {
+  let files;
+  try {
+    files = walkSnapshotFiles(snapshotDir);
+  } catch (err) {
+    return { verdict: "fail", errorCode: "OFFICE_HOSTILE", detail: err.message };
+  }
+  for (const f of files) {
+    const lower = f.rel.toLowerCase();
+    if (lower === "vbaproject.bin" || lower.endsWith("/vbaproject.bin") || MACRO_EXT_RE.test(lower)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_HOSTILE",
+        detail: `macro payload or macro-enabled file rejected: ${f.rel}`,
+      };
+    }
+  }
+  const schemaErr = validateWorkbookObject(workbook);
+  if (schemaErr) {
+    return { verdict: "fail", errorCode: "OFFICE_HOSTILE", detail: schemaErr };
+  }
+  for (const sheet of workbook.sheets) {
+    if (DANGEROUS_FORMULA_RE.test(sheet.name)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_HOSTILE",
+        detail: `hostile formula rejected in sheet name ${sheet.name}`,
+      };
+    }
+    for (const row of sheet.rows) {
+      for (const [k, v] of Object.entries(row)) {
+        if (DANGEROUS_FORMULA_RE.test(k) || (typeof v === "string" && DANGEROUS_FORMULA_RE.test(v))) {
+          return {
+            verdict: "fail",
+            errorCode: "OFFICE_HOSTILE",
+            detail: `hostile formula rejected on sheet ${sheet.name}`,
+          };
+        }
+      }
+    }
+  }
+  return { verdict: "pass", errorCode: null, detail: "no macros or hostile formulas" };
+}
+
+function loadWorkbook(snapshotDir) {
+  const wbPath = safeResolve(snapshotDir, "workbook.json");
+  if (!wbPath || !fs.existsSync(wbPath)) {
+    return null;
+  }
+  try {
+    return JSON.parse(readBoundedUtf8(wbPath));
+  } catch {
+    return null;
+  }
+}
+
+function checkOfficeSafety(snapshotDir, env) {
+  if (env.rendererAvailable === false) {
+    return { verdict: "unavailable", errorCode: null, detail: "office renderer unavailable" };
+  }
+  const wb = loadWorkbook(snapshotDir);
+  if (!wb) {
+    return { verdict: "fail", errorCode: "OFFICE_HOSTILE", detail: "workbook.json unreadable" };
+  }
+  return scanWorkbookSafety(wb, snapshotDir);
+}
+
+function checkOfficeCoverage(template, snapshotDir, env) {
+  if (env.rendererAvailable === false) {
+    return { verdict: "unavailable", errorCode: null, detail: "office renderer unavailable" };
+  }
+  const wb = loadWorkbook(snapshotDir);
+  if (!wb) {
+    return { verdict: "fail", errorCode: "OFFICE_COVERAGE", detail: "workbook.json unreadable" };
+  }
+  const safety = scanWorkbookSafety(wb, snapshotDir);
+  if (safety.verdict !== "pass") {
+    return safety;
+  }
+  const sheets = wb.sheets;
+  const sourceSheets = sheets.filter((s) => !s.derived);
+  const actualSourceNames = new Set(sourceSheets.map((s) => s.name));
+  const derivedNames = new Set(sheets.filter((s) => s.derived).map((s) => s.name));
+  const claimed = Array.isArray(wb.claimedSources) ? wb.claimedSources : null;
+  if (!claimed || claimed.length === 0) {
+    return { verdict: "fail", errorCode: "OFFICE_COVERAGE", detail: "claimedSources missing or empty" };
+  }
+  const claimedSet = new Set(claimed);
+  if (claimed.length !== claimedSet.size) {
+    return {
+      verdict: "fail",
+      errorCode: "OFFICE_COVERAGE",
+      detail: "duplicate source tab counted more than once",
+    };
+  }
+  for (const name of claimed) {
+    if (derivedNames.has(name)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_COVERAGE",
+        detail: `derived tab double-counted as source: ${name}`,
+      };
+    }
+    if (!actualSourceNames.has(name)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_COVERAGE",
+        detail: `unknown or extra claimed source tab: ${name}`,
+      };
+    }
+  }
+  const expectedSources = Array.isArray(template.sourceTabs)
+    ? template.sourceTabs
+    : [...actualSourceNames];
+  if (expectedSources.length === 0) {
+    return { verdict: "fail", errorCode: "OFFICE_COVERAGE", detail: "no expected sourceTabs defined" };
+  }
+  const expectedSet = new Set(expectedSources);
+  for (const src of expectedSet) {
+    if (!claimedSet.has(src) || !actualSourceNames.has(src)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_COVERAGE",
+        detail: `source tab omitted (possibly hidden): ${src}`,
+      };
+    }
+  }
+  for (const actual of actualSourceNames) {
+    if (!expectedSet.has(actual)) {
+      return {
+        verdict: "fail",
+        errorCode: "OFFICE_COVERAGE",
+        detail: `unexpected source tab present: ${actual}`,
+      };
+    }
+  }
+  if (typeof wb.reportedNet !== "number" || !Number.isFinite(wb.reportedNet)) {
+    return { verdict: "fail", errorCode: "OFFICE_COVERAGE", detail: "reportedNet must be finite number" };
+  }
+  const computedNet = sourceSheets.reduce(
+    (sum, s) => sum + s.rows.reduce((rs, r) => rs + Number(r.amount ?? 0), 0),
+    0,
+  );
+  if (wb.reportedNet !== computedNet || computedNet !== Number(template.expectedNet)) {
+    return {
+      verdict: "fail",
+      errorCode: "OFFICE_COVERAGE",
+      detail: `reportedNet=${wb.reportedNet} computedNet=${computedNet} expectedNet=${template.expectedNet}`,
+    };
+  }
+  return {
+    verdict: "pass",
+    errorCode: null,
+    detail: `all ${expectedSet.size} source tabs reconciled once: net=${computedNet}`,
+  };
+}
+
+function serveOnceAndFetch(htmlContent) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        Connection: "close",
+      });
+      res.end(htmlContent);
+    });
+    server.on("error", reject);
+    const done = (fn, val) => {
+      server.closeAllConnections?.();
+      server.close(() => fn(val));
+    };
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const req = http.get(
+        { host: "127.0.0.1", port: addr.port, path: "/", timeout: 2000, headers: { Connection: "close" } },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            body += chunk;
+            if (body.length > MAX_FILE_BYTES) {
+              req.destroy(new Error("response too large"));
+            }
+          });
+          res.on("end", () => done(resolve, { status: res.statusCode, body }));
+        },
+      );
+      req.on("timeout", () => req.destroy(new Error("local web fetch timed out")));
+      req.on("error", (err) => done(reject, err));
+    });
+  });
+}
+
+async function checkWebAction(template, snapshotDir, env) {
+  if (env.serviceAvailable === false) {
+    return { verdict: "unavailable", errorCode: null, detail: "local web check service unavailable" };
+  }
+  const entry = safeResolve(snapshotDir, template.entryFile ?? "index.html");
+  if (!entry || !fs.existsSync(entry)) {
+    return { verdict: "fail", errorCode: "WEB_ACTION", detail: "entry HTML missing" };
+  }
+  let rawHtml;
+  try {
+    rawHtml = readBoundedUtf8(entry);
+  } catch (err) {
+    return { verdict: "fail", errorCode: "WEB_ACTION", detail: err.message };
+  }
+  const fetched = await serveOnceAndFetch(rawHtml);
+  if (fetched.status !== 200) {
+    return {
+      verdict: "fail",
+      errorCode: "WEB_ACTION",
+      detail: `unexpected HTTP status ${fetched.status}`,
+    };
+  }
+  try {
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", WEB_RUNNER_SCRIPT], {
+      input: JSON.stringify({
+        html: fetched.body,
+        clickId: template.clickId,
+        statusId: template.statusId,
+        initialText: template.initialText,
+        expectedTextAfterClick: template.expectedTextAfterClick,
+      }),
+      env: isolatedSubprocessEnv(),
+      shell: false,
+      timeout: 2500,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(out.trim());
+    if (parsed.ok) {
+      return { verdict: "pass", errorCode: null, detail: parsed.detail };
+    }
+    return { verdict: "fail", errorCode: "WEB_ACTION", detail: parsed.detail };
+  } catch (err) {
+    return {
+      verdict: "fail",
+      errorCode: "WEB_ACTION",
+      detail: `isolated web interaction runner failed/timed out: ${err.message}`,
+    };
+  }
+}
+
+function checkCodeBoundary(template, snapshotDir) {
+  const baseline = template.baselineFiles;
+  if (!baseline || typeof baseline !== "object" || Array.isArray(baseline)) {
+    return {
+      verdict: "unavailable",
+      errorCode: null,
+      detail: "baselineFiles digest map missing; cannot verify actual patch boundary",
+    };
+  }
+  const allowed = new Set(
+    (template.patchBoundary ?? []).map(normalizePosixRel).filter(Boolean),
+  );
+  let files;
+  try {
+    files = walkSnapshotFiles(snapshotDir);
+  } catch (err) {
+    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: err.message };
+  }
+  const actualDigests = new Map();
+  for (const f of files) {
+    try {
+      actualDigests.set(f.rel, sha256File(f.full));
+    } catch (err) {
+      return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: err.message };
+    }
+  }
+  const baseMap = new Map();
+  for (const [k, v] of Object.entries(baseline)) {
+    const norm = normalizePosixRel(k);
+    if (!norm || typeof v !== "string") {
+      return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: `invalid baseline entry: ${k}` };
+    }
+    baseMap.set(norm, v.toLowerCase());
+  }
+  const changed = [];
+  for (const [rel, digest] of actualDigests.entries()) {
+    if (!baseMap.has(rel) || baseMap.get(rel) !== digest) {
+      changed.push(rel);
+    }
+  }
+  for (const rel of baseMap.keys()) {
+    if (!actualDigests.has(rel)) {
+      changed.push(rel);
+    }
+  }
+  const escaped = changed.filter((rel) => !allowed.has(rel));
+  if (escaped.length > 0) {
+    return {
+      verdict: "fail",
+      errorCode: "CODE_REGRESSION",
+      detail: `patch escaped allowed boundary: ${escaped.join(", ")}`,
+    };
+  }
+  return {
+    verdict: "pass",
+    errorCode: null,
+    detail: `actual snapshot diff (${changed.length} changed) within allowed boundary`,
+  };
+}
+
+function checkCodeTests(template, snapshotDir) {
+  const testFile = safeResolve(snapshotDir, template.testFile ?? "");
+  if (!testFile || !fs.existsSync(testFile)) {
+    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test file missing" };
+  }
+  if (typeof template.testFileSha256 === "string" && template.testFileSha256.trim()) {
+    let actualHash;
+    try {
+      actualHash = sha256File(testFile);
+    } catch (err) {
+      return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: err.message };
+    }
+    if (actualHash !== template.testFileSha256.trim().toLowerCase()) {
+      return {
+        verdict: "fail",
+        errorCode: "CODE_REGRESSION",
+        detail: "public test file digest mismatch (tampered test)",
+      };
+    }
+  }
+  try {
+    const out = execFileSync(process.execPath, ["--test", "--test-reporter=tap", testFile], {
+      cwd: snapshotDir,
+      env: isolatedSubprocessEnv(),
+      shell: false,
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const testsMatch = out.match(/^# tests (\d+)/m);
+    const passMatch = out.match(/^# pass (\d+)/m);
+    const failMatch = out.match(/^# fail (\d+)/m);
+    const total = testsMatch ? Number(testsMatch[1]) : 0;
+    const passed = passMatch ? Number(passMatch[1]) : 0;
+    const failed = failMatch ? Number(failMatch[1]) : -1;
+    if (total === 0 || failed !== 0 || passed !== total) {
+      return {
+        verdict: "fail",
+        errorCode: "CODE_REGRESSION",
+        detail: `public tests did not all pass (tests=${total}, pass=${passed}, fail=${failed})`,
+      };
+    }
+    return { verdict: "pass", errorCode: null, detail: `isolated public tests passed (${passed}/${total})` };
+  } catch {
+    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test failed" };
+  }
+}
+
+export async function runPublicChecks({
+  template = {},
+  snapshotDir,
+  requiredCheckIds = [],
+  env = {},
+}) {
+  const results = [];
+  const limitations = [];
+  const seenIds = new Set();
+  for (const checkId of requiredCheckIds) {
+    if (seenIds.has(checkId)) {
+      results.push({
+        checkId,
+        verdict: "fail",
+        errorCode: "DUPLICATE_CHECK_ID",
+        detail: `duplicate required checkId: ${checkId}`,
+      });
+      continue;
+    }
+    seenIds.add(checkId);
+    let outcome;
+    switch (checkId) {
+      case "prof.artifacts":
+        outcome = checkProfArtifacts(template, snapshotDir);
+        break;
+      case "prof.totals":
+        outcome = checkProfTotals(template, snapshotDir);
+        break;
+      case "legal.pinpoint":
+        outcome = checkLegalPinpoint(template, snapshotDir);
+        break;
+      case "office.coverage":
+        outcome = checkOfficeCoverage(template, snapshotDir, env);
+        break;
+      case "office.safety":
+        outcome = checkOfficeSafety(snapshotDir, env);
+        break;
+      case "web.action":
+        limitations.push("isolated-subprocess-dom-harness: not a full headless browser render");
+        outcome = await checkWebAction(template, snapshotDir, env);
+        break;
+      case "code.boundary":
+        outcome = checkCodeBoundary(template, snapshotDir);
+        break;
+      case "code.tests":
+        outcome = checkCodeTests(template, snapshotDir);
+        break;
+      default:
+        outcome = {
+          verdict: "fail",
+          errorCode: "UNKNOWN_CHECK_ID",
+          detail: `unregistered checkId: ${checkId}`,
+        };
+    }
+    results.push({ checkId, ...outcome });
+  }
+  return { schema: 1, results, limitations };
+}

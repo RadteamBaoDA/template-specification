@@ -123,6 +123,12 @@ node benchmarks/run-benchmark.mjs --skip-write \
   --baseline-args '["--mode","rpc","--agent-dir","{agentDir}"]'
 ```
 
+Freeze the RPC tool-visibility and `tool_search` discovery baseline (scripted mock SSE, no live model accuracy claims):
+
+```bash
+cargo test --locked --test achl_baseline baseline_visibility -- --nocapture
+```
+
 ---
 
 ## 6. Cross-agent overhead (mock LLM)
@@ -156,3 +162,48 @@ Caveats:
 - opencode was configured with the `@ai-sdk/openai-compatible` provider and worked; whether it fetched anything at runtime is unknown (its GitHub connections above may be that). opencode makes a third (tool-less) request for session title.
 - Ours finishes in about 40 ms, so its peak-memory figure rests on only 3 samples.
 - Workspaces and per-CLI config/state/home dirs live under `D:/xbench-<timestamp>` (outside the user profile), so ancestor-directory skill/instruction discovery cannot pick up the operator's personal files. Every request was checked for `<available_skills>`, `SKILL.md` and `C:/Users/doana`: rust-lightweight-agent, Claude Code and pi are clean. Codex CLI (`SKILL.md`, `C:/Users/doana`) and opencode (`<available_skills>`) still sent matching text in their messages, so their System B and overhead figures are not profile-free and not directly comparable. Cause not yet traced (likely the CLIs resolving the profile without `USERPROFILE`; unverified).
+
+---
+
+## 7. ACHL Milestone B–C Evaluation & Contract Suites (Local Evidence)
+
+Synthetic, deterministic, and raw-input contract verification for `SPEC-ACHL-001` T10, T11, T11a, and T12–T15. None of the local commands below produce official benchmark scores, live provider qualification, or production release readiness.
+
+```bash
+# T10: 5 families x positive/negative pairs (no macros, no external traffic)
+node --test benchmarks/achl/checks.test.mjs
+
+# T11a + T12–T15: Must fail closed when ACHL_CONTRACT_DRIVER is unset:
+node --test benchmarks/achl/routes.test.mjs benchmarks/achl/study.test.mjs \
+  benchmarks/achl/qualification.test.mjs benchmarks/achl/rollout.test.mjs
+cargo test --locked --test achl_lifecycle
+
+# Local mock driver (NOT_FOR_RELEASE; computes decisions from raw domain inputs,
+# emits status="mocked", never "live-qualified"):
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  node --test benchmarks/achl/checks.test.mjs \
+              benchmarks/achl/routes.test.mjs \
+              benchmarks/achl/study.test.mjs \
+              benchmarks/achl/qualification.test.mjs \
+              benchmarks/achl/rollout.test.mjs
+
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  cargo test --locked --test achl_lifecycle
+
+# Release-gate mode (fails closed on any mock-* revision or missing expected revision):
+ACHL_CONTRACT_DRIVER="/abs/path/to/product-driver" \
+ACHL_EXPECTED_DRIVER_REVISION="<pinned-product-rev>" \
+ACHL_REQUIRE_REAL_DRIVER=1 \
+  node --test benchmarks/achl/checks.test.mjs \
+              benchmarks/achl/routes.test.mjs \
+              benchmarks/achl/study.test.mjs \
+              benchmarks/achl/qualification.test.mjs \
+              benchmarks/achl/rollout.test.mjs
+```
+
+- **T11 Writable Experiment Fork:** `.worktrees/harness2-achl-fork` (branch `feat/achl-rust-agent`, based on pinned Harness² `6868817518876de8fd170c6a8354daca273b6191`, commit `6a489e4`). Read-only `harness2/` remains untouched. Run `python -m unittest discover -s tests -p test_rust_agent.py -v` inside the fork (`9/9` passing locally, including a live compiled `rust-lightweight-agent.exe` RPC round-trip).
+- **Open External Gates:**
+  1. **Supported Linux Python 3.12 & Docker WorkBuddy:** Run `harness2-demo --output runs/achl-smoke --k 2` with a fresh output root, `python -m unittest discover -s tests` (resolving Windows-only proposer failures on Linux), and Docker WorkBuddy runner image execution in `.worktrees/harness2-achl-fork`.
+  2. **Live BE Proxy & Official Per-Family Benchmarks:** Live Chat Completions proxy adapter/policy mapping and billed-spend reconciliation for all 25 solver × workload cells (AC-24..28), plus official per-family metrics (JobBench, LAB, WorkBuddy office/web/code: assigned, attempted, delivered, graded, ungraded, paired delta, CI, token usage, p95 latency, peak memory, regression count).
+  3. **Disposable Staging Rehearsal & NFR Proof:** End-to-end `baseline → scoped canary → rollback` rehearsal in a disposable staging environment with real RBAC, monitoring, feature-disable sign-off, and single-region p95 < 100 ms cached resolution / policy validation measurement (NFR-01..04).
+
