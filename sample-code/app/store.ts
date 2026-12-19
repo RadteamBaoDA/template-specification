@@ -63,7 +63,64 @@ CREATE TABLE IF NOT EXISTS active_slot (
   sessionId TEXT NOT NULL,
   providerId TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  provider_id TEXT,
+  model_label TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL,
+  outcome TEXT,
+  cleanup TEXT,
+  error_code TEXT,
+  sandbox_id TEXT,
+  created_at INTEGER NOT NULL,
+  deadline INTEGER,
+  finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS events (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  data TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
 `;
+
+export type RunStatus = "starting" | "running" | "waiting" | "cleaning" | "completed" | "failed" | "cancelled";
+export type Cleanup = "pending" | "done";
+
+export interface SessionRecord {
+  id: string;
+  providerId: string | null;
+  modelLabel: string;
+  prompt: string;
+  status: RunStatus;
+  outcome: string | null;
+  cleanup: Cleanup | null;
+  errorCode: string | null;
+  createdAt: number;
+  finishedAt: number | null;
+}
+
+export interface StoredEvent {
+  seq: number;
+  type: string;
+  data: unknown;
+}
+
+interface SessionRow {
+  id: string;
+  provider_id: string | null;
+  model_label: string;
+  prompt: string;
+  status: RunStatus;
+  outcome: string | null;
+  cleanup: Cleanup | null;
+  error_code: string | null;
+  created_at: number;
+  finished_at: number | null;
+}
 
 export class ProviderStore {
   private readonly db: DatabaseSync;
@@ -158,6 +215,99 @@ export class ProviderStore {
     };
   }
 
+  // Reserve: provider pinned and the single slot taken in one transaction, or nothing changes.
+  reserveSession(providerId: string, prompt: string): string {
+    return this.tx(() => {
+      const provider = this.row(providerId);
+      if (this.db.prepare("SELECT 1 FROM active_slot").get()) throw new ApiError(409, "slot_busy");
+      const id = randomUUID();
+      this.db
+        .prepare("INSERT INTO sessions (id, provider_id, model_label, prompt, status, created_at) VALUES (?, ?, ?, ?, 'starting', ?)")
+        .run(id, providerId, `${provider.name} / ${provider.model}`, prompt, Date.now());
+      this.db.prepare("INSERT INTO active_slot (id, sessionId, providerId) VALUES (1, ?, ?)").run(id, providerId);
+      return id;
+    });
+  }
+
+  appendEvent(sessionId: string, type: string, data: unknown): number {
+    return this.tx(() => {
+      this.sessionRow(sessionId);
+      return this.insertEvent(sessionId, type, data);
+    });
+  }
+
+  setStatus(sessionId: string, status: RunStatus): number {
+    return this.tx(() => {
+      const session = this.sessionRow(sessionId);
+      this.db.prepare("UPDATE sessions SET status = ? WHERE id = ?").run(status, sessionId);
+      return this.insertEvent(sessionId, "run.status", { status, cleanup: session.cleanup });
+    });
+  }
+
+  // Terminal state, run.finished and (only when cleanup is done) slot release: one transaction.
+  finish(sessionId: string, input: { outcome: string; cleanup: Cleanup; errorCode: string | null }): number {
+    return this.tx(() => {
+      const session = this.sessionRow(sessionId);
+      if (session.finished_at !== null) throw new ApiError(409, "already_finished");
+      const now = Date.now();
+      const status = input.outcome === "completed" ? "completed" : input.outcome === "cancelled" ? "cancelled" : "failed";
+      this.db
+        .prepare("UPDATE sessions SET status = ?, outcome = ?, cleanup = ?, error_code = ?, finished_at = ? WHERE id = ?")
+        .run(status, input.outcome, input.cleanup, input.errorCode, now, sessionId);
+      const seq = this.insertEvent(sessionId, "run.finished", {
+        outcome: input.outcome,
+        cleanup: input.cleanup,
+        elapsedMs: now - session.created_at,
+        errorCode: input.errorCode,
+      });
+      if (input.cleanup === "done") this.db.prepare("DELETE FROM active_slot WHERE sessionId = ?").run(sessionId);
+      return seq;
+    });
+  }
+
+  confirmCleanup(sessionId: string): void {
+    this.tx(() => {
+      const session = this.sessionRow(sessionId);
+      if (session.finished_at === null) throw new ApiError(409, "not_finished");
+      this.db.prepare("UPDATE sessions SET cleanup = 'done' WHERE id = ?").run(sessionId);
+      this.db.prepare("DELETE FROM active_slot WHERE sessionId = ?").run(sessionId);
+    });
+  }
+
+  readEvents(sessionId: string, after: number, limit: number): StoredEvent[] {
+    const rows = this.db
+      .prepare("SELECT seq, type, data FROM events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?")
+      .all(sessionId, after, limit) as unknown as { seq: number; type: string; data: string }[];
+    return rows.map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as unknown }));
+  }
+
+  listSessions(): SessionRecord[] {
+    const rows = this.db.prepare("SELECT * FROM sessions ORDER BY created_at DESC, rowid DESC").all() as unknown as SessionRow[];
+    return rows.map(toSession);
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow | undefined;
+    return row === undefined ? undefined : toSession(row);
+  }
+
+  // Caller holds the transaction.
+  private insertEvent(sessionId: string, type: string, data: unknown): number {
+    const { next } = this.db
+      .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM events WHERE session_id = ?")
+      .get(sessionId) as { next: number };
+    this.db
+      .prepare("INSERT INTO events (session_id, seq, type, data, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(sessionId, next, type, JSON.stringify(data), Date.now());
+    return next;
+  }
+
+  private sessionRow(id: string): SessionRow {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as SessionRow | undefined;
+    if (!row) throw new ApiError(404, "not_found");
+    return row;
+  }
+
   private row(id: string): ProviderRow {
     const row = this.db.prepare("SELECT * FROM providers WHERE id = ?").get(id) as ProviderRow | undefined;
     if (!row) throw new ApiError(404, "not_found");
@@ -212,6 +362,21 @@ export class ProviderStore {
       throw new Error("stored provider key is unreadable");
     }
   }
+}
+
+function toSession(row: SessionRow): SessionRecord {
+  return {
+    id: row.id,
+    providerId: row.provider_id,
+    modelLabel: row.model_label,
+    prompt: row.prompt,
+    status: row.status,
+    outcome: row.outcome,
+    cleanup: row.cleanup,
+    errorCode: row.error_code,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at,
+  };
 }
 
 function toPublic(row: ProviderRow): PublicProvider {

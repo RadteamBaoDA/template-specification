@@ -4,11 +4,18 @@ import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
 import { loadSettings, type Settings } from "./config.js";
 import type { Server } from "node:http";
+import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
 import { errorHandler, providerRouter } from "./providers.js";
+import { isLiveRun, RunService, sessionRouter } from "./runs.js";
 import { ProviderStore } from "./store.js";
 
 export type { Settings } from "./config.js";
+
+export interface AppOptions {
+  startRun?: (sessionId: string) => unknown;
+  heartbeatMs?: number;
+}
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const SESSION_COOKIE = "agent_session";
@@ -51,8 +58,14 @@ function hostAndOriginGuard(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
-export function createApp(settings: Settings, store = new ProviderStore(settings.dbPath, settings.masterKey, settings)): Express {
+export function createApp(
+  settings: Settings,
+  store = new ProviderStore(settings.dbPath, settings.masterKey, settings),
+  options: AppOptions = {},
+): Express {
   const sessions = new Set<string>();
+  const hub = new EventHub(store, options.heartbeatMs);
+  const runs = new RunService(store, hub, options.startRun ?? (() => undefined));
   const app = express();
   app.disable("x-powered-by");
   app.use(hostAndOriginGuard);
@@ -86,11 +99,13 @@ export function createApp(settings: Settings, store = new ProviderStore(settings
   app.use("/api", parseJson);
 
   app.use("/api/providers", providerRouter(store, settings));
+  app.use("/api/agent/sessions", sessionRouter(runs, store, hub));
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
   });
   app.use(errorHandler);
   app.locals.store = store;
+  app.locals.runs = runs;
   return app;
 }
 
@@ -98,11 +113,12 @@ export function createApp(settings: Settings, store = new ProviderStore(settings
 export function startServers(
   settings: Settings,
   grants = new GrantStore(),
-  isLive: (runId: string) => boolean = () => false,
+  isLive?: (runId: string) => boolean,
 ): { close: () => Promise<void>; servers: Server[] } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   const mgmt = createApp(settings, store).listen(settings.mgmtPort, "127.0.0.1");
-  const proxy = createProxy({ store, grants, isLive, fetch }).listen(settings.proxyPort, settings.proxyHost);
+  const live = isLive ?? ((runId: string) => isLiveRun(store, runId));
+  const proxy = createProxy({ store, grants, isLive: live, fetch }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
   const close = async () => {
     await Promise.all(
