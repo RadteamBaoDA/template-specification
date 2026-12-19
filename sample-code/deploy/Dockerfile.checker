@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+#
+# Disposable ACHL checker image: runs the pinned public checks on a snapshot, with no network at run time.
+# The sandbox is created without grant or proxy env and is killed when the run ends.
+#
+# Build (from sample-code/):
+#   docker build -f deploy/Dockerfile.checker -t agent-sample-checker:local --build-context achl=../rust-lightweight-agent/benchmarks/achl .
+
+FROM node:22-bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv \
+ && rm -rf /var/lib/apt/lists/*
+
+# run-checks.mjs, scan.py (Task 9) and the scan config land here.
+COPY deploy/checker/ /opt/checker/
+# Pinned checks source, read-only from the rust-lightweight-agent clone.
+COPY --from=achl checks.mjs /opt/checker/checks.mjs
+
+# Scan toolchain for Task 9; pins are recorded in VERSION with the checks.mjs digest.
+RUN python3 -m venv /opt/checker/venv \
+ && /opt/checker/venv/bin/pip install --no-cache-dir detect-secrets==1.5.0 firecrawl-anydoc==0.2.5 \
+ && printf 'checks.mjs sha256=%s\ndetect-secrets==1.5.0\nfirecrawl-anydoc==0.2.5\n' "$(sha256sum /opt/checker/checks.mjs | cut -d' ' -f1)" > /opt/checker/VERSION \
+ && chmod -R a+rX /opt/checker

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox";
+import { parseCheckerStdout, type CheckerOutput } from "./achl/checker.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -396,6 +397,80 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
         }
         if (Date.now() >= deadline) throw new Error(`sandbox ${id} absence not confirmed (last: ${last})`);
         await sleep(destroyPollMs);
+      }
+    },
+  };
+}
+
+// ---- Disposable checker sandbox (ACHL): no grant, no proxy env, killed when the run ends ----
+
+export interface CheckerRunInput {
+  snapshotTar: Buffer; // full workspace snapshot, including task inputs
+  template: unknown;
+  requiredChecks: string[];
+  env?: { rendererAvailable?: boolean; serviceAvailable?: boolean };
+}
+
+export interface CheckerSandbox {
+  run(input: CheckerRunInput, signal: AbortSignal): Promise<CheckerOutput>;
+}
+
+export interface CheckerSandboxConfig {
+  domain: string;
+  apiKey?: string;
+  protocol: "http" | "https";
+  image: string; // settings.checkerImage
+  sdk?: SdkFacade;
+}
+
+const CHECKER_TOTAL_TIMEOUT_MS = 120_000;
+const CHECKER_TTL_SECONDS = 120;
+const CHECKER_READY_TIMEOUT_SECONDS = 60;
+const CHECKER_USER = "node"; // uid/gid 1000 in the node base image
+const CHECKER_UID = 1000;
+const CHECKER_DIR = "/check";
+
+export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
+  const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
+  const owner = { owner: CHECKER_USER, group: CHECKER_USER };
+  return {
+    async run(input, outerSignal) {
+      const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(CHECKER_TOTAL_TIMEOUT_MS)]);
+      const run = { uid: CHECKER_UID, gid: CHECKER_UID, workingDirectory: CHECKER_DIR };
+      let id: string | undefined;
+      try {
+        const created = await sdk.create({
+          image: cfg.image,
+          entrypoint: ["sleep", "infinity"],
+          metadata: { achlChecker: "1" },
+          timeoutSeconds: CHECKER_TTL_SECONDS,
+          signal,
+          skipHealthCheck: true,
+        });
+        id = created.id;
+        await created.close().catch(() => {});
+        const handle = await sdk.connect(id, { readyTimeoutSeconds: CHECKER_READY_TIMEOUT_SECONDS, signal });
+        try {
+          await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
+          // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
+          await handle.writeFiles([
+            { path: `${CHECKER_DIR}/input.json`, data: JSON.stringify({ template: input.template, requiredChecks: input.requiredChecks, env: input.env ?? {} }), mode: 600, ...owner },
+            { path: `${CHECKER_DIR}/snapshot.b64`, data: input.snapshotTar.toString("base64"), mode: 600, ...owner },
+          ]);
+          const decode = await handle.run(
+            ["sh", "-c", `base64 -d ${CHECKER_DIR}/snapshot.b64 > ${CHECKER_DIR}/snapshot.tar && rm -f ${CHECKER_DIR}/snapshot.b64`],
+            run,
+            signal,
+          );
+          if (decode.exitCode !== 0) throw new Error("checker snapshot decode failed");
+          const result = await handle.run(["node", "/opt/checker/run-checks.mjs"], run, signal);
+          if (result.exitCode !== 0) throw new Error(`checker run failed (exit ${result.exitCode})`);
+          return parseCheckerStdout(result.stdout);
+        } finally {
+          await handle.close().catch(() => {});
+        }
+      } finally {
+        if (id !== undefined) await sdk.kill(id).catch(() => {});
       }
     },
   };
