@@ -221,6 +221,13 @@ export class OneShot {
     return this.active.has(runId);
   }
 
+  /** Process shutdown: halts every live run and waits (bounded) for each to release, so the database can close cleanly. */
+  async shutdown(waitMs = 5_000): Promise<void> {
+    for (const id of [...this.active.keys()]) this.stop(id, "killed");
+    const until = Date.now() + waitMs;
+    while (this.active.size > 0 && Date.now() < until) await new Promise<void>((r) => setTimeout(r, 25));
+  }
+
   /** Idempotent. Revokes the grant and aborts the agent now; the run's own flow deletes the sandbox, with no upload. */
   stop(runId: string, how: "cancelled" | "killed" = "cancelled"): void {
     const ctx = this.active.get(runId);

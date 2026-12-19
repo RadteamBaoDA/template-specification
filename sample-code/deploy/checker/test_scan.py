@@ -225,6 +225,18 @@ class Scan(unittest.TestCase):
             self.assertEqual(st["q.py"], "secret_blocked")  # the token is entropy-detectable...
             self.assertNotEqual(st["q.docx"], "secret_blocked")  # ...but not in an extracted document
 
+    def test_unreadable_temp_file_fails_closed(self):
+        spec = importlib.util.spec_from_file_location("scan_mod", HERE / "scan.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(OSError):
+                mod._secret_findings(Path(d) / "missing.txt", "k = AKIA" + "IOSFODNN7QRSTUVW\n")
+            empty = Path(d) / "empty.txt"
+            empty.write_text("", encoding="utf-8")
+            with self.assertRaises(mod.Failed):
+                mod._secret_findings(empty, "k = AKIA" + "IOSFODNN7QRSTUVW\n")
+
     @needs_ds
     def test_name_based_filters_do_not_skip(self):
         key = "AKIA" + "IOSFODNN7QRSTUVW"

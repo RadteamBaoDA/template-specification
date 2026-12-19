@@ -193,6 +193,42 @@ describe("rollout ledger window", () => {
   });
 });
 
+describe("final review A-I1/A-I2 ledger", () => {
+  const withRun = (db: DatabaseSync, runId: string, lease: number, terminal: string | null = null): void => {
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', ?, 1, 1, 1, 'oneshot', ?, ?)").run(runId, lease, terminal);
+  };
+  it("A-I1: a receipt-less run whose lease lapsed or ended counts as cancelled, a live lease stays absent", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db);
+    runs(db, cand, "candidate", 3, null, NOW - HOUR, "x");
+    withRun(db, "x-0", NOW + HOUR); // live
+    withRun(db, "x-1", NOW - 1); // expired
+    withRun(db, "x-2", NOW + HOUR, "killed"); // ended
+    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 3, absent: 1, cancelled: 2 });
+  });
+  it("A-I1: a cancelled canary-arm run does not freeze the stage", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, cand, "candidate", 1, null, NOW - 20 * HOUR, "dead");
+    withRun(db, "dead-0", NOW - 10 * HOUR);
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(20);
+  });
+  it("A-I2: sweep and eval origins stay out of the ledger", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db);
+    runs(db, cand, "candidate", 2, "verified", NOW - HOUR, "u");
+    for (const origin of ["sweep", "eval"]) {
+      recordAssignment(db, { runId: `o-${origin}`, cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: origin as "sweep" });
+      db.prepare("UPDATE achl_assignment SET assigned_at = ? WHERE scope = 'local' AND run_id = ?").run(NOW - HOUR, `o-${origin}`);
+    }
+    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 2 });
+  });
+});
+
 describe("applySafety", () => {
   it("isolation violation fences immediately: suspends, reverts, revokes grants and fences attempts", () => {
     const db = openDb();

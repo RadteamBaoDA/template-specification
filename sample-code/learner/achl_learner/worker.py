@@ -1,5 +1,6 @@
 """Learner worker: poll triggers, study one cell per cycle on unmodified Harness², submit results."""
 import contextlib
+import shutil
 import json
 import os
 import sys
@@ -22,11 +23,17 @@ POLICY = {"version": "achl-local-1", "domainRegisteredPreExec": True,
 
 
 def run_cycle(be, root):
-    """Study the first pending trigger. Returns the study outcome, or None if nothing is pending."""
+    """Study the first trigger the BE admits. Returns the study outcome, "skipped" when every trigger was refused, or
+    None if nothing is pending. A refused trigger (402/409) never blocks the ones behind it."""
     triggers = be.triggers()
     if not triggers:
         return None
-    return run_study(be, triggers[0], Path(root))
+    outcome = "skipped"
+    for trigger in triggers:
+        outcome = run_study(be, trigger, Path(root))
+        if outcome != "skipped":
+            break
+    return outcome
 
 
 def run_study(be, trigger, root):
@@ -37,10 +44,31 @@ def run_study(be, trigger, root):
             return "skipped"
         raise
     try:
-        return _work(be, trigger, study, root)
+        outcome = _work(be, trigger, study, root)
+        # Fixture deliverables and trajectories are dead weight once the study is closed: no unbounded volume growth.
+        shutil.rmtree(Path(root) / "studies" / slug(study["studyId"]), ignore_errors=True)
+        return outcome
+    except BeError as exc:
+        if exc.status == 402:  # budget or unknown charge: the study is over, not broken
+            be.patch_study(study["studyId"], "done")
+            return "budget"
+        if exc.status not in (429, 503):  # busy slot or full queue: transient, like a network error below
+            be.patch_study(study["studyId"], "failed")
+        raise
+    except OSError:
+        # URLError and timeouts: the lease lapses and the next cycle re-leases this study (cached runs are reused).
+        raise
     except Exception:
         be.patch_study(study["studyId"], "failed")
         raise
+
+
+def _lesson(experience):
+    """BE lesson shape: cue, lesson and evidence are required, confidence only when set; extra keys never travel."""
+    if not isinstance(experience, dict):
+        return None
+    out = {k: experience[k] for k in ("cue", "lesson", "evidence", "confidence") if experience.get(k)}
+    return out if all(k in out for k in ("cue", "lesson", "evidence")) else None
 
 
 def _adopted(adapter, mode, last_task):
@@ -56,7 +84,7 @@ def _adopted(adapter, mode, last_task):
     if not tree_dir.is_dir():
         return None, None
     experience = sel.get("experience")
-    return tree_dir, (experience if has_experience(experience) else None)
+    return tree_dir, (_lesson(experience) if has_experience(experience) else None)
 
 
 def _domain(adapter, prop, root, study, trigger, mode):
@@ -115,18 +143,14 @@ def _work(be, trigger, study, root):
         return "unreproduced"
     be.patch_study(study_id, "reproduced")
 
-    # 5. Cheap arms, in study_arms.ARM_ORDER. Live drafting arrives with Task 18 as study_arms.run_arm (absent until then;
-    # study_arms.run is the contract study decision logic, a different contract).
+    # 5. Cheap arms, in study_arms.ARM_ORDER (study_arms.run is the contract study decision logic, a different contract).
     # Contract: study_arms.run_arm(request) -> {"resolved": bool, "tree": Path, "lesson": ...} | None.
-    arm_runner = getattr(study_arms, "run_arm", None)
     candidate, lesson = None, None
     for arm in study_arms.ARM_ORDER:
-        if arm_runner is None:
-            break
-        res = arm_runner({"arm": arm, "studyId": study_id, "devFixtureIds": dev,
-                          "code": code, "adapter": adapter}) or {}
+        res = study_arms.run_arm({"arm": arm, "studyId": study_id, "devFixtureIds": dev,
+                                  "code": code, "adapter": adapter}) or {}
         if res.get("resolved") and res.get("tree"):
-            candidate, lesson = Path(res["tree"]), res.get("lesson")
+            candidate, lesson = Path(res["tree"]), _lesson(res.get("lesson"))
             break
 
     # 6. Full recursion on the dev fixtures, while the study budget covers it.
@@ -156,7 +180,8 @@ def _work(be, trigger, study, root):
     # 8. Holdout rollouts for baseline and candidate (never the fixtures that produced it).
     per_task = []
     package_digest = ""
-    adapter.lesson = lesson  # the package that runs on holdout is the one that is submitted, lesson included
+    adapter.lesson = lesson or adapter.lesson  # the package that runs on holdout is the one that is submitted, lesson included
+    lesson = adapter.lesson
     for fid in study["holdoutFixtureIds"]:
         b = adapter.outcome(adapter.execute(fid, None, f"{study_id}/holdout-base/{fid}"))
         cand_run = adapter.execute(fid, candidate, f"{study_id}/holdout-cand/{fid}")
@@ -169,7 +194,7 @@ def _work(be, trigger, study, root):
     bootstrap = _bootstrap(adapter, study, per_task)
     draft = adapter.draft(candidate)
     try:
-        adapter.validate_tree({d["path"]: (candidate / d["path"]).read_text(
+        adapter.validate_paths({d["path"]: (candidate / d["path"]).read_text(
             encoding="utf-8", errors="replace") for d in draft["diff"]})
         valid = True
     except ValueError:
@@ -220,8 +245,11 @@ def _work(be, trigger, study, root):
 
 def be_from_env(env):
     """BE client from the compose names (AGENT_LEARNER_URL/TOKEN); the older ACHL_BE_URL/ACHL_LEARNER_TOKEN still work."""
-    url = env.get("AGENT_LEARNER_URL") or env["ACHL_BE_URL"]
-    return BeClient(url, env.get("AGENT_LEARNER_TOKEN") or env["ACHL_LEARNER_TOKEN"])
+    url = env.get("AGENT_LEARNER_URL") or env.get("ACHL_BE_URL")
+    token = env.get("AGENT_LEARNER_TOKEN") or env.get("ACHL_LEARNER_TOKEN")
+    if not url or not token:
+        raise SystemExit("AGENT_LEARNER_URL and AGENT_LEARNER_TOKEN must be set")
+    return BeClient(url, token)
 
 
 def main(argv=None):

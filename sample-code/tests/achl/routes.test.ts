@@ -266,6 +266,18 @@ describe("feedback", () => {
   });
 });
 
+describe("A-M1 emergency keeps downloads readable", () => {
+  it("a file already stored downloads while ACHL is off; run creation stays 503", async () => {
+    const up = await upload("a.csv", Buffer.from("x,y\n1,2\n"));
+    expect(up.status).toBe(201);
+    settings.achlEnabled = false;
+    const dl = await request(app).get(`/api/achl/files/${up.body.id}`).set(auth());
+    expect(dl.status).toBe(200);
+    expect((await request(app).get("/api/achl/templates").set(auth())).status).toBe(503);
+    expect((await request(app).post("/api/achl/runs").set(auth()).send({})).status).toBe(503);
+  });
+});
+
 describe("free-text chat", () => {
   it("free-text chat creates no receipt", async () => {
     const r = await request(app).post("/api/agent/sessions").set(auth()).send({ providerId, message: "hello there" });

@@ -194,12 +194,15 @@ services:
         harness2: ${HARNESS2_DIR:-../../harness2}
     network_mode: host
     restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp", "/home/learner"]
     volumes:
       - learner-data:/data
     environment:
       AGENT_LEARNER_URL: http://127.0.0.1:${AGENT_LEARNER_PORT:-8789}
       AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:-}
-      ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
       ACHL_LEARNER_ROOT: /data
 
   # Host access to the management port without exposing it to sandboxes. Chain:

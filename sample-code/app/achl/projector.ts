@@ -139,8 +139,9 @@ export function drain(db: DatabaseSync, limit = 200): number {
 }
 
 // Periodic projector (5 s). The immediate wake after each receipt is commitReceipt's inline processing.
-export function startProjector(db: DatabaseSync, intervalMs = 5000): () => void {
+export function startProjector(db: DatabaseSync, intervalMs = 5000, active: () => boolean = () => true): () => void {
   const timer = setInterval(() => {
+    if (!active()) return; // emergency switch: no writers
     try {
       drain(db);
     } catch {

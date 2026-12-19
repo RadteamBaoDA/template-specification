@@ -21,7 +21,8 @@ def tar_b64(files):
 
 class FakeBE:
     def __init__(self, token="test-token", study=None, triggers=None, fixtures=None,
-                 fail_codes=None, tree_files=None, errors=None, fixer=None):
+                 fail_codes=None, tree_files=None, errors=None, fixer=None, refuse_keys=None):
+        self.refuse_keys = refuse_keys or {}  # studyKey -> status that create_study answers
         self.fixer = fixer  # fixer(packageDraft) -> True: a candidate package that cures its fixture
         self.errors = errors or {}
         self.token = token
@@ -67,6 +68,8 @@ class FakeBE:
                 if method == "GET" and url.path == "/internal/achl/triggers":
                     return self._send(200, fake.triggers_list)
                 if method == "POST" and url.path == "/internal/achl/studies":
+                    if body["studyKey"] in fake.refuse_keys:
+                        return self._send(fake.refuse_keys[body["studyKey"]], {"error": "scripted"})
                     return self._send(200, fake.study)
                 if method == "PATCH" and url.path.startswith("/internal/achl/studies/"):
                     fake.patches.append(body["status"])

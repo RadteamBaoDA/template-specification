@@ -71,18 +71,25 @@ export function checkLedger(l: LedgerCounts): { ok: boolean; observedRate: strin
 }
 
 // Reads only the assignments made inside the stage window (retention keeps that window for live releases).
-export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceMs: number): LedgerCounts {
+export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceMs: number, now: number = nowMs()): LedgerCounts {
+  // Same origin set as bucketSignals. A receipt-less run is absent only while its lease is live; a run whose lease lapsed
+  // or ended (cancelled, killed, crashed) counts as cancelled so it cannot freeze the stage forever.
   const rows = db
     .prepare(
-      `SELECT r.outcome AS outcome FROM achl_assignment a
+      `SELECT r.outcome AS outcome,
+              EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id) AS has_run,
+              EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL AND u.lease_expires_at > ?) AS live
+         FROM achl_assignment a
          LEFT JOIN achl_receipt r ON r.scope = a.scope AND r.run_id = a.run_id
-        WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ?`,
+        WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null }[];
+    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; has_run: number; live: number }[];
   const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, failed: 0, absent: 0 };
   for (const r of rows) {
-    if (r.outcome === null) c.absent++;
-    else if (r.outcome === "verified") c.verified++;
+    if (r.outcome === null) {
+      if (r.has_run && !r.live) c.cancelled++;
+      else c.absent++;
+    } else if (r.outcome === "verified") c.verified++;
     else if (r.outcome === "cancelled") c.cancelled++;
     else c.failed++;
   }
@@ -364,8 +371,8 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
     if (d.percent === 0) continue; // paused by an operator
     const profile: StageProfile = d.threshold_profile === "local" ? "local" : "production";
     const since = d.stage_started_at ?? now;
-    const c = ledgerFor(db, d.cell, digest, since);
-    const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since) : { assigned: 0, verified: 0, cancelled: 0, failed: 0, absent: 0 };
+    const c = ledgerFor(db, d.cell, digest, since, now);
+    const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since, now) : { assigned: 0, verified: 0, cancelled: 0, failed: 0, absent: 0 };
     const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.assigned - c.absent, stable: s.assigned - s.absent });
     const decision = evaluateStage(
       {
@@ -402,8 +409,9 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
 }
 
 // Starts the 60 s rollout timer. Unref'd, so it never keeps the process alive; a failed pass is counted and retried next tick.
-export function startRollout(db: DatabaseSync, intervalMs: number = TICK_MS): () => void {
+export function startRollout(db: DatabaseSync, intervalMs: number = TICK_MS, active: () => boolean = () => true): () => void {
   const timer = setInterval(() => {
+    if (!active()) return; // emergency switch: no writers
     try {
       tick(db, nowMs());
     } catch {

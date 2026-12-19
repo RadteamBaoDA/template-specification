@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
 import { canDownload, sanitizeName, storeOutput, storeUpload } from "../../app/achl/files.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
+import { enforce } from "../../app/achl/retention.js";
 import { suggest, loadTemplates } from "../../app/achl/suggest.js";
 import { readTar, writeTar } from "../../app/achl/tarpack.js";
 import { bridgeTar } from "./scripted-bridge.js";
@@ -131,5 +132,19 @@ describe("tarpack", () => {
     const link = bridgeTar({ "l": "x" });
     link[512 + 156] = "2".charCodeAt(0);
     expect(() => readTar(link)).toThrow();
+  });
+});
+
+describe("A-I4 file retention", () => {
+  it("enforce deletes expired file rows and unreferenced blobs, keeps a blob a live row still names", () => {
+    const a = up("a.csv", "x,y\n1,2\n");
+    const b = up("b.csv", "x,y\n1,2\n"); // same bytes, same blob
+    const c = up("c.csv", "p,q\n3,4\n");
+    const t = Date.now();
+    db.prepare("UPDATE achl_file SET expires_at = ? WHERE id IN (?, ?)").run(t - 1, a.id, c.id);
+    db.prepare("UPDATE achl_file SET expires_at = ? WHERE id = ?").run(t + 60_000, b.id);
+    expect(enforce(db, t, dir).files).toBe(2);
+    expect(db.prepare("SELECT id FROM achl_file").all()).toEqual([{ id: b.id }]);
+    expect(readdirSync(join(dir, "files"))).toEqual([b.sha256]);
   });
 });

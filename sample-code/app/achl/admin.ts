@@ -6,11 +6,11 @@ import { ApiError } from "../store.js";
 import { nowMs, tx } from "./db.js";
 import { FAMILIES, CHECK_CODES, type Family, type FixtureTask } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
-import { setBudget } from "./budget.js";
+import { setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
-import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, type Fence } from "./rollout.js";
-import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent } from "./releases.js";
+import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
+import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent, revokeItem } from "./releases.js";
 import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
 
@@ -219,6 +219,26 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     res.json({ cell, revision: cas.revision, percent: 0 });
   });
 
+  // A paused canary starts again from the first stage with a fresh stage clock.
+  router.post("/cells/:cell/resume", (req, res) => {
+    if (!gate(req, res, "pause", undefined)) return;
+    const cell = String(req.params.cell);
+    if (!CELL.test(cell)) throw new ApiError(404, "not_found");
+    const b = bodyOf(req);
+    const expected = revisionIn(b);
+    if (!gate(req, res, "pause", expected, cell)) return;
+    const dep = db.prepare("SELECT candidate_digest, percent FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { candidate_digest: string | null; percent: number } | undefined;
+    if (!dep) throw new ApiError(404, "not_found");
+    if (dep.candidate_digest === null || dep.percent !== 0) throw new ApiError(409, "not_paused");
+    const cas = casDeployment(db, cell, expected, { percent: STAGES[0], stageStartedAt: now() });
+    if (!cas.ok) {
+      res.status(409).json({ error: "stale_revision" });
+      return;
+    }
+    audit(db, { actor: "admin", reasons: ["CANARY_RESUMED"], revision: cas.revision });
+    res.json({ cell, revision: cas.revision, percent: STAGES[0] });
+  });
+
   router.post("/cells/:cell/rollback", (req, res) => {
     if (!gate(req, res, "rollback", undefined)) return;
     const cell = String(req.params.cell);
@@ -362,6 +382,94 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     setBudget(db, SEED_SCOPE, limit);
     audit(db, { actor: "admin", reasons: ["BUDGET_SET"] });
     res.json({ limitUsd: limit });
+  });
+
+  // Route qualification and price: the two rows a newcomer would otherwise insert by hand. One qualified provider is the
+  // solver under study (several or none: 412 solver_unpinned, enforced where studies start). The operator attests the
+  // qualification; prices are required with it, because an unpriced route turns every charge into an unknown one (402).
+  router.get("/routes", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    const rows = db
+      .prepare(
+        `SELECT r.provider_id, r.route_revision, r.qualification, r.capabilities, r.local_only, r.region, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
+           FROM achl_route r LEFT JOIN achl_route_price p ON p.scope = r.scope AND p.provider_id = r.provider_id AND p.route_revision = r.route_revision
+          WHERE r.scope = ? AND r.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id) ORDER BY r.provider_id`,
+      )
+      .all(SEED_SCOPE) as Record<string, unknown>[];
+    res.json(rows.map((r) => ({
+      providerId: r.provider_id, routeRevision: r.route_revision, qualification: r.qualification, capabilities: JSON.parse((r.capabilities as string | null) ?? "[]") as unknown,
+      localOnly: r.local_only === 1, region: r.region, inputUsdPerMtok: r.i ?? null, outputUsdPerMtok: r.o ?? null,
+    })));
+  });
+
+  router.put("/routes/:providerId", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    const providerId = String(req.params.providerId);
+    if (!db.prepare("SELECT 1 FROM providers WHERE id = ?").get(providerId)) throw new ApiError(404, "provider_not_found");
+    const b = bodyOf(req);
+    if (typeof b.qualified !== "boolean") throw new ApiError(422, "invalid_qualified");
+    const price = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 10_000 ? v : null);
+    const inP = price(b.inputUsdPerMtok);
+    const outP = price(b.outputUsdPerMtok);
+    if (b.qualified && (inP === null || outP === null)) throw new ApiError(422, "invalid_price");
+    const caps = b.capabilities ?? [];
+    if (!Array.isArray(caps) || !caps.every((c) => typeof c === "string" && c.length <= 40)) throw new ApiError(422, "invalid_capabilities");
+    const region = b.region ?? "local";
+    if (typeof region !== "string" || region.length === 0 || region.length > 40) throw new ApiError(422, "invalid_region");
+    const localOnly = b.localOnly === true ? 1 : 0;
+    const qualification = b.qualified ? "live-qualified" : "unqualified";
+    tx(db, () => {
+      const cur = db.prepare("SELECT MAX(route_revision) AS r FROM achl_route WHERE scope = ? AND provider_id = ?").get(SEED_SCOPE, providerId) as { r: number | null };
+      const rev = cur.r ?? 1;
+      // The revision stays: a grant already bound to it keeps working, and a lost qualification is read on every call.
+      db.prepare(
+        "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES (?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification",
+      ).run(SEED_SCOPE, providerId, rev, JSON.stringify(caps), localOnly, region, qualification);
+      if (inP !== null && outP !== null) setRoutePrice(db, SEED_SCOPE, providerId, rev, inP, outP);
+      audit(db, { actor: "admin", reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
+    });
+    res.json({ providerId, qualification });
+  });
+
+  // Ceiling, spend and the studies whose unknown charges block paid work (ids and counts only).
+  router.get("/budget", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    const ceil = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = 'study'").get(SEED_SCOPE) as { ceiling_micro: number } | undefined;
+    const spent = (db.prepare("SELECT COALESCE(SUM(amount_micro), 0) AS s FROM achl_charge WHERE scope = ?").get(SEED_SCOPE) as { s: number }).s;
+    const unreconciled = db
+      .prepare("SELECT study_id AS studyId, COUNT(*) AS n FROM achl_charge_unknown u WHERE u.scope = ? AND NOT EXISTS (SELECT 1 FROM achl_charge_reconcile r WHERE r.unknown_id = u.id) GROUP BY study_id ORDER BY study_id")
+      .all(SEED_SCOPE);
+    res.json({ limitUsd: ceil ? ceil.ceiling_micro / 1_000_000 : null, spentUsd: spent / 1_000_000, unreconciled });
+  });
+
+  // Reconciles a study's unknown charges: `usd` is the real cost, or null to write them off without a charge.
+  router.post("/studies/:id/reconcile", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    const id = String(req.params.id);
+    const usd = bodyOf(req).usd;
+    if (usd !== null && (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0)) throw new ApiError(422, "invalid_usd");
+    let n: number;
+    try {
+      n = reconcileUnknown(db, id, usd);
+    } catch (e) {
+      if (e instanceof Error && e.message === "achl_unknown_study") throw new ApiError(404, "not_found");
+      throw e;
+    }
+    audit(db, { actor: "admin", reasons: ["CHARGE_RECONCILED"], digests: [id] });
+    res.json({ id, reconciled: n });
+  });
+
+  // Operator revocation of a catalog item (design 6.2): every release that references it is suspended and any deployment
+  // pointing at one reverts, in one transaction.
+  router.post("/items/:id/revoke", (req, res) => {
+    if (!gate(req, res, "emergency", undefined)) return;
+    const id = String(req.params.id);
+    if (!ID.test(id) || !db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id)) throw new ApiError(404, "not_found");
+    tx(db, () => {
+      revokeItem(db, id);
+      revertDeployments(db);
+    });
+    res.json({ id, status: "revoked" });
   });
 
   // An admin release of a blocked upload (secret_blocked or scan_failed). Audited with the file id only.

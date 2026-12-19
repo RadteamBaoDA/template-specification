@@ -123,7 +123,8 @@ def _visible_vs_deferred(adapter, attempt, reproduced):
     tools = adapter.study["parentRelease"].get("tools") or {}
     active, deferred = list(tools.get("active", [])), list(tools.get("deferred", []))
     seen = "\n".join((Path(d) / "trajectory.md").read_text(encoding="utf-8") for _, d in reproduced)
-    used = [t for t in active if t in seen]
+    called = set(re.findall(r"^\[ACTION\] (\S+)", seen, re.M))  # the BE trajectory format: exact tool names, never substrings
+    used = [t for t in active if t in called]
     unused = [t for t in active if t not in used]
     cut = unused if attempt == 0 else unused[: len(unused) // 2]
     if not used or not cut:

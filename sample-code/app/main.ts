@@ -210,16 +210,21 @@ export function startServers(
   void lifecycle.recover().catch(() => undefined);
   const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
   if (achlDb && envEnabled) {
-    seedAchl(achlDb, SEED_ROOT);
-    // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
-    seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
-    achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
-    stopRollout = startRollout(achlDb);
-    stopProjector = startProjector(achlDb); // the 5 s catch-up pass behind commitReceipt's inline projection
+    // A persisted emergency (set from the admin UI before this restart) stops the boot-time writers too: the seeds already
+    // exist from the earlier boot that set the switch, and the timers below idle until an approver turns ACHL back on.
+    if (settings.achlEnabled) {
+      seedAchl(achlDb, SEED_ROOT);
+      // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
+      seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
+      achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
+    }
+    const active = (): boolean => settings.achlEnabled;
+    stopRollout = startRollout(achlDb, undefined, active);
+    stopProjector = startProjector(achlDb, undefined, active); // the 5 s catch-up pass behind commitReceipt's inline projection
     const sweepRetention = (): void => {
       if (!settings.achlEnabled) return; // runtime emergency switch (persisted or set by the admin): no writes
       try {
-        enforceRetention(achlDb, Date.now());
+        enforceRetention(achlDb, Date.now(), settings.dataDir);
       } catch {
         // retried next hour; never throws into the timer
       }
@@ -265,6 +270,8 @@ export function startServers(
     stopRollout();
     stopProjector();
     stopRetention();
+    // In-flight verified runs are halted before the database closes: sandboxes are released and no late write hits a closed db.
+    await oneshot?.shutdown();
     achlDb?.close();
     store.close();
   };

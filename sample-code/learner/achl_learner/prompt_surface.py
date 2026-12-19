@@ -12,7 +12,8 @@ The editable harness has three parts. `systemprompt.md` is always on. `tool_desc
 tool_guidance.md` is always on and holds `active:` and `deferred:` tool lists that narrow the
 tools, never widen them. `skills/<name>/SKILL.md` is on demand: a skill exists only once its name
 appears in `systemprompt.md` as a trigger line, so write that line in the same edit. There are no
-scripts, plugins, hooks or sub-agents; anything executable is rejected."""
+scripts, plugins, hooks or sub-agents; anything executable is rejected. A package has exactly one
+skill: edit or replace it, never add a second."""
 
 _INV = """\
 # YOUR DIMENSION: INV -- how the agent WORKS
