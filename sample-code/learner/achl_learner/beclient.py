@@ -4,7 +4,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-LONG_TIMEOUT = 900
+# Harness² runs two phases at once and the BE serialises them (QUEUE_CAP 2): the second request waits for the first, so the
+# read timeout is QUEUE_CAP x (TOTAL_MS 15 min + startup, checker and cleanup). Each finished request touches the study lease.
+LONG_TIMEOUT = 2400
 SHORT_TIMEOUT = 60
 
 

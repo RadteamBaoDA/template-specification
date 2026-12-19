@@ -4,6 +4,7 @@
 # harness2 is installed from the named build context (no network git fetch), and only
 # at the pinned commit.
 FROM python:3.12-slim AS src
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
@@ -25,7 +26,7 @@ COPY achl_learner ./achl_learner
 # test_qualify.py needs the repo's rust-lightweight-agent fixtures, so it runs on the host only.
 COPY tests/fake_be.py tests/fixtures_study.py tests/test_adapter_proposer.py \
      tests/test_convert.py tests/test_h2_demo.py tests/test_preflight.py tests/test_worker.py \
-     tests/test_study_arms.py ./tests/
+     tests/test_study_arms.py tests/test_final_fixes.py ./tests/
 # The learner's only writable state: compose mounts the learner-data volume here (it inherits this ownership).
 RUN mkdir /data && chown 1001:1001 /data
 # Build-time check: no forbidden agent runtime may be installed or on PATH.

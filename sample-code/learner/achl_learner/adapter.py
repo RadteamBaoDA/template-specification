@@ -59,7 +59,11 @@ class AchlFixtureAdapter:
         self.substrate = RustAgentSubstrate()
         self.spent_usd = 0.0
         self.rollout_parent = None  # parent digest the baseline rollouts ran on
-        self.lesson = None  # set when the adopted candidate carries one: it rides in every candidate package rollout
+        # The lesson that rides in every candidate package rollout: the parent's own until an adopted candidate brings a new one,
+        # so a promoted lesson is never dropped silently by the next candidate.
+        parent_lesson = next((i["text"] for i in study["parentRelease"]["items"] if i.get("kind") == "lesson"), None)
+        found = convert.experience_to_lesson(parent_lesson)
+        self.lesson = {k: v for k, v in found.items() if v} if found else None
         self.parent_map = _parent_map(study["parentRelease"]["items"])
         # approved alternates keep their catalog id when an arm installs them (the BE sees an approved ref, not new text)
         self.parent_map.update(_parent_map(study.get("alternateItems", [])))
@@ -173,6 +177,14 @@ class AchlFixtureAdapter:
         return "".join(f"## {name}\n{text}\n\n" for name, text in self._deliverables(run_dir).items())
 
     def validate_tree(self, tree):
+        """Paths, then the BE package shape: exactly one prompt and exactly one skill (else 422 invalid_draft)."""
+        self.validate_paths(tree)
+        skills = [rel for rel in tree if re.fullmatch(r"skills/[^/]+/SKILL\.md", harness_tree.normalize_rel(rel))]
+        if "systemprompt.md" not in tree or len(skills) != 1:
+            raise ValueError("a package has exactly one systemprompt.md and exactly one skill: "
+                             "edit or replace the existing skill, never add a second")
+
+    def validate_paths(self, tree):
         problems = []
         for rel, text in tree.items():
             try:

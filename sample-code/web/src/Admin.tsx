@@ -155,6 +155,8 @@ export function Admin() {
               <th>Cell</th>
               <th>Canary</th>
               <th>Revision</th>
+              <th>Stable</th>
+              <th>Candidate</th>
               <th>Candidate rate</th>
               <th>Stable rate</th>
               <th>Flags</th>
@@ -167,6 +169,8 @@ export function Admin() {
                 <td><code>{c.cell}</code></td>
                 <td>{c.deployment.percent}%</td>
                 <td>{c.deployment.revision}</td>
+                <td><code title={c.deployment.stable ?? ""}>{c.deployment.stable?.slice(0, 12) ?? "–"}</code></td>
+                <td><code title={c.deployment.candidate ?? ""}>{c.deployment.candidate?.slice(0, 12) ?? "–"}</code></td>
                 <td>{pct(c.rates.candidate)}</td>
                 <td>{pct(c.rates.stable)}</td>
                 <td>
@@ -233,7 +237,6 @@ export function Admin() {
             Role
             <select value={role} onChange={(e) => setRole(e.target.value as "editor" | "selector")}>
               <option value="editor">editor</option>
-              <option value="selector">selector</option>
             </select>
           </label>
           <label>
