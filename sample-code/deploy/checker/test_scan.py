@@ -231,11 +231,11 @@ class Scan(unittest.TestCase):
         spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(OSError):
-                mod._secret_findings(Path(d) / "missing.txt", "k = AKIAIOSFODNN7QRSTUVW\n")
+                mod._secret_findings(Path(d) / "missing.txt", "k = AKIA" + "IOSFODNN7QRSTUVW\n")
             empty = Path(d) / "empty.txt"
             empty.write_text("", encoding="utf-8")
             with self.assertRaises(mod.Failed):
-                mod._secret_findings(empty, "k = AKIAIOSFODNN7QRSTUVW\n")
+                mod._secret_findings(empty, "k = AKIA" + "IOSFODNN7QRSTUVW\n")
 
     @needs_ds
     def test_name_based_filters_do_not_skip(self):
