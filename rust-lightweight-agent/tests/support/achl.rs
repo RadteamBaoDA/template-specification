@@ -422,6 +422,7 @@ pub struct FakeTrustedBridge {
     active_attempt_id: String,
     acked: bool,
     terminal_seen: bool,
+    repairs_started: usize,
     _required_checks: Vec<String>,
 }
 
@@ -431,6 +432,7 @@ impl FakeTrustedBridge {
             active_attempt_id: format!("{binding}:primary"),
             acked: false,
             terminal_seen: false,
+            repairs_started: 0,
             _required_checks: required_checks,
         }
     }
@@ -465,6 +467,12 @@ impl FakeTrustedBridge {
         if attempt_id != self.active_attempt_id {
             return BridgeOutcome::Failed("stale_attempt");
         }
+        if !self.acked {
+            return BridgeOutcome::Failed("unacked_terminal");
+        }
+        if self.terminal_seen {
+            return BridgeOutcome::Failed("duplicate_terminal");
+        }
         self.terminal_seen = true;
         if max_turns_reached {
             return BridgeOutcome::Incomplete("max_turns_reached");
@@ -479,6 +487,12 @@ impl FakeTrustedBridge {
     }
 
     pub fn start_repair(&mut self, repair_attempt_id: &str) {
+        assert!(self.repairs_started == 0, "at most one repair is permitted");
+        assert_ne!(
+            repair_attempt_id, self.active_attempt_id,
+            "repair must use a distinct host ID"
+        );
+        self.repairs_started += 1;
         self.active_attempt_id = repair_attempt_id.to_owned();
         self.acked = false;
         self.terminal_seen = false;

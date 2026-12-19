@@ -1372,6 +1372,7 @@ async fn socket_loop(
 }
 
 struct ActiveTurn<P: ModelProvider> {
+    prompt_id: Option<String>,
     cancel: CancellationToken,
     done_rx: oneshot::Receiver<(Harness, P, Result<(), String>)>,
     /// Forwards events; withholds `agent_end` and returns its line (D-14).
@@ -1403,20 +1404,26 @@ async fn await_mcp(p: &mut Option<PendingMcp>) -> Result<McpManager, tokio::task
 }
 
 /// Attach a finished connect to `harness` and emit `mcp_ready` (D-15). A failed connect
-/// leaves the session running without MCP.
+/// leaves a non-ACHL session running without MCP; returns the error so ACHL mode can fail closed.
 fn attach_ready(
     harness: &mut Harness,
     res: Result<McpManager, tokio::task::JoinError>,
     out_tx: &impl LineSink,
-) {
+) -> Result<(), String> {
     let mut extra = Vec::new();
+    let mut attach_err = None;
     match res {
         Ok(mgr) => {
             if let Err(err) = harness.attach_mcp(mgr) {
                 extra.push(format!("mcp attach failed: {err}"));
+                attach_err = Some(err);
             }
         }
-        Err(err) => extra.push(format!("mcp connect failed: {err}")),
+        Err(err) => {
+            let msg = format!("mcp connect failed: {err}");
+            extra.push(msg.clone());
+            attach_err = Some(msg);
+        }
     }
     let mut diagnostics = harness.mcp_diagnostics().to_vec();
     diagnostics.extend(extra);
@@ -1431,6 +1438,10 @@ fn attach_ready(
         })
         .to_string(),
     );
+    match attach_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 const MCP_WAIT_REPLAY_CAP: usize = 64;
@@ -1541,7 +1552,7 @@ async fn wait_and_attach(
     .await
     {
         McpWait::Ready(res) => {
-            attach_ready(harness, res, out_tx);
+            let _ = attach_ready(harness, res, out_tx);
             None
         }
         other => Some(other),
@@ -1724,26 +1735,50 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         emit_interaction_request(&turn.lines, &req);
                     }
                     drop(turn.lines);
+                    let turn_prompt_id = turn.prompt_id.clone();
                     if let Ok((h, p, run_res)) = res {
                         let end = turn.forwarder.await.ok().flatten();
                         cached_snapshot = h.state_snapshot();
                         idle = Some((h, p));
                         if let Err(err) = run_res {
-                            let _ = out_tx.send(
-                                json!({
-                                    "type": "event",
-                                    "event": {
-                                        "type": "turn_error",
-                                        "error": err,
-                                    }
-                                })
-                                .to_string(),
-                            );
+                            let mut err_env = json!({
+                                "type": "event",
+                                "event": {
+                                    "type": "turn_error",
+                                    "error": err,
+                                }
+                            });
+                            if achl_mode && let Some(ref pid) = turn_prompt_id {
+                                err_env["promptId"] = Value::String(pid.clone());
+                            }
+                            let _ = out_tx.send(err_env.to_string());
                         }
                         if let Some(end) = end {
-                            let _ = out_tx.send(end);
+                            if achl_mode && let Some(ref pid) = turn_prompt_id {
+                                if let Ok(mut parsed) = serde_json::from_str::<Value>(&end) {
+                                    parsed["promptId"] = Value::String(pid.clone());
+                                    let _ = out_tx.send(parsed.to_string());
+                                } else {
+                                    let _ = out_tx.send(end);
+                                }
+                            } else {
+                                let _ = out_tx.send(end);
+                            }
                         }
                     } else {
+                        if achl_mode {
+                            let mut err_env = json!({
+                                "type": "event",
+                                "event": {
+                                    "type": "turn_error",
+                                    "error": "turn worker terminated unexpectedly",
+                                }
+                            });
+                            if let Some(ref pid) = turn_prompt_id {
+                                err_env["promptId"] = Value::String(pid.clone());
+                            }
+                            let _ = out_tx.send(err_env.to_string());
+                        }
                         break;
                     }
                 }
@@ -2027,7 +2062,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             res = await_mcp(&mut mcp_pending), if mcp_pending.is_some() => {
                 mcp_pending = None;
                 if let Some((h, _)) = idle.as_mut() {
-                    attach_ready(h, res, &out_tx);
+                    let _ = attach_ready(h, res, &out_tx);
                     refresh_caches!(h);
                 }
                 continue;
@@ -2109,6 +2144,13 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     && harness.project_trust().has_project_resources
                     && !trust_prompted
                     && !interactions.is_non_interactive();
+                if achl_mode
+                    && let Err(cap_err) = harness.registry().check_achl_required_capabilities()
+                {
+                    idle = Some((harness, provider));
+                    send_err(&out_tx, id, "prompt", cap_err);
+                    continue;
+                }
                 if trust_needs_ask {
                     let mut req = build_trust_request(
                         harness.workspace().root(),
@@ -2126,11 +2168,13 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     emit_interaction_request(&out_tx, &req);
                     idle = Some((harness, provider));
                 } else {
+                    let turn_id = id.clone();
                     send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
                     active = Some(start_prompt_turn(
                         harness,
                         provider,
                         TurnEntry::Prompt(message),
+                        turn_id,
                         &out_tx,
                         &cancel,
                         delta_mode.clone(),
@@ -2178,6 +2222,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     harness,
                     provider,
                     TurnEntry::Continue,
+                    None,
                     &out_tx,
                     &cancel,
                     delta_mode.clone(),
@@ -2703,6 +2748,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         harness,
                         provider,
                         TurnEntry::Prompt(deferred_msg),
+                        None,
                         &out_tx,
                         &cancel,
                         delta_mode.clone(),
@@ -2834,6 +2880,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 harness,
                                 provider,
                                 TurnEntry::Prompt(deferred_msg),
+                                None,
                                 &out_tx,
                                 &cancel,
                                 delta_mode.clone(),
@@ -2894,6 +2941,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     mut harness: Harness,
     mut provider: P,
     entry: TurnEntry,
+    prompt_id: Option<String>,
     out_tx: &LineTx,
     cancel: &CancellationToken,
     delta_mode: Arc<AtomicBool>,
@@ -2936,6 +2984,7 @@ fn start_prompt_turn<P: ModelProvider + 'static>(
     });
 
     ActiveTurn {
+        prompt_id,
         cancel: turn_cancel,
         done_rx,
         forwarder,

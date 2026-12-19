@@ -2551,6 +2551,7 @@ async fn achl_context_reserve() {
         );
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp_over.path.clone();
+        cfg.selected_tools = vec!["read".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;
@@ -2584,7 +2585,7 @@ async fn achl_context_reserve() {
             "CONTRACT_SURVIVES",
             Some(&lesson_long),
             json!({
-                "contextWindow": 1150,
+                "contextWindow": 800,
                 "responseReserve": 100,
                 "observationReserve": 100,
                 "safetyReserve": 50,
@@ -2597,6 +2598,7 @@ async fn achl_context_reserve() {
         let cb = launch_trim.context_budget().unwrap();
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp_trim.path.clone();
+        cfg.selected_tools = vec!["read".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;
@@ -2689,6 +2691,7 @@ async fn achl_context_reserve() {
         );
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp_ov.path.clone();
+        cfg.selected_tools = vec!["read".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;
@@ -2816,6 +2819,7 @@ async fn achl_budget_stop() {
         let launch = achl_limits_fixture(&tmp.path, &base_url, 1, Some(4), now + 3600);
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp.path.clone();
+        cfg.selected_tools = vec!["read".into(), "ls".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;
@@ -2853,6 +2857,7 @@ async fn achl_budget_stop() {
         let launch = achl_limits_fixture(&tmp.path, &base_url, 4, Some(1), now + 3600);
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp.path.clone();
+        cfg.selected_tools = vec!["read".into(), "ls".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;
@@ -2919,6 +2924,7 @@ async fn achl_budget_stop() {
         let launch = achl_limits_fixture(&tmp.path, &base_url, 6, Some(10), now + 3600);
         let mut cfg = HarnessConfig::default();
         cfg.cwd = tmp.path.clone();
+        cfg.selected_tools = vec!["read".into(), "ls".into()];
         cfg.include_default_skills = false;
         cfg.load_instructions = false;
         cfg.auto_discover_mcp = false;

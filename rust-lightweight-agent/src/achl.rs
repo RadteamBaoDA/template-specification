@@ -361,6 +361,21 @@ impl VerifiedLaunch {
     pub fn check_entrypoints(&self) -> &BTreeMap<String, Vec<String>> {
         &self.assignment.check_entrypoints
     }
+
+    /// Stricter minimum of manifest `limits.toolCalls` and assignment `limits.maxToolCalls`.
+    pub fn effective_tool_call_limit(&self) -> Option<usize> {
+        let a = self.manifest.limits.tool_calls;
+        let b = self
+            .assignment
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_tool_calls);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
 }
 
 pub fn load_launch(
@@ -729,8 +744,29 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, LaunchEr
     if meta.len() > max_bytes {
         return Err(LaunchError::OversizedEntry);
     }
-    let file = fs::File::open(path).map_err(|_| LaunchError::IoError)?;
-    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| LaunchError::SymlinkOrJunction)?;
+    // Re-validate metadata on the opened handle itself to close the symlink/size TOCTOU window.
+    let fmeta = file.metadata().map_err(|_| LaunchError::IoError)?;
+    if is_symlink_or_reparse(&fmeta) {
+        return Err(LaunchError::SymlinkOrJunction);
+    }
+    if !fmeta.is_file() {
+        return Err(LaunchError::IoError);
+    }
+    if fmeta.len() > max_bytes {
+        return Err(LaunchError::OversizedEntry);
+    }
+    let mut buf = Vec::with_capacity(fmeta.len().min(64 * 1024) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|_| LaunchError::IoError)?;
@@ -752,12 +788,15 @@ fn parse_closed_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, La
 }
 
 /// Strict recursive JSON scanner rejecting duplicate keys at every nesting depth
-/// (including JSON escape equivalence like `"\u0061"` vs `"a"`).
+/// (including JSON escape equivalence like `"\u0061"` vs `"a"`) with bounded recursion depth.
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), LaunchError> {
     let s = std::str::from_utf8(bytes).map_err(|_| LaunchError::InvalidUtf8)?;
     let mut parser = DupKeyScanner {
         bytes: s.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     parser.skip_ws();
     parser.parse_value()?;
@@ -771,6 +810,7 @@ pub fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), LaunchError> {
 struct DupKeyScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> DupKeyScanner<'a> {
@@ -806,11 +846,16 @@ impl<'a> DupKeyScanner<'a> {
     }
 
     fn parse_object(&mut self) -> Result<(), LaunchError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(LaunchError::InvalidAssignment);
+        }
         self.pos += 1; // '{'
         self.skip_ws();
         let mut keys = BTreeSet::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -833,6 +878,7 @@ impl<'a> DupKeyScanner<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 _ => return Err(LaunchError::InvalidAssignment),
@@ -841,10 +887,15 @@ impl<'a> DupKeyScanner<'a> {
     }
 
     fn parse_array(&mut self) -> Result<(), LaunchError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(LaunchError::InvalidAssignment);
+        }
         self.pos += 1; // '['
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -854,6 +905,7 @@ impl<'a> DupKeyScanner<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 _ => return Err(LaunchError::InvalidAssignment),

@@ -152,6 +152,18 @@ impl AchlToolPolicy {
             if FORBIDDEN_ACHL_TOOLS.contains(&lower.as_str()) {
                 return Err(format!("ACHL tool policy forbids tool/alias {name:?}"));
             }
+            if trimmed.starts_with("mcp__") {
+                let Some(digest) = pinned_mcp_schemas.get(trimmed) else {
+                    return Err(format!(
+                        "ACHL tool policy rejects unpinned MCP tool {name:?}: missing schema digest"
+                    ));
+                };
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "ACHL tool policy rejects invalid schema digest for MCP tool {name:?}"
+                    ));
+                }
+            }
             allowed_canonical.insert(trimmed.to_owned());
         }
         let mut required_active = BTreeSet::new();
@@ -960,6 +972,9 @@ impl ToolRegistry {
                     let Some(ref mcp) = self.mcp else {
                         return Err("MCP manager unavailable".into());
                     };
+                    // Refresh live MCP tool declarations before ACHL dispatch so silent
+                    // schema mutations without tools/list_changed cannot bypass pinning.
+                    let _ = mcp.force_refresh_tools(cancel).await;
                     let live_ok = mcp.tools().iter().any(|info| {
                         info.qualified_name == other
                             && canonical_schema_sha256(&info.input_schema)

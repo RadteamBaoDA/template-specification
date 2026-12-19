@@ -1226,35 +1226,20 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                 "Both --achl-assignment and --achl-package are required together".to_owned(),
             );
         };
-        const FORBIDDEN_FLAGS: &[&str] = &[
-            "--bypass-permissions",
-            "--dangerously-skip-permissions",
-            "--permission-mode",
-            "--trust",
-            "--project-trust",
-            "--session",
-            "--system-prompt",
-            "--append-system-prompt",
-            "--skill-dir",
-            "--agent-path",
-            "--mcp-config",
-            "--tools",
-            "--defer-tools",
-            "--models-json",
-            "--api-url",
-            "--model",
-            "--provider",
-            "--api-protocol",
-            "--api-key-env",
-            "--max-turns",
-            "--shell-env",
-            "--allow-shell",
-            "--read-only",
-            "--format",
-        ];
-        for arg in args {
-            if FORBIDDEN_FLAGS.contains(&arg.as_str()) {
-                return Err(format!("Flag {arg} is forbidden in ACHL mode"));
+        // Strict flag allowlist in ACHL mode (rejects all unlisted flags including --flag=val forms).
+        let mut k = 0;
+        while k < args.len() {
+            match args[k].as_str() {
+                "--rpc" => k += 1,
+                "--achl-assignment" | "--achl-package" | "--cwd" => {
+                    if args.get(k + 1).is_none() {
+                        return Err(format!("Flag {} requires a value", args[k]));
+                    }
+                    k += 2;
+                }
+                other => {
+                    return Err(format!("Flag {other} is forbidden in ACHL mode"));
+                }
             }
         }
         const FORBIDDEN_ENVS: &[&str] = &[
@@ -1263,6 +1248,8 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
             "AGENT_MODEL",
             "AGENT_PROVIDER",
             "AGENT_API_PROTOCOL",
+            "AGENT_API_KEY_ENV",
+            "AGENT_EXTRA_HEADERS",
             "AGENT_BYPASS_PERMISSIONS",
             "AGENT_PERMISSION_MODE",
             "AGENT_TRUST_PROJECT",
@@ -1274,6 +1261,14 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
             "ANTHROPIC_API_KEY",
             "DEEPSEEK_API_KEY",
             "ZAI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
         ];
         for key in FORBIDDEN_ENVS {
             if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
@@ -1298,6 +1293,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         provider.max_tokens = Some(route.max_tokens);
         provider.auto_retry = false;
         provider.max_retries = 0;
+        provider.proxy = crate::net::ProxyConfig::default();
         if let Some(ref grant_env) = route.scoped_grant_env {
             provider.api_key = std::env::var(grant_env)
                 .ok()
@@ -1306,16 +1302,14 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         crate::achl::validate_profile(&launch, &provider.active_model_spec())
             .map_err(|e| e.code().to_owned())?;
 
-        let mut selected_tools: Vec<String> = launch
+        // Do NOT inject "read" when a launch is MCP-only; Harness::new clears builtins when empty.
+        let selected_tools: Vec<String> = launch
             .active_tools()
             .iter()
             .chain(launch.deferred_tools().iter())
             .filter(|t| !t.starts_with("mcp__"))
             .cloned()
             .collect();
-        if selected_tools.is_empty() {
-            selected_tools.push("read".to_owned());
-        }
         let deferred_tools: Vec<String> = launch
             .deferred_tools()
             .iter()
