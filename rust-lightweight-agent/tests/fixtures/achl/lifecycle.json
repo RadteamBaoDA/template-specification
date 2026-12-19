@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "expectedDriverRevision": "mock-driver-v1",
+  "note": "SPEC-ACHL-001 T12 disposable lease, fencing, receipt, and cleanup contract cases. Input-only requests are sent to ACHL_CONTRACT_DRIVER; expected assertions stay in tests/achl_lifecycle.rs.",
+  "cases": [
+    {
+      "caseId": "lc-happy-receipt",
+      "input": { "scenario": "happy_receipt", "runId": "r1", "attempt": 1, "allocation": "alloc-1", "generation": 2, "epoch": 1, "expectedSeq": 3, "policyRev": "p1", "deploymentRev": "d1" },
+      "expected": { "disposition": "accepted", "acceptedCount": 1, "doubleCount": false, "contiguousAckSeq": 3, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-reordered-events",
+      "input": { "scenario": "reordered_events", "seqs": [3, 1, 2], "generation": 2, "epoch": 1 },
+      "expected": { "disposition": "accepted", "acceptedCount": 1, "doubleCount": false, "contiguousAckSeq": 3, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-duplicate-events",
+      "input": { "scenario": "duplicate_events", "seqs": [2, 2, 2], "generation": 2, "epoch": 1 },
+      "expected": { "disposition": "deduplicated", "acceptedCount": 1, "doubleCount": false, "contiguousAckSeq": 2, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-kill-upload-race",
+      "input": { "scenario": "kill_upload_race", "seq": 2, "finalUploadCommitted": false, "generation": 2 },
+      "expected": { "disposition": "incomplete", "acceptedCount": 0, "doubleCount": false, "contiguousAckSeq": 2, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-crash-after-commit",
+      "input": { "scenario": "crash_after_commit", "seq": 3, "generation": 2 },
+      "expected": { "disposition": "accepted", "acceptedCount": 1, "doubleCount": false, "rescanRecovered": true, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-lost-queue-wakeup",
+      "input": { "scenario": "lost_queue_wakeup", "seq": 3, "generation": 2 },
+      "expected": { "disposition": "accepted", "acceptedCount": 1, "doubleCount": false, "sweeperRecovered": true, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-stale-generation",
+      "input": { "scenario": "stale_generation", "generation": 1, "currentGeneration": 2, "epoch": 1 },
+      "expected": { "disposition": "rejected", "acceptedCount": 0, "doubleCount": false, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-replay-before-expiry",
+      "input": { "scenario": "replay_before_expiry", "seq": 2, "expired": false },
+      "expected": { "disposition": "deduplicated", "acceptedCount": 1, "doubleCount": false, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-replay-after-expiry",
+      "input": { "scenario": "replay_after_expiry", "seq": 2, "expired": true },
+      "expected": { "disposition": "rejected", "acceptedCount": 0, "doubleCount": false, "collectionGapPersisted": true, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-no-template-no-auto-verify",
+      "input": { "scenario": "no_template", "templateId": null },
+      "expected": { "disposition": "unverified", "acceptedCount": 0, "doubleCount": false, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    },
+    {
+      "caseId": "lc-rejected-projection-gap",
+      "input": { "scenario": "rejected_projection_gap", "reason": "schema_violation" },
+      "expected": { "disposition": "rejected", "acceptedCount": 0, "doubleCount": false, "collectionGapPersisted": true, "stateArchived": false, "capacityReservedUntilAbsence": true, "userCompletionBlocked": false }
+    }
+  ]
+}

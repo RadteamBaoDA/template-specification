@@ -1,116 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseJsonlReplies, requireAbsoluteDriverPath, runDriver } from "./contract-driver-lib.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CASES_DOC = JSON.parse(fs.readFileSync(path.join(HERE, "route-cases.json"), "utf8"));
-
-function isolatedEnv() {
-  const env = {};
-  for (const key of ["PATH", "Path", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME"]) {
-    if (process.env[key] !== undefined) {
-      env[key] = process.env[key];
-    }
-  }
-  return env;
-}
-
-function runDriver(driverPath, requests, { timeoutMs = 15000, maxBytes = 4 * 1024 * 1024 } = {}) {
-  return new Promise((resolve, reject) => {
-    const isJs = /\.(?:mjs|js)$/i.test(driverPath);
-    const cmd = isJs ? process.execPath : driverPath;
-    const args = isJs ? [driverPath] : [];
-    const child = spawn(cmd, args, {
-      shell: false,
-      env: isolatedEnv(),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(val);
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      finish(reject, new Error(`driver timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    child.stdin.on("error", () => {});
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-      if (Buffer.byteLength(stdout, "utf8") > maxBytes) {
-        child.kill("SIGKILL");
-        finish(reject, new Error(`driver stdout exceeded ${maxBytes} bytes`));
-      }
-    });
-    child.stderr.on("data", (chunk) => {
-      if (stderr.length < 4096) {
-        stderr += chunk;
-      }
-    });
-    child.on("error", (err) => finish(reject, err));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        return finish(reject, new Error(`driver exited with ${code}: ${stderr}`));
-      }
-      finish(resolve, stdout);
-    });
-    for (const req of requests) {
-      child.stdin.write(JSON.stringify(req) + "\n");
-    }
-    child.stdin.end();
-  });
-}
 
 function isNonNegInt(n) {
   return typeof n === "number" && Number.isInteger(n) && n >= 0;
 }
 
 function validateDriverOutput(rawStdout, casesDoc, { allowLive = false } = {}) {
-  const lines = rawStdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const replies = parseJsonlReplies(rawStdout, casesDoc.cases, casesDoc.expectedDriverRevision);
   const expectedMap = new Map(casesDoc.cases.map((c) => [c.caseId, c]));
   const profileMap = new Map((casesDoc.profiles ?? []).map((p) => [p.profileId, p]));
-  const seen = new Set();
-  const replies = [];
 
-  for (const line of lines) {
-    let reply;
-    try {
-      reply = JSON.parse(line);
-    } catch {
-      throw new Error(`malformed JSONL reply: ${line}`);
-    }
-    if (reply.schema !== 1) {
-      throw new Error(`unexpected schema ${reply.schema}`);
-    }
-    if (!expectedMap.has(reply.caseId)) {
-      throw new Error(`unknown caseId: ${reply.caseId}`);
-    }
-    if (seen.has(reply.caseId)) {
-      throw new Error(`duplicate caseId: ${reply.caseId}`);
-    }
-    seen.add(reply.caseId);
-
+  for (const reply of replies) {
     const exp = expectedMap.get(reply.caseId);
-    if (reply.driverRevision !== casesDoc.expectedDriverRevision) {
-      throw new Error(`stale driver revision for ${reply.caseId}: ${reply.driverRevision}`);
-    }
-    if (!Array.isArray(reply.reasonCodes)) {
-      throw new Error(`reasonCodes must be an array on ${reply.caseId}`);
-    }
     const isMockSignal =
       String(reply.driverRevision ?? "").startsWith("mock-") ||
       reply.reasonCodes.some((code) => String(code).startsWith("MOCK_"));
@@ -204,13 +114,6 @@ function validateDriverOutput(rawStdout, casesDoc, { allowLive = false } = {}) {
         throw new Error(`missing separate solver/editor/judge versions on ${reply.caseId}`);
       }
     }
-    replies.push(reply);
-  }
-
-  for (const c of casesDoc.cases) {
-    if (!seen.has(c.caseId)) {
-      throw new Error(`missing case reply: ${c.caseId}`);
-    }
   }
   return replies;
 }
@@ -297,11 +200,7 @@ test("runDriver enforces hard timeout on hanging driver", async () => {
 });
 
 test("ACHL_CONTRACT_DRIVER passes all 25 solver x workload cells plus 7 negative cases", async () => {
-  const driverPath = process.env.ACHL_CONTRACT_DRIVER;
-  assert.ok(
-    driverPath && path.isAbsolute(driverPath) && fs.existsSync(driverPath),
-    "ACHL_CONTRACT_DRIVER must be set to an existing absolute driver path",
-  );
+  const driverPath = requireAbsoluteDriverPath();
   assert.equal(CASES_DOC.profiles.length, 5);
   assert.equal(CASES_DOC.workloads.length, 5);
   assert.equal(CASES_DOC.cases.filter((c) => c.operation === "qualify_cell").length, 25);
