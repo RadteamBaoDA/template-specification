@@ -529,6 +529,8 @@ export class RunLifecycle {
     const { store, sandbox } = this.deps;
     const session = store.getSession(sessionId);
     if (!session) return null;
+    // No create was ever sent and no id is stored: there is nothing to look up, so an unreachable server cannot hold the slot.
+    if (session.createRequestedAt === null && session.sandboxId === null) return null;
     let found: string[];
     try {
       found = await sandbox.findByRun(sessionId);

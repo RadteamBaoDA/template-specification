@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import {
+  ACTIVE,
   ApiError,
+  cleanupHint,
+  shouldAdopt,
+  slotBusyMessage,
   getSession,
   listSessions,
   openEvents,
@@ -23,8 +27,6 @@ interface Props {
 type RunAction = { type: "reset" } | { type: "event"; event: UiEvent };
 const runReducer = (state: UiState, action: RunAction): UiState =>
   action.type === "reset" ? initialState : applyEvent(state, action.event);
-
-const ACTIVE = new Set(["starting", "running", "waiting", "cleaning"]);
 
 export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenProviders }: Props) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -49,8 +51,8 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
       .then((list) => {
         setSessions(list);
         setSessionsError(null);
-        // Reload during an active run: reattach to the newest run (list is newest first).
-        if (adoptActive && list[0] && ACTIVE.has(list[0].status)) setActiveId((cur) => cur ?? list[0].id);
+        // Reload during an active run or a pending cleanup: reattach to the newest run (list is newest first).
+        if (adoptActive && shouldAdopt(list[0])) setActiveId((cur) => cur ?? list[0].id);
       })
       .catch((err: unknown) => setSessionsError(err instanceof Error ? err.message : "Could not load runs."));
 
@@ -60,8 +62,10 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
 
   // After run.finished, cleanup may still be pending: poll the session until it is done.
   const [polledCleanup, setPolledCleanup] = useState<string | null>(null);
+  const [polledReason, setPolledReason] = useState<string | null>(null);
   useEffect(() => {
     setPolledCleanup(null);
+    setPolledReason(null);
     if (activeId === null || !run.finished || run.cleanup === "done") return;
     const id = activeId;
     let stopped = false;
@@ -70,6 +74,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
         .then((s) => {
           if (stopped || !s.cleanup) return;
           setPolledCleanup(s.cleanup);
+          setPolledReason(s.cleanupReason ?? null);
           if (s.cleanup === "done") {
             clearInterval(timer);
             void refreshSessions();
@@ -146,6 +151,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   }, [pendingKey]);
 
   const activeSession = sessions.find((s) => s.id === activeId);
+  const cleanupNote = cleanupPending ? cleanupHint(polledReason ?? activeSession?.cleanupReason) : null;
   // Locked while sending, or while the selected run has not reached run.finished and the list still shows it active.
   const running = sending || cleanupPending || (activeId !== null && !run.finished && (activeSession === undefined || ACTIVE.has(activeSession.status)));
   const hasProvider = providers.length > 0 && selectedProviderId !== null;
@@ -161,11 +167,13 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
       setActiveId(id);
       void refreshSessions();
     } catch (err) {
-      setActionError(
-        err instanceof ApiError && err.status === 409
-          ? "A run is already active. Wait for it to finish."
-          : "Could not start the run.",
-      );
+      if (err instanceof ApiError && err.status === 409) {
+        // The newest run's pending-cleanup reason (if any) says why the slot is still taken.
+        const list = await listSessions().catch(() => [] as SessionSummary[]);
+        setActionError(slotBusyMessage(list));
+      } else {
+        setActionError("Could not start the run.");
+      }
     } finally {
       setSending(false);
     }
@@ -199,7 +207,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   }
 
   const statusText = actionError ?? connectionError ?? (run.finished
-      ? `Run finished: ${run.outcome ?? "unknown"}${cleanupPending ? ". Waiting for sandbox cleanup before a new run can start." : ""}`
+      ? `Run finished: ${run.outcome ?? "unknown"}${cleanupPending ? `. Waiting for sandbox cleanup before a new run can start${cleanupNote ? `: ${cleanupNote}` : "."}` : ""}`
       : running
         ? "Run in progress."
         : "");
@@ -320,7 +328,11 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
               />
             </label>
             <div className="actions">
-              {running ? (
+              {cleanupPending ? (
+                <button type="submit" disabled>
+                  Send
+                </button>
+              ) : running ? (
                 <button type="button" className="danger" onClick={() => void stop()}>
                   Stop
                 </button>
@@ -338,6 +350,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
           <h2>Sandbox</h2>
           <p>Outcome: {run.finished ? (run.outcome ?? "unknown") : "pending"}</p>
           <p>Cleanup: {cleanup ?? (run.finished ? "unknown" : "pending")}</p>
+          {cleanupNote && <p>{cleanupNote}</p>}
           <p>Status: {run.status ?? "pending"}</p>
           <ol aria-label="Status timeline">
             {run.timeline.map((t) => (

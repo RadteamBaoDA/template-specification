@@ -417,6 +417,7 @@ describe("run lifecycle, cleanup and recovery", () => {
 
   it("I5a: startServers settles unfinished sessions before listening, so an immediate send is 409", async () => {
     const sid = fx.store.reserveSession(providerId, "left over");
+    fx.store.setCreateRequestedAt(sid, now); // a create was sent before the crash, so reconciliation must look the label up
     sandbox.findByRun = () => new Promise<string[]>(() => {});
     const running = startServers(fx.settings, grants, undefined, { sandbox, clock: () => now, retryMs: 1e9 });
     try {
@@ -495,6 +496,19 @@ describe("run lifecycle, cleanup and recovery", () => {
     expect(detail.body).toMatchObject({ cleanup: "pending", cleanupReason: "ambiguous_create_wait" });
   });
 
+  it("M5: a run that never created anything releases the slot even while OpenSandbox is down", async () => {
+    sandbox.findFails = true;
+    vi.spyOn(fx.store, "resolve").mockImplementation(() => {
+      throw new Error("provider endpoint is no longer allowed");
+    });
+    const { runs, store } = boot();
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(statusOf(store, sid)).toMatchObject({ outcome: "failed", errorCode: "provider_failed", cleanup: "done", cleanupReason: null });
+    expect(sandbox.findCalls).toEqual([]);
+    expect(() => runs.reserve(providerId, "next")).not.toThrow();
+  });
+
   it("times out during startup, reports timeout and still cleans up", async () => {
     sandbox.provisionImpl = (_id, opts) => new Promise((_resolve, reject) => opts.signal.addEventListener("abort", () => reject(new Error("aborted"))));
     const { runs, store } = boot(fx.store, { startupMs: 40 });
@@ -525,7 +539,7 @@ describe("run lifecycle, cleanup and recovery", () => {
     await until(() => statusOf(store, sid).finishedAt !== null);
 
     expect(statusOf(store, sid)).toMatchObject({ outcome: "failed", errorCode: "sandbox_create_failed", cleanup: "done" });
-    expect(sandbox.findCalls).toContain(sid);
+    expect(sandbox.findCalls).toEqual([]); // a definite create failure left nothing to look up
     expect(sandbox.provisions).toEqual([]);
     expect(sockets).toEqual([]);
   });

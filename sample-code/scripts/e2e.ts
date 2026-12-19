@@ -1,22 +1,20 @@
 // E2E launcher. Default mode uses explicit test doubles for the sandbox and the agent transport.
 // --live-sandbox runs preflight first and never falls back to a double. Neither mode calls a real model or benchmark.
 import { spawn } from "node:child_process";
-import type { Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_SANDBOX_IMAGE, loadSettings, sandboxClientConfig, type Settings } from "../app/config.js";
+import { DEFAULT_SANDBOX_IMAGE, loadSettings, proxyPortFor, sandboxClientConfig, type Settings } from "../app/config.js";
 import { startServers } from "../app/main.js";
 import { createSandboxClient, type SandboxClient } from "../app/sandbox.js";
 import { ProviderStore } from "../app/store.js";
-import { serveStaticOn } from "../app/static.js";
 import { existsSync } from "node:fs";
 import { runPreflight } from "./preflight.js";
-import { scriptedSandbox, scriptedSocketFactory, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
-import { startScriptedProvider } from "../tests/scripted-provider.js";
+import { scriptedSandbox, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
+import { startScriptedProvider, type ScriptedProvider } from "../tests/scripted-provider.js";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // Non-routable fixture endpoint: allowlisted for the URL-change check, never contacted.
@@ -107,6 +105,9 @@ async function main(): Promise<number> {
   const live = process.argv.slice(2).includes("--live-sandbox");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runDir = join(ROOT, "reports", `e2e-${stamp}`);
+  // Checked before anything starts. AGENT_E2E_WEB_DIST only moves this check (the backend serves web/dist); it exists so the guard is testable.
+  const webDist = process.env.AGENT_E2E_WEB_DIST ?? join(ROOT, "web", "dist");
+  if (!existsSync(join(webDist, "index.html"))) throw new Error(`web/dist is missing (${webDist}); run npm --prefix web run build`);
 
   if (live) {
     // Preflight first: any failure stops here. Nothing below runs against a double in live mode.
@@ -116,51 +117,62 @@ async function main(): Promise<number> {
   }
 
   mkdirSync(runDir, { recursive: true });
-  const dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-"));
-  const provider = await startScriptedProvider();
-  const operatorToken = live ? (process.env.AGENT_OPERATOR_TOKEN ?? "") : randomBytes(32).toString("hex");
-  const proxyPort = live ? Number(process.env.AGENT_PROXY_PORT ?? (await freePort())) : await freePort();
-  const mgmtPort = await freePort();
-  const settings: Settings = live
-    ? {
-        ...loadSettings({ ...process.env, AGENT_DB_PATH: join(dataDir, "agent.sqlite"), AGENT_PROXY_PORT: String(proxyPort), AGENT_MGMT_PORT: String(mgmtPort) }),
-        allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
-        trustedLocalUrls: [provider.baseUrl],
-      }
-    : {
-        operatorToken,
-        masterKey: randomBytes(32),
-        dbPath: join(dataDir, "agent.sqlite"),
-        allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
-        trustedLocalUrls: [provider.baseUrl],
-        proxyHost: "127.0.0.1",
-        proxyPort,
-        mgmtPort,
-        proxyPublicUrl: `http://127.0.0.1:${proxyPort}/v1`,
-        // Unused by the test double; present so the shape matches loadSettings.
-        openSandboxDomain: "127.0.0.1:1",
-        openSandboxProtocol: "http",
-        sandboxImage: DEFAULT_SANDBOX_IMAGE,
-      };
-  const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
-  console.log(`runtime: ${runtimeLabel}`);
-  console.log(`provider: scripted local OpenAI-compatible server (no external model)`);
-  console.log(`evidence: ${runDir}`);
-
-  const scripted = scriptedSandbox();
-  const verifier = live
-    ? createSandboxClient(sandboxClientConfig(settings))
-    : scripted;
-  const running = startServers(settings, undefined, undefined, live ? {} : { sandbox: scripted, socketFactory: scriptedSocketFactory });
-  // The built UI is served by the management listener, same origin as the API. Build first: npm --prefix web run build.
-  const webDist = join(ROOT, "web", "dist");
-  if (!existsSync(join(webDist, "index.html"))) throw new Error("web/dist is missing; run npm --prefix web run build");
-  serveStaticOn(running.servers[0] as Server, webDist);
-  const reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
-  const baseUrl = `http://127.0.0.1:${mgmtPort}`;
+  let dataDir: string | null = null;
+  let provider: ScriptedProvider | null = null;
+  let running: ReturnType<typeof startServers> | null = null;
+  let reader: ProviderStore | null = null;
   let code = 1;
-  const summary: Record<string, unknown> = { mode: live ? "live-sandbox" : "default", runtime: runtimeLabel, startedAt: new Date().toISOString() };
+  const summary: Record<string, unknown> = { mode: live ? "live-sandbox" : "default", startedAt: new Date().toISOString() };
   try {
+    dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-"));
+    provider = await startScriptedProvider();
+    // The backend is always an isolated, per-run instance: its credentials are fresh and never the operator's real ones,
+    // so Playwright traces and reports cannot contain them.
+    const operatorToken = randomBytes(32).toString("hex");
+    const masterKey = randomBytes(32);
+    const proxyPort = proxyPortFor(process.env) ?? (await freePort());
+    const mgmtPort = await freePort();
+    const settings: Settings = live
+      ? {
+          ...loadSettings({
+            ...process.env,
+            AGENT_OPERATOR_TOKEN: operatorToken,
+            AGENT_MASTER_KEY_B64: masterKey.toString("base64"),
+            AGENT_DB_PATH: join(dataDir, "agent.sqlite"),
+            AGENT_PROXY_PORT: String(proxyPort),
+            AGENT_MGMT_PORT: String(mgmtPort),
+          }),
+          allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
+          trustedLocalUrls: [provider.baseUrl],
+        }
+      : {
+          operatorToken,
+          masterKey,
+          dbPath: join(dataDir, "agent.sqlite"),
+          allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
+          trustedLocalUrls: [provider.baseUrl],
+          proxyHost: "127.0.0.1",
+          proxyPort,
+          mgmtPort,
+          proxyPublicUrl: `http://127.0.0.1:${proxyPort}/v1`,
+          // Unused by the test double; present so the shape matches loadSettings.
+          openSandboxDomain: "127.0.0.1:1",
+          openSandboxProtocol: "http",
+          sandboxImage: DEFAULT_SANDBOX_IMAGE,
+        };
+    const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
+    summary.runtime = runtimeLabel;
+    console.log(`runtime: ${runtimeLabel}`);
+    console.log(`provider: scripted local OpenAI-compatible server (no external model)`);
+    console.log(`evidence: ${runDir}`);
+
+    const scripted = scriptedSandbox();
+    const verifier = live ? createSandboxClient(sandboxClientConfig(settings)) : scripted;
+    // The built UI is served by the management listener, same origin as the API (createApp mounts web/dist).
+    running = startServers(settings, undefined, undefined, live ? {} : { sandbox: scripted, socketFactory: scripted.socketFactory });
+    reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+    const baseUrl = `http://127.0.0.1:${mgmtPort}`;
+
     await waitReady(baseUrl, settings.operatorToken);
     const seed = await fetch(`${baseUrl}/api/providers`, {
       method: "POST",
@@ -184,6 +196,11 @@ async function main(): Promise<number> {
     summary.playwrightJson = reportJson;
     summary.playwrightHtml = join(runDir, "playwright-html");
     summary.providerRequests = provider.requests();
+    // Every model call must have crossed the real scoped proxy; zero means the agent side bypassed it.
+    if (provider.requests() === 0) {
+      process.stderr.write("e2e failed: the scripted provider saw no requests, so the model proxy was not exercised\n");
+      code = code || 1;
+    }
 
     const sessions = await verifyNoSandboxes(reader, verifier, baseUrl, settings.operatorToken);
     summary.sessions = sessions;
@@ -194,11 +211,15 @@ async function main(): Promise<number> {
     if (!live) summary.testDoubleSandboxesLive = scripted.live().length;
   } finally {
     summary.finishedAt = new Date().toISOString();
-    writeFileSync(join(runDir, "summary.json"), JSON.stringify(summary, null, 2));
-    reader.close();
-    await running.close();
-    await provider.close();
-    rmSync(dataDir, { recursive: true, force: true });
+    try {
+      writeFileSync(join(runDir, "summary.json"), JSON.stringify(summary, null, 2));
+    } catch {
+      // evidence is best effort; teardown below must still run
+    }
+    reader?.close();
+    await running?.close().catch(() => undefined);
+    await provider?.close().catch(() => undefined);
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   }
   return code;
 }

@@ -12,6 +12,12 @@ test("send, approve the permission once, and read the answer exactly once", asyn
   await expect(answer(page)).toHaveText("hello");
   await expect(answer(page)).toHaveCount(1);
   await expect(page.getByText("Run finished: completed")).toBeVisible();
+  // The tool call went through the permission gate and finished cleanly.
+  await expect(page.locator("details.tool summary")).toHaveText("write · finished");
+  // Usage is summed over both model calls (30+40 in, 5+12 out) as streamed through the scoped proxy.
+  await expect(page.getByText("Input tokens: 70")).toBeVisible();
+  await expect(page.getByText("Output tokens: 17")).toBeVisible();
+  await expect(page.getByText("Cleanup: done")).toBeVisible({ timeout: 60_000 });
 });
 
 test("two tabs on one permission: one reply reaches the agent, the stale one gets 409", async ({ page }) => {

@@ -32,9 +32,31 @@ export interface SessionSummary {
   prompt: string;
   status: string;
   outcome?: string | null;
-  cleanup?: string;
+  cleanup?: string | null;
+  /** Sanitized reason a pending cleanup is not done yet. */
+  cleanupReason?: string | null;
   /** Epoch milliseconds. */
   createdAt?: number;
+}
+
+export const ACTIVE = new Set(["starting", "running", "waiting", "cleaning"]);
+
+const CLEANUP_HINTS: Record<string, string> = {
+  opensandbox_unreachable: "OpenSandbox unreachable; retrying cleanup",
+  destroy_unconfirmed: "Sandbox deletion not yet confirmed; retrying",
+  ambiguous_create_wait: "Sandbox creation outcome unknown; waiting up to ~21 min before reuse",
+};
+
+/** Operator-facing text for a pending-cleanup reason; null when there is none or it is unknown. */
+export const cleanupHint = (reason: string | null | undefined): string | null => (reason ? (CLEANUP_HINTS[reason] ?? null) : null);
+
+/** Reload: reattach to the newest run while it is active or its sandbox cleanup is still pending. */
+export const shouldAdopt = (s: SessionSummary | undefined): boolean => !!s && (ACTIVE.has(s.status) || s.cleanup === "pending");
+
+/** Text for a 409 slot_busy: names the pending cleanup reason when the newest run has one. */
+export function slotBusyMessage(sessions: SessionSummary[]): string {
+  const hint = sessions[0]?.cleanup === "pending" ? cleanupHint(sessions[0].cleanupReason) : null;
+  return hint ? `Previous run's sandbox cleanup is pending: ${hint}` : "A run is already active. Wait for it to finish.";
 }
 
 /** Fired on any 401 from the management API so the shell can show the login screen. */

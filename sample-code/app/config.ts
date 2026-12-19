@@ -75,6 +75,14 @@ function list(value: string | undefined): string[] {
     .filter((item) => item.length > 0);
 }
 
+// Port the proxy listener must use so it matches AGENT_PROXY_PUBLIC_URL; null when neither variable is set.
+export function proxyPortFor(env: NodeJS.ProcessEnv): number | null {
+  if (env.AGENT_PROXY_PORT) return Number(env.AGENT_PROXY_PORT);
+  if (!env.AGENT_PROXY_PUBLIC_URL) return null;
+  const url = new URL(env.AGENT_PROXY_PUBLIC_URL);
+  return Number(url.port || (url.protocol === "https:" ? 443 : 80));
+}
+
 // Reads operator settings from the environment. Secrets are never logged or echoed.
 export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   const operatorToken = env.AGENT_OPERATOR_TOKEN ?? "";

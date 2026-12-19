@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -17,7 +19,14 @@ function closedPort(): Promise<number> {
   });
 }
 
-function runLauncher(args: string[], env: NodeJS.ProcessEnv): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+// Kills the whole tree: the launcher runs through a shell, and a hung launcher must not outlive the test.
+function killTree(pid: number | undefined): void {
+  if (pid === undefined) return;
+  if (process.platform === "win32") spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true });
+  else process.kill(pid, "SIGKILL");
+}
+
+function runLauncher(args: string[], env: NodeJS.ProcessEnv, limitMs = 90_000): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve, reject) => {
     const child = spawn("npx", ["tsx", "scripts/e2e.ts", ...args], {
       cwd: ROOT,
@@ -27,23 +36,51 @@ function runLauncher(args: string[], env: NodeJS.ProcessEnv): Promise<{ exitCode
     });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
+    const guard = setTimeout(() => {
+      timedOut = true;
+      killTree(child.pid);
+    }, limitMs);
     child.stdout.on("data", (d) => (stdout += String(d)));
     child.stderr.on("data", (d) => (stderr += String(d)));
     child.once("error", reject);
-    child.once("close", (exitCode) => resolve({ exitCode, stdout, stderr }));
+    child.once("close", (exitCode) => {
+      clearTimeout(guard);
+      resolve({ exitCode, stdout, stderr, timedOut });
+    });
   });
 }
 
 describe("live-sandbox launcher boundary", () => {
   it("fails preflight without falling back to a mock", async () => {
     const port = await closedPort();
-    const result = await runLauncher(["--live-sandbox"], {
-      OPEN_SANDBOX_DOMAIN: `127.0.0.1:${port}`,
-      OPEN_SANDBOX_API_KEY: "",
-    });
+    const dist = mkdtempSync(join(tmpdir(), "e2e-dist-"));
+    writeFileSync(join(dist, "index.html"), "<!doctype html>");
+    let result;
+    try {
+      result = await runLauncher(["--live-sandbox"], {
+        OPEN_SANDBOX_DOMAIN: `127.0.0.1:${port}`,
+        OPEN_SANDBOX_API_KEY: "",
+        AGENT_E2E_WEB_DIST: dist,
+      });
+    } finally {
+      rmSync(dist, { recursive: true, force: true });
+    }
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr).toMatch(/preflight/i);
     expect(result.stdout).not.toMatch(/mock started/i);
     expect(result.stderr).not.toMatch(/mock started/i);
+    expect(result.stdout).not.toMatch(/test-double/i);
+    expect(result.stderr).not.toMatch(/test-double/i);
   }, 120_000);
+
+  it("fails fast naming web/dist when the UI build is missing, without hanging", async () => {
+    const missing = join(tmpdir(), `e2e-no-dist-${Date.now()}`);
+    for (const args of [[], ["--live-sandbox"]]) {
+      const result = await runLauncher(args, { AGENT_E2E_WEB_DIST: missing }, 30_000);
+      expect(result.timedOut).toBe(false);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toMatch(/dist/i);
+    }
+  }, 90_000);
 });

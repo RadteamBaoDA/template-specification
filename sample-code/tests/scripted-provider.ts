@@ -1,4 +1,4 @@
-// TEST DOUBLE: a scripted OpenAI-compatible chat-completions server for live-sandbox E2E only.
+// TEST DOUBLE: a scripted OpenAI-compatible chat-completions server used by both E2E modes (default and --live-sandbox).
 // Not a model. Behaviour is chosen from the request, never from a real model. Listens on 127.0.0.1 only.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -53,7 +53,7 @@ export async function startScriptedProvider(): Promise<ScriptedProvider> {
       if (scenario === "tool") return toolCall(res);
       if (scenario === "final") return finalAnswer(res, body.messages ?? []);
       if (scenario === "echo") return echoAnswer(res);
-      return slowStream(req, res, scenario === "slow-finish");
+      return slowStream(res, scenario === "slow-finish");
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -100,7 +100,7 @@ function echoAnswer(res: ServerResponse): void {
 }
 
 // Streams one chunk every 250 ms. Ends only for slow-finish; otherwise runs until the client goes away.
-function slowStream(req: IncomingMessage, res: ServerResponse, finish: boolean): void {
+function slowStream(res: ServerResponse, finish: boolean): void {
   const id = "chatcmpl-slow";
   let n = 0;
   const timer = setInterval(() => {
@@ -114,6 +114,6 @@ function slowStream(req: IncomingMessage, res: ServerResponse, finish: boolean):
     } else if (!finish) sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "." }, finish_reason: null }] });
     n++;
   }, 250);
-  req.on("close", () => clearInterval(timer));
+  // Only the response closing means the client went away: a request "close" fires as soon as the body is read.
   res.on("close", () => clearInterval(timer));
 }

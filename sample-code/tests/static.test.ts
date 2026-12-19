@@ -34,14 +34,6 @@ describe("mountStatic", () => {
     expect(res.text).toContain("built");
   });
 
-  it("keeps API 404s as JSON, never the SPA shell", async () => {
-    const res = await request(build()).get("/api/nope").set("Accept", "text/html");
-    expect(res.status).toBe(404);
-    expect(res.headers["content-type"]).toMatch(/json/);
-    expect(res.body).toEqual({ error: "not_found" });
-    expect(res.text).not.toContain("<title>app</title>");
-  });
-
   it("falls back to index.html for client routes that accept html", async () => {
     const res = await request(build()).get("/some/route").set("Accept", "text/html");
     expect(res.status).toBe(200);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadSettings, resolveOpenSandbox, sandboxClientConfig } from "../app/config.js";
+import { loadSettings, proxyPortFor, resolveOpenSandbox, sandboxClientConfig } from "../app/config.js";
 
 const base = {
   AGENT_OPERATOR_TOKEN: "x".repeat(32),
@@ -59,5 +59,15 @@ describe("sandboxClientConfig probe targets (I2)", () => {
 
   it("rejects an IPv6 proxy URL with a clear error", () => {
     expect(() => sandboxClientConfig(settings("http://[::1]:8788/v1"))).toThrow(/IPv6/);
+  });
+});
+
+describe("proxyPortFor (M3): the proxy listener must match the URL the sandbox is told to use", () => {
+  it("prefers AGENT_PROXY_PORT, then the public URL's port, then null (caller picks a free port)", () => {
+    expect(proxyPortFor({ AGENT_PROXY_PORT: "9100", AGENT_PROXY_PUBLIC_URL: "http://h:9200/v1" })).toBe(9100);
+    expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "http://host.docker.internal:9200/v1" })).toBe(9200);
+    expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "https://proxy.example/v1" })).toBe(443);
+    expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "http://proxy.example/v1" })).toBe(80);
+    expect(proxyPortFor({})).toBeNull();
   });
 });

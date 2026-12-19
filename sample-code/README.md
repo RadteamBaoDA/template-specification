@@ -67,7 +67,7 @@ Validation: `loadSettings` rejects a short operator token, a master key that is 
 AGENT_SANDBOX_IMAGE=agent-sample-rust:local scripts/build-image.sh
 ```
 
-The script builds `Dockerfile.sandbox` from the read-only `rust-lightweight-agent` checkout beside this repo. It needs Docker. The image runs `wss-serve` as an isolated, non-root workspace; the backend overrides the default `--help` command per run.
+The script builds `Dockerfile.sandbox` from the read-only `rust-lightweight-agent` checkout at the repository root (`../rust-lightweight-agent` relative to `sample-code/`, as `scripts/build-image.sh` resolves it). It needs Docker. The image runs `wss-serve` as an isolated, non-root workspace; the backend overrides the default `--help` command per run.
 
 ## 5. OpenSandbox server prerequisites (unverified)
 
@@ -97,7 +97,7 @@ npx tsx --env-file=.env app/main.ts   # same as `npm run dev` plus .env (unverif
 
 It prints `management and proxy listening`. Open `http://127.0.0.1:8787` and sign in with the operator credential. For the Vite dev server, run `npm --prefix web run dev` and sign in at its address; it proxies `/api` to the management port.
 
-Startup first settles interrupted runs and retries pending cleanups. Both listeners open only after that, so a send right after restart gets 409 until the slot is released.
+Before the listeners open, startup synchronously settles interrupted sessions (marks them `failed`/`interrupted` with cleanup pending), so admission is already closed for their slots. Reconciling pending cleanups and the scheduled retries then run concurrently with listening; a send gets 409 until each slot is released.
 
 ## 8. Teardown and recovery
 
@@ -128,12 +128,12 @@ Run the unit suite with `npm test` and the web suite with `npm --prefix web test
 | AC-04 | Tool permission; operator approves twice | `web/e2e/chat.spec.ts` "two tabs on one permission" (one reply, stale reply 409); `tests/agent.test.ts` "forwards one decision, rejects invalid, duplicate and unknown replies" | Verified (default E2E + unit) |
 | AC-05 | Slow create; Stop before readiness | `tests/lifecycle.test.ts` "I1/AC-05: Stop right after create ..." and "cancels and destroys when stop arrives during provision" | Verified (unit with fake sandbox) |
 | AC-06 | Delete failed; backend restarts | `tests/lifecycle.test.ts` "keeps the slot busy after a failed delete ... (AC-06)" and "marks an interrupted running session failed ..." | Verified (unit with fake sandbox) |
-| AC-07 | Real sandbox and scripted provider; browser tool round trip; verified cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | **Unverified**: no OpenSandbox server or Docker engine on the dev host |
+| AC-07 | Real sandbox and scripted provider; browser tool round trip (tool finished, usage 70/17, cleanup done, proxy exercised); verified cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | **Unverified**: no OpenSandbox server or Docker engine on the dev host |
 | AC-08 | Missing Docker or OpenSandbox; live start | `tests/e2e-boundary.test.ts` (exit != 0, stderr `preflight failed: ...`, no "mock started") | Verified |
 
-Default E2E output (`npm run e2e`) prints `runtime: test-double sandbox+agent`. That mode uses a fake sandbox and a scripted agent transport (`tests/scripted-agent.ts`), and a local scripted OpenAI-compatible provider (`tests/scripted-provider.ts`) that is never called. It proves browser behaviour, not agent or model quality.
+Default E2E output (`npm run e2e`) prints `runtime: test-double sandbox+agent`. That mode uses a fake sandbox and a scripted agent transport (`tests/scripted-agent.ts`), and a local scripted OpenAI-compatible provider (`tests/scripted-provider.ts`). The scripted agent keeps the scoped proxy URL, bearer and model it is provisioned with and streams every model call through the real model proxy to that provider (the launcher fails if the provider saw no request, and records `providerRequests` in `summary.json`). It proves browser behaviour and the proxy path, not agent or model quality.
 
-Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonzero on failure with no fallback to a double. On a configured host it starts the real backend, the real Rust agent in a sandbox, and the scripted provider. It records the sandbox IDs in `summary.json` and checks that each run's label has no remaining sandbox.
+Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonzero on failure with no fallback to a double. On a configured host it starts the real backend, the real Rust agent in a sandbox, and the scripted provider. Both modes run an isolated backend with a fresh per-run operator token and master key, so Playwright traces and reports never contain real credentials; the proxy listens on the port of `AGENT_PROXY_PUBLIC_URL` (or `AGENT_PROXY_PORT`). It records the sandbox IDs in `summary.json` and checks that each run's label has no remaining sandbox.
 
 ## 10. Blocked and unverified
 
