@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,8 +11,17 @@ import { SEED_CATALOG, type Template } from "../../app/achl/templates.js";
 import { buildAssignment, buildPackage, type RouteBinding, type TaskContract } from "../../app/achl/packages.js";
 
 const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
-const MAIN_RUST_BIN = "D:/Project/AIProject/template-specification/rust-lightweight-agent/target/debug/rust-lightweight-agent.exe";
-const RUST_BIN = process.env.ACHL_RUST_BIN || MAIN_RUST_BIN;
+// Real binary: ACHL_RUST_BIN, else the repo's debug build (repo root = nearest ancestor holding a built rust-lightweight-agent/).
+function findRustBin(): string {
+  if (process.env.ACHL_RUST_BIN) return process.env.ACHL_RUST_BIN;
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i++, dir = dirname(dir)) {
+    const bin = join(dir, "rust-lightweight-agent/target/debug/rust-lightweight-agent" + (process.platform === "win32" ? ".exe" : ""));
+    if (existsSync(bin)) return bin; // worktrees fall through to the main checkout's build
+  }
+  return "";
+}
+const RUST_BIN = findRustBin();
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -41,19 +50,21 @@ function seededFragments(): Record<string, string> {
   return out;
 }
 
-const TEMPLATE = (JSON.parse(readFileSync(join(SEED_ROOT, "templates.json"), "utf8")) as { templates: Template[] }).templates.find(
-  (t) => t.id === "jobbench_professional",
-)!;
+const TEMPLATES = (JSON.parse(readFileSync(join(SEED_ROOT, "templates.json"), "utf8")) as { templates: Template[] }).templates;
+const TEMPLATE = TEMPLATES.find((t) => t.id === "jobbench_professional")!;
 
-const CONTRACT: TaskContract = {
-  templateId: TEMPLATE.id,
-  family: TEMPLATE.family,
-  language: TEMPLATE.language,
-  constraints: TEMPLATE.constraints,
-  outputContract: TEMPLATE.outputContract,
-  requiredChecks: TEMPLATE.requiredChecks,
-  sourceHandles: [],
-};
+function contractOf(t: Template): TaskContract {
+  return {
+    templateId: t.id,
+    family: t.family,
+    language: t.language,
+    constraints: t.constraints,
+    outputContract: t.outputContract,
+    requiredChecks: t.requiredChecks,
+    sourceHandles: [],
+  };
+}
+const CONTRACT = contractOf(TEMPLATE);
 
 function packageInput(overrides: Partial<Parameters<typeof buildPackage>[1]> = {}): Parameters<typeof buildPackage>[1] {
   const frags = seededFragments();
@@ -98,17 +109,23 @@ const ROUTE: RouteBinding = {
   scopedGrantEnv: "ACHL_GRANT",
 };
 
-function assignmentFor(dataDir: string, digest: string, entries: ReturnType<typeof buildPackage>["entries"]): string {
+function assignmentFor(
+  dataDir: string,
+  digest: string,
+  entries: ReturnType<typeof buildPackage>["entries"],
+  t: Template = TEMPLATE,
+  tools: string[] = ["read", "write"],
+): string {
   return buildAssignment({
     binding: "binding-test-1",
     expiresAt: Math.floor(Date.now() / 1000) + 3600,
     packageDigest: digest,
     entries,
-    contract: CONTRACT,
-    route: ROUTE,
-    allowedTools: ["read", "write"],
+    contract: contractOf(t),
+    route: { ...ROUTE, language: t.language },
+    allowedTools: tools,
     limits: { maxTurns: 20, maxRepairs: 1, maxDelegates: 0, maxToolCalls: 10 },
-    family: TEMPLATE.family,
+    family: t.family,
     profile: "production",
     image: "achl-image:1",
     policy: "default-policy",
@@ -143,6 +160,17 @@ describe("buildPackage", () => {
     expect(() => buildPackage(dataDir, packageInput({ items: [...base, { id: "run-me", kind: "reference", text: "#!/bin/sh\necho hi\n" }] }))).toThrow();
   });
 
+  it("same manifest with an extra unnamed item throws; identical rebuild is a no-op", () => {
+    const dataDir = tempDir();
+    const first = buildPackage(dataDir, packageInput());
+    const again = buildPackage(dataDir, packageInput());
+    expect(again.digest).toBe(first.digest);
+    const extra = [...packageInput().items, { id: "ref-extra", kind: "reference" as const, text: "extra reference\n" }];
+    expect(() => buildPackage(dataDir, packageInput({ items: extra }))).toThrow();
+    // the live release dir is untouched
+    expect(readdirSync(join(first.dir, "items")).length).toBe(first.entries.length);
+  });
+
   it("rejects active and deferred tools that overlap", () => {
     expect(() => buildPackage(tempDir(), packageInput({ active: ["read"], deferred: ["read"] }))).toThrow();
   });
@@ -171,7 +199,8 @@ describe("buildAssignment", () => {
   });
 });
 
-const rustBinAvailable = existsSync(RUST_BIN);
+const rustBinAvailable = RUST_BIN !== "" && existsSync(RUST_BIN);
+if (!rustBinAvailable) console.warn("ACHL real-binary tests SKIPPED: set ACHL_RUST_BIN or build rust-lightweight-agent (cargo build)");
 
 function runLaunch(assignmentPath: string, packageDir: string, stdin: string) {
   return spawnSync(RUST_BIN, ["run", "--rpc", "--achl-assignment", assignmentPath, "--achl-package", packageDir], {
@@ -215,3 +244,37 @@ describe("Rust load_launch compatibility", () => {
   });
 });
 
+
+describe("seed templates launch with the real binary", () => {
+  for (const t of TEMPLATES) {
+    it.skipIf(!rustBinAvailable)(`${t.id}: package built from toolCeiling is accepted`, () => {
+      const frags = seededFragments();
+      const prompt = SEED_CATALOG.find((e) => e.family === t.family && e.kind === "prompt")!;
+      const skill = SEED_CATALOG.find((e) => e.family === t.family && e.kind === "skill")!;
+      const dataDir = tempDir();
+      const built = buildPackage(dataDir, {
+        release: `rel-${t.id}`,
+        family: t.family,
+        profile: "production",
+        image: "achl-image:1",
+        policy: "default-policy",
+        promptId: "prompt-base",
+        skillId: "skill-1",
+        active: t.toolCeiling,
+        deferred: [],
+        checks: t.requiredChecks,
+        limits: { turns: 20, repairs: 1, delegates: 0, toolCalls: 10 },
+        items: [
+          { id: "prompt-base", kind: "prompt", text: frags[prompt.ref], language: t.language },
+          { id: "skill-1", kind: "skill", text: frags[skill.ref], language: t.language, triggers: t.keywords.en },
+        ],
+      });
+      const assignmentPath = join(dataDir, "assignment.json");
+      writeFileSync(assignmentPath, assignmentFor(dataDir, built.digest, built.entries, t, t.toolCeiling));
+      const res = runLaunch(assignmentPath, built.dir, '{"id":"s1","type":"get_state"}\n');
+      expect(res.stderr).toBe("");
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("achlMetrics");
+    });
+  }
+});

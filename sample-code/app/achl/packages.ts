@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Rust limits (rust-lightweight-agent/src/achl.rs HARD_MAX_*): package 4 MiB, manifest 64 KiB, assignment 256 KiB.
@@ -60,9 +60,9 @@ export interface RouteBinding {
   policy: string;
   contextWindow: number;
   maxTokens: number;
-  localOnly?: boolean;
+  localOnly: boolean;
   routeAvailable?: boolean;
-  scopedGrantEnv?: "ACHL_GRANT";
+  scopedGrantEnv: "ACHL_GRANT"; // required: Rust skips the grant (launch without key) when omitted
   requiredCapabilities?: string[];
   supportedCapabilities?: string[];
   optionalParams?: Record<string, unknown>;
@@ -91,6 +91,7 @@ export interface PackageInput {
   deferred: string[];
   checks: string[];
   limits: PackageManifest["limits"];
+  /** Exactly one skill and the manifest-named lessons (Rust trusted_named_sections rejects other counts). */
   items: PackageItem[];
 }
 
@@ -169,9 +170,30 @@ export function buildPackage(dataDir: string, input: PackageInput): { digest: st
 
   const digest = sha256Hex(manifestBytes);
   const dir = join(dataDir, "packages", digest);
-  mkdirSync(join(dir, "items"), { recursive: true });
-  writeFileSync(join(dir, "manifest.json"), manifestBytes);
-  for (const [path, buf] of files) writeFileSync(join(dir, path), buf);
+  const all = new Map<string, Buffer>([["manifest.json", manifestBytes], ...files]);
+  if (existsSync(dir)) {
+    // Items outside the manifest are not in the digest: a live release dir must match byte-for-byte.
+    const have = readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => join(e.parentPath, e.name).slice(dir.length + 1).replaceAll("\\", "/"))
+      .sort();
+    const want = [...all.keys()].sort();
+    if (have.join("\n") !== want.join("\n") || want.some((f) => !readFileSync(join(dir, f)).equals(all.get(f)!))) {
+      throw new Error("package dir exists with different content");
+    }
+    return { digest, dir, entries };
+  }
+  const parent = join(dataDir, "packages");
+  mkdirSync(parent, { recursive: true });
+  const tmp = mkdtempSync(join(parent, ".tmp-"));
+  try {
+    mkdirSync(join(tmp, "items"));
+    for (const [path, buf] of all) writeFileSync(join(tmp, path), buf);
+    renameSync(tmp, dir);
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
   return { digest, dir, entries };
 }
 
