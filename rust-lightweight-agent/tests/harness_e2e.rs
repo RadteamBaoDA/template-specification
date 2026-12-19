@@ -2683,3 +2683,213 @@ async fn achl_context_reserve() {
         assert!(hits.load(Ordering::SeqCst) <= 2, "must allow at most 1 overflow retry (got {})", hits.load(Ordering::SeqCst));
     }
 }
+
+fn achl_limits_fixture(
+    root: &std::path::Path,
+    proxy_url: &str,
+    turns: usize,
+    tool_calls: Option<usize>,
+    expires_at: u64,
+) -> std::sync::Arc<rust_lightweight_agent::achl::VerifiedLaunch> {
+    use sha2::{Digest, Sha256};
+    let sha = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let pkg = root.join("package");
+    fs::create_dir_all(pkg.join("prompts")).unwrap();
+    fs::create_dir_all(pkg.join("skills")).unwrap();
+    let p_bytes = b"Budget contract.".to_vec();
+    let s_bytes = b"Budget workflow.".to_vec();
+    fs::write(pkg.join("prompts/p.md"), &p_bytes).unwrap();
+    fs::write(pkg.join("skills/s.md"), &s_bytes).unwrap();
+
+    let mut limits = json!({"turns": turns, "repairs": 1, "delegates": 0});
+    if let Some(tc) = tool_calls {
+        limits["toolCalls"] = json!(tc);
+    }
+    let manifest = json!({
+        "schema": 1,
+        "release": "bud-1",
+        "family": "office",
+        "profile": "local-q4",
+        "image": "rust-build-07",
+        "policy": "office-ro-v1",
+        "prompt": "p@1",
+        "skill": "s@1",
+        "active": ["read", "ls"],
+        "deferred": [],
+        "checks": ["office.open"],
+        "limits": limits
+    });
+    let m_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(pkg.join("manifest.json"), &m_bytes).unwrap();
+    let assign = json!({
+        "schema": 1,
+        "binding": "bind-bud",
+        "expiresAt": expires_at,
+        "image": "rust-build-07",
+        "profile": "local-q4",
+        "policy": "office-ro-v1",
+        "family": "office",
+        "packageDigest": sha(&m_bytes),
+        "maxPackageBytes": 65536,
+        "allowedTools": ["read", "ls"],
+        "route": {
+            "profileId": "local-q4",
+            "provider": "local",
+            "modelId": "mock-local",
+            "reportedRevision": "rev-1",
+            "gatewayDeployment": "gw-1",
+            "proxyUrl": proxy_url,
+            "protocolAdapter": "openai-completions",
+            "region": "local",
+            "localOnly": true,
+            "routeAvailable": true,
+            "language": "en",
+            "policy": "office-ro-v1",
+            "requiredCapabilities": ["streaming", "tool_calls"],
+            "supportedCapabilities": ["streaming", "tool_calls"],
+            "contextWindow": 8192,
+            "maxTokens": 512
+        },
+        "catalog": [
+            {"id":"p@1","kind":"prompt","path":"prompts/p.md","bytes":p_bytes.len(),"sha256":sha(&p_bytes),"language":"en"},
+            {"id":"s@1","kind":"skill","path":"skills/s.md","bytes":s_bytes.len(),"sha256":sha(&s_bytes),"language":"en"}
+        ],
+        "contract": {
+            "templateId": "tpl-bud",
+            "family": "office",
+            "language": "en",
+            "constraints": ["Bound turns and tools."],
+            "outputContract": "Return JSON.",
+            "requiredChecks": ["office.open"],
+            "sourceHandles": ["src-1"]
+        }
+    });
+    let a_path = root.join("assignment.json");
+    fs::write(&a_path, serde_json::to_vec_pretty(&assign).unwrap()).unwrap();
+    std::sync::Arc::new(rust_lightweight_agent::achl::load_launch(&a_path, &pkg).unwrap())
+}
+
+#[tokio::test]
+async fn achl_budget_stop() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // 1. Repair prompt after exhausting original turn budget is refused (shared turn budget).
+    {
+        let tmp = TempDir::new("achl-bud-turns");
+        let (base_url, _req_rx) = start_mock_openai_server(vec![done_turn(), done_turn()]).await;
+        let launch = achl_limits_fixture(&tmp.path, &base_url, 1, Some(4), now + 3600);
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.achl = Some(launch);
+        let mut h = Harness::new(cfg).unwrap();
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        h.prompt("first", &mut p, None, CancellationToken::new())
+            .await
+            .expect("first turn uses the 1 turn credit");
+        let err = h
+            .prompt("repair attempt", &mut p, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("budget_exhausted"), "second prompt must share turn budget, got: {err}");
+    }
+
+    // 2. Two parallel tool calls with 1 tool credit left: only 1 executes, 2nd blocked.
+    {
+        let tmp = TempDir::new("achl-bud-par");
+        fs::write(tmp.path.join("a.txt"), "AAA").unwrap();
+        fs::write(tmp.path.join("b.txt"), "BBB").unwrap();
+        let (base_url, _req_rx) = start_mock_openai_server(vec![
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"t2","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}),
+            ],
+            done_turn(),
+        ])
+        .await;
+        let launch = achl_limits_fixture(&tmp.path, &base_url, 4, Some(1), now + 3600);
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.tool_execution_mode = ToolExecutionMode::Parallel;
+        cfg.achl = Some(launch);
+        let mut h = Harness::new(cfg).unwrap();
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let msgs = h
+            .prompt("read both", &mut p, None, CancellationToken::new())
+            .await
+            .unwrap();
+        let tool_results: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { is_error, content, .. } => {
+                    let txt = content.iter().filter_map(|b| match b {
+                        Block::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    }).collect::<Vec<_>>().join("");
+                    Some((*is_error, txt))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 2);
+        let errors = tool_results.iter().filter(|(e, _)| *e).count();
+        assert_eq!(errors, 1, "expected exactly 1 blocked tool result: {tool_results:?}");
+        assert!(tool_results.iter().any(|(e, t)| *e && t.contains("budget_exhausted")));
+    }
+
+    // 3. Repeated identical failed action stops after the 2nd identical failure.
+    {
+        let tmp = TempDir::new("achl-bud-rep");
+        let (base_url, _req_rx) = start_mock_openai_server(vec![
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read","arguments":"{\"path\":\"nope.txt\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}),
+            ],
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r2","type":"function","function":{"name":"read","arguments":"{\"path\":\"nope.txt\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":25,"completion_tokens":5,"total_tokens":30}}),
+            ],
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r3","type":"function","function":{"name":"read","arguments":"{\"path\":\"nope.txt\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}),
+            ],
+            done_turn(),
+        ])
+        .await;
+        let launch = achl_limits_fixture(&tmp.path, &base_url, 6, Some(10), now + 3600);
+        let mut cfg = HarnessConfig::default();
+        cfg.cwd = tmp.path.clone();
+        cfg.include_default_skills = false;
+        cfg.load_instructions = false;
+        cfg.auto_discover_mcp = false;
+        cfg.achl = Some(launch);
+        let mut h = Harness::new(cfg).unwrap();
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let msgs = h
+            .prompt("loop", &mut p, None, CancellationToken::new())
+            .await
+            .unwrap();
+        let tool_errs: Vec<bool> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_errs.len(), 2, "must stop after 2nd identical failure: {tool_errs:?}");
+    }
+}

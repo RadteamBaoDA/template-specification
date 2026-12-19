@@ -333,6 +333,64 @@ impl QueueHandle {
     }
 }
 
+/// Atomically reserve one credit from a shared budget counter before spawning work.
+pub fn try_reserve_credit(counter: &std::sync::atomic::AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            cur.checked_sub(1)
+        })
+        .is_ok()
+}
+
+/// Shared immutable ACHL attempt budget persisted across primary and repair prompts
+/// within one disposable child process. Never written to disk.
+#[derive(Clone, Debug)]
+pub struct AchlRunBudget {
+    pub remaining_turns: Arc<std::sync::atomic::AtomicUsize>,
+    pub remaining_tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub deadline_unix_secs: Option<u64>,
+    failed_actions: Arc<Mutex<BTreeMap<(String, String), usize>>>,
+}
+
+impl AchlRunBudget {
+    pub fn new(
+        turns: usize,
+        tool_calls: Option<usize>,
+        deadline_unix_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            remaining_turns: Arc::new(std::sync::atomic::AtomicUsize::new(turns)),
+            remaining_tool_calls: Arc::new(std::sync::atomic::AtomicUsize::new(
+                tool_calls.unwrap_or(usize::MAX),
+            )),
+            deadline_unix_secs,
+            failed_actions: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        let Some(deadline) = self.deadline_unix_secs else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now >= deadline
+    }
+
+    /// Record a failed tool call on unchanged inputs. Returns `true` when the 2nd identical
+    /// failure is reached and the run should stop retrying that identical action.
+    pub fn record_failure(&mut self, tool_name: &str, canonical_args: &str) -> bool {
+        let mut guard = self.failed_actions.lock().unwrap();
+        let entry = guard
+            .entry((tool_name.to_owned(), canonical_args.to_owned()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry >= 2
+    }
+}
+
 pub struct Harness {
     config: HarnessConfig,
     workspace: WorkspaceRoot,
@@ -367,6 +425,8 @@ pub struct Harness {
     compaction_indices: BTreeSet<usize>,
     /// D-22: the last run was cut short by `max_turns` while the model still wanted tool turns.
     max_turns_reached: bool,
+    /// Shared immutable ACHL budget across primary + repair prompts (`None` in normal mode).
+    achl_budget: Option<AchlRunBudget>,
 }
 
 impl Drop for Harness {
@@ -666,6 +726,13 @@ impl Harness {
             metadata: sys_meta,
         };
 
+        let achl_budget = config.achl.as_ref().map(|launch| {
+            AchlRunBudget::new(
+                launch.limits().turns,
+                launch.limits().tool_calls,
+                Some(launch.assignment().expires_at),
+            )
+        });
         let mut h = Self {
             config,
             workspace,
@@ -699,6 +766,7 @@ impl Harness {
             interactions,
             compaction_indices: BTreeSet::new(),
             max_turns_reached: false,
+            achl_budget,
         };
         if let Some(ref session_file) = h.config.session_path.clone()
             && session_file.is_file()
@@ -1426,6 +1494,15 @@ impl Harness {
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
         if self.config.achl.is_some() {
+            if let Some(ref budget) = self.achl_budget {
+                if budget.is_expired() {
+                    cancel.cancel();
+                    return Err("deadline_expired: assignment TTL elapsed".into());
+                }
+                if budget.remaining_turns.load(Ordering::SeqCst) == 0 {
+                    return Err("budget_exhausted: no remaining model turns".into());
+                }
+            }
             // ACHL: user text is literal data. No slash expansion, hooks, skill grants or model overrides.
             let prompt_msg = make_user_message(input);
             return self
@@ -1710,6 +1787,7 @@ impl Harness {
                 .as_deref()
                 .map(|path| (path, checkpoint_header)),
             base_messages: &self.messages,
+            achl_budget: self.achl_budget.as_mut(),
         };
 
         let result = match entry {
@@ -1798,6 +1876,7 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     checkpoint: Option<(&'a Path, SessionHeader)>,
     /// History before this run; prefix of every checkpoint.
     base_messages: &'a [Message],
+    achl_budget: Option<&'a mut AchlRunBudget>,
 }
 
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
@@ -1954,6 +2033,21 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
         if let Some(ref launch) = self.config.achl {
+            if let Some(ref budget) = self.achl_budget {
+                if budget.is_expired() {
+                    self.cancel.cancel();
+                    return Ok(Some(ToolBlock {
+                        reason: Some("deadline_expired: assignment TTL elapsed".into()),
+                        terminate: true,
+                    }));
+                }
+                if !try_reserve_credit(&budget.remaining_tool_calls) {
+                    return Ok(Some(ToolBlock {
+                        reason: Some("budget_exhausted: no remaining tool credits".into()),
+                        terminate: false,
+                    }));
+                }
+            }
             let allowed = launch
                 .allowed_tools()
                 .iter()
@@ -1990,6 +2084,20 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         result: &AgentToolResult,
         is_error: bool,
     ) -> Result<Option<ToolResultPatch>, String> {
+        if self.config.achl.is_some() {
+            if is_error
+                && let Some(ref mut budget) = self.achl_budget
+            {
+                let canon_args = serde_json::to_string(args).unwrap_or_default();
+                if budget.record_failure(&tool_call.name, &canon_args) {
+                    return Ok(Some(ToolResultPatch {
+                        terminate: Some(true),
+                        ..Default::default()
+                    }));
+                }
+            }
+            return Ok(None);
+        }
         Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
@@ -3071,6 +3179,10 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     }
 
     async fn follow_up(&mut self) -> Result<Vec<Message>, String> {
+        if self.config.achl.is_some() {
+            // ACHL forbids independent Stop hook continuations; repair is bridge-owned.
+            return Ok(Vec::new());
+        }
         let queued = self.queues.drain_follow_up(self.config.follow_up_mode);
         // D-73: the run would end here; a blocking `Stop` hook sends it back to the model.
         if !queued.is_empty()
@@ -3133,6 +3245,15 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
     ) -> Result<EventStream<Value, Message>, String> {
         if self.cancel.is_cancelled() {
             return Err("Operation aborted".into());
+        }
+        if let Some(ref budget) = self.achl_budget {
+            if budget.is_expired() {
+                self.cancel.cancel();
+                return Err("deadline_expired: assignment TTL elapsed".into());
+            }
+            if !try_reserve_credit(&budget.remaining_turns) {
+                return Err("budget_exhausted: no remaining model turns".into());
+            }
         }
         // Pick up MCP `tools/list_changed` between turns.
         if let Some(mcp) = self.mcp_manager
