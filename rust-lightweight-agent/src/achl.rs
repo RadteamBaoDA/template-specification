@@ -903,6 +903,88 @@ impl<'a> DupKeyScanner<'a> {
     }
 }
 
-/// Placeholder consumed in T3a (`validate_profile`). Defined here so module exports stay stable.
-#[allow(dead_code)]
-pub fn _model_spec_marker(_: &ModelSpec) {}
+const FORBIDDEN_VENDOR_KEY_ENVS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ZAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+];
+
+/// Validate the bound solver profile and `ModelSpec` against the authenticated BE route
+/// before any provider client is created or called (SPEC-ACHL-001 FR-MDL-01..05, AC-24..26).
+pub fn validate_profile(launch: &VerifiedLaunch, model: &ModelSpec) -> Result<(), LaunchError> {
+    let route = launch.route().ok_or(LaunchError::InvalidRoute)?;
+
+    if route.profile_id != launch.manifest().profile {
+        return Err(LaunchError::ProfileMismatch);
+    }
+    if route.policy != launch.manifest().policy {
+        return Err(LaunchError::PolicyMismatch);
+    }
+    if route.language != launch.contract().language {
+        return Err(LaunchError::LanguageMismatch);
+    }
+    if route.provider.trim().is_empty()
+        || route.model_id.trim().is_empty()
+        || route.reported_revision.trim().is_empty()
+        || route.gateway_deployment.trim().is_empty()
+        || route.region.trim().is_empty()
+        || route.proxy_url.trim().is_empty()
+    {
+        return Err(LaunchError::InvalidRoute);
+    }
+    if !route.route_available {
+        return Err(LaunchError::UnsupportedCapability);
+    }
+    if route.local_only && route.provider != "local" {
+        return Err(LaunchError::InvalidRoute);
+    }
+    // v1 private sandbox contract uses Chat Completions at the BE proxy boundary only.
+    if route.protocol_adapter != "openai-completions" {
+        return Err(LaunchError::UnsupportedCapability);
+    }
+    if model.api_protocol != crate::provider::ApiProtocol::OpenaiCompletions {
+        return Err(LaunchError::UnsupportedCapability);
+    }
+    if model.id != route.model_id || model.provider != route.provider {
+        return Err(LaunchError::ProfileMismatch);
+    }
+    if model.base_url.as_deref() != Some(route.proxy_url.as_str()) {
+        return Err(LaunchError::InvalidRoute);
+    }
+    if model.api_key_env.is_some() {
+        return Err(LaunchError::InvalidRoute);
+    }
+    if let Some(ref grant_env) = route.scoped_grant_env {
+        let upper = grant_env.trim().to_ascii_uppercase();
+        if upper.is_empty() || FORBIDDEN_VENDOR_KEY_ENVS.contains(&upper.as_str()) {
+            return Err(LaunchError::InvalidRoute);
+        }
+    }
+    if route.context_window == 0 || route.max_tokens == 0 {
+        return Err(LaunchError::InvalidLimits);
+    }
+    if model.context_window != route.context_window || model.max_tokens != Some(route.max_tokens) {
+        return Err(LaunchError::InvalidLimits);
+    }
+
+    let supported: BTreeSet<&str> = route
+        .supported_capabilities
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for req in &route.required_capabilities {
+        if !supported.contains(req.as_str()) {
+            return Err(LaunchError::UnsupportedCapability);
+        }
+    }
+    for param_key in route.optional_params.keys() {
+        if !supported.contains(param_key.as_str()) {
+            return Err(LaunchError::UnsupportedCapability);
+        }
+    }
+
+    Ok(())
+}

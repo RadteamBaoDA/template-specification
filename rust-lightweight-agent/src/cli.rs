@@ -1298,6 +1298,8 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         if let Some(ref grant_env) = route.scoped_grant_env {
             provider.api_key = std::env::var(grant_env).ok().filter(|v| !v.trim().is_empty());
         }
+        crate::achl::validate_profile(&launch, &provider.active_model_spec())
+            .map_err(|e| e.code().to_owned())?;
 
         let mut selected_tools: Vec<String> = launch
             .active_tools()
