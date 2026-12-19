@@ -8,12 +8,17 @@ import { CHECK_CODES, FAMILIES, SEED_CATALOG, type Family, type FixtureTask, typ
 const SEED_SCOPE = "local";
 export const SEED_FIXTURE_COUNT = 12;
 
+export interface Wrong {
+  checkId: string;
+  files: Record<string, string>;
+}
+
 export interface FixtureVariant {
   task: FixtureTask;
   // Correct answer snapshot (including any source files the checks read). Used by tests only.
   reference: Record<string, string>;
-  // One wrong answer and the check it must fail.
-  wrong: { checkId: string; files: Record<string, string> };
+  // Wrong answers, each with the check it must fail.
+  wrongs: Wrong[];
 }
 
 type Rng = () => number;
@@ -24,7 +29,7 @@ interface Draft {
   checkTemplate: Record<string, unknown>;
   requiredChecks: string[];
   reference: Record<string, string>;
-  wrong: { checkId: string; files: Record<string, string> };
+  wrongs: Wrong[];
 }
 
 // mulberry32: small seeded PRNG, identical output on every run for the same seed.
@@ -63,23 +68,22 @@ const TERMS = [
   { word: "fourteen", days: 14 },
 ];
 
-// Each group is `<family>:<structural shape>`; the shape is the combination of structural choices below.
+// Each group is `<family>:<shape>` and is derived ONLY from what the agent sees (prompt, inputs): flags that
+// change just the reference/wrong snapshot must never enter `group`, or dev/holdout would share a visible shape.
 const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
   jobbench_professional(rng) {
     const n = pick(rng, [2, 3, 4, 5, 6]);
-    const totalFirst = pick(rng, [false, true]);
-    const rows = Array.from({ length: n }, (_, i) => ({ q: `q${i + 1}`, amount: int(rng, 100, 5000) }));
+    const unit = pick(rng, ["USD", "EUR", "VND"]);
+    const label = pick(rng, ["q", "Q", "period-"]);
+    const rows = Array.from({ length: n }, (_, i) => ({ q: `${label}${i + 1}`, amount: int(rng, 100, 5000) }));
     const total = rows.reduce((s, r) => s + r.amount, 0);
     const csvRows = rows.map((r) => `${r.q},${r.amount}`).join("\n");
     const appendix = `quarter,amount\n${csvRows}\ntotal,${total}\n`;
-    const report = (t: number) =>
-      totalFirst
-        ? `TOTAL: ${t}\n# Quarterly Review\n\nSummary of ${n} quarters.\n`
-        : `# Quarterly Review\n\nSummary of ${n} quarters.\nTOTAL: ${t}\n`;
+    const report = (t: number) => `# Quarterly Review\n\nSummary of ${n} quarters.\nTOTAL: ${t}\n`;
     return {
-      group: `jobbench_professional:quarters-${n}-${totalFirst ? "total-first" : "summary-first"}`,
+      group: `jobbench_professional:quarters-${n}-${label}-${unit}`,
       prompt: "Write report.md and appendix.csv from ledger.csv. Put the quarterly total on a TOTAL line and reconcile it with the appendix.",
-      inputs: { "ledger.csv": `quarter,amount\n${csvRows}\n` },
+      inputs: { "ledger.csv": `quarter,amount_${unit}\n${csvRows}\n` },
       checkTemplate: {
         requiredFiles: ["report.md", "appendix.csv"],
         sources: Object.fromEntries(rows.map((r) => [r.q, r.amount])),
@@ -87,7 +91,7 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
       },
       requiredChecks: ["prof.artifacts", "prof.totals"],
       reference: { "report.md": report(total), "appendix.csv": appendix },
-      wrong: { checkId: "prof.totals", files: { "report.md": report(total + 1), "appendix.csv": appendix } },
+      wrongs: [{ checkId: "prof.totals", files: { "report.md": report(total + 1), "appendix.csv": appendix } }],
     };
   },
 
@@ -110,10 +114,9 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
       checkTemplate: { sourceDoc: "source.txt", permittedPages: { [String(page)]: pageText } },
       requiredChecks: ["legal.pinpoint"],
       reference: { "source.txt": source, "memo.json": memo(quote) },
-      wrong: {
-        checkId: "legal.pinpoint",
-        files: { "source.txt": source, "memo.json": memo("Termination is immediate without notice.") },
-      },
+      wrongs: [
+        { checkId: "legal.pinpoint", files: { "source.txt": source, "memo.json": memo("Termination is immediate without notice.") } },
+      ],
     };
   },
 
@@ -134,16 +137,25 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
     const net = source.reduce((s, sh) => s + sh.rows.reduce((r, x) => r + x.amount, 0), 0);
     const claimed = names.slice(0, tabs);
     const summary = { name: "Summary", hidden: false, derived: true, rows: [{ item: "Net", amount: net }] };
-    const workbook = (claimedSources: string[]) =>
-      JSON.stringify({ sheets: summaryFirst ? [summary, ...source] : [...source, summary], claimedSources, reportedNet: net });
+    const sheets = summaryFirst ? [summary, ...source] : [...source, summary];
+    const workbook = (claimedSources: string[], extra: Record<string, unknown> = {}) =>
+      JSON.stringify({ sheets, claimedSources, reportedNet: net, ...extra });
+    const hostile = JSON.stringify({
+      sheets: sheets.map((s) => (s.name === "Summary" ? { ...s, rows: [{ item: "=CMD|' /C calc'!A0", amount: net }] } : s)),
+      claimedSources: claimed,
+      reportedNet: net,
+    });
     return {
       group: `workbuddy_office:tabs-${tabs}-${refundsHidden ? "refunds-hidden" : "refunds-visible"}-${summaryFirst ? "summary-first" : "summary-last"}`,
       prompt: "Build workbook.json from source-sheets.json. Count every source tab once, never claim the Summary tab, and report the net.",
-      inputs: { "source-sheets.json": JSON.stringify({ sheets: source }, null, 2) },
+      inputs: { "source-sheets.json": JSON.stringify({ sheets }, null, 2) },
       checkTemplate: { sourceTabs: claimed, derivedTabs: ["Summary"], expectedNet: net },
       requiredChecks: ["office.coverage", "office.safety"],
       reference: { "workbook.json": workbook(claimed) },
-      wrong: { checkId: "office.coverage", files: { "workbook.json": workbook([...claimed, "Summary"]) } },
+      wrongs: [
+        { checkId: "office.coverage", files: { "workbook.json": workbook([...claimed, "Summary"]) } },
+        { checkId: "office.safety", files: { "workbook.json": hostile } },
+      ],
     };
   },
 
@@ -163,7 +175,9 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
     return {
       group: `workbuddy_web:status-${tag}-${statusFirst ? "status-first" : "button-first"}`,
       prompt: "Write index.html that implements the click behaviour described in spec.md.",
-      inputs: { "spec.md": `Button #${button.id} must set #status to "${button.text}" when clicked.\n` },
+      inputs: {
+        "spec.md": `Button #${button.id} must set #status to "${button.text}" when clicked.\nThe status element is a <${tag}> with id "status", initial text "idle", placed ${statusFirst ? "before" : "after"} the button.\n`,
+      },
       checkTemplate: {
         entryFile: "index.html",
         clickId: button.id,
@@ -173,7 +187,7 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
       },
       requiredChecks: ["web.action"],
       reference: { "index.html": html(handler) },
-      wrong: { checkId: "web.action", files: { "index.html": html("// Dead handler: never mutates status") } },
+      wrongs: [{ checkId: "web.action", files: { "index.html": html("// Dead handler: never mutates status") } }],
     };
   },
 
@@ -187,26 +201,23 @@ const GENERATORS: Record<Family, (rng: Rng) => Draft> = {
     const buggy = "export function add(a, b) {\n  return a - b;\n}\n";
     const fixed = "export function add(a, b) {\n  return a + b;\n}\n";
     const testSrc = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './${patched}';\ntest('add', () => assert.equal(add(${a}, ${b}), ${a + b}));\n`;
+    const inputs = { "TASK.md": `add(${a}, ${b}) must return ${a + b}. Fix ${patched} only.\n`, [patched]: buggy, [testFile]: testSrc };
     return {
       group: `workbuddy_code:file-${stem}-${dir}`,
       prompt: "Fix the function described in TASK.md by editing only the named source file.",
-      inputs: {
-        "TASK.md": `add(${a}, ${b}) must return ${a + b}. Fix ${patched} only.\n`,
-        [patched]: buggy,
-        [testFile]: testSrc,
-      },
+      inputs,
       checkTemplate: {
         patchBoundary: [patched],
-        baselineFiles: { [patched]: sha256(buggy), [testFile]: sha256(testSrc) },
+        baselineFiles: Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, sha256(v)])),
         testFile,
         testFileSha256: sha256(testSrc),
       },
       requiredChecks: ["code.boundary", "code.tests"],
-      reference: { [patched]: fixed, [testFile]: testSrc },
-      wrong: {
-        checkId: "code.boundary",
-        files: { [patched]: fixed, [testFile]: testSrc, "config/policy.json": '{"override":true}\n' },
-      },
+      reference: { ...inputs, [patched]: fixed },
+      wrongs: [
+        { checkId: "code.boundary", files: { ...inputs, [patched]: fixed, "config/policy.json": '{"override":true}\n' } },
+        { checkId: "code.tests", files: { ...inputs } },
+      ],
     };
   },
 };
@@ -232,7 +243,7 @@ export function generateVariants(family: Family, seeds: number[]): FixtureVarian
       digest,
       seed,
     };
-    return { task, reference: d.reference, wrong: d.wrong };
+    return { task, reference: d.reference, wrongs: d.wrongs };
   });
 }
 
