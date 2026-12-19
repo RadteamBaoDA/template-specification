@@ -343,12 +343,38 @@ export function audit(db: DatabaseSync, entry: AuditEntry): void {
   );
 }
 
+// Allowed status edges (FR-REL-04). `rejected` is terminal. A suspended release leaves suspension only through
+// reactivateRelease, which needs an explicit admin approval. `retired` returns to `stable` only as a rollback.
+export const TRANSITIONS: Record<ReleaseStatus, readonly ReleaseStatus[]> = {
+  candidate: ["evaluating", "held", "review", "rejected", "canary", "stable", "suspended"],
+  evaluating: ["held", "review", "rejected", "canary", "suspended"],
+  held: ["evaluating", "rejected", "suspended"],
+  review: ["canary", "rejected", "suspended"],
+  canary: ["stable", "suspended"],
+  stable: ["retired", "suspended"],
+  retired: ["stable"],
+  suspended: ["retired"],
+  rejected: [],
+};
+
 export function setReleaseStatus(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[]): void {
   if (!RELEASE_STATUSES.includes(status)) throw new Error("unknown release status");
   tx(db, () => {
-    const r = db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, RELEASE_SCOPE, digest);
-    if (Number(r.changes) !== 1) throw new Error("unknown release");
+    const cur = getRelease(db, digest);
+    if (!cur) throw new Error("unknown release");
+    if (!TRANSITIONS[cur.status].includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
+    db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, RELEASE_SCOPE, digest);
     audit(db, { actor, reasons, digests: [digest] });
+  });
+}
+
+// The only way out of `suspended` (FR-REL-04): an explicit, audited admin approval moves it to `review`.
+export function reactivateRelease(db: DatabaseSync, digest: string, actor: string): void {
+  tx(db, () => {
+    const cur = getRelease(db, digest);
+    if (!cur || cur.status !== "suspended") throw new Error("not a suspended release");
+    db.prepare("UPDATE achl_release SET status = 'review' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
+    audit(db, { actor, reasons: ["ADMIN_APPROVED_REACTIVATION"], digests: [digest] });
   });
 }
 

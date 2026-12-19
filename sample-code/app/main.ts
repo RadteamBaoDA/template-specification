@@ -15,6 +15,8 @@ import { createInternalApi } from "./achl/internal-api.js";
 import { seedAchl } from "./achl/fixtures.js";
 import { OneShot, type Bridge, type UserRunInput } from "./achl/oneshot.js";
 import { seedBaselineReleases } from "./achl/releases.js";
+import { achlAdminRouter, applyPersistedEmergency } from "./achl/admin.js";
+import { startRollout } from "./achl/rollout.js";
 import { achlRouter, rawUpload } from "./achl/routes.js";
 import { achlPolicy } from "./achl/routes-policy.js";
 import { errorHandler, providerRouter } from "./providers.js";
@@ -124,6 +126,8 @@ export function createApp(
 
   app.use("/api/providers", providerRouter(store, settings));
   app.use("/api/agent/sessions", sessionRouter(runs, store, hub));
+  // Admin API first: it has its own paths under /api/achl/admin and must not fall into the user router's 503 gate.
+  if (options.achl) app.use("/api/achl/admin", achlAdminRouter({ db: options.achl.db, settings }));
   app.use("/api/achl", achlRouter({ settings, store, achl: options.achl ?? null }));
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
@@ -159,7 +163,10 @@ export function startServers(
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   let lifecycle!: RunLifecycle;
   let oneshot: OneShot | null = null;
+  let stopRollout: () => void = () => undefined;
   const achlDb = settings.achlEnabled ? openAchlDb(settings.dbPath) : null;
+  // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
+  if (achlDb) applyPersistedEmergency(achlDb, settings);
   const app = createApp(settings, store, {
     startRun: (id) => lifecycle.startRun(id),
     // Verified runs are driven by the one-shot, not by RunLifecycle.
@@ -187,6 +194,7 @@ export function startServers(
     // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
     seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
     achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
+    stopRollout = startRollout(achlDb);
     wireGrantUsage(achlDb, grants); // proxy usage of study grants becomes study spend
     let realChecker: CheckerSandbox | null = null;
     const base = sandboxClientConfig(settings);
@@ -221,6 +229,7 @@ export function startServers(
         s.close(() => resolve());
       })),
     );
+    stopRollout();
     achlDb?.close();
     store.close();
   };

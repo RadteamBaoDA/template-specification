@@ -1,0 +1,330 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { Router, type Request, type Response } from "express";
+import type { Settings } from "../config.js";
+import { ApiError } from "../store.js";
+import { nowMs, tx } from "./db.js";
+import { FAMILIES, CHECK_CODES, type Family, type FixtureTask } from "./templates.js";
+import { listFixtures, SEED_SCOPE } from "./fixtures.js";
+import { setBudget } from "./budget.js";
+import { setRole, type ModelRole } from "./model-roles.js";
+import { cancelHolder } from "./learning-slot.js";
+import { checkLedger, ledgerFor, applySafety, STAGES } from "./rollout.js";
+import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease } from "./releases.js";
+import { needsFixture, type Profile } from "./triggers.js";
+
+// feedback_down_high: at least FEEDBACK_MIN votes in the last 7 UTC days and more than half of them down (D-11: admin signal only).
+const FEEDBACK_MIN = 10;
+export function feedbackDownHigh(db: DatabaseSync, cell: string, nowMs_: number): boolean {
+  const since = new Date(nowMs_ - 7 * 86_400_000).toISOString().slice(0, 10);
+  const rows = db.prepare("SELECT vote, SUM(n) AS n FROM achl_feedback_daily WHERE scope = ? AND cell = ? AND day >= ? GROUP BY vote").all(RELEASE_SCOPE, cell, since) as {
+    vote: string;
+    n: number;
+  }[];
+  const down = rows.find((r) => r.vote === "down")?.n ?? 0;
+  const up = rows.find((r) => r.vote === "up")?.n ?? 0;
+  return down + up >= FEEDBACK_MIN && down * 2 > down + up;
+}
+
+// Role of the caller. The operator token is `approver`; the x-achl-role header can only lower it (testing).
+export const ROLE_ACTIONS = {
+  view: ["viewer", "operator", "approver"],
+  pause: ["operator", "approver"],
+  approve: ["approver"],
+  rollback: ["operator", "approver"],
+  configure: ["operator", "approver"],
+  emergency: ["approver"],
+} as const;
+export type Role = "viewer" | "operator" | "approver";
+export type Action = keyof typeof ROLE_ACTIONS;
+const RANK: Record<Role, number> = { viewer: 0, operator: 1, approver: 2 };
+
+export type Authz = { ok: true } | { ok: false; reason: "RBAC_DENIED" | "STALE_UI_CONFLICT"; conflict: boolean };
+
+// Role first, then the UI revision: a viewer gets RBAC_DENIED even when the revision is stale.
+export function authorize(role: Role, action: Action, expectedRevision: number | undefined, liveRevision: number | undefined): Authz {
+  if (!(ROLE_ACTIONS[action] as readonly string[]).includes(role)) return { ok: false, reason: "RBAC_DENIED", conflict: false };
+  if (expectedRevision !== undefined && liveRevision !== undefined && expectedRevision !== liveRevision) {
+    return { ok: false, reason: "STALE_UI_CONFLICT", conflict: true };
+  }
+  return { ok: true };
+}
+
+export function roleOf(req: Request): Role {
+  const h = req.headers["x-achl-role"];
+  if (h === undefined) return "approver";
+  const v = String(h);
+  if (!(v in RANK)) return "viewer";
+  return v as Role;
+}
+
+const EMERGENCY_KEY = "emergency_off";
+export const isEmergencyOff = (db: DatabaseSync): boolean =>
+  db.prepare("SELECT 1 FROM achl_meta WHERE key = ?").get(EMERGENCY_KEY) !== undefined;
+
+// Startup: a switch thrown at runtime stays thrown until an approver turns it back on.
+export function applyPersistedEmergency(db: DatabaseSync, settings: Settings): void {
+  if (isEmergencyOff(db)) settings.achlEnabled = false;
+}
+
+export interface AdminDeps {
+  db: DatabaseSync;
+  settings: Settings;
+}
+
+const ID = /^[\w.:@-]{1,100}$/;
+const CELL = /^[0-9a-f]{32}$/;
+const bodyOf = (req: Request): Record<string, unknown> => (typeof req.body === "object" && req.body !== null ? (req.body as Record<string, unknown>) : {});
+const revisionIn = (b: Record<string, unknown>): number => {
+  if (!Number.isInteger(b.expectedRevision) || (b.expectedRevision as number) < 0) throw new ApiError(422, "invalid_expectedRevision");
+  return b.expectedRevision as number;
+};
+
+export function achlAdminRouter(deps: AdminDeps): Router {
+  const { db, settings } = deps;
+  const router = Router();
+  const now = (): number => nowMs();
+
+  const revisionOf = (cell: string): number =>
+    (db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { revision: number } | undefined)?.revision ?? 0;
+
+  // Enforces the role and, when given, the UI revision. Writes the 403 / 409 itself and reports whether to go on.
+  const gate = (req: Request, res: Response, action: Action, expected: number | undefined, cell?: string): boolean => {
+    const live = cell === undefined ? undefined : revisionOf(cell);
+    const r = authorize(roleOf(req), action, expected, live);
+    if (r.ok) return true;
+    if (r.reason === "RBAC_DENIED") res.status(403).json({ error: "rbac_denied" });
+    else res.status(409).json({ error: "stale_revision" });
+    return false;
+  };
+
+  const emergencySet = (enabled: boolean): void => {
+    tx(db, () => {
+      if (enabled) {
+        db.prepare("DELETE FROM achl_meta WHERE key = ?").run(EMERGENCY_KEY);
+      } else {
+        db.prepare("INSERT OR REPLACE INTO achl_meta(key, value) VALUES (?, '1')").run(EMERGENCY_KEY);
+      }
+      audit(db, { actor: "admin", reasons: [enabled ? "EMERGENCY_ENABLED" : "EMERGENCY_DISABLED"] });
+    });
+    settings.achlEnabled = enabled;
+    if (!enabled) {
+      // Stop the learning slot holder, then end every live study: no new adaptive work until re-enabled.
+      cancelHolder(db);
+      db.prepare("UPDATE achl_study SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL WHERE scope = ? AND status IN ('leased', 'reproduced')").run(SEED_SCOPE);
+    }
+  };
+
+  router.get("/cells", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    const t = now();
+    const needs = new Set(needsFixture(db, settings.thresholdProfile as Profile, t).map((n) => n.cell));
+    const out = (db.prepare("SELECT cell, revision, stable_digest, candidate_digest, percent, stage_started_at, threshold_profile FROM achl_deployment WHERE scope = ?").all(RELEASE_SCOPE) as {
+      cell: string; revision: number; stable_digest: string | null; candidate_digest: string | null; percent: number; stage_started_at: number | null; threshold_profile: string;
+    }[]).map((d) => {
+      const since = d.stage_started_at ?? t;
+      const rate = (digest: string | null) => (digest === null ? null : checkLedger(ledgerFor(db, d.cell, digest, since)).observedRate);
+      return {
+        cell: d.cell,
+        deployment: { revision: d.revision, stable: d.stable_digest, candidate: d.candidate_digest, percent: d.percent, stageStartedAt: d.stage_started_at, profile: d.threshold_profile },
+        rates: { candidate: rate(d.candidate_digest), stable: rate(d.stable_digest) },
+        flags: { needs_fixture: needs.has(d.cell), feedback_down_high: feedbackDownHigh(db, d.cell, t) },
+      };
+    });
+    res.json(out);
+  });
+
+  router.get("/releases/:digest", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    const r = getRelease(db, String(req.params.digest));
+    if (!r) throw new ApiError(404, "not_found");
+    res.json({ digest: r.digest, parent: r.parent, cell: r.cell, status: r.status, riskClass: r.riskClass, itemIds: r.itemIds, studyId: r.studyId, evaluationId: r.evaluationId, createdAt: r.createdAt });
+  });
+
+  // review -> canary at the first stage, or a suspended release is reactivated to review (FR-REL-04: explicit approval).
+  router.post("/releases/:digest/approve", (req, res) => {
+    const digest = String(req.params.digest);
+    const r = getRelease(db, digest);
+    if (!r) throw new ApiError(404, "not_found");
+    const b = bodyOf(req);
+    const expected = revisionIn(b);
+    if (!gate(req, res, "approve", expected, r.cell)) return;
+    if (r.status === "suspended") {
+      reactivateRelease(db, digest, "admin");
+      res.json({ digest, status: "review" });
+      return;
+    }
+    if (r.status !== "review") throw new ApiError(409, "not_approvable");
+    const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as { candidate_digest: string | null } | undefined;
+    if (dep?.candidate_digest) throw new ApiError(409, "candidate_in_progress");
+    const cas = casDeployment(db, r.cell, expected, { candidateDigest: digest, percent: STAGES[0], stageStartedAt: now() });
+    if (!cas.ok) {
+      res.status(409).json({ error: "stale_revision" });
+      return;
+    }
+    setReleaseStatus(db, digest, "canary", "admin", ["ADMIN_APPROVED"]);
+    res.json({ digest, status: "canary", revision: cas.revision });
+  });
+
+  router.post("/cells/:cell/pause", (req, res) => {
+    const cell = String(req.params.cell);
+    if (!CELL.test(cell)) throw new ApiError(404, "not_found");
+    const b = bodyOf(req);
+    const expected = revisionIn(b);
+    if (!gate(req, res, "pause", expected, cell)) return;
+    const cas = casDeployment(db, cell, expected, { percent: 0 });
+    if (!cas.ok) {
+      res.status(409).json({ error: "stale_revision" });
+      return;
+    }
+    audit(db, { actor: "admin", reasons: ["CANARY_PAUSED"], revision: cas.revision });
+    res.json({ cell, revision: cas.revision, percent: 0 });
+  });
+
+  router.post("/cells/:cell/rollback", (req, res) => {
+    const cell = String(req.params.cell);
+    if (!CELL.test(cell)) throw new ApiError(404, "not_found");
+    const b = bodyOf(req);
+    const expected = revisionIn(b);
+    if (!gate(req, res, "rollback", expected, cell)) return;
+    const dep = db.prepare("SELECT stable_digest, candidate_digest, previous_stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
+      | { stable_digest: string | null; candidate_digest: string | null; previous_stable_digest: string | null }
+      | undefined;
+    if (!dep) throw new ApiError(404, "not_found");
+    if (dep.candidate_digest !== null) {
+      // The canary is reverted at once: no queue, no cache.
+      applySafety(db, cell, { emergencyRollbackRequested: true });
+      res.json({ cell, outcome: "canary_reverted" });
+      return;
+    }
+    const prev = dep.previous_stable_digest;
+    if (dep.stable_digest === null || prev === null || getRelease(db, prev)?.status !== "retired") throw new ApiError(409, "nothing_to_roll_back");
+    const cur = dep.stable_digest;
+    setReleaseStatus(db, prev, "stable", "admin", ["ROLLBACK_RESTORED"]);
+    const cas = casDeployment(db, cell, expected, { stableDigest: prev, previousStableDigest: null });
+    if (!cas.ok) {
+      res.status(409).json({ error: "stale_revision" });
+      return;
+    }
+    setReleaseStatus(db, cur, "suspended", "admin", ["ROLLBACK_SUSPENDED"]);
+    res.json({ cell, outcome: "stable_rolled_back", revision: cas.revision });
+  });
+
+  router.get("/fixtures", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    res.json(listFixtures(db).map((f) => ({ id: f.id, revision: f.revision, family: f.family, codes: f.codes, split: f.split, status: f.status, origin: f.origin })));
+  });
+
+  // An operator-added fixture starts as draft. Only an approval makes it usable for a study.
+  router.post("/fixtures", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    const b = bodyOf(req);
+    const id = b.id;
+    if (typeof id !== "string" || !ID.test(id)) throw new ApiError(422, "invalid_id");
+    if (!(FAMILIES as readonly string[]).includes(b.family as string)) throw new ApiError(422, "invalid_family");
+    if (b.split !== "dev" && b.split !== "holdout") throw new ApiError(422, "invalid_split");
+    const known = new Set(CHECK_CODES.map((c) => c.code));
+    if (!Array.isArray(b.codes) || b.codes.length < 1 || b.codes.length > 5 || !b.codes.every((c) => typeof c === "string" && known.has(c))) {
+      throw new ApiError(422, "invalid_codes");
+    }
+    if (typeof b.prompt !== "string" || b.prompt.length === 0 || b.prompt.length > 20_000) throw new ApiError(422, "invalid_prompt");
+    if (!Array.isArray(b.requiredChecks) || !b.requiredChecks.every((c) => typeof c === "string")) throw new ApiError(422, "invalid_requiredChecks");
+    const task: FixtureTask = {
+      id,
+      revision: 1,
+      family: b.family as Family,
+      codes: b.codes as string[],
+      group: typeof b.group === "string" && b.group.length <= 100 ? b.group : id,
+      split: b.split,
+      status: "draft",
+      origin: "operator",
+      prompt: b.prompt,
+      inputs: {},
+      checkTemplate: b.checkTemplate ?? null,
+      requiredChecks: b.requiredChecks as string[],
+      digest: "",
+      seed: 0,
+    };
+    const digest = createHash("sha256").update(JSON.stringify(task), "utf8").digest("hex");
+    task.digest = digest;
+    const rev = (db.prepare("SELECT MAX(revision) AS r FROM achl_fixture WHERE scope = ? AND id = ?").get(SEED_SCOPE, id) as { r: number | null }).r ?? 0;
+    if (rev > 0) throw new ApiError(409, "fixture_exists");
+    db.prepare("INSERT INTO achl_fixture(scope, id, revision, family, codes, grp, split, digest, generator_seed, body) VALUES (?, ?, 1, ?, ?, ?, ?, ?, NULL, ?)").run(
+      SEED_SCOPE, id, task.family, JSON.stringify(task.codes), task.group, task.split, digest, JSON.stringify(task),
+    );
+    audit(db, { actor: "admin", reasons: ["FIXTURE_DRAFTED"], digests: [id] });
+    res.status(201).json({ id, status: "draft" });
+  });
+
+  const setFixtureStatus = (id: string, to: "approved" | "revoked"): { revision: number } => {
+    const row = db.prepare("SELECT revision, body FROM achl_fixture WHERE scope = ? AND id = ? ORDER BY revision DESC LIMIT 1").get(SEED_SCOPE, id) as
+      | { revision: number; body: string }
+      | undefined;
+    if (!row) throw new ApiError(404, "not_found");
+    const task = JSON.parse(row.body) as FixtureTask;
+    task.status = to;
+    db.prepare("UPDATE achl_fixture SET body = ? WHERE scope = ? AND id = ? AND revision = ?").run(JSON.stringify(task), SEED_SCOPE, id, row.revision);
+    audit(db, { actor: "admin", reasons: [to === "approved" ? "FIXTURE_APPROVED" : "FIXTURE_REVOKED"], digests: [id] });
+    return { revision: row.revision };
+  };
+  router.post("/fixtures/:id/approve", (req, res) => {
+    if (!gate(req, res, "approve", undefined)) return;
+    res.json({ id: String(req.params.id), status: "approved", ...setFixtureStatus(String(req.params.id), "approved") });
+  });
+  router.post("/fixtures/:id/revoke", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    res.json({ id: String(req.params.id), status: "revoked", ...setFixtureStatus(String(req.params.id), "revoked") });
+  });
+
+  router.put("/roles/:role", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    const role = String(req.params.role);
+    if (role !== "editor" && role !== "selector") throw new ApiError(422, "invalid_role");
+    const providerId = bodyOf(req).providerId;
+    if (typeof providerId !== "string" || providerId.length === 0 || providerId.length > 200) throw new ApiError(422, "invalid_providerId");
+    setRole(db, role as ModelRole, providerId);
+    audit(db, { actor: "admin", reasons: ["ROLE_SET"] });
+    res.json({ role, providerId });
+  });
+
+  router.put("/budget", (req, res) => {
+    if (!gate(req, res, "configure", undefined)) return;
+    const limit = bodyOf(req).limitUsd;
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0) throw new ApiError(422, "invalid_budget");
+    setBudget(db, SEED_SCOPE, limit);
+    audit(db, { actor: "admin", reasons: ["BUDGET_SET"] });
+    res.json({ limitUsd: limit });
+  });
+
+  // An admin release of a blocked upload (secret_blocked or scan_failed). Audited with the file id only.
+  router.post("/files/:id/release", (req, res) => {
+    if (!gate(req, res, "approve", undefined)) return;
+    const id = String(req.params.id);
+    const r = db
+      .prepare("UPDATE achl_file SET released_by = 'admin' WHERE scope = ? AND id = ? AND scan_status IN ('secret_blocked', 'scan_failed') AND released_by IS NULL")
+      .run(SEED_SCOPE, id);
+    if (Number(r.changes) !== 1) throw new ApiError(404, "not_found");
+    audit(db, { actor: "admin", reasons: ["FILE_RELEASED"], digests: [id] });
+    res.json({ id, released: true });
+  });
+
+  router.post("/emergency", (req, res) => {
+    if (!gate(req, res, "emergency", undefined)) return;
+    const enabled = bodyOf(req).enabled;
+    if (typeof enabled !== "boolean") throw new ApiError(422, "invalid_enabled");
+    emergencySet(enabled);
+    res.json({ enabled });
+  });
+
+  router.get("/audit", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    const raw = Number(req.query.limit ?? 100);
+    const limit = Number.isInteger(raw) ? Math.min(Math.max(raw, 1), 500) : 100;
+    const rows = db
+      .prepare("SELECT id, actor, policy, reasons, digests, revision, created_at FROM achl_audit WHERE scope = ? ORDER BY id DESC LIMIT ?")
+      .all(RELEASE_SCOPE, limit) as Record<string, unknown>[];
+    res.json(rows.map((r) => ({ ...r, reasons: r.reasons ? JSON.parse(r.reasons as string) : null, digests: r.digests ? JSON.parse(r.digests as string) : null })));
+  });
+
+  return router;
+}
