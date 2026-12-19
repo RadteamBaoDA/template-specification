@@ -382,10 +382,15 @@ function InteractionCard({
   onReply: (extra: Partial<InteractionReply>, decision: string) => void;
 }) {
   const [text, setText] = useState("");
-  const [picked, setPicked] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string[]>([]);
   const choices = interaction.choices ?? [];
   const isQuestion = interaction.kind === "question";
+  const multi = interaction.multiSelect === true;
+  const freeText = interaction.allowFreeText === true;
   const label = KIND_LABEL[interaction.kind] ?? "Request";
+  // With choices a selection is required; without them the typed answer is required when free text is offered.
+  const missingAnswer = choices.length > 0 ? picked.length === 0 : freeText && text.trim().length === 0;
+  const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   return (
     <div className="interaction">
       <p>
@@ -396,25 +401,34 @@ function InteractionCard({
           className="actions"
           onSubmit={(e) => {
             e.preventDefault();
-            onReply({ text: text || undefined, selected: picked ? [picked] : undefined }, "submit");
+            onReply({ text: freeText && text ? text : undefined, selected: picked.length > 0 ? picked : undefined }, "submit");
           }}
         >
           {choices.length > 0 && (
             <fieldset>
               <legend>Choices</legend>
-              {choices.map((c) => (
-                <label key={c.id}>
-                  <input type="radio" name={`q-${interaction.requestId}`} checked={picked === c.id} onChange={() => setPicked(c.id)} />
-                  {c.label}
-                </label>
-              ))}
+              {choices.map((c) =>
+                multi ? (
+                  <label key={c.id}>
+                    <input type="checkbox" checked={picked.includes(c.id)} onChange={() => toggle(c.id)} />
+                    {c.label}
+                  </label>
+                ) : (
+                  <label key={c.id}>
+                    <input type="radio" name={`q-${interaction.requestId}`} checked={picked[0] === c.id} onChange={() => setPicked([c.id])} />
+                    {c.label}
+                  </label>
+                ),
+              )}
             </fieldset>
           )}
-          <label>
-            Answer
-            <input value={text} onChange={(e) => setText(e.target.value)} />
-          </label>
-          <button type="submit" disabled={text.trim().length === 0 && picked === null}>
+          {freeText && (
+            <label>
+              Answer
+              <input value={text} onChange={(e) => setText(e.target.value)} />
+            </label>
+          )}
+          <button type="submit" disabled={missingAnswer}>
             Submit
           </button>
           <button type="button" onClick={() => onReply({}, "cancel")}>

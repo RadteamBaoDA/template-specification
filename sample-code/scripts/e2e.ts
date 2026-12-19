@@ -1,0 +1,214 @@
+// E2E launcher. Default mode uses explicit test doubles for the sandbox and the agent transport.
+// --live-sandbox runs preflight first and never falls back to a double. Neither mode calls a real model or benchmark.
+import { spawn } from "node:child_process";
+import type { Server } from "node:http";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_SANDBOX_IMAGE, loadSettings, sandboxClientConfig, type Settings } from "../app/config.js";
+import { startServers } from "../app/main.js";
+import { createSandboxClient, type SandboxClient } from "../app/sandbox.js";
+import { ProviderStore } from "../app/store.js";
+import { serveStaticOn } from "../app/static.js";
+import { existsSync } from "node:fs";
+import { runPreflight } from "./preflight.js";
+import { scriptedSandbox, scriptedSocketFactory, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
+import { startScriptedProvider } from "../tests/scripted-provider.js";
+
+const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+// Non-routable fixture endpoint: allowlisted for the URL-change check, never contacted.
+const EXTERNAL_FIXTURE_URL = "https://allowed.example.test/v1";
+const LIVE_LABEL = "live OpenSandbox + Rust agent + scripted local provider";
+
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as { port: number };
+      probe.close(() => resolvePort(port));
+    });
+  });
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitReady(baseUrl: string, token: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      const res = await fetch(`${baseUrl}/api/providers`, { headers: { authorization: `Bearer ${token}` } });
+      if (res.ok) return;
+    } catch {
+      // not listening yet
+    }
+    if (Date.now() > deadline) throw new Error("backend did not become ready");
+    await sleep(100);
+  }
+}
+
+function runPlaywright(env: NodeJS.ProcessEnv): Promise<number> {
+  return new Promise((resolveCode, reject) => {
+    const child = spawn("npx", ["playwright", "test", "--config", "playwright.config.ts"], {
+      cwd: join(ROOT, "web"),
+      env,
+      shell: true,
+      stdio: "inherit",
+      windowsHide: true,
+    });
+    child.once("error", reject);
+    child.once("close", (code) => resolveCode(code ?? 1));
+  });
+}
+
+interface SessionEvidence {
+  id: string;
+  status: string;
+  outcome: string | null;
+  cleanup: string | null;
+  sandboxId: string | null;
+  remainingSandboxes: string[];
+}
+
+// Live check: every finished run must reach cleanup done and leave no sandbox with its label.
+async function verifyNoSandboxes(
+  store: ProviderStore,
+  sandbox: SandboxClient,
+  baseUrl: string,
+  token: string,
+): Promise<SessionEvidence[]> {
+  const list = (await (await fetch(`${baseUrl}/api/agent/sessions`, { headers: { authorization: `Bearer ${token}` } })).json()) as { id: string }[];
+  const evidence: SessionEvidence[] = [];
+  for (const { id } of list) {
+    const deadline = Date.now() + 90_000;
+    let remaining = await sandbox.findByRun(id);
+    let record = store.getSession(id);
+    while ((record?.cleanup !== "done" || remaining.length > 0) && Date.now() < deadline) {
+      await sleep(1000);
+      remaining = await sandbox.findByRun(id);
+      record = store.getSession(id);
+    }
+    evidence.push({
+      id,
+      status: record?.status ?? "unknown",
+      outcome: record?.outcome ?? null,
+      cleanup: record?.cleanup ?? null,
+      sandboxId: record?.sandboxId ?? null,
+      remainingSandboxes: remaining,
+    });
+  }
+  return evidence;
+}
+
+async function main(): Promise<number> {
+  const live = process.argv.slice(2).includes("--live-sandbox");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const runDir = join(ROOT, "reports", `e2e-${stamp}`);
+
+  if (live) {
+    // Preflight first: any failure stops here. Nothing below runs against a double in live mode.
+    const pre = await runPreflight(process.env);
+    for (const line of pre.lines) (pre.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
+    if (pre.exitCode !== 0) return 1;
+  }
+
+  mkdirSync(runDir, { recursive: true });
+  const dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-"));
+  const provider = await startScriptedProvider();
+  const operatorToken = live ? (process.env.AGENT_OPERATOR_TOKEN ?? "") : randomBytes(32).toString("hex");
+  const proxyPort = live ? Number(process.env.AGENT_PROXY_PORT ?? (await freePort())) : await freePort();
+  const mgmtPort = await freePort();
+  const settings: Settings = live
+    ? {
+        ...loadSettings({ ...process.env, AGENT_DB_PATH: join(dataDir, "agent.sqlite"), AGENT_PROXY_PORT: String(proxyPort), AGENT_MGMT_PORT: String(mgmtPort) }),
+        allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
+        trustedLocalUrls: [provider.baseUrl],
+      }
+    : {
+        operatorToken,
+        masterKey: randomBytes(32),
+        dbPath: join(dataDir, "agent.sqlite"),
+        allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
+        trustedLocalUrls: [provider.baseUrl],
+        proxyHost: "127.0.0.1",
+        proxyPort,
+        mgmtPort,
+        proxyPublicUrl: `http://127.0.0.1:${proxyPort}/v1`,
+        // Unused by the test double; present so the shape matches loadSettings.
+        openSandboxDomain: "127.0.0.1:1",
+        openSandboxProtocol: "http",
+        sandboxImage: DEFAULT_SANDBOX_IMAGE,
+      };
+  const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
+  console.log(`runtime: ${runtimeLabel}`);
+  console.log(`provider: scripted local OpenAI-compatible server (no external model)`);
+  console.log(`evidence: ${runDir}`);
+
+  const scripted = scriptedSandbox();
+  const verifier = live
+    ? createSandboxClient(sandboxClientConfig(settings))
+    : scripted;
+  const running = startServers(settings, undefined, undefined, live ? {} : { sandbox: scripted, socketFactory: scriptedSocketFactory });
+  // The built UI is served by the management listener, same origin as the API. Build first: npm --prefix web run build.
+  const webDist = join(ROOT, "web", "dist");
+  if (!existsSync(join(webDist, "index.html"))) throw new Error("web/dist is missing; run npm --prefix web run build");
+  serveStaticOn(running.servers[0] as Server, webDist);
+  const reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+  const baseUrl = `http://127.0.0.1:${mgmtPort}`;
+  let code = 1;
+  const summary: Record<string, unknown> = { mode: live ? "live-sandbox" : "default", runtime: runtimeLabel, startedAt: new Date().toISOString() };
+  try {
+    await waitReady(baseUrl, settings.operatorToken);
+    const seed = await fetch(`${baseUrl}/api/providers`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${settings.operatorToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Scripted local provider", baseUrl: provider.baseUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
+    });
+    if (seed.status !== 201) throw new Error(`provider seed failed: ${seed.status}`);
+
+    const reportJson = join(runDir, "playwright.json");
+    code = await runPlaywright({
+      ...process.env,
+      BASE_URL: baseUrl,
+      E2E_OPERATOR_TOKEN: settings.operatorToken,
+      E2E_ALLOWED_URL: EXTERNAL_FIXTURE_URL,
+      E2E_PROVIDER_URL: provider.baseUrl,
+      E2E_RUN_MODE: live ? "live" : "test-double",
+      E2E_JSON_REPORT: reportJson,
+      PLAYWRIGHT_HTML_REPORT: join(runDir, "playwright-html"),
+    });
+    summary.playwrightExitCode = code;
+    summary.playwrightJson = reportJson;
+    summary.playwrightHtml = join(runDir, "playwright-html");
+    summary.providerRequests = provider.requests();
+
+    const sessions = await verifyNoSandboxes(reader, verifier, baseUrl, settings.operatorToken);
+    summary.sessions = sessions;
+    const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
+    summary.remainingSandboxes = leftover;
+    summary.cleanupVerified = live ? "OpenSandbox findByRun per session label" : "test-double label map";
+    if (leftover > 0) code = code || 1;
+    if (!live) summary.testDoubleSandboxesLive = scripted.live().length;
+  } finally {
+    summary.finishedAt = new Date().toISOString();
+    writeFileSync(join(runDir, "summary.json"), JSON.stringify(summary, null, 2));
+    reader.close();
+    await running.close();
+    await provider.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+  return code;
+}
+
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err: unknown) => {
+    process.stderr.write(`e2e failed: ${(err as Error).message}\n`);
+    process.exitCode = 1;
+  },
+);

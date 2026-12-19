@@ -1,0 +1,119 @@
+// TEST DOUBLE: a scripted OpenAI-compatible chat-completions server for live-sandbox E2E only.
+// Not a model. Behaviour is chosen from the request, never from a real model. Listens on 127.0.0.1 only.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export interface ScriptedProvider {
+  /** Base URL to configure as the provider (ends in /v1). */
+  baseUrl: string;
+  /** Number of chat-completions requests served. */
+  requests: () => number;
+  close: () => Promise<void>;
+}
+
+interface ChatMessage {
+  role?: string;
+  content?: unknown;
+}
+
+// "slow" with no finish marker streams until the client disconnects (stop scenario).
+// "slow-finish" streams slowly and then completes (reload scenario).
+export function scenarioOf(messages: ChatMessage[]): "tool" | "final" | "slow" | "slow-finish" | "echo" {
+  const last = [...messages].reverse().find((m) => m.role === "user");
+  const text = typeof last?.content === "string" ? last.content : "";
+  if (messages.some((m) => m.role === "tool")) return "final";
+  if (text.includes("<b>x</b>")) return "echo";
+  if (text.includes("slow-finish")) return "slow-finish";
+  if (text.includes("slow")) return "slow";
+  return "tool";
+}
+
+function sse(res: ServerResponse, chunk: unknown): void {
+  res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+}
+
+function base(id: string) {
+  return { id, object: "chat.completion.chunk", created: 0, model: "scripted-model" };
+}
+
+export async function startScriptedProvider(): Promise<ScriptedProvider> {
+  let count = 0;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+      res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "not_found" }));
+      return;
+    }
+    let raw = "";
+    req.on("data", (d) => (raw += String(d)));
+    req.on("end", () => {
+      count++;
+      const body = JSON.parse(raw || "{}") as { messages?: ChatMessage[] };
+      const scenario = scenarioOf(body.messages ?? []);
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      if (scenario === "tool") return toolCall(res);
+      if (scenario === "final") return finalAnswer(res, body.messages ?? []);
+      if (scenario === "echo") return echoAnswer(res);
+      return slowStream(req, res, scenario === "slow-finish");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    requests: () => count,
+    close: () => new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    }),
+  };
+}
+
+// First response: a harmless workspace write, which the sandbox agent must run through its permission gate.
+function toolCall(res: ServerResponse): void {
+  const id = "chatcmpl-tool";
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_hello", type: "function", function: { name: "write", arguments: JSON.stringify({ path: "hello.txt", content: "hello\n" }) } }] }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 } });
+  res.end("data: [DONE]\n\n");
+}
+
+// Second response: proves the tool result reached the provider, then streams the answer in two chunks.
+function finalAnswer(res: ServerResponse, messages: ChatMessage[]): void {
+  const id = "chatcmpl-final";
+  if (!messages.some((m) => m.role === "tool")) {
+    sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "missing tool result" }, finish_reason: "stop" }] });
+    res.end("data: [DONE]\n\n");
+    return;
+  }
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", content: "hel" }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "lo" }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 } });
+  res.end("data: [DONE]\n\n");
+}
+
+// Plain text that contains markup: the browser must show it literally.
+function echoAnswer(res: ServerResponse): void {
+  const id = "chatcmpl-echo";
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", content: "<b>" }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "x</b>" }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 } });
+  res.end("data: [DONE]\n\n");
+}
+
+// Streams one chunk every 250 ms. Ends only for slow-finish; otherwise runs until the client goes away.
+function slowStream(req: IncomingMessage, res: ServerResponse, finish: boolean): void {
+  const id = "chatcmpl-slow";
+  let n = 0;
+  const timer = setInterval(() => {
+    if (finish && n === 1) sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "hel" }, finish_reason: null }] });
+    else if (finish && n === 6) {
+      sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "lo" }, finish_reason: null }] });
+      sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 } });
+      res.end("data: [DONE]\n\n");
+      clearInterval(timer);
+      return;
+    } else if (!finish) sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "." }, finish_reason: null }] });
+    n++;
+  }, 250);
+  req.on("close", () => clearInterval(timer));
+  res.on("close", () => clearInterval(timer));
+}

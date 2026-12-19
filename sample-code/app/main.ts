@@ -1,8 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
 import { loadSettings, sandboxClientConfig, type Settings } from "./config.js";
+import { mountStatic } from "./static.js";
 import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
@@ -19,7 +21,11 @@ export interface AppOptions {
   stopRun?: (sessionId: string) => void;
   heartbeatMs?: number;
   interactionDeadlineMs?: number;
+  // React build directory; false disables. Default: <sample-code>/web/dist when it exists.
+  staticDir?: string | false;
 }
+
+const DEFAULT_WEB_DIST = resolve(dirname(fileURLToPath(import.meta.url)), "../web/dist");
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const SESSION_COOKIE = "agent_session";
@@ -107,6 +113,8 @@ export function createApp(
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
   });
+  const staticDir = options.staticDir === undefined ? DEFAULT_WEB_DIST : options.staticDir;
+  if (staticDir !== false && existsSync(staticDir)) mountStatic(app, staticDir);
   app.use(errorHandler);
   app.locals.store = store;
   app.locals.runs = runs;

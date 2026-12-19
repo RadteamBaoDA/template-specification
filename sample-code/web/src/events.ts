@@ -25,6 +25,8 @@ export interface InteractionView {
   summary: string;
   decisions: string[];
   choices?: Choice[];
+  multiSelect?: boolean;
+  allowFreeText?: boolean;
   status: "pending" | "resolved";
   /** Backend resolution: answered | cancelled | expired. */
   resolution?: string;
@@ -132,6 +134,8 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
             summary: str(d.summary),
             decisions: Array.isArray(d.decisions) ? (d.decisions as string[]) : [],
             choices: Array.isArray(d.choices) ? d.choices.filter(isChoice) : undefined,
+            multiSelect: d.multiSelect === true,
+            allowFreeText: d.allowFreeText === true,
             status: "pending",
           },
         },
