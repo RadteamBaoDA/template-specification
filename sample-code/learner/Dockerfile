@@ -24,7 +24,10 @@ WORKDIR /app
 COPY achl_learner ./achl_learner
 # test_qualify.py needs the repo's rust-lightweight-agent fixtures, so it runs on the host only.
 COPY tests/fake_be.py tests/fixtures_study.py tests/test_adapter_proposer.py \
-     tests/test_convert.py tests/test_h2_demo.py tests/test_preflight.py tests/test_worker.py ./tests/
+     tests/test_convert.py tests/test_h2_demo.py tests/test_preflight.py tests/test_worker.py \
+     tests/test_study_arms.py ./tests/
+# The learner's only writable state: compose mounts the learner-data volume here (it inherits this ownership).
+RUN mkdir /data && chown 1001:1001 /data
 # Build-time check: no forbidden agent runtime may be installed or on PATH.
 RUN for b in opencode bun claude codex gcloud; do \
       if command -v "$b" >/dev/null 2>&1; then echo "forbidden runtime: $b" >&2; exit 1; fi; \

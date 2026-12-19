@@ -21,7 +21,8 @@ def tar_b64(files):
 
 class FakeBE:
     def __init__(self, token="test-token", study=None, triggers=None, fixtures=None,
-                 fail_codes=None, tree_files=None, errors=None):
+                 fail_codes=None, tree_files=None, errors=None, fixer=None):
+        self.fixer = fixer  # fixer(packageDraft) -> True: a candidate package that cures its fixture
         self.errors = errors or {}
         self.token = token
         self.study = study
@@ -78,6 +79,8 @@ class FakeBE:
                     fid = body["fixtureId"]
                     fake.rollout_bodies.append(body)
                     code = fake.fail_codes.get(fid, "OK")
+                    if fake.fixer and body.get("packageDraft") and fake.fixer(body["packageDraft"]):
+                        code = "OK"
                     digest = (body.get("releaseDigest") or
                               "sha256:cand-" + ("lesson" if body["packageDraft"].get("lesson") else "plain"))
                     reply = {"verdicts": [], "code": code, "metrics": None, "chargeUsd": 0.01,

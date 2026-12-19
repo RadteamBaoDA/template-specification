@@ -212,6 +212,15 @@ describe("triggers and studies", () => {
     expect(count("achl_study", "status = 'leased'")).toBe(1);
   });
 
+  it("leases the family's other approved skill (cheap arm) and the parent's tool lists, approved refs only", async () => {
+    const s = (await startStudy()) as StudyReply & { alternateItems: Item[]; parentRelease: { tools: { active: string[]; deferred: string[] } } };
+    expect(s.alternateItems.map((i) => i.id)).toEqual(["workbook-reconcile@1"]); // never the parent's own skill or the prompt
+    expect(s.alternateItems[0]).toMatchObject({ kind: "skill", text: seedText("skill-reconcile.md") });
+    expect(s.alternateItems[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(s.parentRelease.tools.active.length).toBeGreaterThan(0);
+    expect(s.parentRelease.tools.deferred).toEqual([]);
+  });
+
   it("refuses a second study (409) and an unbudgeted one (402)", async () => {
     failures();
     const key = ((await call("get", "/internal/achl/triggers")).body as { studyKey: string }[])[0]!.studyKey;

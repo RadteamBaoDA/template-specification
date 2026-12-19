@@ -91,6 +91,17 @@ describe("POST /api/achl/runs", () => {
     expect(busy.body).toEqual({ error: "slot_busy" });
   });
 
+  it("origin synthetic_traffic (traffic job) is passed on; any other origin is refused", async () => {
+    passive = true;
+    const bad = await request(app).post("/api/achl/runs").set(auth()).send(body({ origin: "user" }));
+    expect(bad.status).toBe(422);
+    expect(bad.body).toEqual({ error: "invalid_origin" });
+    expect(started).toEqual([]);
+    const r = await request(app).post("/api/achl/runs").set(auth()).send(body({ origin: "synthetic_traffic" }));
+    expect(r.status).toBe(202);
+    expect(started[0]).toMatchObject({ sessionId: r.body.id, origin: "synthetic_traffic" });
+  });
+
   it("validates the body, the template and each file against the template's permitted sources", async () => {
     const post = (b: unknown) => request(app).post("/api/achl/runs").set(auth()).send(b as object);
     expect((await post(body({ templateId: "nope" }))).status).toBe(422);

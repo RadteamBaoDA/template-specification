@@ -170,6 +170,7 @@ export function Admin() {
                 <td>{pct(c.rates.candidate)}</td>
                 <td>{pct(c.rates.stable)}</td>
                 <td>
+                  {(c.runsByOrigin?.synthetic_traffic ?? 0) > 0 && <span className="badge">synthetic traffic: {c.runsByOrigin?.synthetic_traffic} runs</span>}
                   {c.flags.needs_fixture && <span className="badge">needs fixture</span>}
                   {c.flags.feedback_down_high && <span className="badge">checker may be missing a check: add a fixture</span>}
                 </td>

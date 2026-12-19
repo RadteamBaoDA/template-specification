@@ -13,8 +13,14 @@ STUDY = {
             {"id": "workbook-enumerate@1", "kind": "skill", "text": "# enumerate\n"},
         ],
     },
+    # approved catalog skills of the family that the parent does not carry (ids + digests + the approved text)
+    "alternateItems": [{"id": "workbook-reconcile@1", "kind": "skill", "text": "# reconcile\n"}],
+    # the parent's tool lists (fixed names only)
+    "parentRelease_tools": None,
     "budgetUsd": 5.0,
 }
+STUDY["parentRelease"]["tools"] = {"active": ["run", "read_file", "write_file", "browse"], "deferred": []}
+del STUDY["parentRelease_tools"]
 
 
 def _fixture(fid, split, group):

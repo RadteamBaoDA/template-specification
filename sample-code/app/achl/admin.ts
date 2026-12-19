@@ -145,6 +145,10 @@ export function achlAdminRouter(deps: AdminDeps): Router {
         cell: d.cell,
         deployment: { revision: d.revision, stable: d.stable_digest, candidate: d.candidate_digest, percent: d.percent, stageStartedAt: d.stage_started_at, profile: d.threshold_profile },
         rates: { candidate: rate(d.candidate_digest), stable: rate(d.stable_digest) },
+        // Labelled apart so operator traffic (synthetic_traffic) and sweeps are never mistaken for user runs.
+        runsByOrigin: Object.fromEntries(
+          (db.prepare("SELECT origin, SUM(runs) AS n FROM achl_bucket WHERE scope = ? AND cell = ? GROUP BY origin").all(RELEASE_SCOPE, d.cell) as { origin: string; n: number }[]).map((r) => [r.origin, r.n]),
+        ),
         flags: { needs_fixture: needs.has(d.cell), feedback_down_high: feedbackDownHigh(db, d.cell, t) },
       };
     });

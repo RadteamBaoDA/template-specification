@@ -79,6 +79,26 @@ services:
       additional_contexts:
         agent-base: "service:agent-base"
 
+  # ACHL sandbox image: the agent base plus the TLS bridge (build-only; scripts/build-image.sh --achl also builds the bench variant).
+  agent-achl:
+    profiles: ["build"]
+    image: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.achl
+      additional_contexts:
+        agent-base: "service:agent-base"
+
+  # ACHL checker image: pinned checks + output scan, no network at run time (build-only).
+  checker:
+    profiles: ["build"]
+    image: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.checker
+      additional_contexts:
+        achl: ../../rust-lightweight-agent/benchmarks/achl
+
   # Live E2E runner. Run with: docker compose --profile e2e run --rm e2e
   # network_mode host = the Docker VM's own network namespace, the same one OpenSandbox publishes sandbox ports in.
   # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the sandbox gateway (bridge sandboxes reach it) and the
@@ -147,12 +167,40 @@ services:
       AGENT_MASTER_KEY_B64: ${AGENT_MASTER_KEY_B64:-}
       AGENT_PROVIDER_ALLOWLIST: ${AGENT_PROVIDER_ALLOWLIST:-}
       AGENT_TRUSTED_LOCAL_URLS: ${AGENT_TRUSTED_LOCAL_URLS:-}
+      # ACHL (README section 11). Off unless ACHL_ENABLED=1; the learner API needs AGENT_LEARNER_TOKEN (>= 32 chars, not the operator token).
+      ACHL_ENABLED: ${ACHL_ENABLED:-0}
+      AGENT_LEARNER_PORT: ${AGENT_LEARNER_PORT:-8789}
+      AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:-}
+      ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
+      ACHL_SANDBOX_IMAGE: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
+      ACHL_CHECKER_IMAGE: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
     healthcheck:
       # Any HTTP answer counts; the guard accepts Host 127.0.0.1:8787.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(()=>process.exit(0),()=>process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 12
+
+  # ACHL learner (Harness² pinned at 6868817 as a library). Talks only to the app's loopback learner API on the shared host
+  # network; no app data volume, no docker socket, no provider keys (its preflight refuses to start with one).
+  #   docker compose --profile learn up -d learner
+  # Build context harness2 = a clone of harness2 at the pinned commit (HARNESS2_DIR, default ../../harness2).
+  learner:
+    profiles: ["learn"]
+    image: achl-learner:local
+    build:
+      context: ../learner
+      additional_contexts:
+        harness2: ${HARNESS2_DIR:-../../harness2}
+    network_mode: host
+    restart: "no"
+    volumes:
+      - learner-data:/data
+    environment:
+      AGENT_LEARNER_URL: http://127.0.0.1:${AGENT_LEARNER_PORT:-8789}
+      AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:?set AGENT_LEARNER_TOKEN}
+      ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
+      ACHL_LEARNER_ROOT: /data
 
   # Host access to the management port without exposing it to sandboxes. Chain:
   #   Windows browser -> 127.0.0.1:${AGENT_UI_PORT:-8790} (published by mgmt-gateway, loopback only; 8787 may be taken on the Windows host)
@@ -190,6 +238,7 @@ services:
 volumes:
   opensandbox-state: {}
   app-data: {}
+  learner-data: {}
   mgmt-sock: {}
 
 networks:

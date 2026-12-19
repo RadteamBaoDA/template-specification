@@ -218,10 +218,16 @@ def _work(be, trigger, study, root):
     return result.get("status", "submitted")
 
 
+def be_from_env(env):
+    """BE client from the compose names (AGENT_LEARNER_URL/TOKEN); the older ACHL_BE_URL/ACHL_LEARNER_TOKEN still work."""
+    url = env.get("AGENT_LEARNER_URL") or env["ACHL_BE_URL"]
+    return BeClient(url, env.get("AGENT_LEARNER_TOKEN") or env["ACHL_LEARNER_TOKEN"])
+
+
 def main(argv=None):
     preflight.check()
-    root = Path(os.environ.get("ACHL_LEARNER_ROOT", "/var/lib/achl-learner"))
-    be = BeClient(os.environ["ACHL_BE_URL"], os.environ["ACHL_LEARNER_TOKEN"])
+    root = Path(os.environ.get("ACHL_LEARNER_ROOT", "/data"))
+    be = be_from_env(os.environ)
     while True:
         try:
             print(f"cycle: {run_cycle(be, root)}", flush=True)

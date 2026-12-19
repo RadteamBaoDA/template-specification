@@ -201,6 +201,7 @@ export interface AdminCell {
   cell: string;
   deployment: { revision: number; stable: string | null; candidate: string | null; percent: number; stageStartedAt: number | null; profile: string };
   rates: { candidate: number | null; stable: number | null };
+  runsByOrigin?: Record<string, number>;
   flags: { needs_fixture: boolean; feedback_down_high: boolean };
 }
 export interface AdminRelease {
