@@ -358,7 +358,13 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
   });
 
   const outboxId = decision.outboxId;
-  if (outboxId !== null && !input.deferProcessing) tx(db, () => processOutbox(db, outboxId));
+  if (outboxId !== null && !input.deferProcessing) {
+    try {
+      tx(db, () => processOutbox(db, outboxId));
+    } catch {
+      // the receipt is durable; the projector timer / rescanCommitted recovers the unprocessed row
+    }
+  }
   return decision.result;
 }
 

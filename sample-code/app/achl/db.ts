@@ -142,6 +142,9 @@ CREATE TABLE IF NOT EXISTS achl_projection_expiry (
 CREATE TABLE IF NOT EXISTS achl_charge_unknown (
   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, study_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS achl_charge_reconcile (
+  unknown_id INTEGER PRIMARY KEY, amount_micro INTEGER, reconciled_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS achl_route_price (
   scope TEXT NOT NULL, provider_id TEXT NOT NULL, route_revision INTEGER NOT NULL,
   input_usd_per_mtok REAL NOT NULL, output_usd_per_mtok REAL NOT NULL,

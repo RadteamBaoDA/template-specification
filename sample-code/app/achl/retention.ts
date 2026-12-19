@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { tx } from "./db.js";
+import { nowMs, tx } from "./db.js";
 import { expireProjections } from "./receipt.js";
 
 // Plan retention: raw 7 d, aggregate 30 d, decision audit 90 d.
@@ -14,6 +14,19 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
   const aggregateCutoff = new Date(now - RETENTION_DAYS.aggregate * DAY_MS).toISOString().slice(0, 10);
   const auditCutoff = now - RETENTION_DAYS.decisionAudit * DAY_MS;
   return tx(db, () => {
+    // FR-DAT-05: an unprocessed row whose raw projection expires now is a collection gap, never a usage-unknown projection.
+    const stale = db
+      .prepare(
+        `SELECT o.id, o.scope, a.cell FROM achl_outbox o
+           JOIN achl_receipt r ON r.scope = o.scope AND r.run_id = o.receipt_run_id
+           LEFT JOIN achl_assignment a ON a.scope = o.scope AND a.run_id = o.receipt_run_id
+          WHERE o.processed_at IS NULL AND o.created_at <= ? AND r.projection IS NOT NULL`,
+      )
+      .all(rawCutoff) as { id: number; scope: string; cell: string | null }[];
+    for (const o of stale) {
+      db.prepare("UPDATE achl_outbox SET processed_at = ? WHERE id = ?").run(now, o.id);
+      db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES (?, ?, 'RAW_EXPIRED_UNPROJECTED_GAP', ?)").run(o.scope, o.cell ?? "unknown", now);
+    }
     const rawProjections = Number(
       db.prepare("UPDATE achl_receipt SET projection = NULL WHERE created_at <= ? AND projection IS NOT NULL").run(rawCutoff).changes,
     );
@@ -32,23 +45,82 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
   });
 }
 
-// Explicit erasure invalidates lineage: releases and catalog items built from the study (or from studies that used the fixture) are suspended.
+// Explicit erasure invalidates lineage (design §6): the study's releases and catalog items, every release that
+// references a suspended item, and every release whose parent chain includes a suspended release are suspended.
+// Each suspension writes an achl_audit row (enum reason + opaque ref only).
 export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureId: string }): { suspendedReleases: number } {
   return tx(db, () => {
     const isFixture = "fixtureId" in target;
     const studyIds = isFixture
       ? (db.prepare("SELECT DISTINCT study_id AS id FROM achl_evaluation WHERE fixture_id = ?").all(target.fixtureId) as { id: string }[]).map((r) => r.id)
       : [target.studyId];
+    const audit = (scope: string, reason: string, ref: string): void => {
+      db.prepare("INSERT INTO achl_audit(scope, actor, policy, reasons, digests, created_at) VALUES (?, 'system', 'erasure', ?, ?, ?)").run(
+        scope,
+        JSON.stringify([reason]),
+        JSON.stringify([ref]),
+        nowMs(),
+      );
+    };
+    const suspendRelease = (scope: string, digest: string, reason: string): void => {
+      db.prepare("UPDATE achl_release SET status = 'suspended' WHERE scope = ? AND digest = ?").run(scope, digest);
+      audit(scope, reason, digest);
+      suspendedReleases++;
+    };
     let suspendedReleases = 0;
     for (const id of studyIds) {
-      suspendedReleases += Number(db.prepare("UPDATE achl_release SET status = 'suspended' WHERE study_id = ? AND status <> 'suspended'").run(id).changes);
-      db.prepare("UPDATE achl_catalog_item SET status = 'suspended' WHERE origin_study = ?").run(id);
+      for (const r of db.prepare("SELECT scope, digest FROM achl_release WHERE study_id = ? AND status <> 'suspended'").all(id) as { scope: string; digest: string }[]) {
+        suspendRelease(r.scope, r.digest, "ERASE_STUDY_RELEASE");
+      }
+      for (const i of db.prepare("SELECT scope, item_ref FROM achl_catalog_item WHERE origin_study = ? AND status <> 'suspended'").all(id) as { scope: string; item_ref: string }[]) {
+        db.prepare("UPDATE achl_catalog_item SET status = 'suspended' WHERE scope = ? AND item_ref = ?").run(i.scope, i.item_ref);
+        audit(i.scope, "ERASE_STUDY_ITEM", i.item_ref);
+      }
+    }
+    // Propagate to a fixed point: releases built on suspended items or on suspended parents.
+    const badItems = new Set((db.prepare("SELECT scope, item_ref FROM achl_catalog_item WHERE status = 'suspended'").all() as { scope: string; item_ref: string }[]).map((r) => `${r.scope}\u0000${r.item_ref}`));
+    for (let changed = true; changed; ) {
+      changed = false;
+      const suspended = new Set((db.prepare("SELECT scope, digest FROM achl_release WHERE status = 'suspended'").all() as { scope: string; digest: string }[]).map((r) => `${r.scope}\u0000${r.digest}`));
+      for (const r of db.prepare("SELECT scope, digest, parent, item_ids FROM achl_release WHERE status <> 'suspended'").all() as {
+        scope: string;
+        digest: string;
+        parent: string | null;
+        item_ids: string;
+      }[]) {
+        let ids: unknown = [];
+        try {
+          ids = JSON.parse(r.item_ids);
+        } catch {
+          // malformed item list: treat as no items
+        }
+        if (Array.isArray(ids) && ids.some((x) => badItems.has(`${r.scope}\u0000${String(x)}`))) {
+          suspendRelease(r.scope, r.digest, "ERASE_ITEM_LINEAGE");
+          changed = true;
+        } else if (r.parent !== null && suspended.has(`${r.scope}\u0000${r.parent}`)) {
+          suspendRelease(r.scope, r.digest, "ERASE_PARENT_LINEAGE");
+          changed = true;
+        }
+      }
     }
     if (isFixture) {
+      for (const l of db.prepare("SELECT scope, item_ref, fixture_refs FROM achl_lesson WHERE fixture_refs IS NOT NULL").all() as { scope: string; item_ref: string; fixture_refs: string }[]) {
+        let refs: unknown;
+        try {
+          refs = JSON.parse(l.fixture_refs);
+        } catch {
+          continue;
+        }
+        if (Array.isArray(refs) && refs.includes(target.fixtureId)) {
+          db.prepare("UPDATE achl_lesson SET fixture_refs = ? WHERE scope = ? AND item_ref = ?").run(JSON.stringify(refs.filter((x) => x !== target.fixtureId)), l.scope, l.item_ref);
+        }
+      }
       db.prepare("DELETE FROM achl_evaluation WHERE fixture_id = ?").run(target.fixtureId);
       db.prepare("DELETE FROM achl_fixture WHERE id = ?").run(target.fixtureId);
     } else {
       db.prepare("DELETE FROM achl_evaluation WHERE study_id = ?").run(target.studyId);
+      db.prepare("DELETE FROM achl_charge_reconcile WHERE unknown_id IN (SELECT id FROM achl_charge_unknown WHERE study_id = ?)").run(target.studyId);
+      db.prepare("DELETE FROM achl_charge_unknown WHERE study_id = ?").run(target.studyId);
       db.prepare("DELETE FROM achl_study WHERE id = ?").run(target.studyId);
     }
     return { suspendedReleases };

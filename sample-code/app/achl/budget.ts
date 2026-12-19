@@ -6,6 +6,41 @@ export const CHARGE_KINDS = ["solver", "editor", "teacher", "judge"] as const;
 export type ChargeKind = (typeof CHARGE_KINDS)[number];
 const LEARNING_BUDGET_KIND = "study";
 const MICRO = 1_000_000;
+const UNRECONCILED = "NOT EXISTS (SELECT 1 FROM achl_charge_reconcile r WHERE r.unknown_id = u.id)";
+let failures = 0;
+
+// Count of usage events that could be neither charged nor recorded as unknown. Payload-free.
+export function budgetFailures(): number {
+  return failures;
+}
+
+// Number of unreconciled unknown charges in a scope; any of them blocks new paid work (FR-LRN-06).
+export function unreconciledUnknowns(db: DatabaseSync, scope: string): number {
+  return (db.prepare(`SELECT COUNT(*) AS n FROM achl_charge_unknown u WHERE u.scope = ? AND ${UNRECONCILED}`).get(scope) as { n: number }).n;
+}
+
+// Reconciles a study's unknown charges; a known amount is recorded as one charge. Returns rows reconciled.
+export function reconcileUnknown(db: DatabaseSync, studyId: string, usd: number | null): number {
+  const scope = studyScope(db, studyId);
+  if (scope === null) throw new Error("achl_unknown_study");
+  if (usd !== null && (!Number.isFinite(usd) || usd < 0)) throw new Error("achl_invalid_charge");
+  return tx(db, () => {
+    const rows = db.prepare(`SELECT u.id, u.kind FROM achl_charge_unknown u WHERE u.scope = ? AND u.study_id = ? AND ${UNRECONCILED} ORDER BY u.id`).all(scope, studyId) as {
+      id: number;
+      kind: string;
+    }[];
+    if (rows.length === 0) return 0;
+    const micro = usd === null ? null : Math.round(usd * MICRO);
+    rows.forEach((r, i) =>
+      db.prepare("INSERT INTO achl_charge_reconcile(unknown_id, amount_micro, reconciled_at) VALUES (?, ?, ?)").run(r.id, i === 0 ? micro : null, Date.now()),
+    );
+    if (micro !== null) {
+      db.prepare("INSERT INTO achl_charge(scope, study_id, kind, amount_micro, created_at) VALUES (?, ?, ?, ?, ?)").run(scope, studyId, rows[0]!.kind, micro, Date.now());
+      db.prepare("UPDATE achl_study SET spend_micro = spend_micro + ? WHERE scope = ? AND id = ?").run(micro, scope, studyId);
+    }
+    return rows.length;
+  });
+}
 
 // Sets the learning spend ceiling for a scope, in USD.
 export function setBudget(db: DatabaseSync, scope: string, limitUsd: number): void {
@@ -55,7 +90,7 @@ export function charge(db: DatabaseSync, studyId: string, kind: ChargeKind, usd:
 export function remaining(db: DatabaseSync, studyId: string): number | null {
   const scope = studyScope(db, studyId);
   if (scope === null) return null;
-  const unknown = (db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown WHERE scope = ? AND study_id = ?").get(scope, studyId) as { n: number }).n;
+  const unknown = (db.prepare(`SELECT COUNT(*) AS n FROM achl_charge_unknown u WHERE u.scope = ? AND u.study_id = ? AND ${UNRECONCILED}`).get(scope, studyId) as { n: number }).n;
   if (unknown > 0) return null;
   const budget = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = ?").get(scope, LEARNING_BUDGET_KIND) as
     | { ceiling_micro: number }
@@ -71,13 +106,23 @@ export function wireGrantUsage(db: DatabaseSync, grants: GrantStore): void {
     if (!g.studyId) return;
     const scope = studyScope(db, g.studyId);
     if (scope === null) return;
-    const kind: ChargeKind = g.purpose === "editor" ? "editor" : g.purpose === "eval" ? "judge" : "solver";
+    // eval grants are solver spend (design §4.2)
+    const kind: ChargeKind = g.purpose === "editor" ? "editor" : "solver";
     const price = g.achl
       ? (db
           .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
           .get(scope, g.providerId, Number(g.achl.routeRevision)) as { i: number; o: number } | undefined)
       : undefined;
     const usd = u.known && price ? (u.input * price.i + u.output * price.o) / MICRO : null;
-    charge(db, g.studyId, kind, usd);
+    try {
+      charge(db, g.studyId, kind, usd);
+    } catch {
+      // GrantStore swallows hook errors, so a lost charge would be free spend: fall back to unknown, which blocks paid work.
+      try {
+        charge(db, g.studyId, kind, null);
+      } catch {
+        failures++;
+      }
+    }
   };
 }

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { tx } from "./db.js";
+import { unreconciledUnknowns } from "./budget.js";
 import { listFixtures } from "./fixtures.js";
 
 export const THRESHOLDS = {
@@ -67,13 +68,13 @@ function candidates(db: DatabaseSync, profile: Profile, nowMs: number): Candidat
       `SELECT scope, cell, release_digest AS parent,
               SUM(CASE WHEN outcome IN ('verified', 'failed') THEN runs ELSE 0 END) AS eligible,
               SUM(CASE WHEN outcome = 'excluded' THEN runs ELSE 0 END) AS excluded
-         FROM achl_bucket WHERE day BETWEEN ? AND ? GROUP BY scope, cell, release_digest`,
+         FROM achl_bucket WHERE day BETWEEN ? AND ? AND origin <> 'eval' GROUP BY scope, cell, release_digest`,
     )
     .all(oldest, newest) as { scope: string; cell: string; parent: string; eligible: number; excluded: number }[];
   const failed = db
     .prepare(
       `SELECT scope, cell, release_digest AS parent, code, SUM(runs) AS failures
-         FROM achl_bucket WHERE day BETWEEN ? AND ? AND outcome = 'failed' GROUP BY scope, cell, release_digest, code`,
+         FROM achl_bucket WHERE day BETWEEN ? AND ? AND origin <> 'eval' AND outcome = 'failed' GROUP BY scope, cell, release_digest, code`,
     )
     .all(oldest, newest) as { scope: string; cell: string; parent: string; code: string; failures: number }[];
   const byRelease = new Map(totals.map((r) => [`${r.scope}\u0000${r.cell}\u0000${r.parent}`, r]));
@@ -154,10 +155,6 @@ function spentMicro(db: DatabaseSync, scope: string): number {
   return (db.prepare("SELECT COALESCE(SUM(amount_micro), 0) AS s FROM achl_charge WHERE scope = ?").get(scope) as { s: number }).s;
 }
 
-function unknownChargeCount(db: DatabaseSync, scope: string): number {
-  return (db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown WHERE scope = ?").get(scope) as { n: number }).n;
-}
-
 // Admits one study for a trigger, or says why not. `profile` sets the floor the trigger must still meet (production by default).
 export function admitStudy(
   db: DatabaseSync,
@@ -166,7 +163,10 @@ export function admitStudy(
 ): AdmitResult {
   if (ctx.inCanary) return refuse("suppressed", "CELL_IN_CANARY");
   if (ctx.activeStudy || liveStudyExists(db, t.scope, t.cell)) return refuse("suppressed", "ACTIVE_STUDY_EXISTS");
-  if (!meetsProfile(t, ctx.profile ?? "production")) return refuse("no_study", "BELOW_SCOPED_THRESHOLD");
+  // The cell's deployed profile wins; the caller's profile is only a fallback.
+  const dep = db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE scope = ? AND cell = ?").get(t.scope, t.cell) as { p: string } | undefined;
+  const profile: Profile = dep && dep.p in THRESHOLDS ? (dep.p as Profile) : (ctx.profile ?? "production");
+  if (!meetsProfile(t, profile)) return refuse("no_study", "BELOW_SCOPED_THRESHOLD");
 
   const budget = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = ?").get(t.scope, LEARNING_BUDGET_KIND) as
     | { ceiling_micro: unknown }
@@ -175,7 +175,7 @@ export function admitStudy(
   const ceiling = budget.ceiling_micro;
   if (typeof ceiling !== "number" || !Number.isInteger(ceiling) || ceiling < 0) return refuse("denied", "INVALID_BUDGET_VALUES");
   // A study with any unknown charge cannot start new paid work.
-  if (unknownChargeCount(db, t.scope) > 0) return refuse("denied", "NO_BUDGET_NO_PAID_WORK");
+  if (unreconciledUnknowns(db, t.scope) > 0) return refuse("denied", "NO_BUDGET_NO_PAID_WORK");
   if (spentMicro(db, t.scope) >= ceiling) return refuse("denied", "BUDGET_EXCEEDED");
 
   const windowEnd = t.window.split("..")[1] ?? "";
@@ -193,7 +193,8 @@ export function admitStudy(
     });
   } catch (err) {
     // The live-study unique index is the final guard against a race between two admissions.
-    if (/UNIQUE/i.test(String(err))) return refuse("suppressed", "ACTIVE_STUDY_EXISTS");
+    const msg = String(err);
+    if (/UNIQUE/i.test(msg)) return refuse("suppressed", /achl_study\.code/.test(msg) ? "STUDY_ALREADY_RECORDED" : "ACTIVE_STUDY_EXISTS");
     throw err;
   }
   return { admitted: true, studyId };

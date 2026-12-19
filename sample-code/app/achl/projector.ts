@@ -21,8 +21,11 @@ export type BucketOutcome = "verified" | "failed" | "excluded";
 
 // Maps a receipt to bucket enums only. Any code outside the fixed sets is recorded as UNKNOWN (AR-1: no free text).
 export function classify(outcome: string, code: string | null): { outcome: BucketOutcome; code: string } {
-  if (outcome === "verified") return { outcome: "verified", code: "NONE" };
-  if (outcome === "failed" && code !== null && QUALITY_CODES.has(code)) return { outcome: "failed", code };
+  if (outcome === "verified") return { outcome: "verified", code: "OK" };
+  if (code !== null && QUALITY_CODES.has(code)) {
+    // A check failure ends as incomplete or failed; either way it is a failure of that quality code.
+    return { outcome: outcome === "incomplete" || outcome === "failed" ? "failed" : "excluded", code };
+  }
   return { outcome: "excluded", code: code !== null && EXCLUDED_CODES.has(code) ? code : "UNKNOWN" };
 }
 
@@ -94,11 +97,44 @@ export function projectOutboxRow(db: DatabaseSync, id: number): number {
   return mark();
 }
 
+const MAX_ATTEMPTS = 3;
+const attempts = new Map<number, number>(); // in-memory: a restart resets the count, which only delays the gap
+const stats = { failedRows: 0, gapRows: 0, timerErrors: 0 };
+
+// Counters for rows the projector could not project; never carries payload.
+export function projectorStats(): Readonly<typeof stats> {
+  return { ...stats };
+}
+
 // Drains up to `limit` unprocessed outbox rows, one transaction per row. Returns the number of rows projected.
 export function drain(db: DatabaseSync, limit = 200): number {
   const ids = (db.prepare("SELECT id FROM achl_outbox WHERE processed_at IS NULL ORDER BY id LIMIT ?").all(limit) as { id: number }[]).map((r) => r.id);
   let n = 0;
-  for (const id of ids) n += tx(db, () => projectOutboxRow(db, id));
+  for (const id of ids) {
+    try {
+      n += tx(db, () => projectOutboxRow(db, id));
+      attempts.delete(id);
+    } catch {
+      stats.failedRows++;
+      const a = (attempts.get(id) ?? 0) + 1;
+      attempts.set(id, a);
+      if (a >= MAX_ATTEMPTS) {
+        attempts.delete(id);
+        try {
+          tx(db, () => {
+            const o = db.prepare("SELECT o.scope, a.cell FROM achl_outbox o LEFT JOIN achl_assignment a ON a.scope = o.scope AND a.run_id = o.receipt_run_id WHERE o.id = ?").get(id) as
+              | { scope: string; cell: string | null }
+              | undefined;
+            db.prepare("UPDATE achl_outbox SET processed_at = ? WHERE id = ? AND processed_at IS NULL").run(nowMs(), id);
+            if (o) db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES (?, ?, 'PROJECTION_FAILED_GAP', ?)").run(o.scope, o.cell ?? "unknown", nowMs());
+          });
+          stats.gapRows++;
+        } catch {
+          // still unprocessed; counted above and retried next pass
+        }
+      }
+    }
+  }
   return n;
 }
 
@@ -108,7 +144,7 @@ export function startProjector(db: DatabaseSync, intervalMs = 5000): () => void 
     try {
       drain(db);
     } catch {
-      // a failed pass leaves the rows unprocessed; the next tick retries them
+      stats.timerErrors++; // the pass itself failed (e.g. DB busy); rows stay unprocessed and the next tick retries
     }
   }, intervalMs);
   timer.unref();

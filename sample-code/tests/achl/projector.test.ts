@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
-import { drain, classify } from "../../app/achl/projector.js";
+import { drain, classify, projectorStats } from "../../app/achl/projector.js";
 import { commitReceipt, EventLedger, type Lease } from "../../app/achl/receipt.js";
 import { GrantStore } from "../../app/proxy.js";
-import { charge, remaining, setBudget, setRoutePrice, wireGrantUsage } from "../../app/achl/budget.js";
+import { charge, reconcileUnknown, remaining, budgetFailures, setBudget, setRoutePrice, wireGrantUsage } from "../../app/achl/budget.js";
 import { erase, enforce, RETENTION_DAYS } from "../../app/achl/retention.js";
 const DAY = 86_400_000;
 const PROJECTION = { schema: 1, turns: 2, toolCalls: 3, inputTokens: 900, outputTokens: 100, usageKnown: true };
@@ -41,7 +41,7 @@ function receipt(runId: string, over: { outcome?: "verified" | "failed" | "cance
 }
 
 function bucketRows() {
-  return db.prepare("SELECT cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram FROM achl_bucket ORDER BY code, outcome").all() as Record<string, unknown>[];
+  return db.prepare("SELECT scope, cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram FROM achl_bucket ORDER BY code, outcome").all() as Record<string, unknown>[];
 }
 
 beforeEach(() => {
@@ -55,7 +55,10 @@ describe("classify", () => {
       expect(classify("failed", code)).toEqual({ outcome: "excluded", code });
     }
     expect(classify("failed", "SOMETHING_ELSE")).toEqual({ outcome: "excluded", code: "UNKNOWN" });
-    expect(classify("verified", "NONE")).toEqual({ outcome: "verified", code: "NONE" });
+    expect(classify("verified", "NONE")).toEqual({ outcome: "verified", code: "OK" });
+    // C-1: real check failures end as incomplete + quality code and still count as failures.
+    expect(classify("incomplete", "OFFICE_COVERAGE")).toEqual({ outcome: "failed", code: "OFFICE_COVERAGE" });
+    expect(classify("cancelled", "OFFICE_COVERAGE")).toEqual({ outcome: "excluded", code: "OFFICE_COVERAGE" });
   });
 });
 
@@ -85,6 +88,37 @@ describe("projector", () => {
     expect(byOutcome).toEqual({ verified: 1, failed: 1, excluded: 1 });
   });
 
+  it("projects an incomplete + quality-code receipt as a failure", () => {
+    run("r1");
+    receipt("r1", { outcome: "incomplete" as never, code: "OFFICE_COVERAGE" });
+    drain(db);
+    expect(bucketRows()).toMatchObject([{ code: "OFFICE_COVERAGE", outcome: "failed", runs: 1 }]);
+  });
+
+  it("a throwing row does not stall the queue; after 3 attempts it becomes a gap and a counter", () => {
+    run("r1");
+    run("r2");
+    receipt("r1");
+    receipt("r2", { code: "OK" });
+    db.exec("UPDATE achl_receipt SET projection = '{bad' WHERE run_id = 'r1'");
+    const before = projectorStats().failedRows;
+    for (let i = 0; i < 3; i++) drain(db);
+    expect(bucketRows()).toHaveLength(1); // r2 projected despite r1 failing
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_outbox WHERE processed_at IS NULL").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT cell, reason_code FROM achl_gap").all()).toEqual([{ cell: "cell-a", reason_code: "PROJECTION_FAILED_GAP" }]);
+    expect(projectorStats().failedRows).toBe(before + 3);
+  });
+
+  it("commitReceipt returns its committed result when inline projection throws", () => {
+    run("r1");
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON achl_bucket BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const r = receipt("r1", { deferProcessing: false });
+    expect(r.receiptAccepted).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_receipt").get()).toEqual({ n: 1 });
+    db.exec("DROP TRIGGER boom");
+    expect(drain(db)).toBe(1);
+  });
+
   it("counts runs without usage as unknown, not zero tokens", () => {
     run("r1");
     receipt("r1", { projection: { ...PROJECTION, usageKnown: false, inputTokens: 0, outputTokens: 0 } });
@@ -108,6 +142,7 @@ describe("projector", () => {
     const rows = bucketRows();
     expect(rows.length).toBeGreaterThan(0);
     for (const r of rows) {
+      expect(String(r.scope)).toMatch(/^[a-z0-9_-]+$/);
       expect(String(r.cell)).toMatch(/^[a-z0-9_-]+$/);
       expect(String(r.release_digest)).toMatch(/^[0-9a-f]{64}$/);
       expect(["user", "eval", "sweep", "synthetic_traffic"]).toContain(r.origin);
@@ -149,6 +184,56 @@ describe("budget charging", () => {
   });
 });
 
+describe("budget hardening", () => {
+  function study(id = "s1"): string {
+    db.prepare(
+      "INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status, spend_micro) VALUES ('default', ?, 'cell-a', ?, 'PROF_TOTAL_MISMATCH', '2026-12-18', 1, 'leased', 0)",
+    ).run(id, REL);
+    return id;
+  }
+
+  it("a failing charge falls back to an unknown charge instead of free spend", () => {
+    setBudget(db, "default", 10);
+    const id = study();
+    setRoutePrice(db, "default", "prov-1", 2, -1, 0); // negative price makes charge() throw
+    const grants = new GrantStore();
+    wireGrantUsage(db, grants);
+    grants.record({ runId: "r1", providerId: "prov-1", purpose: "run", studyId: id, achl: { routeRevision: "2" } } as never, { input: 10, output: 10, known: true });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown").get()).toEqual({ n: 1 });
+    expect(remaining(db, id)).toBeNull();
+  });
+
+  it("surfaces a counter when even the unknown fallback fails", () => {
+    const id = study();
+    const grants = new GrantStore();
+    wireGrantUsage(db, grants);
+    db.exec("DROP TABLE achl_charge_unknown");
+    const before = budgetFailures();
+    grants.record({ runId: "r1", providerId: "p", purpose: "run", studyId: id } as never, { input: 1, output: 1, known: false });
+    expect(budgetFailures()).toBe(before + 1);
+  });
+
+  it("eval grants are solver spend", () => {
+    setBudget(db, "default", 10);
+    const id = study();
+    setRoutePrice(db, "default", "prov-1", 2, 1, 1);
+    const grants = new GrantStore();
+    wireGrantUsage(db, grants);
+    grants.record({ runId: "r1", providerId: "prov-1", purpose: "eval", studyId: id, achl: { routeRevision: "2" } } as never, { input: 1_000_000, output: 0, known: true });
+    expect(db.prepare("SELECT kind FROM achl_charge").get()).toEqual({ kind: "solver" });
+  });
+
+  it("reconcileUnknown clears a study's unknown rows and records the amount", () => {
+    setBudget(db, "default", 10);
+    const id = study();
+    charge(db, id, "judge", null);
+    expect(remaining(db, id)).toBeNull();
+    expect(reconcileUnknown(db, id, 0.75)).toBe(1);
+    expect(remaining(db, id)).toBeCloseTo(9.25, 6);
+    expect(reconcileUnknown(db, id, 1)).toBe(0);
+  });
+});
+
 describe("retention and erasure", () => {
   it("expires raw data at 7 days, aggregates at 30 and decision audit at 90", () => {
     expect(RETENTION_DAYS).toEqual({ raw: 7, aggregate: 30, decisionAudit: 90 });
@@ -171,6 +256,64 @@ describe("retention and erasure", () => {
     expect(erase(db, { studyId: "st1" })).toEqual({ suspendedReleases: 1 });
     expect(db.prepare("SELECT status FROM achl_release").get()).toEqual({ status: "suspended" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_study").get()).toEqual({ n: 0 });
+  });
+
+  it("enforce nulls raw projections and deletes expired assignments", () => {
+    const now = Date.now();
+    run("old");
+    db.prepare("UPDATE achl_assignment SET assigned_at = ?").run(now - 10 * DAY);
+    db.prepare("UPDATE achl_run SET lease_expires_at = 1").run();
+    receipt("old");
+    drain(db);
+    db.prepare("UPDATE achl_receipt SET created_at = ?").run(now - 10 * DAY);
+    db.prepare("UPDATE achl_outbox SET created_at = ?").run(now - 10 * DAY);
+    const r = enforce(db, now);
+    expect(r.rawProjections).toBe(1);
+    expect(r.rawAssignments).toBe(1);
+    expect(db.prepare("SELECT projection FROM achl_receipt").get()).toEqual({ projection: null });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_assignment").get()).toEqual({ n: 0 });
+  });
+
+  it("an unprocessed outbox row past raw retention becomes a gap, not a usage-unknown projection", () => {
+    const now = Date.now();
+    run("old");
+    receipt("old");
+    db.prepare("UPDATE achl_receipt SET created_at = ?").run(now - 10 * DAY);
+    db.prepare("UPDATE achl_outbox SET created_at = ?").run(now - 10 * DAY);
+    enforce(db, now);
+    expect(drain(db)).toBe(0);
+    expect(bucketRows()).toEqual([]);
+    expect(db.prepare("SELECT reason_code FROM achl_gap").all()).toEqual([{ reason_code: "RAW_EXPIRED_UNPROJECTED_GAP" }]);
+  });
+
+  it("erasing a fixture suspends the whole lineage, audits each suspension and scrubs lesson refs", () => {
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
+    db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('default', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
+    db.prepare("INSERT INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, status, origin_study) VALUES ('default', 'item1', 'lesson', 'x', 1, 'any', 'approved', 'st1')").run();
+    db.prepare("INSERT INTO achl_lesson(scope, item_ref, fixture_refs) VALUES ('default', 'item1', ?)").run(JSON.stringify(["f1", "f2"]));
+    const rel = (d: string, parent: string | null, items: string[], study: string | null) =>
+      db.prepare("INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('default', ?, ?, 'cell-a', '{}', ?, 'low', 'qualified', ?, 0)").run(d, parent, JSON.stringify(items), study);
+    rel("r1", null, [], "st1");
+    rel("r2", null, ["item1"], null); // references suspended item
+    rel("r3", "r2", [], null); // parent chain includes a suspended release
+    rel("r4", null, [], null); // unrelated
+    expect(erase(db, { fixtureId: "f1" })).toEqual({ suspendedReleases: 3 });
+    expect(db.prepare("SELECT digest, status FROM achl_release ORDER BY digest").all()).toEqual([
+      { digest: "r1", status: "suspended" },
+      { digest: "r2", status: "suspended" },
+      { digest: "r3", status: "suspended" },
+      { digest: "r4", status: "qualified" },
+    ]);
+    expect(db.prepare("SELECT status FROM achl_catalog_item").get()).toEqual({ status: "suspended" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_audit").get()).toEqual({ n: 4 }); // 3 releases + 1 item
+    expect(db.prepare("SELECT fixture_refs FROM achl_lesson").get()).toEqual({ fixture_refs: '["f2"]' });
+  });
+
+  it("erasing a study removes its unknown-charge rows", () => {
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('default', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
+    charge(db, "st1", "judge", null);
+    erase(db, { studyId: "st1" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown").get()).toEqual({ n: 0 });
   });
 
   it("ordinary expiry keeps qualified evidence", () => {

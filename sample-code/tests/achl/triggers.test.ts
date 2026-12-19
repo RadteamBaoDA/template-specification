@@ -3,8 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
-import { setBudget, charge } from "../../app/achl/budget.js";
-import { admitStudy, findTriggers, THRESHOLDS, type Trigger } from "../../app/achl/triggers.js";
+import { setBudget, charge, reconcileUnknown } from "../../app/achl/budget.js";
+import { admitStudy, findTriggers, needsFixture, THRESHOLDS, type Trigger } from "../../app/achl/triggers.js";
 
 const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
 const DAY = 86_400_000;
@@ -133,6 +133,13 @@ describe("findTriggers ranking and scope", () => {
     db = empty;
     cohort({ eligible: 200, failures: 10 });
     expect(findTriggers(db, "production", NOW)).toEqual([]);
+    expect(needsFixture(db, "production", NOW)).toEqual([{ scope: "default", cell: "cell-a", parent: REL, code: CODE, status: "needs_fixture" }]);
+  });
+
+  it("ignores origin eval (study fixture rollouts) when counting", () => {
+    db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('default','cell-a',?,0,'eval',?,'NONE','verified',190)").run(REL, dayAgo(1));
+    db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('default','cell-a',?,0,'eval',?,?,'failed',10)").run(REL, dayAgo(1), CODE);
+    expect(findTriggers(db, "production", NOW)).toEqual([]);
   });
 });
 
@@ -200,5 +207,49 @@ describe("admitStudy", () => {
       disposition: "no_study",
       reason: "BELOW_SCOPED_THRESHOLD",
     });
+  });
+
+  it("an unreconciled unknown charge blocks admission; reconcile lets it proceed", () => {
+    setBudget(db, "default", 50);
+    const t = triggerReady();
+    const first = admitStudy(db, t, { inCanary: false, activeStudy: false });
+    expect(first.admitted).toBe(true);
+    const id = (db.prepare("SELECT id FROM achl_study").get() as { id: string }).id;
+    db.prepare("UPDATE achl_study SET status = 'completed' WHERE id = ?").run(id);
+    charge(db, id, "judge", null);
+    const next = { ...t, window: "x", studyKey: "x" };
+    expect(admitStudy(db, next, { inCanary: false, activeStudy: false })).toEqual({ admitted: false, disposition: "denied", reason: "NO_BUDGET_NO_PAID_WORK" });
+    reconcileUnknown(db, id, 0.1);
+    expect(admitStudy(db, next, { inCanary: false, activeStudy: false }).admitted).toBe(true);
+  });
+
+  it("uses the cell's deployment threshold profile over the caller's", () => {
+    setBudget(db, "default", 5);
+    cohort({ eligible: 10, failures: 3 });
+    const small = findTriggers(db, "local", NOW)[0]!;
+    const dep = (p: string) =>
+      db.prepare("INSERT OR REPLACE INTO achl_deployment(scope, cell, revision, cohort_salt, percent, threshold_profile) VALUES ('default','cell-a',1,'s',0,?)").run(p);
+    dep("production");
+    expect(admitStudy(db, small, { inCanary: false, activeStudy: false, profile: "local" })).toMatchObject({ reason: "BELOW_SCOPED_THRESHOLD" });
+    dep("local");
+    expect(admitStudy(db, small, { inCanary: false, activeStudy: false, profile: "production" }).admitted).toBe(true);
+  });
+
+  it("maps a natural-key unique violation to STUDY_ALREADY_RECORDED", () => {
+    setBudget(db, "default", 5);
+    const t = triggerReady();
+    expect(admitStudy(db, t, { inCanary: false, activeStudy: false }).admitted).toBe(true);
+    db.prepare("UPDATE achl_study SET status = 'completed'").run();
+    // Simulate the race: the pre-check misses, the unique index catches it.
+    const racy = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (sql: string) => (sql.includes("parent_digest = ? AND code = ?") ? { get: () => undefined } : target.prepare(sql));
+        }
+        const v = Reflect.get(target, prop) as unknown;
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    expect(admitStudy(racy, t, { inCanary: false, activeStudy: false })).toEqual({ admitted: false, disposition: "suppressed", reason: "STUDY_ALREADY_RECORDED" });
   });
 });
