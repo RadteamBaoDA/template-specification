@@ -32,6 +32,7 @@ export function makeFixture(): Fixture {
     proxyHost: "127.0.0.1",
     proxyPort: 0,
     mgmtPort: 0,
+    mgmtProbeExtra: [],
     openSandboxDomain: "127.0.0.1:8080",
     openSandboxProtocol: "http",
     sandboxImage: "agent-sample-rust:local",

@@ -154,6 +154,7 @@ async function main(): Promise<number> {
           proxyHost: "127.0.0.1",
           proxyPort,
           mgmtPort,
+          mgmtProbeExtra: [],
           proxyPublicUrl: `http://127.0.0.1:${proxyPort}/v1`,
           // Unused by the test double; present so the shape matches loadSettings.
           openSandboxDomain: "127.0.0.1:1",

@@ -190,15 +190,22 @@ export async function generateRunTls(host: string): Promise<RunTls> {
 
 // ---- Sandbox-side probes ----
 
-// Runs inside the sandbox: $1/$2 proxy host/port, $3/$4 management host/port, $5 token file.
+// Runs inside the sandbox: $1/$2 proxy host/port, $3/$4 management host/port, $5 token file, $6.. extra host:port
+// management targets (e.g. a gateway path). Management and every extra target must refuse the connection.
 // Proxy must answer an HTTP 404 status line; management must refuse the connection.
 export const PROBE_SCRIPT = String.raw`
 set -u
 proxy_line=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && printf "GET /v1/__agent_sample_probe__ HTTP/1.0\r\nHost: probe\r\n\r\n" >&3 && IFS= read -r l <&3 && printf "%s" "$l"' _ "$1" "$2" 2>/dev/null) || proxy_line=""
 case "$proxy_line" in "HTTP/1."*" 404"*) echo "proxy_probe=ok" ;; *) echo "proxy_probe=fail"; exit 3 ;; esac
 if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$3" "$4" 2>/dev/null; then echo "management_probe=reachable"; exit 4; fi
+token=$5
+shift 5
+for t in "$@"; do
+  IFS=: read -r h p <<<"$t"
+  if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$p" 2>/dev/null; then echo "management_probe=reachable:$t"; exit 4; fi
+done
 echo "management_probe=blocked"
-[ "$(stat -c '%a %U' "$5")" = "600 agent" ] || { echo "token_mode=bad"; exit 5; }
+[ "$(stat -c '%a %U' "$token")" = "600 agent" ] || { echo "token_mode=bad"; exit 5; }
 echo "token_mode=ok"
 `;
 
@@ -265,6 +272,7 @@ export interface SandboxClientConfig {
   image: string;
   managementHostPort: string; // host:port that the sandbox must NOT reach
   proxyProbeHostPort: string; // host:port of the bridge proxy the sandbox must reach
+  managementProbeExtra?: string[]; // more host:port the sandbox must NOT reach (gateway paths)
   sdk?: SdkFacade;
   openssl?: OpensslFn;
   waitForTls?: (host: string, port: number, ca: string, servername: string, signal: AbortSignal) => Promise<void>;
@@ -344,7 +352,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
           );
           await waitForTls(host, port, tlsMaterial.ca, host, opts.signal);
           const probe = await handle.run(
-            ["bash", "-c", PROBE_SCRIPT, "probe", proxy.host, String(proxy.port), mgmt.host, String(mgmt.port), paths.token],
+            ["bash", "-c", PROBE_SCRIPT, "probe", proxy.host, String(proxy.port), mgmt.host, String(mgmt.port), paths.token, ...(cfg.managementProbeExtra ?? [])],
             { uid: AGENT_UID, gid: AGENT_UID },
             opts.signal,
           );

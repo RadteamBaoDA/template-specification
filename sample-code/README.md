@@ -153,14 +153,23 @@ Runs the built app (BE + web UI + model proxy) as a long-lived stack; the browse
 
 Chain: browser -> `mgmt-gateway` (socat, own network `mgmt-gw`, published on host loopback only) -> unix socket on volume `mgmt-sock` -> `mgmt-bridge` (socat, Docker VM host netns) -> management listener on the VM's `127.0.0.1:8787`.
 
-**Sandbox isolation (verified 2026-12-19).** Docker Desktop does not isolate bridge networks, and `host.docker.internal` reaches every Windows loopback listener. The `sandbox-firewall` compose service (host netns, `NET_ADMIN`, runs before the server; script `deploy/sandbox-firewall.sh`) therefore drops traffic from `docker0` to private/CGNAT/link-local ranges, allowing only established replies and DNS to the VM resolvers. The proxy on `172.17.0.1:8788` is VM-local (INPUT) and stays open. Rules live until reboot or Docker restart and are re-applied on each `up`. The default bridge has no IPv6; `host.docker.internal` over IPv6 (`fdc4:...::254`) was closed too. Negative test (expect only 8788 and egress open):
+**Sandbox isolation (verified 2026-12-19, hardened v0.6).** Docker Desktop does not isolate bridge networks, and `host.docker.internal` reaches every Windows loopback listener. The `sandbox-firewall` compose service (host netns, `NET_ADMIN`, runs before the server; script `deploy/sandbox-firewall.sh`) installs two chains for `docker0`:
+
+- `SANDBOX-FW` (in `DOCKER-USER`, forwarded traffic): drops private/CGNAT/link-local destinations; established replies and DNS (port 53, any destination) pass.
+- `SANDBOX-IN` (in `INPUT`, traffic to the VM/host itself, e.g. `172.17.0.1:111`): only the proxy (`PROXY_PORT`, 8788), DNS and established replies pass; everything else is dropped.
+
+It refuses to run (exit 1) if `docker0` has a global IPv6 address. The provisioning probe additionally checks `AGENT_MGMT_PROBE_EXTRA` (compose sets `host.docker.internal:${AGENT_UI_PORT:-8790}` and the pinned gateway `172.28.250.10:8787`) from inside every sandbox and fails provisioning if any is reachable. Flows already established before the firewall was applied survive (conntrack).
+
+Rules live until the VM/host reboots or Docker restarts and are re-applied on each `up`. Because they vanish then, `opensandbox-server`, `app`, `mgmt-bridge` and `mgmt-gateway` use `restart: "no"`: after a Docker restart nothing comes back until you run `docker compose --profile app up -d` (firewall first).
+
+**The rules affect ALL default-bridge containers on this Docker host, not only sandboxes** (for example other dev containers using `host.docker.internal` or LAN addresses) until removed. Remove: `docker compose --profile fw-off run --rm sandbox-firewall-off` (re-applied by the next `up`). Negative test (expect only 8788 and egress/DNS open):
 
 ```bash
-GW=$(docker inspect deploy-mgmt-gateway-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-docker run --rm alpine sh -c "for t in $GW:8787 host.docker.internal:8790 host.docker.internal:8787 172.17.0.1:8787 172.17.0.1:8080 172.17.0.1:8788 1.1.1.1:443; do nc -z -w2 \${t%:*} \${t#*:} && echo \"\$t OPEN\" || echo \"\$t closed\"; done"
+export MSYS_NO_PATHCONV=1
+docker run --rm alpine sh -c "for t in 172.28.250.10:8787 host.docker.internal:8790 host.docker.internal:8787 172.17.0.1:8787 172.17.0.1:8080 172.17.0.1:111 172.17.0.1:8788 1.1.1.1:443; do nc -z -w2 \${t%:*} \${t#*:} && echo \"\$t OPEN\" || echo \"\$t closed\"; done"
 ```
 
-Result with the firewall: gateway, `host.docker.internal:8790/8787`, `172.17.0.1:8787/8080` closed; `172.17.0.1:8788`, internet and DNS open; e2e 6/6 green. The operator token still protects `/api`.
+Expected: only `172.17.0.1:8788` and `1.1.1.1:443` open. The operator token still protects `/api`.
 
 ## 6. Proxy bind address on Linux
 

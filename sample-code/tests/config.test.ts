@@ -57,6 +57,15 @@ describe("sandboxClientConfig probe targets (I2)", () => {
     expect(sandboxClientConfig(settings("https://proxy.test/v1")).proxyProbeHostPort).toBe("proxy.test:443");
   });
 
+  it("parses AGENT_MGMT_PROBE_EXTRA into extra probe targets and rejects invalid entries at load", () => {
+    expect(loadSettings(base).mgmtProbeExtra).toEqual([]);
+    const s = loadSettings({ ...base, AGENT_MGMT_PROBE_EXTRA: "host.docker.internal:8790, 172.28.250.10:8787" });
+    expect(s.mgmtProbeExtra).toEqual(["host.docker.internal:8790", "172.28.250.10:8787"]);
+    expect(sandboxClientConfig({ ...s, proxyPublicUrl: "http://10.1.2.3:8788/v1" }).managementProbeExtra).toEqual(s.mgmtProbeExtra);
+    expect(() => loadSettings({ ...base, AGENT_MGMT_PROBE_EXTRA: "nohostport" })).toThrow(/AGENT_MGMT_PROBE_EXTRA/);
+    expect(() => loadSettings({ ...base, AGENT_MGMT_PROBE_EXTRA: "h:99999" })).toThrow(/AGENT_MGMT_PROBE_EXTRA/);
+  });
+
   it("rejects an IPv6 proxy URL with a clear error", () => {
     expect(() => sandboxClientConfig(settings("http://[::1]:8788/v1"))).toThrow(/IPv6/);
   });

@@ -3,11 +3,12 @@
 | Field | Value |
 |---|---|
 | Document ID | SPEC-ASAMPLE-001 |
-| Version | 0.5 |
+| Version | 0.6 |
 | Date | 2026-12-19 |
 | Audience | Application, runtime and evaluation engineers |
 | Language | English (normative) |
 | Status | Draft for owner review |
+| Change note | v0.6 hardens the Docker Desktop/Linux sandbox firewall (INPUT chain, DNS rule, IPv6 refusal, teardown), adds the `AGENT_MGMT_PROBE_EXTRA` provisioning probe targets and sets `restart: "no"` on firewall-dependent services (D-6). |
 | Change note | v0.5 clarifies that AR-2 also lets the operator-side e2e runner mount the Docker socket, and adds a sandbox egress firewall on the default bridge (deploy). |
 | Change note | v0.4 moves wss-serve to container port 8080 (D-5) and clarifies that AR-2 covers agent sandboxes, not the OpenSandbox server. |
 | Change note | v0.3 adopts Node.js and Express for the API, SSE and model proxy. The sample E2E launcher uses TypeScript. |
@@ -218,6 +219,8 @@ D-3 **(author's call)**. Target one Linux Docker host. Supply a sample server co
 D-4 **(author's call)**. The proxy authenticates possession of the short-lived bearer and verifies the associated live session, sandbox ID, expiry and model in backend state. The sandbox ID is server-owned metadata. No client-supplied ID can select a binding. The token alone cannot prove the identity of a network peer. Trusted local fixtures are the limit of this design.
 
 D-5 **(author's call)**. `wss-serve` listens on container port 8080 (was 8443). OpenSandbox 1.3.1 Docker bridge mode maps only 8080 (plus execd 44772) as raw host ports; other ports are returned as an HTTP `/proxy/N` path, unusable for raw TLS [ref: OpenSandbox release-1.3.1 server/opensandbox_server/services/docker/networking.py `_resolve_host_mapped_endpoint`, services/docker/docker_service.py:835].
+
+D-6 **(author's call)**. On Docker Desktop and Linux deploys the "management unreachable from the sandbox" invariant relies on four things together: (a) management is bound to loopback; (b) the `sandbox-firewall` rules for `docker0` cover both forwarded traffic (`DOCKER-USER`) and traffic to the host/VM itself (`INPUT`, only the proxy port and DNS pass); (c) the provisioning probe also checks every gateway path listed in `AGENT_MGMT_PROBE_EXTRA` (comma-separated `host:port`, default empty; invalid values fail at load) in addition to the management host and port, and fails provisioning when any is reachable; (d) `opensandbox-server`, `app`, `mgmt-bridge` and `mgmt-gateway` use `restart: "no"`, so after a Docker or VM restart (which wipes the rules) nothing returns until the operator runs `docker compose --profile app up -d`, which re-applies the firewall first. Residual: flows established before the firewall was applied survive (conntrack). The rules affect all default-bridge containers on the host until removed (`--profile fw-off`).
 
 Q-1. Which OpenSandbox release is installed? The live deployment is **(unverified)**. Pin compatible server and SDK versions during preflight. Verify label lookup and deletion using the lifecycle API. Require an authoritative absent or expired result for a known ID. For ambiguous creation without an ID, reconcile by label and require server confirmation that no create is pending. If the API cannot establish this, keep admission blocked and document operator reconciliation against the host inventory.
 

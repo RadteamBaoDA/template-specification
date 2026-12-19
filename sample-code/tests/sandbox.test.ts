@@ -259,6 +259,13 @@ describe("SandboxClient.provision", () => {
     expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(false);
   });
 
+  it("passes extra management probe targets as trailing positional args", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk, { managementProbeExtra: ["h.docker.internal:8790", "172.28.250.10:8787"] }).provision("sbx-1", provisionOpts());
+    const probe = log.runs.find((r) => r.cmd[0] === "bash");
+    expect(probe?.cmd.slice(-3)).toEqual(["/home/agent/.agent-sample/token", "h.docker.internal:8790", "172.28.250.10:8787"]);
+  });
+
   it("throws and cleans up when a probe reports management reachable", async () => {
     const { sdk, log } = fakeSdk({ probe: { exitCode: 4, stdout: "management_probe=reachable\n" } });
     await expect(makeClient(sdk).provision("sbx-1", provisionOpts())).rejects.toThrow(/probe/);

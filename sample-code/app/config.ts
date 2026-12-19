@@ -1,3 +1,5 @@
+import { splitHostPort } from "./sandbox.js";
+
 export interface Settings {
   operatorToken: string;
   masterKey: Buffer;
@@ -7,6 +9,8 @@ export interface Settings {
   proxyHost: string;
   proxyPort: number;
   mgmtPort: number;
+  // Extra host:port targets (e.g. the UI gateway) the provisioning probe must also find unreachable from the sandbox.
+  mgmtProbeExtra: string[];
   openSandboxDomain: string;
   openSandboxApiKey?: string;
   openSandboxProtocol: "http" | "https";
@@ -56,6 +60,7 @@ export function sandboxClientConfig(s: Settings) {
     protocol: s.openSandboxProtocol,
     image: s.sandboxImage,
     managementHostPort: `${url.hostname}:${s.mgmtPort}`,
+    managementProbeExtra: s.mgmtProbeExtra,
     proxyProbeHostPort: `${url.hostname}:${port}`,
   };
 }
@@ -97,6 +102,14 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     return value;
   };
 
+  const mgmtProbeExtra = list(env.AGENT_MGMT_PROBE_EXTRA);
+  for (const t of mgmtProbeExtra) {
+    try {
+      splitHostPort(t);
+    } catch {
+      throw new Error("AGENT_MGMT_PROBE_EXTRA must be a comma-separated list of host:port");
+    }
+  }
   const sandbox = resolveOpenSandbox(env);
   const proxyPort = port("AGENT_PROXY_PORT", 8788);
 
@@ -109,6 +122,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
     proxyPort,
     mgmtPort: port("AGENT_MGMT_PORT", 8787),
+    mgmtProbeExtra,
     openSandboxDomain: sandbox.domain,
     openSandboxApiKey: sandbox.apiKey,
     openSandboxProtocol: sandbox.protocol,
