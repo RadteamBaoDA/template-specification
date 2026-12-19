@@ -1,4 +1,4 @@
-# Linux host only. Mounting /var/run/docker.sock gives the OpenSandbox SERVER root-equivalent
+# Verified on Docker Desktop (WSL2) and written for Linux. Mounting /var/run/docker.sock gives the OpenSandbox SERVER root-equivalent
 # control of the host Docker daemon. That is the server, not the agent sandboxes: sandboxes get
 # no socket and no host mounts. On Docker Desktop or WSL see the README.
 #
@@ -39,6 +39,36 @@ services:
       dockerfile: Dockerfile.bench
       additional_contexts:
         agent-base: "service:agent-base"
+
+  # Live E2E runner. Run with: docker compose --profile e2e run --rm e2e
+  # network_mode host = the Docker VM's own network namespace, the same one OpenSandbox publishes sandbox ports in.
+  # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the docker0 gateway (bridge sandboxes reach it) and the
+  # management listener stays on loopback (bridge sandboxes cannot). Running this on the Windows/macOS host instead
+  # would make host.docker.internal expose the management port to sandboxes.
+  # The docker socket is for this operator-side runner only (preflight docker checks); sandboxes never get it.
+  e2e:
+    profiles: ["e2e"]
+    image: agent-sample-e2e:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.e2e
+    network_mode: host
+    depends_on:
+      opensandbox-server:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../reports:/app/reports
+    environment:
+      OPEN_SANDBOX_DOMAIN: 127.0.0.1:8080
+      OPEN_SANDBOX_PROTOCOL: http
+      OPEN_SANDBOX_API_KEY: ${OPEN_SANDBOX_API_KEY:?set OPEN_SANDBOX_API_KEY}
+      AGENT_SANDBOX_IMAGE: ${AGENT_SANDBOX_IMAGE:-agent-sample-rust:local}
+      AGENT_PROXY_HOST: ${AGENT_PROXY_HOST:-172.17.0.1}
+      AGENT_PROXY_PORT: "8788"
+      AGENT_PROXY_PUBLIC_URL: http://${AGENT_PROXY_HOST:-172.17.0.1}:8788/v1
+      # Placeholder: e2e.ts replaces the allowlist with its own fixture.
+      AGENT_PROVIDER_ALLOWLIST: https://allowed.example.test/v1
 
 volumes:
   opensandbox-state: {}

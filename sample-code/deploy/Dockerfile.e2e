@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+# Live E2E runner (operator side). Built from sample-code/ (compose context ".."). Needs the docker CLI only to
+# run preflight (`docker info`, `docker image inspect`); the socket is mounted by compose, never baked in.
+FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY web/package.json web/package-lock.json web/
+RUN npm --prefix web ci && cd web && npx playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN npm --prefix web run build
+# Throwaway credentials: e2e.ts replaces them with fresh random ones for the backend after preflight.
+CMD ["sh", "-c", "export AGENT_OPERATOR_TOKEN=${AGENT_OPERATOR_TOKEN:-$(openssl rand -hex 32)} AGENT_MASTER_KEY_B64=${AGENT_MASTER_KEY_B64:-$(openssl rand -base64 32)}; exec npm run e2e -- --live-sandbox"]
