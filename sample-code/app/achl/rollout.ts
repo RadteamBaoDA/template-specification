@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { TOKEN_EDGES } from "./projector.js";
-import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, setReleaseStatus } from "./releases.js";
+import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, servableContent, setReleaseStatus } from "./releases.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
 export const EMERGENCY_KEY = "emergency_off";
@@ -268,6 +268,10 @@ function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
     return false;
   }
   return tx(db, () => {
+    if (rel && !servableContent(db, rel)) {
+      suspendCandidate(db, d, digest, "CONTENT_NOT_SERVABLE");
+      return false;
+    }
     const r = casDeployment(db, d.cell, d.revision, { stableDigest: digest, previousStableDigest: d.stable_digest, candidateDigest: null, percent: 0, stageStartedAt: null });
     if (!r.ok) return false;
     if (getRelease(db, digest)?.status === "canary") setReleaseStatus(db, digest, "stable", "system", ["CANARY_PROMOTED"]);
@@ -303,6 +307,11 @@ function admitCandidates(db: DatabaseSync, now: number): number {
     }
     busy.add(r.cell);
     const admitted = tx(db, () => {
+      const full = getRelease(db, r.digest);
+      if (full && !servableContent(db, full)) {
+        setReleaseStatus(db, r.digest, "suspended", "system", ["CONTENT_NOT_SERVABLE"]);
+        return false;
+      }
       const cas = casDeployment(db, r.cell, d?.revision ?? 0, { candidateDigest: r.digest, percent: STAGES[0], stageStartedAt: now });
       if (!cas.ok) return false;
       setReleaseStatus(db, r.digest, "canary", "system", ["CANARY_ADMITTED"]);

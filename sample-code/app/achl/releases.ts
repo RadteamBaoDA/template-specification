@@ -374,6 +374,7 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
   tx(db, () => {
     const cur = getRelease(db, digest);
     if (!cur || cur.status !== "suspended") throw new Error("not a suspended release");
+    if (!servableContent(db, cur)) throw new Error("release_not_restorable");
     db.prepare("UPDATE achl_release SET status = 'review' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
     audit(db, { actor, reasons: ["ADMIN_APPROVED_REACTIVATION"], digests: [digest] });
   });
@@ -383,19 +384,25 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
 // evaluation evidence still present, and no suspended ancestor.
 export function restorable(db: DatabaseSync, digest: string): boolean {
   const r = getRelease(db, digest);
-  if (!r || r.status !== "retired") return false;
-  for (const id of r.itemIds) {
-    const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
-    if (!it || it.status === "revoked" || it.status === "suspended") return false;
-  }
-  if (r.studyId !== null && db.prepare("SELECT 1 FROM achl_study WHERE id = ?").get(r.studyId) === undefined) return false;
-  if (r.evaluationId !== null && db.prepare("SELECT 1 FROM achl_evaluation WHERE id = ?").get(r.evaluationId) === undefined) return false;
+  if (r === undefined || r === null || r.status !== "retired" || !servableContent(db, r)) return false;
   for (let p = r.parent, hops = 0; p !== null && hops < 100; hops++) {
     const parent = getRelease(db, p);
     if (!parent) break;
     if (parent.status === "suspended") return false;
     p = parent.parent;
   }
+  return true;
+}
+
+// The release's own content only (items approved, study/evaluation rows present), shared by every path that (re)admits a
+// release. Ancestors are not checked: a revoked item in a retired ancestor must not block clean descendants. Ids and enums only (AR-1).
+export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<typeof getRelease>>): boolean {
+  for (const id of r.itemIds) {
+    const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
+    if (!it || it.status === "revoked" || it.status === "suspended") return false;
+  }
+  if (r.studyId !== null && db.prepare("SELECT 1 FROM achl_study WHERE id = ?").get(r.studyId) === undefined) return false;
+  if (r.evaluationId !== null && db.prepare("SELECT 1 FROM achl_evaluation WHERE id = ?").get(r.evaluationId) === undefined) return false;
   return true;
 }
 
