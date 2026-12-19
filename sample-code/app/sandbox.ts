@@ -7,6 +7,7 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox";
+import { parseCheckerStdout, type CheckerOutput } from "./achl/checker.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -83,6 +84,8 @@ export interface SdkFacade {
     signal: AbortSignal;
     /** Always true: only the create POST is abortable, so the id is returned; readiness is waited for in connect. */
     skipHealthCheck: true;
+    /** Explicit egress policy; omitted for agent sandboxes. */
+    networkPolicy?: { defaultAction: "deny" | "allow" };
   }): Promise<SdkHandle>;
   /** Waits for readiness (health check) within readyTimeoutSeconds. */
   connect(id: string, opts: { readyTimeoutSeconds: number; signal: AbortSignal }): Promise<SdkHandle>;
@@ -470,6 +473,123 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
         }
         if (Date.now() >= deadline) throw new Error(`sandbox ${id} absence not confirmed (last: ${last})`);
         await sleep(destroyPollMs);
+      }
+    },
+  };
+}
+
+// ---- Disposable checker sandbox (ACHL): no grant, no proxy env, killed when the run ends ----
+
+export interface CheckerRunInput {
+  snapshotTar: Buffer; // full workspace snapshot, including task inputs
+  template: unknown;
+  requiredChecks: string[];
+  env?: { rendererAvailable?: boolean; serviceAvailable?: boolean };
+}
+
+export interface CheckerSandbox {
+  run(input: CheckerRunInput, signal: AbortSignal): Promise<CheckerOutput>;
+}
+
+export interface CheckerSandboxConfig {
+  domain: string;
+  apiKey?: string;
+  protocol: "http" | "https";
+  image: string; // settings.checkerImage
+  /** host:port targets (management plane, proxy, gateway) the sandbox must NOT reach; at least one. */
+  probeTargets: string[];
+  sdk?: SdkFacade;
+}
+
+// Runs as `node -e` under uid 1000; argv[1..] are host:port targets. It first proves its own connect mechanism
+// against a listener it starts on loopback (exit 5 if that fails, so a broken tool can never read as "blocked"),
+// then tries every target in parallel: any successful connect is exit 4, otherwise "blocked" exit 0.
+export const CHECKER_PROBE_SCRIPT = String.raw`
+const net = require("node:net");
+const connect = (host, port, ms) => new Promise((resolve) => {
+  const s = net.connect({ host, port });
+  const done = (ok) => { s.destroy(); resolve(ok); };
+  s.setTimeout(ms, () => done(false));
+  s.once("connect", () => done(true));
+  s.once("error", () => done(false));
+});
+(async () => {
+  const srv = net.createServer((c) => c.destroy());
+  const port = await new Promise((res, rej) => { srv.once("error", rej); srv.listen(0, "127.0.0.1", () => res(srv.address().port)); }).catch(() => 0);
+  const control = port ? await connect("127.0.0.1", port, 2000).catch(() => false) : false;
+  srv.close();
+  if (!control) { console.log("control_failed"); process.exit(5); }
+  const targets = process.argv.slice(1);
+  const hits = (await Promise.all(targets.map(async (t) => {
+    const i = t.lastIndexOf(":");
+    return (await connect(t.slice(0, i), Number(t.slice(i + 1)), 3000)) ? t : null;
+  }))).filter(Boolean);
+  if (hits.length) { console.log("reachable:" + hits[0]); process.exit(4); }
+  console.log("blocked");
+})().catch(() => { console.log("control_failed"); process.exit(5); });
+`;
+
+// Time budget (ms) for one run; the worst case of every stage must fit inside `total` with margin. The scan and run
+// values mirror SCAN_TIMEOUT_MS / RUNNER_TIMEOUT_MS_DEFAULT in deploy/checker/run-checks.mjs (a test pins both).
+//   create 15 + ready 20 + probe 5 + io (mkdir, writes, decode) 15 + scan 15 + run 30 = 100 s; 20 s margin.
+export const CHECKER_BUDGET = { total: 120_000, create: 15_000, ready: 20_000, probe: 5_000, io: 15_000, scan: 15_000, run: 30_000 } as const;
+const CHECKER_TOTAL_TIMEOUT_MS = CHECKER_BUDGET.total;
+const CHECKER_TTL_SECONDS = 120;
+const CHECKER_READY_TIMEOUT_SECONDS = CHECKER_BUDGET.ready / 1000;
+// The in-sandbox execd listens here; the SDK creates sandboxes with secureAccess:false and that option only gates
+// the external ingress gateway (Kubernetes), not loopback, so reachability is probed instead of trusted.
+const EXECD_LOOPBACK = "127.0.0.1:44772";
+const CHECKER_UID = 1000; // `node` in the base image; only the probe and the checks themselves run as this uid
+const CHECKER_DIR = "/check";
+
+export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
+  if (cfg.probeTargets.length === 0) throw new Error("checker sandbox needs at least one egress probe target");
+  for (const t of cfg.probeTargets) splitHostPort(t);
+  const probeTargets = [EXECD_LOOPBACK, ...cfg.probeTargets];
+  const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
+  // Inputs are root-owned: run-checks.mjs runs as root and drops to uid 1000 only for the checks themselves.
+  const owner = { owner: "root", group: "root" };
+  return {
+    async run(input, outerSignal) {
+      const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(CHECKER_TOTAL_TIMEOUT_MS)]);
+      const asRoot = { uid: 0, gid: 0, workingDirectory: CHECKER_DIR };
+      let id: string | undefined;
+      try {
+        const created = await sdk.create({
+          image: cfg.image,
+          entrypoint: ["sleep", "infinity"],
+          metadata: { achlChecker: "1" },
+          timeoutSeconds: CHECKER_TTL_SECONDS,
+          signal,
+          skipHealthCheck: true,
+          networkPolicy: { defaultAction: "deny" },
+        });
+        id = created.id;
+        await created.close().catch(() => {});
+        const handle = await sdk.connect(id, { readyTimeoutSeconds: CHECKER_READY_TIMEOUT_SECONDS, signal });
+        try {
+          const probe = await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
+          if (probe.exitCode !== 0) throw new Error(`checker sandbox egress probe failed: ${probe.stdout.trim()}`);
+          await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
+          // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
+          await handle.writeFiles([
+            { path: `${CHECKER_DIR}/input.json`, data: JSON.stringify({ template: input.template, requiredChecks: input.requiredChecks, env: input.env ?? {} }), mode: 644, ...owner },
+            { path: `${CHECKER_DIR}/snapshot.b64`, data: input.snapshotTar.toString("base64"), mode: 600, ...owner },
+          ]);
+          const decode = await handle.run(
+            ["sh", "-c", `base64 -d ${CHECKER_DIR}/snapshot.b64 > ${CHECKER_DIR}/snapshot.tar && rm -f ${CHECKER_DIR}/snapshot.b64`],
+            asRoot,
+            signal,
+          );
+          if (decode.exitCode !== 0) throw new Error("checker snapshot decode failed");
+          const result = await handle.run(["node", "--disable-sigusr1", "/opt/checker/run-checks.mjs"], asRoot, signal);
+          if (result.exitCode !== 0) throw new Error(`checker run failed (exit ${result.exitCode})`);
+          return parseCheckerStdout(result.stdout);
+        } finally {
+          await handle.close().catch(() => {});
+        }
+      } finally {
+        if (id !== undefined) await sdk.kill(id).catch(() => {});
       }
     },
   };

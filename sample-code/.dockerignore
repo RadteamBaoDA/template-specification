@@ -11,3 +11,5 @@ data
 keys
 generated
 deploy/.env
+**/.venv
+**/__pycache__
