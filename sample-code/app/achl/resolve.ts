@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { RELEASE_SCOPE } from "./releases.js";
+import { nowMs } from "./db.js";
+import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getRelease, manifestMismatch } from "./releases.js";
 
-export const GENERAL_CELL = "general";
+export { GENERAL_CELL };
 
 // FNV-1a 32-bit over the UTF-8 bytes of `${salt}:${runId}`, mod 100.
 export function cohortBucket(salt: string, runId: string): number {
@@ -23,7 +24,7 @@ function isLive(db: DatabaseSync, digest: string, status: "canary" | "stable"): 
   return row?.status === status;
 }
 
-// Precedence: cell canary (bucket below percent) → cell stable → general release → image baseline.
+// Precedence: cell canary (bucket below percent) → cell stable → authorized general release → image baseline.
 // Anything suspended, retired or otherwise not live is skipped.
 export function resolveRelease(db: DatabaseSync, cell: string, runId: string): Resolution {
   const dep = db
@@ -44,10 +45,13 @@ export function resolveRelease(db: DatabaseSync, cell: string, runId: string): R
   if (dep?.stable_digest && isLive(db, dep.stable_digest, "stable")) {
     return { digest: dep.stable_digest, arm: "stable", revision };
   }
-  const general = db
-    .prepare("SELECT digest FROM achl_release WHERE scope = ? AND cell = ? AND status = 'stable' ORDER BY created_at DESC, digest LIMIT 1")
-    .get(RELEASE_SCOPE, GENERAL_CELL) as { digest: string } | undefined;
-  if (general) return { digest: general.digest, arm: "general", revision };
+  // General arm: only an admin-authorized release (achl_meta general:<cell>) that still matches the cell identity.
+  const auth = db.prepare("SELECT value FROM achl_meta WHERE key = ?").get(`general:${cell}`) as { value: string } | undefined;
+  const ident = auth ? getCellIdentity(db, cell) : undefined;
+  const general = auth && ident ? getRelease(db, auth.value) : undefined;
+  if (general && general.cell === GENERAL_CELL && general.status === "stable" && manifestMismatch(general.manifest, ident!) === null) {
+    return { digest: general.digest, arm: "general", revision };
+  }
   const baseline = db
     .prepare("SELECT value FROM achl_meta WHERE key = ?")
     .get(`baseline:${cell}`) as { value: string } | undefined;
@@ -68,5 +72,5 @@ export interface AssignmentRecord {
 export function recordAssignment(db: DatabaseSync, a: AssignmentRecord): void {
   db.prepare(
     "INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(RELEASE_SCOPE, a.runId, a.cell, a.digest, a.arm, a.bucket, a.origin, Date.now());
+  ).run(RELEASE_SCOPE, a.runId, a.cell, a.digest, a.arm, a.bucket, a.origin, nowMs());
 }
