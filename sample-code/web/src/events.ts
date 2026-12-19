@@ -48,6 +48,25 @@ export interface Usage {
   outputTokens: number | null;
 }
 
+export interface AchlFile {
+  id: string;
+  name: string;
+  scanStatus: string;
+}
+
+/**
+ * Verified-run result card data (achl.result). The checker may also report free-text limitations; the card renders only
+ * NOT_CHECKED:<checkId> and names_not_checked as such and maps anything else to a fixed phrase. conversationId is the run's own.
+ */
+export interface AchlResult {
+  status: string;
+  checks: { checkId: string; verdict: string }[];
+  releaseId: string | null;
+  conversationId: string | null;
+  files: AchlFile[];
+  limitations: string[];
+}
+
 export interface UiState {
   lastSeq: number;
   /** Set when an event arrived after a missing seq. Caller must reopen from lastSeq. */
@@ -69,6 +88,9 @@ export interface UiState {
   outcome?: string;
   elapsedMs?: number;
   errorCode?: string | null;
+  /** Verified-run stage names (achl.stage) in arrival order. */
+  achlStages: string[];
+  achlResult?: AchlResult;
 }
 
 export const initialState: UiState = {
@@ -82,6 +104,7 @@ export const initialState: UiState = {
   subagents: {},
   timeline: [],
   finished: false,
+  achlStages: [],
 };
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -193,9 +216,31 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
         elapsedMs: num(d.elapsedMs) ?? undefined,
         errorCode: typeof d.errorCode === "string" ? d.errorCode : null,
       };
+    case "achl.stage":
+      return { ...base, achlStages: [...state.achlStages, str(d.stage)] };
+    case "achl.result":
+      return { ...base, achlResult: achlResult(d) };
     default:
       return base; // unknown types advance the cursor and change nothing visible
   }
+}
+
+const rec = (v: unknown): Json | null => (typeof v === "object" && v !== null ? (v as Json) : null);
+
+function achlResult(d: Json): AchlResult {
+  const items = (v: unknown): Json[] => (Array.isArray(v) ? v.map(rec).filter((x): x is Json => x !== null) : []);
+  return {
+    status: str(d.status),
+    checks: items(d.checks)
+      .filter((c) => typeof c.checkId === "string")
+      .map((c) => ({ checkId: str(c.checkId), verdict: str(c.verdict) })),
+    releaseId: str(d.releaseId) || null,
+    conversationId: str(d.conversationId) || null,
+    files: items(d.files)
+      .filter((f) => typeof f.id === "string")
+      .map((f) => ({ id: str(f.id), name: str(f.name), scanStatus: str(f.scanStatus) })),
+    limitations: Array.isArray(d.limitations) ? d.limitations.filter((l): l is string => typeof l === "string") : [],
+  };
 }
 
 function isChoice(c: unknown): c is Choice {

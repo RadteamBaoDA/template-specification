@@ -126,6 +126,12 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     }
   };
 
+  // The active threshold profile, so every decision in the UI can carry it even before a cell exists.
+  router.get("/profile", (req, res) => {
+    if (!gate(req, res, "view", undefined)) return;
+    res.json({ profile: settings.thresholdProfile });
+  });
+
   router.get("/cells", (req, res) => {
     if (!gate(req, res, "view", undefined)) return;
     const t = now();

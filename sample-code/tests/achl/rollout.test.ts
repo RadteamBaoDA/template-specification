@@ -716,6 +716,7 @@ describe("R1-8 ACHL_ENABLED=0 keeps audit readable", () => {
     canaryCell(db, { percent: 5 });
     expect((await request(app).get("/api/achl/admin/audit").set(AUTH)).status).toBe(200);
     expect((await request(app).get("/api/achl/admin/cells").set(AUTH)).status).toBe(200);
+    expect((await request(app).get("/api/achl/admin/profile").set(AUTH)).body).toEqual({ profile: expect.any(String) }); // T17 M-2
     expect((await request(app).post(`/api/achl/admin/cells/${CELL}/pause`).set(AUTH).send({ expectedRevision: dep(db).revision })).status).toBe(503);
     expect((await request(app).post("/api/achl/admin/emergency").set(AUTH).send({ enabled: true })).status).toBe(503);
     expect((await request(app).post("/api/achl/runs").set(AUTH).send({})).status).toBe(503);
