@@ -316,7 +316,25 @@ describe("diffReleases", () => {
     expect(() => create(db, DATA, badItems)).toThrow(/sha256/);
     // item file missing from the package
     const missing = draft("missing", { release: "missing2" });
-    expect(() => createRelease(db, missing, DATA)).toThrow(/package|manifest/);
+    create(db, DATA, missing); // writes the full package
+    const gone = join(DATA, "packages", missing.digest, "items", `${missing.items[0]!.sha256}.md`);
+    rmSync(gone);
+    db.prepare("DELETE FROM achl_release WHERE digest = ?").run(missing.digest);
+    expect(() => createRelease(db, missing, DATA)).toThrow(/package item missing/);
+  });
+
+  it("r3-1: a root draft into a cell with a stable deployment is stored UNKNOWN, whatever riskClass it claims", () => {
+    const db = withParent();
+    const root = { ...draft("sneaky", { active: ["read", "write", "edit", "grep", "bash"] }), riskClass: "R0" as RiskClass };
+    expect(create(db, DATA, root).riskClass).toBe("UNKNOWN");
+  });
+
+  it("r3-2: diff runs against the DB parent, not caller-forged parent content", () => {
+    const db = withParent();
+    const forged = { ...P(db), manifest: manifest({ release: "parent", active: ["read", "write", "edit", "bash"] }) };
+    const d = diffReleases(db, forged, child(SAME, { active: ["read", "write", "edit", "bash"] }));
+    expect(kinds(d)).toContain("tool_expansion");
+    expect(classifyRisk(d)).toBe("UNKNOWN");
   });
 
   it("m-1: a manifest role field must name an item of the same kind", () => {

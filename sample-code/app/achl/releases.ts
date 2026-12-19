@@ -141,12 +141,14 @@ const HANDLED_MANIFEST_KEYS = new Set(["release", "family", "profile", "image", 
 
 // Input to classifyRisk: default-deny. Every manifest field is compared; anything not explicitly
 // classified lands in an UNKNOWN entry. Items already in the parent are not a change.
-export function diffReleases(db: DatabaseSync, parent: ReleaseRow, child: ReleaseDraft): DiffEntry[] {
+export function diffReleases(db: DatabaseSync, passed: ReleaseRow, child: ReleaseDraft): DiffEntry[] {
   const out: DiffEntry[] = [];
   const items = resolveItems(db, child);
   // Gate bound to the draft's own cell and the DB-held parent, never to a caller-chosen baseline.
   const dbParent = child.parent === null ? undefined : getRelease(db, child.parent);
-  if (!dbParent || dbParent.digest !== parent.digest) out.push({ kind: "parent_mismatch" });
+  if (!dbParent || dbParent.digest !== passed.digest) out.push({ kind: "parent_mismatch" });
+  // Diff against the DB row, never the caller-passed content (a matching digest does not vouch for it).
+  const parent = dbParent ?? passed;
   if (child.cell !== parent.cell) out.push({ kind: "cell_change", authorityExpansion: true });
   const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, child.cell) as
     | { stable_digest: string | null }
@@ -278,7 +280,10 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
     const bad = manifestMismatch(draft.manifest, ident);
     if (bad) throw new Error(`manifest does not match cell: ${bad}`);
   }
-  let riskClass = draft.riskClass;
+  // A root's own riskClass counts only for bootstrap: a GENERAL_CELL draft or a cell with no deployment row (seed path).
+  const bootstrap =
+    draft.cell === GENERAL_CELL || db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, draft.cell) === undefined;
+  let riskClass: RiskClass = draft.parent === null && !bootstrap ? "UNKNOWN" : draft.riskClass;
   if (draft.parent !== null) {
     const parent = getRelease(db, draft.parent);
     if (!parent) throw new Error("unknown parent release");
