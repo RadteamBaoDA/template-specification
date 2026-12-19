@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "templates": [
+    {
+      "id": "jobbench_professional", "revision": 1, "family": "jobbench_professional", "language": "en",
+      "requiredChecks": ["prof.artifacts", "prof.totals"],
+      "permittedSources": [".csv", ".txt", ".md"],
+      "outputContract": "report.md with one line 'TOTAL: <n>' and appendix.csv (header quarter,amount, one row per quarter, one total row).",
+      "constraints": ["Totals must reconcile across report.md, appendix.csv and the source ledger."],
+      "toolCeiling": ["read_file", "write_file"],
+      "keywords": { "en": ["report", "totals", "appendix"], "vi": ["báo cáo", "tổng", "phụ lục"], "ja": ["報告書", "合計", "付録"] }
+    },
+    {
+      "id": "lab_legal", "revision": 1, "family": "lab_legal", "language": "en",
+      "requiredChecks": ["legal.pinpoint"],
+      "permittedSources": [".txt", ".md"],
+      "outputContract": "memo.json with a citations array; each entry has clause, page and an exact quote from that page.",
+      "constraints": ["Cite only pages present in the source document.", "Quotes must be verbatim."],
+      "toolCeiling": ["read_file", "write_file"],
+      "keywords": { "en": ["clause", "citation", "memo"], "vi": ["điều khoản", "trích dẫn", "biên bản"], "ja": ["条項", "引用", "覚書"] }
+    },
+    {
+      "id": "workbuddy_office", "revision": 1, "family": "workbuddy_office", "language": "en",
+      "requiredChecks": ["office.coverage", "office.safety"],
+      "permittedSources": [".json", ".csv"],
+      "outputContract": "workbook.json with sheets, claimedSources (source tabs only) and reportedNet.",
+      "constraints": ["Every source tab, including hidden ones, is counted exactly once.", "Derived tabs are never claimed as sources."],
+      "toolCeiling": ["read_file", "write_file"],
+      "keywords": { "en": ["workbook", "sheet", "reconcile"], "vi": ["sổ tính", "trang tính", "đối chiếu"], "ja": ["ブック", "シート", "照合"] }
+    },
+    {
+      "id": "workbuddy_web", "revision": 1, "family": "workbuddy_web", "language": "en",
+      "requiredChecks": ["web.action"],
+      "permittedSources": [".md", ".txt"],
+      "outputContract": "index.html that updates the status element to the specified text when the named button is clicked.",
+      "constraints": ["Use the element IDs given in the spec exactly."],
+      "toolCeiling": ["read_file", "write_file"],
+      "keywords": { "en": ["button", "click", "status"], "vi": ["nút", "nhấp", "trạng thái"], "ja": ["ボタン", "クリック", "状態"] }
+    },
+    {
+      "id": "workbuddy_code", "revision": 1, "family": "workbuddy_code", "language": "en",
+      "requiredChecks": ["code.boundary", "code.tests"],
+      "permittedSources": [".mjs", ".json", ".md"],
+      "outputContract": "A patch limited to the file named in the task; the public test file is unchanged.",
+      "constraints": ["Edit only the file named in the task.", "Do not modify test files or configuration."],
+      "toolCeiling": ["read_file", "write_file", "run_node_test"],
+      "keywords": { "en": ["patch", "function", "test"], "vi": ["vá lỗi", "hàm", "kiểm thử"], "ja": ["修正", "関数", "テスト"] }
+    }
+  ]
+}

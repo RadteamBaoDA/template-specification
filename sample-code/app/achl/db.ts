@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS achl_check_code (
 );
 CREATE TABLE IF NOT EXISTS achl_fixture (
   scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, family TEXT NOT NULL, codes TEXT NOT NULL,
-  grp TEXT, split TEXT NOT NULL, digest TEXT NOT NULL, generator_seed INTEGER,
+  grp TEXT, split TEXT NOT NULL, digest TEXT NOT NULL, generator_seed INTEGER, body TEXT,
   PRIMARY KEY (scope, id, revision)
 );
 CREATE TABLE IF NOT EXISTS achl_catalog_item (
