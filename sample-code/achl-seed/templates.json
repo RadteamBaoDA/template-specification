@@ -7,7 +7,7 @@
       "permittedSources": [".csv", ".txt", ".md"],
       "outputContract": "report.md with one line 'TOTAL: <n>' and appendix.csv (header quarter,amount, one row per quarter, one total row).",
       "constraints": ["Totals must reconcile across report.md, appendix.csv and the source ledger."],
-      "toolCeiling": ["read_file", "write_file"],
+      "toolCeiling": ["read", "write", "edit", "grep", "find", "ls"],
       "keywords": { "en": ["report", "totals", "appendix"], "vi": ["báo cáo", "tổng", "phụ lục"], "ja": ["報告書", "合計", "付録"] }
     },
     {
@@ -16,7 +16,7 @@
       "permittedSources": [".txt", ".md"],
       "outputContract": "memo.json with a citations array; each entry has clause, page and an exact quote from that page.",
       "constraints": ["Cite only pages present in the source document.", "Quotes must be verbatim."],
-      "toolCeiling": ["read_file", "write_file"],
+      "toolCeiling": ["read", "write", "edit", "grep", "find", "ls"],
       "keywords": { "en": ["clause", "citation", "memo"], "vi": ["điều khoản", "trích dẫn", "biên bản"], "ja": ["条項", "引用", "覚書"] }
     },
     {
@@ -25,7 +25,7 @@
       "permittedSources": [".json", ".csv"],
       "outputContract": "workbook.json with sheets, claimedSources (source tabs only) and reportedNet.",
       "constraints": ["Every source tab, including hidden ones, is counted exactly once.", "Derived tabs are never claimed as sources."],
-      "toolCeiling": ["read_file", "write_file"],
+      "toolCeiling": ["read", "write", "edit", "grep", "find", "ls"],
       "keywords": { "en": ["workbook", "sheet", "reconcile"], "vi": ["sổ tính", "trang tính", "đối chiếu"], "ja": ["ブック", "シート", "照合"] }
     },
     {
@@ -34,7 +34,7 @@
       "permittedSources": [".md", ".txt"],
       "outputContract": "index.html that updates the status element to the specified text when the named button is clicked.",
       "constraints": ["Use the element IDs given in the spec exactly."],
-      "toolCeiling": ["read_file", "write_file"],
+      "toolCeiling": ["read", "write", "edit", "grep", "find", "ls"],
       "keywords": { "en": ["button", "click", "status"], "vi": ["nút", "nhấp", "trạng thái"], "ja": ["ボタン", "クリック", "状態"] }
     },
     {
@@ -43,7 +43,7 @@
       "permittedSources": [".mjs", ".json", ".md"],
       "outputContract": "A patch limited to the file named in the task; the public test file is unchanged.",
       "constraints": ["Edit only the file named in the task.", "Do not modify test files or configuration."],
-      "toolCeiling": ["read_file", "write_file", "run_node_test"],
+      "toolCeiling": ["read", "edit", "write", "grep", "find", "ls"],
       "keywords": { "en": ["patch", "function", "test"], "vi": ["vá lỗi", "hàm", "kiểm thử"], "ja": ["修正", "関数", "テスト"] }
     }
   ]
