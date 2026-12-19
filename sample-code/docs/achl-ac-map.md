@@ -8,7 +8,7 @@ Evidence classes are kept apart and never merged into a score:
 - **Local profile**: thresholds `10 / 3 / 5 %`, 10-minute canary stages (`ACHL_THRESHOLD_PROFILE=local`). No local-profile run has been executed live (see "Live gate").
 - **Internal only**: every release is `internal_only` (D-8). No official L3 score exists or is claimed.
 
-Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise. "Learner" = `learner/tests/` (runs in the container: 41 passed). "Rust" = `rust-lightweight-agent` suites listed under "Contract driver".
+Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise. "Learner" = `learner/tests/` (41 passed in the container; host run with `test_h2_demo.py` excluded and `PYTHONPATH=learner;harness2`: 71 passed, which adds the host-only `test_qualify.py` cited for AC-10, 11 and 19-22, and `test_study_arms.py`). "Rust" = `rust-lightweight-agent` suites listed under "Contract driver".
 
 ## [A] AC-01..28
 
@@ -19,7 +19,7 @@ Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise
 | AC-03 | Capacity and mandatory-tool behaviour belong to the Rust client (`capacity_exceeded`). Rust `checks`/`routes` suites; BE side: `releases` "seed tool lists and limits: narrowed within the template ceiling", tool-expansion diff classes | yes | – | – | contract suites; not re-proven in the BE |
 | AC-04 | `oneshot` "repair accepted only when v2 passes all checks", "failed repair returns v1 incomplete" | yes | – | – | mocked |
 | AC-05 | `oneshot` "kill during agent stops grant and deletes sandbox without upload", "a destroy that cannot be confirmed keeps the slot pending and asks for a retry"; `receipt` "stale generation after retry", "stale epoch", "DB fence A/B"; `rollout` "a late receipt from a fenced attempt is rejected" | yes | – | – | mocked |
-| AC-06 | `privacy.test.ts` (marker in prompt, upload name, upload content, tool output, error string; absent from every `achl_*` table except `achl_file`, outbox, gaps, buckets, internal API replies and logs). The test fails when a marker is injected into `achl_audit` (checked) | yes | – | – | mocked; "learner volume" and "editor inputs" are not separately scanned (the learner receives only ids, numbers and fixture text) |
+| AC-06 | `privacy.test.ts` (marker in prompt, upload name, upload content, tool output, output content, error string, on the studied cell with feedback, a forced gap and trigger volume on that cell; the marker and the sha256 of the upload and output bytes are absent from every `achl_*` table except `achl_file`, from internal API replies and logs, and from `dataDir` outside `files/`; `COUNT(*) > 0` guards on outbox, bucket, feedback, feedback_daily, gap and receipt). Mutation-checked: a hash planted in `achl_gap`, a marker planted under `catalog/`, and removing the feedback call each fail it | yes | – | – | mocked; "learner volume" and "editor inputs" are not separately scanned (the learner receives ids, numbers, fixture text and, in `alternateItems`, approved catalog text with its sha256: operator-curated, not user content) |
 | AC-07 | `receipt` "duplicate contiguous", "crash after commit recovered by rescan", "lost wakeup recovered by sweeper"; `projector` "replay is idempotent: a second drain never double counts" | yes | – | – | mocked |
 | AC-08 | **Out of scope for the sample:** one scope (`local`), no second partition. Partial: `triggers` "never pools two tenants"; `rollout` "scope_revoked on a cell with only a stable release drops it to the baseline", "scope_revoked with a stable and a canary drops both" | yes | – | – | partial (no second live partition) |
 | AC-09 | Rust `study` suite (`BASELINE_DID_NOT_REPRODUCE`, `study_arms.run`); Learner `test_worker` (reproduction step); `internal-api` "M-3: evaluations and candidates need a reproduced study" | yes | – | – | contract + mocked |
@@ -28,7 +28,7 @@ Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise
 | AC-12 | `internal-api` "candidate with scripts/ -> rejected R3", "candidate switching approved skill -> R1 eligible"; `releases` "code and plugin items are R3", "R3 with eligible evidence gives reject"; `packages` "rejects .py, .mjs and shebang items" | yes | – | – | mocked |
 | AC-13 | `releases` "concurrent promote: two casDeployment calls with the same expectedRevision leave exactly one ok"; `rollout` "one of two compare-and-set writes at the same revision wins", "two approvals at one revision: the second loses" | yes | – | – | mocked |
 | AC-14 | `rollout` "isolation violation fences immediately", "emergency rollback no queue no cache", "reverts a canary that declines more than 3 points", "a violating stable release is suspended..." | yes | – | – | mocked |
-| AC-15 | `triggers` "denies a missing budget", "denies when spend is over budget"; `internal-api` "refuses a second study (409) and an unbudgeted one (402)", "B: the budget is re-checked inside the slot..."; `oneshot` "user run while editor session holds learning slot" (user path unaffected) | yes | – | – | mocked |
+| AC-15 | `triggers` "denies a missing budget", "denies when spend is over budget"; `internal-api` "refuses a second study (409) and an unbudgeted one (402)", "B: the budget is re-checked inside the slot..."; `internal-api` "user run while editor session holds learning slot" (user path unaffected) | yes | – | – | mocked |
 | AC-16 | `routes` "free-text chat creates no receipt", "validates the body, the template and each file against the template's permitted sources"; `files` "returns null on tie and on no match". The unauthorized remote write is a checker check (`web.action`, `office.safety`) | yes | – | – | mocked |
 | AC-17 | `rollout` "ledger 90/100 exact denominator", "sum mismatch rejected", "absent runs freeze expansion", "missing monitoring holds expansion"; `projector` "infra codes are excluded from the denominator" | yes | – | – | mocked |
 | AC-18 | First event: `projector` "expires raw data at 7 days, aggregates at 30 and decision audit at 90", "ordinary expiry keeps qualified evidence". Second event (evaluation evidence expiring without renewal forces fallback): **out of scope for the sample**, qualified evidence is kept (retention keeps studies, evaluations, releases) | yes | – | – | partial |
@@ -49,7 +49,7 @@ AC-29..31 (standalone client, resource override, local output contract) belong t
 
 | Gate | Evidence | Class | Status |
 |---|---|---|---|
-| Unit and integration | `npm test`: 31 of 32 files pass (663/664 tests); the one failure is `tests/agent.test.ts` deadline test, known and owned by the debug worktree. Learner `pytest` 41 passed in the container | mocked | green except the known failure |
+| Unit and integration | `npm test`: 33 of 33 files, 668 tests pass (the `tests/agent.test.ts` deadline fix from feat is merged in). Learner `pytest` 41 passed in the container, 71 passed on the host (test_h2_demo excluded) | mocked | green |
 | Contract | see "Contract driver" below | contract | 5 suites green; `achl_lifecycle` from a `3beae1f~1` archive |
 | [H] compatibility | Learner `test_h2_demo.py` (container only: needs `fcntl`) is in the 41 passed | mocked | green in the container |
 | Live loop (Docker) | `scripts/achl-live-loop.ts` (`npm run achl:live`) | local profile | **blocked on Q-1, not run, not passed** (below) |
@@ -68,7 +68,7 @@ AC-29..31 (standalone client, resource override, local output contract) belong t
 | 1 one run per family reaches a receipt | blocked on Q-1 |
 | 2 seeded `OFFICE_COVERAGE` trigger (local profile) | blocked on Q-1 (the trigger query itself is covered by `triggers` tests) |
 | 3 a study is leased | blocked on Q-1 (lease logic: `internal-api` tests) |
-| 4 cheap arm produces an R1 release | blocked on Q-1 (arm logic: Learner `test_study_arms.py`; R1 classification: `internal-api` "candidate switching approved skill -> R1 eligible") |
+| 4 cheap arm produces an R0 or R1 release (`visible_vs_deferred` classifies as R0 `visibility_reduction`; both are canary-admitted) | blocked on Q-1 (arm logic: Learner `test_study_arms.py`; R1 classification: `internal-api` "candidate switching approved skill -> R1 eligible") |
 | 5 canary starts automatically | blocked on Q-1 (`rollout` "tick admits a candidate R1 release into the 5 % stage") |
 | 6 forced rollback | blocked on Q-1 (`rollout` "a rollback of the cell reverts the canary and is audited") |
 | 7 editor R2 candidate waits in review (when the cheap arm fails) | blocked on Q-1 (`internal-api` "candidate with novel text -> R2 review") |
@@ -92,7 +92,7 @@ Also blocked, not verifiable here (Task 7 owner open points):
 | Command | Result |
 |---|---|
 | `npm run typecheck` | pass (no output) |
-| `npx vitest run` | 31 of 32 files, 663 of 664 tests pass; the failure is the known `tests/agent.test.ts` "denies an unanswered request at the deadline and ignores the late agent echo" |
+| `npx vitest run` | 33 of 33 files, 668 tests pass (round 1; the earlier `tests/agent.test.ts` deadline failure is fixed on feat and merged) |
 | `npm --prefix web test` | 3 files, 30 tests pass |
 | `npm run e2e` | 10 passed, 1 skipped (`achl.spec.ts` verified-run test is skipped in default mode) |
 | `python -m unittest deploy/test_achl_bridge.py deploy/checker/test_scan.py` | 37 tests OK, 18 skipped (the checker venv packages are not on the host Python) |

@@ -3,6 +3,7 @@
 //   npm run achl:live
 // Prints one PASS/FAIL line per step and exits non-zero on the first failure. Never run in CI without those; an unmet
 // precondition is reported as "blocked on Q-1", never as a pass.
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -62,6 +63,7 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
   const before = new Set((db.prepare("SELECT id FROM achl_study").all() as { id: string }[]).map((r) => r.id));
   let study = "";
   let release = "";
+  let riskClass = "";
 
   const newStudy = () => (db.prepare("SELECT id FROM achl_study WHERE code = 'OFFICE_COVERAGE'").all() as { id: string }[]).find((r) => !before.has(r.id))?.id;
 
@@ -110,14 +112,15 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
       },
     },
     {
-      n: 4, name: "the cheap arm produces an R1 release", onFail: s7,
+      n: 4, name: "the cheap arm produces an R0 or R1 release", onFail: s7,
       run: async () => {
-        release = await until("an R1 release", 40 * 60_000, () => {
-          const r = one<{ digest: string }>(db, "SELECT digest FROM achl_release WHERE study_id = ? AND risk_class = 'R1'", study);
-          if (!r && ["done", "failed", "unreproduced"].includes(one<{ status: string }>(db, "SELECT status FROM achl_study WHERE id = ?", study)?.status ?? "")) throw new Error("study ended without an R1 release");
+        release = await until("an R0/R1 release", 40 * 60_000, () => {
+          const r = one<{ digest: string; risk_class: string }>(db, "SELECT digest, risk_class FROM achl_release WHERE study_id = ? AND risk_class IN ('R0', 'R1')", study);
+          if (!r && ["done", "failed", "unreproduced"].includes(one<{ status: string }>(db, "SELECT status FROM achl_study WHERE id = ?", study)?.status ?? "")) throw new Error("study ended without an R0 or R1 release");
+          if (r) riskClass = r.risk_class;
           return r?.digest;
         });
-        return "R1 release created";
+        return `${riskClass} release created`;
       },
     },
     {
@@ -165,6 +168,11 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
 
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const settings = loadSettings(env);
+  // Check before opening: openAchlDb creates the file and the ACHL schema, which a BLOCKED run must not leave behind.
+  if (!settings.achlEnabled || !existsSync(settings.dbPath)) {
+    console.error(`BLOCKED on Q-1: missing ${!settings.achlEnabled ? "ACHL_ENABLED=1" : "the app database (start the app once)"}`);
+    return 2;
+  }
   const db = openAchlDb(settings.dbPath);
   try {
     const blocked: string[] = [];

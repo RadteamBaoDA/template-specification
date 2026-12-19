@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -219,6 +219,31 @@ describe("triggers and studies", () => {
     expect(s.alternateItems[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(s.parentRelease.tools.active.length).toBeGreaterThan(0);
     expect(s.parentRelease.tools.deferred).toEqual([]);
+  });
+
+  it("never offers an alternate that is revoked, pending, or whose blob is missing or corrupt", async () => {
+    failures();
+    setBudget(db, "local", 5);
+    const key = ((await call("get", "/internal/achl/triggers")).body as { studyKey: string }[])[0]!.studyKey;
+    const offered = async (): Promise<string[]> => {
+      db.prepare("UPDATE achl_study SET lease_expires_at = ? WHERE status NOT IN ('done', 'failed', 'unreproduced')").run(Date.now() - 1000); // lapse, then re-lease
+      const r = await call("post", "/internal/achl/studies", { studyKey: key });
+      expect(r.status).toBe(200);
+      return (r.body as { alternateItems: Item[] }).alternateItems.map((i) => i.id);
+    };
+    const sha = (db.prepare("SELECT sha256 FROM achl_catalog_item WHERE item_ref = 'workbook-reconcile@1'").get() as { sha256: string }).sha256;
+    const blob = join(dir, "catalog", sha);
+    const good = readFileSync(blob);
+    expect(await offered()).toEqual(["workbook-reconcile@1"]);
+    writeFileSync(blob, "tampered");
+    expect(await offered()).toEqual([]); // corrupt
+    rmSync(blob);
+    expect(await offered()).toEqual([]); // missing
+    writeFileSync(blob, good);
+    for (const status of ["revoked", "pending"]) {
+      db.prepare("UPDATE achl_catalog_item SET status = ? WHERE item_ref = 'workbook-reconcile@1'").run(status);
+      expect(await offered(), status).toEqual([]);
+    }
   });
 
   it("refuses a second study (409) and an unbudgeted one (402)", async () => {

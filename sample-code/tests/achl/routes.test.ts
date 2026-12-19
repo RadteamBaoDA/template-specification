@@ -141,6 +141,20 @@ describe("files", () => {
     expect(ok.body).toEqual({ id: expect.any(String), scanStatus: "clean" });
   });
 
+  it("an admin release turns a blocked download from 403 into 200 (secret_blocked and scan_failed), and nothing else is releasable", async () => {
+    const mk = (scanStatus: any) => storeOutput(db, dir, { runId: "r1", name: "o.txt", bytes: Buffer.from("payload"), scanStatus, findings: [], versions: null }).id;
+    const get = (id: string) => request(app).get(`/api/achl/files/${id}`).set(auth());
+    const release = (id: string) => request(app).post(`/api/achl/admin/files/${id}/release`).set(auth());
+    for (const status of ["secret_blocked", "scan_failed"]) {
+      const id = mk(status);
+      expect((await get(id)).status).toBe(403);
+      expect((await release(id)).status).toBe(200);
+      const after = await get(id);
+      expect([after.status, Buffer.from(after.body).toString()]).toEqual([200, "payload"]);
+    }
+    expect((await release(mk("clean"))).status).toBe(404); // only blocked uploads are releasable
+  });
+
   it("download refused while pending or blocked, with no finding values in the body", async () => {
     const mk = (scanStatus: any, findings: unknown = []) =>
       storeOutput(db, dir, { runId: "r1", name: "o.txt", bytes: Buffer.from("payload"), scanStatus, findings, versions: null }).id;
