@@ -303,7 +303,7 @@ function parseAppendixCsvTotals(csvText) {
   let totalRow = null;
   for (let i = 1; i < lines.length; i += 1) {
     const cols = lines[i].split(",").map((s) => s.trim());
-    if (cols.length !== 2 || !cols[0]) {
+    if (cols.length !== 2 || !cols[0] || !cols[1]) {
       return { ok: false, detail: `malformed appendix.csv row ${i + 1}` };
     }
     const val = Number(cols[1]);
@@ -342,7 +342,7 @@ function checkProfTotals(template, snapshotDir) {
   } catch (err) {
     return { verdict: "fail", errorCode: "PROF_TOTAL_MISMATCH", detail: err.message };
   }
-  const totalMatches = [...reportText.matchAll(/TOTAL:\s*(-?\d+(?:\.\d+)?)/gi)].map((m) =>
+  const totalMatches = [...reportText.matchAll(/\bTOTAL:\s*(-?\d+(?:\.\d+)?)\b/gi)].map((m) =>
     Number(m[1]),
   );
   if (totalMatches.length === 0) {
