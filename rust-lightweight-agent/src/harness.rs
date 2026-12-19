@@ -124,6 +124,8 @@ pub struct HarnessConfig {
     pub command_wrapper: Vec<String>,
     /// D-76: per-client sessions dir (`wss-serve` token names); overrides the default lookup.
     pub sessions_dir: Option<PathBuf>,
+    /// Verified immutable ACHL disposable execution launch (`None` = standard agent behavior).
+    pub achl: Option<Arc<crate::achl::VerifiedLaunch>>,
 }
 
 impl HarnessConfig {
@@ -191,6 +193,7 @@ impl Default for HarnessConfig {
             shell_env_passthrough: Vec::new(),
             command_wrapper: Vec::new(),
             sessions_dir: None,
+            achl: None,
         }
     }
 }
@@ -376,12 +379,25 @@ impl Harness {
     pub fn new(config: HarnessConfig) -> Result<Self, String> {
         let base_workspace = WorkspaceRoot::new(&config.cwd, !config.allow_outside_cwd)?;
 
-        let (project_trust, trust_diags) = resolve_project_trust(
-            base_workspace.root(),
-            config.agent_dir.as_deref(),
-            config.trust_override,
-            config.default_project_trust,
-        );
+        let (project_trust, trust_diags) = if config.achl.is_some() {
+            (
+                ProjectTrustDecisionInfo {
+                    trusted: false,
+                    source: "achl".into(),
+                    has_project_resources: false,
+                    gated_resources: Vec::new(),
+                    store_path: None,
+                },
+                Vec::new(),
+            )
+        } else {
+            resolve_project_trust(
+                base_workspace.root(),
+                config.agent_dir.as_deref(),
+                config.trust_override,
+                config.default_project_trust,
+            )
+        };
         let interactions = InteractionBroker::new(config.permission_mode, config.non_interactive);
         interactions.set_locked(config.lock_permissions);
 
@@ -454,23 +470,31 @@ impl Harness {
             .agent_dir
             .clone()
             .or_else(|| crate::agent::skills::user_home_dir().map(|h| h.join(".agent")));
-        let (hooks, hook_diags) = Hooks::load(
-            hooks_user_dir.as_deref(),
-            workspace.root(),
-            project_trust.explicitly_trusted(),
-            shell_env.clone(),
-            session_id,
-        );
+        let (hooks, hook_diags) = if config.achl.is_some() {
+            (Hooks::empty(), Vec::new())
+        } else {
+            Hooks::load(
+                hooks_user_dir.as_deref(),
+                workspace.root(),
+                project_trust.explicitly_trusted(),
+                shell_env.clone(),
+                session_id,
+            )
+        };
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
 
-        let (mut custom_agents, agent_load_diags) = load_custom_agents_with_diagnostics(
-            workspace.root(),
-            config.agent_dir.as_deref(),
-            &config.custom_agent_paths,
-            config.include_default_skills,
-        );
+        let (mut custom_agents, agent_load_diags) = if config.achl.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            load_custom_agents_with_diagnostics(
+                workspace.root(),
+                config.agent_dir.as_deref(),
+                &config.custom_agent_paths,
+                config.include_default_skills,
+            )
+        };
         if !project_trust.trusted {
             custom_agents.retain(|a| a.source != "project");
         }
@@ -542,12 +566,16 @@ impl Harness {
             registry = registry.with_deferred_tools(config.deferred_tools.clone());
         }
 
-        let (mut templates, shadowed_templates) = load_prompt_templates_with_diagnostics(
-            workspace.root(),
-            config.agent_dir.as_deref(),
-            &config.prompt_paths,
-            config.include_default_skills,
-        );
+        let (mut templates, shadowed_templates) = if config.achl.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            load_prompt_templates_with_diagnostics(
+                workspace.root(),
+                config.agent_dir.as_deref(),
+                &config.prompt_paths,
+                config.include_default_skills,
+            )
+        };
         diagnostics.extend(
             shadowed_templates
                 .into_iter()
@@ -1327,6 +1355,18 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
+        if self.config.achl.is_some() {
+            // ACHL: user text is literal data. No slash expansion, hooks, skill grants or model overrides.
+            let prompt_msg = make_user_message(input);
+            return self
+                .run_with_loop(
+                    LoopEntry::Prompt(vec![prompt_msg]),
+                    provider,
+                    events_tx,
+                    cancel,
+                )
+                .await;
+        }
         let expanded = if let Some(mcp_text) = self.expand_mcp_prompt_command(input).await? {
             mcp_text
         } else {
@@ -1843,6 +1883,23 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
+        if let Some(ref launch) = self.config.achl {
+            let allowed = launch
+                .allowed_tools()
+                .iter()
+                .any(|t| t == &tool_call.name);
+            let is_shell = matches!(
+                tool_call.name.as_str(),
+                "bash" | "powershell" | "shell_output" | "shell_kill"
+            );
+            if !allowed || is_shell {
+                return Ok(Some(ToolBlock {
+                    reason: Some(format!("policy_denied: tool '{}' is not permitted in ACHL mode", tool_call.name)),
+                    terminate: false,
+                }));
+            }
+            return Ok(None);
+        }
         hooked_authorize(
             &self.hooks,
             &self.interactions,

@@ -1457,7 +1457,9 @@ async fn next_cmd(
 
 /// Wait for the pending MCP connect while a prompt is parked on it. `abort` and `get_state`
 /// are answered immediately; other commands are queued in `replay` (capped) and handled
-/// once the wait ends.
+/// once the wait ends. In ACHL mode only `abort`, `get_state`, and `get_context_breakdown`
+/// are accepted; any second `prompt` or forbidden command is rejected immediately.
+#[allow(clippy::too_many_arguments)]
 async fn wait_mcp_ready(
     pending: &mut Option<PendingMcp>,
     cmd_rx: &mut mpsc::Receiver<RpcCommand>,
@@ -1466,6 +1468,7 @@ async fn wait_mcp_ready(
     out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
+    achl_mode: bool,
 ) -> McpWait {
     loop {
         tokio::select! {
@@ -1481,7 +1484,7 @@ async fn wait_mcp_ready(
                     send_ok(out_tx, id, "abort", Value::Null);
                     return McpWait::Aborted;
                 }
-                Some(RpcCommand::Shutdown { id }) => {
+                Some(RpcCommand::Shutdown { id }) if !achl_mode => {
                     send_ok(out_tx, id, "shutdown", Value::Null);
                     return McpWait::Closed;
                 }
@@ -1490,6 +1493,20 @@ async fn wait_mcp_ready(
                     snap.is_streaming = false;
                     apply_live_permissions(&mut snap, interactions);
                     send_ok(out_tx, id, "get_state", serde_json::to_value(snap).unwrap());
+                }
+                Some(RpcCommand::GetContextBreakdown { id }) if achl_mode => {
+                    send_ok(
+                        out_tx,
+                        id,
+                        "get_context_breakdown",
+                        serde_json::to_value(&snapshot.context).unwrap(),
+                    );
+                }
+                Some(RpcCommand::Prompt { id, .. }) if achl_mode => {
+                    send_err(out_tx, id, "prompt", "Agent is already waiting for MCP connect");
+                }
+                Some(other) if achl_mode => {
+                    send_err(out_tx, rpc_cmd_id(&other), rpc_cmd_name(&other), "command denied in ACHL mode");
                 }
                 Some(other) if replay.len() < MCP_WAIT_REPLAY_CAP => replay.push_back(other),
                 Some(_) => send_err(out_tx, None, "rpc", "busy: waiting for MCP connect"),
@@ -1509,6 +1526,7 @@ async fn wait_and_attach(
     out_tx: &impl LineSink,
     snapshot: &HarnessStateSnapshot,
     interactions: &InteractionBroker,
+    achl_mode: bool,
 ) -> Option<McpWait> {
     match wait_mcp_ready(
         pending,
@@ -1518,6 +1536,7 @@ async fn wait_and_attach(
         out_tx,
         snapshot,
         interactions,
+        achl_mode,
     )
     .await
     {
@@ -1527,6 +1546,98 @@ async fn wait_and_attach(
         }
         other => Some(other),
     }
+}
+
+pub fn rpc_cmd_name(cmd: &RpcCommand) -> &'static str {
+    match cmd {
+        RpcCommand::Prompt { .. } => "prompt",
+        RpcCommand::Steer { .. } => "steer",
+        RpcCommand::FollowUp { .. } => "follow_up",
+        RpcCommand::Continue { .. } => "continue",
+        RpcCommand::Abort { .. } => "abort",
+        RpcCommand::GetState { .. } => "get_state",
+        RpcCommand::GetMessages { .. } => "get_messages",
+        RpcCommand::GetCommands { .. } => "get_commands",
+        RpcCommand::GetPlan { .. } => "get_plan",
+        RpcCommand::GetAvailableModels { .. } => "get_available_models",
+        RpcCommand::GetContextBreakdown { .. } => "get_context_breakdown",
+        RpcCommand::SetAutoCompactThreshold { .. } => "set_auto_compact_threshold",
+        RpcCommand::GetCacheStats { .. } => "get_cache_stats",
+        RpcCommand::GetProjectTrust { .. } => "get_project_trust",
+        RpcCommand::SetProjectTrust { .. } => "set_project_trust",
+        RpcCommand::GetMcpResources { .. } => "get_mcp_resources",
+        RpcCommand::ReadMcpResource { .. } => "read_mcp_resource",
+        RpcCommand::GetMcpPrompt { .. } => "get_mcp_prompt",
+        RpcCommand::DrainMcpNotifications { .. } => "drain_mcp_notifications",
+        RpcCommand::GetMcpStatus { .. } => "get_mcp_status",
+        RpcCommand::SetModel { .. } => "set_model",
+        RpcCommand::SetThinkingLevel { .. } => "set_thinking_level",
+        RpcCommand::Compact { .. } => "compact",
+        RpcCommand::SetAutoCompaction { .. } => "set_auto_compaction",
+        RpcCommand::SetAutoRetry { .. } => "set_auto_retry",
+        RpcCommand::SaveSession { .. } => "save_session",
+        RpcCommand::LoadSession { .. } => "load_session",
+        RpcCommand::ClearPermissionGrants { .. } => "clear_permission_grants",
+        RpcCommand::GetPendingInteractions { .. } => "get_pending_interactions",
+        RpcCommand::GetPermissionState { .. } => "get_permission_state",
+        RpcCommand::InteractionResponse { .. } => "interaction_response",
+        RpcCommand::SetPermissionMode { .. } => "set_permission_mode",
+        RpcCommand::Reset { .. } => "reset",
+        RpcCommand::SetEventMode { .. } => "set_event_mode",
+        RpcCommand::Resume { .. } => "resume",
+        RpcCommand::Shutdown { .. } => "shutdown",
+    }
+}
+
+pub fn rpc_cmd_id(cmd: &RpcCommand) -> Option<String> {
+    match cmd {
+        RpcCommand::Prompt { id, .. }
+        | RpcCommand::Steer { id, .. }
+        | RpcCommand::FollowUp { id, .. }
+        | RpcCommand::Continue { id }
+        | RpcCommand::Abort { id }
+        | RpcCommand::GetState { id }
+        | RpcCommand::GetMessages { id }
+        | RpcCommand::GetCommands { id }
+        | RpcCommand::GetPlan { id }
+        | RpcCommand::GetAvailableModels { id }
+        | RpcCommand::GetContextBreakdown { id }
+        | RpcCommand::SetAutoCompactThreshold { id, .. }
+        | RpcCommand::GetCacheStats { id }
+        | RpcCommand::GetProjectTrust { id }
+        | RpcCommand::SetProjectTrust { id, .. }
+        | RpcCommand::GetMcpResources { id }
+        | RpcCommand::ReadMcpResource { id, .. }
+        | RpcCommand::GetMcpPrompt { id, .. }
+        | RpcCommand::DrainMcpNotifications { id }
+        | RpcCommand::GetMcpStatus { id }
+        | RpcCommand::SetModel { id, .. }
+        | RpcCommand::SetThinkingLevel { id, .. }
+        | RpcCommand::Compact { id, .. }
+        | RpcCommand::SetAutoCompaction { id, .. }
+        | RpcCommand::SetAutoRetry { id, .. }
+        | RpcCommand::SaveSession { id, .. }
+        | RpcCommand::LoadSession { id, .. }
+        | RpcCommand::ClearPermissionGrants { id }
+        | RpcCommand::GetPendingInteractions { id }
+        | RpcCommand::GetPermissionState { id }
+        | RpcCommand::InteractionResponse { id, .. }
+        | RpcCommand::SetPermissionMode { id, .. }
+        | RpcCommand::Reset { id }
+        | RpcCommand::SetEventMode { id, .. }
+        | RpcCommand::Resume { id, .. }
+        | RpcCommand::Shutdown { id } => id.clone(),
+    }
+}
+
+pub fn is_achl_allowed_command(cmd: &RpcCommand) -> bool {
+    matches!(
+        cmd,
+        RpcCommand::Prompt { .. }
+            | RpcCommand::GetState { .. }
+            | RpcCommand::GetContextBreakdown { .. }
+            | RpcCommand::Abort { .. }
+    )
 }
 
 pub async fn drive_rpc_session<P: ModelProvider + 'static>(
@@ -1577,6 +1688,10 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
     let permissions_locked = idle
         .as_ref()
         .is_some_and(|(h, _)| h.config().lock_permissions);
+    let achl_mode = idle
+        .as_ref()
+        .is_some_and(|(h, _)| h.config().achl.is_some());
+    let mut seen_prompt_ids = std::collections::BTreeSet::<String>::new();
 
     macro_rules! refresh_caches {
         ($h:expr) => {
@@ -1640,6 +1755,14 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         break;
                     };
                     match cmd {
+                        ref c if achl_mode && !is_achl_allowed_command(c) => {
+                            send_err(
+                                &out_tx,
+                                rpc_cmd_id(c),
+                                rpc_cmd_name(c),
+                                "command denied in ACHL mode",
+                            );
+                        }
                         RpcCommand::Abort { id } => {
                             cancel_all_interactions(&interactions, &turn.lines);
                             turn.cancel.cancel();
@@ -1919,8 +2042,31 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             break;
         };
 
+        if achl_mode && !is_achl_allowed_command(&cmd) {
+            send_err(
+                &out_tx,
+                rpc_cmd_id(&cmd),
+                rpc_cmd_name(&cmd),
+                "command denied in ACHL mode",
+            );
+            idle = Some((harness, provider));
+            continue;
+        }
+
         match cmd {
             RpcCommand::Prompt { id, message } => {
+                if achl_mode {
+                    let Some(pid) = id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                        send_err(&out_tx, id, "prompt", "ACHL prompt requires a non-empty id");
+                        idle = Some((harness, provider));
+                        continue;
+                    };
+                    if !seen_prompt_ids.insert(pid.to_owned()) {
+                        send_err(&out_tx, id, "prompt", "duplicate prompt id");
+                        idle = Some((harness, provider));
+                        continue;
+                    }
+                }
                 if mcp_pending.is_some() {
                     match wait_and_attach(
                         &mut harness,
@@ -1931,6 +2077,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &out_tx,
                         &cached_snapshot,
                         &interactions,
+                        achl_mode,
                     )
                     .await
                     {
@@ -2001,6 +2148,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                         &out_tx,
                         &cached_snapshot,
                         &interactions,
+                        achl_mode,
                     )
                     .await
                     {
@@ -2511,6 +2659,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             &out_tx,
                             &cached_snapshot,
                             &interactions,
+                            achl_mode,
                         )
                         .await
                         {
@@ -2651,6 +2800,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                                 &out_tx,
                                 &cached_snapshot,
                                 &interactions,
+                                achl_mode,
                             )
                             .await
                             {

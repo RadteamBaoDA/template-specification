@@ -97,6 +97,16 @@ fn claude_code_name(name: &str) -> &str {
 }
 
 impl Hooks {
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            cwd: PathBuf::new(),
+            shell_env: ShellSessionEnv::default(),
+            session_id: String::new(),
+            warnings: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Reads `<user_dir>/settings.json` and, only when `project_ok`, `<cwd>/.agent/settings.json`.
     /// Returns the hooks and load diagnostics.
     pub fn load(
