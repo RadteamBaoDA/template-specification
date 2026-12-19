@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "expectedDriverRevision": "mock-driver-v1",
+  "note": "SPEC-ACHL-001 T13 scoped offline failure reproduction and study budget contract cases (FR-LRN-01..06).",
+  "cases": [
+    {
+      "caseId": "st-below-eligible-99",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 1, "eligible": 99, "failures": 10 }] }] },
+      "expected": { "disposition": "no_study", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-at-eligible-100-below-fail-9",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 1, "eligible": 100, "failures": 9 }] }] },
+      "expected": { "disposition": "no_study", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-below-rate-4.9pct",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 2, "eligible": 1000, "failures": 49 }] }] },
+      "expected": { "disposition": "no_study", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-at-threshold-200-10-5pct",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 1, "eligible": 100, "failures": 5 }, { "daysAgo": 6, "eligible": 100, "failures": 5 }] }] },
+      "expected": { "disposition": "study_admitted", "studyAdmitted": true, "eligibleCount": 200, "failureCount": 10, "failureRate": 0.05 }
+    },
+    {
+      "caseId": "st-split-two-tenants",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "tA", "buckets": [{ "daysAgo": 1, "eligible": 60, "failures": 6 }] }, { "tenantId": "tB", "buckets": [{ "daysAgo": 1, "eligible": 60, "failures": 6 }] }] },
+      "expected": { "disposition": "no_study", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-active-study-or-canary-blocks",
+      "input": { "scenario": "active_study_or_canary", "inCanary": true, "budgetConfigured": true },
+      "expected": { "disposition": "suppressed", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-expired-bucket-excluded",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": true, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 8, "eligible": 200, "failures": 20 }] }] },
+      "expected": { "disposition": "no_study", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-no-budget-denied",
+      "input": { "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-1", "budgetConfigured": false, "tenants": [{ "tenantId": "t1", "buckets": [{ "daysAgo": 1, "eligible": 200, "failures": 20 }] }] },
+      "expected": { "disposition": "denied", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-unreproducible-error",
+      "input": { "scenario": "unreproducible", "budgetConfigured": true },
+      "expected": { "disposition": "unreproduced_deferred", "studyAdmitted": false, "paidWorkPerformed": false }
+    },
+    {
+      "caseId": "st-cheapest-arm-first-and-counterexample",
+      "input": { "scenario": "cheapest_arm_counterexample", "cell": "office-q4", "parent": "rel-1", "code": "OFFICE_COVERAGE", "window": "2026-W51", "fixtureRev": "fx-2", "budgetConfigured": true, "sheets": ["Sales", "Refunds(hidden)", "Summary(derived)"] },
+      "expected": { "disposition": "study_admitted", "studyAdmitted": true, "cheapestArmFirst": true, "blindSumPassedCounterexample": false }
+    },
+    {
+      "caseId": "st-invalid-edit-retry-once-and-k2-budget",
+      "input": { "scenario": "invalid_edit_and_k2", "budgetConfigured": true, "budgetUsd": 2.0, "totalCostUsd": 1.5 },
+      "expected": { "disposition": "budgeted_k2_completed", "studyAdmitted": true, "maxEditRetries": 1 }
+    },
+    {
+      "caseId": "st-retention-and-erasure",
+      "input": { "scenario": "retention_erasure", "explicitErasure": true },
+      "expected": { "disposition": "retention_enforced", "erasureInvalidatedLineage": true, "normalExpiryPreservedEvidence": true }
+    }
+  ]
+}
