@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -20,9 +20,9 @@ import {
   GENERAL_CELL,
   getCellIdentity,
   getRelease,
-  setReleaseStatus,
   type CellIdentity,
   type EvidenceDecision,
+  type QualificationReply,
   type ReleaseRow,
   type ReleaseStatus,
   type RiskClass,
@@ -52,6 +52,15 @@ const SOURCES = ["official_and_internal", "internal_only", "none"];
 const ID = /^[\w.:@-]{1,100}$/;
 const TOOL = /^[a-z][a-z_]{0,31}$/;
 const CODE = /^[A-Za-z0-9_]{1,64}$/;
+const QUEUE_CAP = 2; // requests per study that may wait for the learning slot (one runs, one waits)
+// The only reason codes the learner may name (qualify.decide_evidence). EXTERNAL_<STATUS> is a fixed family.
+const LEARNER_REASONS = new Set([
+  "POLICY_MISSING_OR_CONFLICTING", "GROUP_LEAKAGE_DETECTED", "POST_CANARY_OFFICIAL_FAILURE", "OFFICIAL_FAILURE_PERMANENT", "STALE_PARENT_RELEASE",
+  "MISSING_NEGATIVE_CONTROLS", "INTERNAL_SUITE_FAILED", "INTERNAL_SUITE_MISSING", "L2_BOOTSTRAP_HOLD", "MISSING_EXTERNAL_STATE", "LICENSE_MANDATORY_HOLD",
+  "LICENSE_EXCEPTION_NOT_REGISTERED", "AGENT_CRASH_NOT_OUTAGE", "INFRA_RETRY_PENDING", "UNVERIFIED_OUTAGE_HOLD", "DOMAIN_NOT_REGISTERED_PRE_EXEC",
+  "EXTERNAL_UNKNOWN", "QUALIFIED_OFFICIAL_AND_INTERNAL", "SCOPED_INTERNAL_ONLY_ELIGIBLE",
+]);
+const knownReason = (c: string): boolean => LEARNER_REASONS.has(c) || /^EXTERNAL_[A-Z_]{1,32}$/.test(c);
 const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 
 const bad = (code = "invalid_request"): never => {
@@ -139,10 +148,11 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   };
 
   // A study the learner may still work on. Any request on it extends the lease.
-  const liveStudy = (idRaw: unknown): StudyRow => {
+  const liveStudy = (idRaw: unknown, reproduced = false): StudyRow => {
     const s = getStudy(idOf(idRaw, "invalid_studyId"));
     if (!s) throw new ApiError(404, "study_not_found");
     if (!LIVE.includes(s.status) || s.cell === GENERAL_CELL) throw new ApiError(409, "study_not_live");
+    if (reproduced && s.status !== "reproduced") throw new ApiError(409, "study_not_reproduced"); // the negative control is the BE's record, not the learner's claim
     touch(s.id);
     return s;
   };
@@ -166,11 +176,15 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     return { stable: d?.stable_digest ?? null, candidate: d?.candidate_digest ?? null };
   };
 
-  // The solver under study. ponytail: newest registered route; a per-cell solver binding if more than one provider is routed.
+  // The solver under study: the single qualified provider. Several (or none) means the study has no pinned solver.
   const solverProvider = (): string => {
-    const r = db.prepare("SELECT provider_id FROM achl_route WHERE scope = ? ORDER BY route_revision DESC, rowid DESC LIMIT 1").get(SEED_SCOPE) as { provider_id: string } | undefined;
-    if (!r) throw new ApiError(412, "solver_route_unset");
-    return r.provider_id;
+    const rows = db
+      .prepare(
+        "SELECT provider_id FROM achl_route r WHERE scope = ? AND qualification IN ('live-qualified', 'mocked', 'mocked_ok') AND route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)",
+      )
+      .all(SEED_SCOPE) as { provider_id: string }[];
+    if (rows.length !== 1) throw new ApiError(412, "solver_unpinned");
+    return rows[0]!.provider_id;
   };
 
   const fixtureLists = (family: string) => ({
@@ -325,7 +339,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       const t = triggers().find((x) => opaque(x) === b.studyKey);
       if (!t) throw new ApiError(409, "no_such_trigger");
       const ident = getCellIdentity(db, t.cell);
-      if (!ident || ident.family === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
+      if (!ident || t.cell === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
       const dep = stableOf(t.cell);
       if (dep.stable !== t.parent) throw new ApiError(409, "parent_not_live");
 
@@ -427,6 +441,54 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     throw k ? new ApiError(k[0], k[1]) : new ApiError(502, "run_failed");
   };
 
+  // At most QUEUE_CAP requests per study wait for the slot; the budget is checked again inside the slot (guard), right before the run.
+  const inflight = new Map<string, number>();
+  const queued = async <T>(studyId: string, fn: () => Promise<T>): Promise<T> => {
+    const n = inflight.get(studyId) ?? 0;
+    if (n >= QUEUE_CAP) throw new ApiError(429, "study_queue_full");
+    inflight.set(studyId, n + 1);
+    try {
+      return await fn();
+    } finally {
+      const left = (inflight.get(studyId) ?? 1) - 1;
+      if (left <= 0) inflight.delete(studyId);
+      else inflight.set(studyId, left);
+    }
+  };
+
+  // Every rollout the BE ran, recorded from its own result (never from learner input). The arm names what ran: the parent or a candidate digest.
+  const armOf = (study: StudyRow, digest: string): string => (digest === study.parent_digest ? "parent" : `cand:${digest}`);
+  const recordRollout = (study: StudyRow, fixtureId: string, split: string, r: { code: string; verdicts: unknown; chargeUsd: number | null; packageDigest: string }): void => {
+    const arm = armOf(study, r.packageDigest);
+    const attempt = (db.prepare("SELECT COUNT(*) AS n FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ?").get(SEED_SCOPE, study.id, arm, fixtureId) as { n: number }).n + 1;
+    db.prepare(
+      "INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities, verdicts, cost_micro, score_status, accepted) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, 0)",
+    ).run(
+      SEED_SCOPE, `ro-${randomUUID()}`, study.id, arm, fixtureId, attempt,
+      JSON.stringify({ parentDigest: study.parent_digest, packageDigest: r.packageDigest, split, code: r.code }),
+      JSON.stringify(r.verdicts), Math.round((r.chargeUsd ?? 0) * MICRO),
+    );
+  };
+
+  // Baseline and candidate outcomes on every holdout fixture, from the BE's own records; null when any is missing (or the digest is the parent).
+  const holdoutVerdicts = (study: StudyRow, family: string, digest: string): { fixtureId: string; baseline: boolean; candidate: boolean }[] | null => {
+    const ids = fixtureLists(family).holdout.map((f) => f.id);
+    if (ids.length === 0 || digest === study.parent_digest) return null;
+    const latest = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0 ORDER BY attempt DESC LIMIT 1");
+    const ok = (arm: string, fixtureId: string): boolean | null => {
+      const row = latest.get(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string } | undefined;
+      return row ? (JSON.parse(row.pinned_identities) as { code?: string }).code === "OK" : null;
+    };
+    const out: { fixtureId: string; baseline: boolean; candidate: boolean }[] = [];
+    for (const fixtureId of ids) {
+      const baseline = ok("parent", fixtureId);
+      const candidate = ok(`cand:${digest}`, fixtureId);
+      if (baseline === null || candidate === null) return null;
+      out.push({ fixtureId, baseline, candidate });
+    }
+    return out;
+  };
+
   app.post(
     "/internal/achl/rollouts",
     route("rollout", async (req, ids) => {
@@ -442,8 +504,9 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       let pkg: { packageDraft: PackageInput } | { packageDigest: string };
       if (b.packageDraft !== undefined) {
         if (!isObj(b.packageDraft)) bad("invalid_package");
-        only(b.packageDraft as Record<string, unknown>, ["items", "manifest"], "invalid_package");
-        const d = parseDraft((b.packageDraft as Record<string, unknown>).items, (b.packageDraft as Record<string, unknown>).manifest);
+        const pd = b.packageDraft as Record<string, unknown>;
+        only(pd, ["items", "manifest", "lesson"], "invalid_package");
+        const d = parseDraft(pd.items, pd.manifest, pd.lesson); // the lesson runs with the package: what is evaluated is what becomes the candidate
         if (d.blockers.length > 0) throw new ApiError(422, "not_packageable");
         pkg = { packageDraft: packageInput(parent, ident, d) };
       } else {
@@ -452,9 +515,16 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         pkg = { packageDigest: rel.digest };
       }
       guardBudget(study.id);
+      const profile = { profileId: ident.profile, provider: solverProvider() };
       try {
-        const result = await oneshot.runFixture({ fixtureId, ...pkg, profile: { profileId: ident.profile, provider: solverProvider() }, origin: "eval", studyId: study.id });
+        const result = await queued(study.id, () => oneshot.runFixture({ fixtureId, ...pkg, profile, origin: "eval", studyId: study.id, guard: () => guardBudget(study.id) }));
         touch(study.id);
+        recordRollout(study, fixtureId, fixture.split, result);
+        if (fixture.split === "holdout") {
+          // The holdout task content stays with the BE: numbers and verdicts only, no trajectory and no deliverables.
+          const metrics = result.metrics ? Object.fromEntries(Object.entries(result.metrics).filter(([, v]) => typeof v === "number")) : null;
+          return { body: { code: result.code, verdicts: result.verdicts, metrics, chargeUsd: result.chargeUsd, packageDigest: result.packageDigest } };
+        }
         return { body: result };
       } catch (e) {
         return failure(e);
@@ -481,7 +551,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       if (!roleProvider(db, "editor")) throw new ApiError(412, "editor_role_unset");
       guardBudget(study.id);
       try {
-        const r = await oneshot.runEditor({ studyId: study.id, contextTar, mission: b.mission as string });
+        const r = await queued(study.id, () => oneshot.runEditor({ studyId: study.id, contextTar, mission: b.mission as string, guard: () => guardBudget(study.id) }));
         touch(study.id);
         // Only the harness tree goes back, with the `harness/` prefix removed (the learner extracts it into its own harness dir).
         const tree = new Map<string, Buffer>();
@@ -495,30 +565,44 @@ export function createInternalApi(deps: InternalApiDeps): Express {
 
   // ---- evaluations ----------------------------------------------------------------------------------------------
 
+  // The evaluation is built from the BE's own rollout records for the study and package digest. What the learner reports must match them.
   app.post(
     "/internal/achl/evaluations",
     route("evaluation", (req, ids) => {
       const b = isObj(req.body) ? req.body : {};
-      only(b, ["studyId", "evaluationId", "parentDigest", "scoreStatus", "verdicts", "costs"]);
-      const study = liveStudy(b.studyId);
+      only(b, ["studyId", "evaluationId", "packageDigest", "parentDigest", "scoreStatus", "verdicts", "costs"]);
+      const study = liveStudy(b.studyId, true);
       ids.push(study.id);
       const evaluationId = idOf(b.evaluationId, "invalid_evaluationId");
       ids.push(evaluationId);
+      const packageDigest = idOf(b.packageDigest, "invalid_packageDigest");
       const parentDigest = idOf(b.parentDigest, "invalid_parentDigest");
-      if (typeof b.scoreStatus !== "string" || !CODE.test(b.scoreStatus)) bad("invalid_scoreStatus");
+      if (typeof b.scoreStatus !== "string" || !SUITE_STATUSES.includes(b.scoreStatus)) bad("invalid_scoreStatus");
       if (!Array.isArray(b.verdicts) || b.verdicts.length > 200) bad("invalid_verdicts");
-      const verdicts = (b.verdicts as unknown[]).map((v) => {
+      const reported = (b.verdicts as unknown[]).map((v) => {
         if (!isObj(v) || typeof v.baseline !== "boolean" || typeof v.candidate !== "boolean") return bad("invalid_verdicts");
         return { fixtureId: idOf((v as Record<string, unknown>).fixtureId, "invalid_verdicts"), baseline: v.baseline, candidate: v.candidate };
       });
-      const usd = isObj(b.costs) ? b.costs.usd : undefined;
-      if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) bad("invalid_costs");
+      if (b.costs !== undefined) {
+        const usd = isObj(b.costs) ? b.costs.usd : undefined;
+        if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) bad("invalid_costs"); // reported cost is never stored: the BE's charges are
+      }
+      const { ident } = parentOf(study);
+      const served = holdoutVerdicts(study, ident.family, packageDigest);
+      if (!served) throw new ApiError(409, "evidence_incomplete");
+      const same = (a: unknown[], c: unknown[]): boolean => JSON.stringify([...a].map((x) => JSON.stringify(x)).sort()) === JSON.stringify([...c].map((x) => JSON.stringify(x)).sort());
+      if (parentDigest !== study.parent_digest || !same(reported, served)) throw new ApiError(409, "evaluation_mismatch");
       const exists = db.prepare("SELECT 1 FROM achl_evaluation WHERE scope = ? AND id = ?").get(SEED_SCOPE, evaluationId);
       if (exists) throw new ApiError(409, "evaluation_exists");
-      const attempt = (db.prepare("SELECT COUNT(*) AS n FROM achl_evaluation WHERE scope = ? AND study_id = ?").get(SEED_SCOPE, study.id) as { n: number }).n + 1;
+      const attempt = (db.prepare("SELECT COUNT(*) AS n FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = 'paired'").get(SEED_SCOPE, study.id) as { n: number }).n + 1;
+      const cost = (
+        db
+          .prepare(`SELECT COALESCE(SUM(cost_micro), 0) AS c FROM achl_evaluation WHERE scope = ? AND study_id = ? AND accepted = 0 AND arm IN ('parent', ?) AND fixture_id IN (${served.map(() => "?").join(",")})`)
+          .get(SEED_SCOPE, study.id, `cand:${packageDigest}`, ...served.map((v) => v.fixtureId)) as { c: number }
+      ).c;
       db.prepare(
-        "INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities, verdicts, cost_micro, score_status, accepted) VALUES (?, ?, ?, 'paired', '*', 0, ?, ?, ?, ?, ?, 0)",
-      ).run(SEED_SCOPE, evaluationId, study.id, attempt, JSON.stringify({ parentDigest }), JSON.stringify(verdicts), Math.round((usd as number) * MICRO), b.scoreStatus as string);
+        "INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities, verdicts, cost_micro, score_status, accepted) VALUES (?, ?, ?, 'paired', '*', 0, ?, ?, ?, ?, ?, 1)",
+      ).run(SEED_SCOPE, evaluationId, study.id, attempt, JSON.stringify({ parentDigest: study.parent_digest, packageDigest }), JSON.stringify(served), cost, b.scoreStatus as string);
       return { body: { id: evaluationId } };
     }),
   );
@@ -530,7 +614,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     const e = v as Record<string, unknown>;
     if (!["eligible", "hold", "reject"].includes(e.decision as string)) bad("invalid_evidence");
     if (typeof e.policyValid !== "boolean" || !SOURCES.includes(e.evidenceSource as string)) bad("invalid_evidence");
-    if (!Array.isArray(e.reasonCodes) || e.reasonCodes.length > 20 || !e.reasonCodes.every((c) => typeof c === "string" && CODE.test(c))) bad("invalid_evidence");
+    if (!Array.isArray(e.reasonCodes) || e.reasonCodes.length > 20 || !e.reasonCodes.every((c) => typeof c === "string" && CODE.test(c) && knownReason(c))) bad("invalid_evidence");
     const out: EvidenceDecision = { decision: e.decision as EvidenceDecision["decision"], policyValid: e.policyValid as boolean, evidenceSource: e.evidenceSource as EvidenceDecision["evidenceSource"], reasonCodes: e.reasonCodes as string[] };
     if (e.preservedOriginalVerdict === "FAIL") out.preservedOriginalVerdict = "FAIL";
     for (const k of ["suspendActiveCanary", "fallbackToPreviousRelease", "retryScheduled", "fetchedRestrictedAssets"] as const) {
@@ -546,7 +630,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   };
 
   const statusOf = (d: "eligible" | "hold" | "reject" | "review"): ReleaseStatus | null =>
-    d === "eligible" ? null : d === "review" ? "review" : d === "hold" ? "held" : "rejected"; // eligible stays `candidate`: canary-ready
+    d === "eligible" ? null : d === "review" ? "review" : d === "hold" ? "held" : "rejected"; // eligible stays `candidate`: canary-ready, and audited
 
   app.post(
     "/internal/achl/candidates",
@@ -554,7 +638,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       const b = isObj(req.body) ? req.body : {};
       // `diff` is the learner's own path report. It may only add risk; cell, risk class, parent and status are never accepted.
       only(b, ["studyId", "items", "manifest", "diff", "lesson", "evaluationId", "evidence", "suiteResults"]);
-      const study = liveStudy(b.studyId);
+      const study = liveStudy(b.studyId, true);
       ids.push(study.id);
       const evaluationId = idOf(b.evaluationId, "invalid_evaluationId");
       const evidence = parseEvidence(b.evidence);
@@ -569,88 +653,107 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         }
       }
       const { parent, ident } = parentOf(study);
+      const packaged = draft.blockers.length === 0;
+      let built: ReturnType<typeof buildPackage> | undefined;
+      if (packaged) {
+        try {
+          built = buildPackage(settings.dataDir, packageInput(parent, ident, draft));
+        } catch (e) {
+          if (e instanceof ApiError) throw e;
+          throw new ApiError(422, "invalid_draft");
+        }
+      }
+      const digest = built
+        ? built.digest
+        : sha(JSON.stringify([parent.digest, [...draft.blockers].sort(), draft.items.map((i) => [i.id, i.sha256]).sort()]));
+      ids.push(digest);
 
       // Evidence integrity, rechecked here: the learner's own verdict is never enough.
       const reasons: string[] = [];
       if (stableOf(study.cell).stable !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
-      const ev = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND id = ? AND study_id = ?").get(SEED_SCOPE, evaluationId, study.id) as
-        | { pinned_identities: string }
-        | undefined;
-      if (!ev) reasons.push("EVALUATION_MISSING");
-      else if ((JSON.parse(ev.pinned_identities) as { parentDigest?: string }).parentDigest !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
+      if (packaged) {
+        // Scripts, plugins and unknown content are never packaged, so they need no evaluation: they are rejected or held on risk alone.
+        const ev = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND id = ? AND study_id = ? AND arm = 'paired' AND accepted = 1").get(SEED_SCOPE, evaluationId, study.id) as
+          | { pinned_identities: string }
+          | undefined;
+        if (!ev) reasons.push("EVALUATION_MISSING");
+        else {
+          const pin = JSON.parse(ev.pinned_identities) as { parentDigest?: string; packageDigest?: string };
+          if (pin.parentDigest !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
+          if (pin.packageDigest !== digest) reasons.push("EVALUATION_MISMATCH");
+        }
+        if (!holdoutVerdicts(study, ident.family, digest)) reasons.push("EVIDENCE_INCOMPLETE");
+      }
       if (parent.manifest.policy !== ident.policy) reasons.push("POLICY_MISMATCH");
-      const gateFailed = Object.values(suites).includes("FAIL");
+      const gates = ["L0", "L1", "L2"].map((k) => suites[k]);
+      const gateFailed = gates.includes("FAIL");
       if (gateFailed) reasons.push("GATE_FAILED");
+      if (gates.some((g) => g !== "PASS" && g !== "FAIL")) reasons.push("EVIDENCE_INCOMPLETE"); // a missing gate is not a pass (§4.3)
       const checked: EvidenceDecision = {
         ...evidence,
         policyValid: evidence.policyValid && !reasons.some((r) => r !== "GATE_FAILED"),
         decision: gateFailed && evidence.decision === "eligible" ? "reject" : evidence.decision,
         reasonCodes: [...new Set([...evidence.reasonCodes, ...reasons])],
       };
+      const profile = (db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, study.cell) as { p: string } | undefined)?.p ?? settings.thresholdProfile;
+      const record = (risk: RiskClass, status: ReleaseStatus | null): QualificationReply => {
+        const reply = finalDecision(risk, checked);
+        audit(db, { actor: "learner", policy: profile, reasons: [`DECISION_${reply.decision.toUpperCase()}`, `RISK_${reply.riskClass}`, ...reply.reasonCodes], digests: [digest] });
+        void status;
+        return reply;
+      };
 
-      let digest: string;
-      let release: ReleaseRow | undefined;
-      let risk: RiskClass;
-      if (draft.blockers.length > 0) {
-        // Scripts, plugins and unknown content are never packaged: no release row, only the decision.
-        risk = classifyRisk(draft.blockers.map((kind) => ({ kind })));
-        digest = sha(JSON.stringify([parent.digest, draft.blockers.sort(), draft.items.map((i) => [i.id, i.sha256]).sort()]));
+      let status: ReleaseStatus;
+      let reply: QualificationReply;
+      if (!built) {
+        const risk = classifyRisk(draft.blockers.map((kind) => ({ kind })));
+        reply = tx(db, () => record(risk, null));
+        status = statusOf(reply.decision) ?? "candidate";
       } else {
-        const input = packageInput(parent, ident, draft);
-        let built: ReturnType<typeof buildPackage>;
+        const pkgBuilt = built;
+        const manifest = JSON.parse(readFileSync(join(pkgBuilt.dir, "manifest.json"), "utf8")) as ReleaseRow["manifest"];
         try {
-          built = buildPackage(settings.dataDir, input);
-        } catch {
-          throw new ApiError(422, "invalid_draft");
-        }
-        digest = built.digest;
-        release = getRelease(db, digest);
-        if (!release) {
-          const manifest = JSON.parse(readFileSync(join(built.dir, "manifest.json"), "utf8")) as ReleaseRow["manifest"];
-          try {
-            tx(db, () => {
+          // The release row and its decision commit together: a failure leaves neither (never a canary-ready release without a decision).
+          ({ reply, status } = tx(db, () => {
+            let rel = getRelease(db, digest);
+            if (!rel) {
               const ins = db.prepare(
                 "INSERT OR IGNORE INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, language, triggers, status, origin_study) VALUES (?, ?, ?, ?, ?, 'any', ?, NULL, 'candidate', ?)",
               );
-              for (const e of built.entries) ins.run(SEED_SCOPE, e.id, e.kind, e.sha256, e.bytes, ident.language, study.id);
-              release = createRelease(
+              for (const e of pkgBuilt.entries) ins.run(SEED_SCOPE, e.id, e.kind, e.sha256, e.bytes, ident.language, study.id);
+              rel = createRelease(
                 db,
                 {
                   digest,
                   parent: parent.digest,
                   cell: study.cell,
                   manifest,
-                  itemIds: built.entries.map((e) => e.id),
-                  items: built.entries.map((e) => ({ id: e.id, kind: e.kind, sha256: e.sha256 })),
+                  itemIds: pkgBuilt.entries.map((e) => e.id),
+                  items: pkgBuilt.entries.map((e) => ({ id: e.id, kind: e.kind, sha256: e.sha256 })),
                   riskClass: "UNKNOWN", // ignored: createRelease computes the class from the DB parent
                   studyId: study.id,
                   evaluationId,
                 },
                 settings.dataDir,
               );
-            });
-          } catch {
-            throw new ApiError(409, "candidate_refused");
-          }
+            }
+            const r = record(rel.riskClass, null);
+            let st: ReleaseStatus = rel.status;
+            const next = statusOf(r.decision);
+            if (rel.status === "candidate" && next) {
+              db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(next, SEED_SCOPE, digest);
+              st = next;
+            }
+            return { reply: r, status: st };
+          }));
+        } catch (e) {
+          if (e instanceof ApiError) throw e;
+          throw new ApiError(409, "candidate_refused");
         }
-        risk = release!.riskClass;
       }
-      ids.push(digest);
-
-      const reply = finalDecision(risk, checked);
-      if (release && release.status === "candidate") {
-        const next = statusOf(reply.decision);
-        if (next) {
-          setReleaseStatus(db, digest, next, "learner", reply.reasonCodes);
-          release = { ...release, status: next };
-        }
-      } else if (!release) {
-        audit(db, { actor: "learner", reasons: reply.reasonCodes, digests: [digest] });
-      }
-      const candidateKey = digest;
       const put = db.prepare("INSERT OR REPLACE INTO achl_suite_result(scope, suite, cell, candidate, status, proof, retries) VALUES (?, ?, ?, ?, ?, NULL, 0)");
-      for (const [suite, status] of Object.entries(suites)) put.run(SEED_SCOPE, suite, study.cell, candidateKey, status);
-      return { body: { digest, status: release?.status ?? statusOf(reply.decision) ?? "candidate", riskClass: reply.riskClass } };
+      for (const [suite, st] of Object.entries(suites)) put.run(SEED_SCOPE, suite, study.cell, digest, st);
+      return { body: { digest, status, riskClass: reply.riskClass } };
     }),
   );
 

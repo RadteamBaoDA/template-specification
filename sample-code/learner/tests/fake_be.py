@@ -31,6 +31,7 @@ class FakeBE:
         self.tree_files = tree_files or {"systemprompt.md": "edited prompt\n"}
         self.requests = []
         self.patches = []
+        self.rollout_bodies = []
         self.candidates = []
         self.evaluations = []
         self._server = None
@@ -75,13 +76,16 @@ class FakeBE:
                     return self._send(200, rows)
                 if method == "POST" and url.path == "/internal/achl/rollouts":
                     fid = body["fixtureId"]
+                    fake.rollout_bodies.append(body)
                     code = fake.fail_codes.get(fid, "OK")
-                    return self._send(200, {
-                        "verdicts": [], "code": code, "metrics": None, "usage": {},
-                        "deliverables": {"answer.txt": "Total: 1.00\n"},
-                        "trajectory": "[ACTION] run\n[OBSERVATION] ok\n",
-                        "chargeUsd": 0.01,
-                    })
+                    digest = (body.get("releaseDigest") or
+                              "sha256:cand-" + ("lesson" if body["packageDraft"].get("lesson") else "plain"))
+                    reply = {"verdicts": [], "code": code, "metrics": None, "chargeUsd": 0.01,
+                             "packageDigest": digest}
+                    if not fid.startswith("h"):  # holdout replies carry no task content
+                        reply.update({"usage": {}, "deliverables": {"answer.txt": "Total: 1.00\n"},
+                                      "trajectory": "[ACTION] run\n[OBSERVATION] ok\n"})
+                    return self._send(200, reply)
                 if method == "POST" and url.path == "/internal/achl/editor-sessions":
                     return self._send(200, {"treeTarB64": tar_b64(fake.tree_files),
                                             "text": "<notes>edit</notes>", "chargeUsd": 0.02})

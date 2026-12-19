@@ -15,7 +15,7 @@ import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { setBudget, setRoutePrice, wireGrantUsage } from "../../app/achl/budget.js";
 import { createInternalApi } from "../../app/achl/internal-api.js";
-import { acquire, cancelHolder, release } from "../../app/achl/learning-slot.js";
+import { acquire, cancelHolder, release, SLOT_LEASE_MS } from "../../app/achl/learning-slot.js";
 import { setRole } from "../../app/achl/model-roles.js";
 import { OneShot } from "../../app/achl/oneshot.js";
 import { casDeployment, cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
@@ -72,8 +72,7 @@ beforeEach(() => {
   store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage });
-  db.prepare("UPDATE achl_deployment SET threshold_profile = 'local'").run();
+  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
   providerId = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY }).id;
   db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
   const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
@@ -132,18 +131,45 @@ const seedText = (file: string): string => readFileSync(join(SEED_ROOT, "catalog
 const ELIGIBLE = { decision: "eligible", policyValid: true, evidenceSource: "internal_only", reasonCodes: ["SCOPED_INTERNAL_ONLY_ELIGIBLE"] };
 const SUITES = { L0: "PASS", L1: "PASS", L2: "PASS", L3: "UNSUPPORTED_DOMAIN" };
 
-async function evaluate(s: StudyReply, id = "eval-1", parentDigest = s.parentRelease.digest): Promise<string> {
-  const r = await call("post", "/internal/achl/evaluations", {
-    studyId: s.studyId, evaluationId: id, parentDigest, scoreStatus: "UNSUPPORTED_DOMAIN",
-    verdicts: [{ fixtureId: s.holdoutFixtureIds[0], baseline: false, candidate: true }], costs: { usd: 0.01 },
-  });
-  expect([200, 409]).toContain(r.status); // 409: the same evaluation was already submitted
-  return id;
+const reproduce = (s: StudyReply) => call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+let bridgeTurn = 0;
+const rollout = async (s: StudyReply, fid: string, pkg: object) => {
+  bridges.push(new ScriptedBridge([turn({ "report.md": `x${bridgeTurn++}\n` })]));
+  pushChecker(checkerOut(PASS));
+  return call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, ...pkg });
+};
+// Baseline and candidate on every holdout fixture, run by the BE. Returns the candidate package digest.
+async function runHoldouts(s: StudyReply, items: Item[], extra: { lesson?: object; manifest?: object } = {}): Promise<string> {
+  let digest = "";
+  for (const fid of s.holdoutFixtureIds) {
+    expect((await rollout(s, fid, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    const r = await rollout(s, fid, { packageDraft: { items, manifest: extra.manifest ?? {}, ...(extra.lesson ? { lesson: extra.lesson } : {}) } });
+    expect(r.status).toBe(200);
+    digest = r.body.packageDigest;
+  }
+  return digest;
 }
 
-async function candidate(s: StudyReply, items: Item[], extra: Record<string, unknown> = {}, evidence: object = ELIGIBLE) {
-  const evaluationId = await evaluate(s);
-  return call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId, evidence, suiteResults: SUITES, ...extra });
+async function evaluate(s: StudyReply, id: string, packageDigest: string, over: Record<string, unknown> = {}) {
+  await reproduce(s);
+  return call("post", "/internal/achl/evaluations", {
+    studyId: s.studyId, evaluationId: id, packageDigest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+    verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: true })), costs: { usd: 0 }, ...over,
+  });
+}
+
+// Runs the holdouts, evaluates, then submits the candidate (rollouts:false submits without any BE-run evidence).
+async function candidate(s: StudyReply, items: Item[], extra: Record<string, unknown> = {}, evidence: object = ELIGIBLE, o: { rollouts?: boolean; lesson?: object; manifest?: object } = {}) {
+  await reproduce(s);
+  let evaluationId = "eval-none";
+  if (o.rollouts !== false) {
+    const digest = await runHoldouts(s, items, o);
+    evaluationId = "eval-1";
+    expect([200, 409]).toContain((await evaluate(s, evaluationId, digest)).status);
+  }
+  return call("post", "/internal/achl/candidates", {
+    studyId: s.studyId, items, manifest: o.manifest ?? {}, evaluationId, evidence, suiteResults: SUITES, ...(o.lesson ? { lesson: o.lesson } : {}), ...extra,
+  });
 }
 
 const unchanged = (s: StudyReply): Item[] => s.parentRelease.items.map(({ id, kind, text, sha256 }) => ({ id, kind, text, sha256 }));
@@ -393,21 +419,21 @@ describe("candidates", () => {
     const s = await startStudy();
     const items = [...unchanged(s), { id: "scripts/run.sh", kind: "code", text: "#!/bin/sh\necho hi\n" }];
     const before = count("achl_release");
-    const r = await candidate(s, items, { diff: [{ path: "scripts/run.sh", kind: "code" }] });
+    const r = await candidate(s, items, { diff: [{ path: "scripts/run.sh", kind: "code" }] }, ELIGIBLE, { rollouts: false });
     expect(r.body).toMatchObject({ status: "rejected", riskClass: "R3" });
     expect(count("achl_release")).toBe(before); // never packaged
     // a learner report of code with no code item is enough
-    const r2 = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: unchanged(s), manifest: {}, diff: [{ path: "plugin/x.js", kind: "code" }], evaluationId: "eval-1", evidence: ELIGIBLE, suiteResults: SUITES });
+    const r2 = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: unchanged(s), manifest: {}, diff: [{ path: "plugin/x.js", kind: "code" }], evaluationId: "eval-none", evidence: ELIGIBLE, suiteResults: SUITES });
     expect(r2.body).toMatchObject({ status: "rejected", riskClass: "R3" });
-    const r3 = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: unchanged(s), manifest: {}, diff: [{ path: "notes.txt", kind: "unknown" }], evaluationId: "eval-1", evidence: ELIGIBLE, suiteResults: SUITES });
+    const r3 = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: unchanged(s), manifest: {}, diff: [{ path: "notes.txt", kind: "unknown" }], evaluationId: "eval-none", evidence: ELIGIBLE, suiteResults: SUITES });
     expect(r3.body).toMatchObject({ status: "held", riskClass: "UNKNOWN" });
   });
 
   it("stale parent → held", async () => {
     const s = await startStudy();
-    await evaluate(s);
-    casDeployment(db, cell, 1, { stableDigest: "f".repeat(64) }); // the cell moved on while the study ran
     const items = unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+    await evaluate(s, "eval-1", await runHoldouts(s, items));
+    casDeployment(db, cell, 1, { stableDigest: "f".repeat(64) }); // the cell moved on while the study ran
     const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-1", evidence: ELIGIBLE, suiteResults: SUITES });
     expect(r.body).toMatchObject({ status: "held" });
     expect(count("achl_audit", "reasons LIKE '%STALE_PARENT_RELEASE%'")).toBe(1);
@@ -416,10 +442,11 @@ describe("candidates", () => {
   it("holds without an evaluation for this study and rejects a failed gate", async () => {
     const s = await startStudy();
     const items = unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+    await reproduce(s);
     const body = { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-missing", evidence: ELIGIBLE, suiteResults: SUITES };
     expect((await call("post", "/internal/achl/candidates", body)).body).toMatchObject({ status: "held" });
     expect(count("achl_audit", "reasons LIKE '%EVALUATION_MISSING%'")).toBe(1);
-    await evaluate(s, "eval-2");
+    await evaluate(s, "eval-2", await runHoldouts(s, items));
     const failed = await call("post", "/internal/achl/candidates", { ...body, evaluationId: "eval-2", suiteResults: { ...SUITES, L1: "FAIL" } });
     expect(failed.body).toMatchObject({ status: "held" }); // already a release (same digest): its first verdict stands
   });
@@ -437,13 +464,257 @@ describe("candidates", () => {
     for (const extra of [{ cell: "general" }, { riskClass: "R0" }, { parent: "x" }, { status: "stable" }]) {
       expect((await candidate(s, unchanged(s), extra)).status).toBe(400);
     }
-    const evaluationId = await evaluate(s, "eval-9");
+    const evaluationId = "eval-9";
+    await evaluate(s, evaluationId, await runHoldouts(s, unchanged(s)));
     const post = (manifest: object) => call("post", "/internal/achl/candidates", { studyId: s.studyId, items: unchanged(s), manifest, evaluationId, evidence: ELIGIBLE, suiteResults: SUITES });
     for (const m of [{ riskClass: "R0" }, { limits: { turns: 999 } }, { family: "x" }, { active: ["Bash"] }]) expect((await post(m)).status).toBe(400);
     expect(count("achl_release")).toBe(before);
     // a tool the parent never had is an expansion: held, not eligible
     const wider = await post({ active: ["read", "write", "edit", "grep", "find", "ls", "update_plan"] });
     expect(wider.body).toMatchObject({ status: "held", riskClass: "UNKNOWN" });
+  });
+});
+
+describe("review round 1: evaluation binding, gates, atomic decisions", () => {
+  const reconcile = (s: StudyReply): Item[] => unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+  const LESSON = { cue: "sheet totals", lesson: "Sum every sheet before reporting.", evidence: "dev-1 failed", confidence: "high" };
+  const reasonsOf = (): string => (db.prepare("SELECT group_concat(reasons) AS r FROM achl_audit WHERE actor = 'learner'").get() as { r: string }).r;
+
+  it("I-1: a candidate that cites another digest's evaluation is held", async () => {
+    const s = await startStudy();
+    const a = reconcile(s);
+    const evalA = "eval-a";
+    await evaluate(s, evalA, await runHoldouts(s, a));
+    const b = unchanged(s).map((i) => (i.kind === "skill" ? { id: "office-novel-1234abcd", kind: "skill", text: "Check every sheet.\n" } : i));
+    const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: b, manifest: {}, evaluationId: evalA, evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(r.body).toMatchObject({ status: "held" });
+    expect(reasonsOf()).toContain("EVALUATION_MISMATCH");
+    expect(reasonsOf()).toContain("EVIDENCE_INCOMPLETE");
+  });
+
+  it("I-1: a digest never run on holdout by the BE cannot qualify", async () => {
+    const s = await startStudy();
+    await reproduce(s);
+    const r = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-x", packageDigest: "a".repeat(64), parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: true })), costs: { usd: 0 },
+    });
+    expect(r.status).toBe(409);
+    expect(count("achl_evaluation", "id = 'eval-x'")).toBe(0);
+    const c = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: reconcile(s), manifest: {}, evaluationId: "eval-x", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(c.body).toMatchObject({ status: "held" });
+    expect(reasonsOf()).toContain("EVIDENCE_INCOMPLETE");
+  });
+
+  it("I-1: learner-forged verdicts, parent or costs never become evidence", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    const digest = await runHoldouts(s, items);
+    const forged = s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: false, candidate: true }));
+    expect((await evaluate(s, "eval-f", digest, { verdicts: forged })).status).toBe(409);
+    expect((await evaluate(s, "eval-f", digest, { parentDigest: "b".repeat(64) })).status).toBe(409);
+    expect(count("achl_evaluation", "id = 'eval-f'")).toBe(0);
+    expect((await evaluate(s, "eval-g", digest, { costs: { usd: 99 } })).status).toBe(200);
+    const row = db.prepare("SELECT arm, cost_micro, accepted, pinned_identities, verdicts FROM achl_evaluation WHERE id = 'eval-g'").get() as Record<string, string | number>;
+    expect(row).toMatchObject({ arm: "paired", cost_micro: 0, accepted: 1 });
+    expect(JSON.parse(String(row.pinned_identities))).toMatchObject({ parentDigest: s.parentRelease.digest, packageDigest: digest });
+    expect(JSON.parse(String(row.verdicts))).toEqual(s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: true })));
+  });
+
+  it("I-1: every BE-run rollout is recorded server-side with study, fixture, digest, code and charge", async () => {
+    const s = await startStudy();
+    setRoutePrice(db, "local", providerId, 1, 2, 0);
+    sandbox.onProvision = (_id, files) => {
+      const env = JSON.parse(String(files.find((f) => f.path === "/home/agent/.achl-secret/env.json")!.data)) as { ACHL_GRANT: string };
+      grants.record(grants.lookup(env.ACHL_GRANT)!, { input: 100_000, output: 0, known: true });
+    };
+    const res = await rollout(s, s.holdoutFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(res.status).toBe(200);
+    const row = db.prepare("SELECT study_id, arm, fixture_id, cost_micro, pinned_identities FROM achl_evaluation WHERE study_id = ?").get(s.studyId) as Record<string, string | number>;
+    expect(row).toMatchObject({ study_id: s.studyId, arm: "parent", fixture_id: s.holdoutFixtureIds[0], cost_micro: Math.round(res.body.chargeUsd * 1_000_000) });
+    expect(JSON.parse(String(row.pinned_identities))).toMatchObject({ packageDigest: s.parentRelease.digest, split: "holdout", code: "OK" });
+  });
+
+  it("I-1: a lesson-bearing package is what runs on holdout and what becomes the candidate", async () => {
+    const s = await startStudy();
+    const items = unchanged(s);
+    const r = await candidate(s, items, {}, ELIGIBLE, { lesson: LESSON });
+    expect(r.status).toBe(200);
+    const ran = (db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE arm LIKE 'cand:%' LIMIT 1").get() as { pinned_identities: string }).pinned_identities;
+    expect(JSON.parse(ran).packageDigest).toBe(r.body.digest);
+    expect((db.prepare("SELECT item_ids FROM achl_release WHERE digest = ?").get(r.body.digest) as { item_ids: string }).item_ids).toContain("lesson-");
+    expect(r.body.status).not.toBe("held");
+    // the same items without the lesson are a different package: they cannot ride on the lesson's evaluation
+    const plain = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-1", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(plain.body).toMatchObject({ status: "held" });
+    expect(plain.body.digest).not.toBe(r.body.digest);
+  });
+
+  it("I-2: every one of L0, L1 and L2 must be PASS", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    expect((await candidate(s, items, { suiteResults: {} })).body).toMatchObject({ status: "held" });
+    expect(reasonsOf()).toContain("EVIDENCE_INCOMPLETE");
+    const s2 = { ...SUITES } as Record<string, string>;
+    delete s2.L2;
+    expect(count("achl_release", "status = 'candidate'")).toBe(0);
+    // another package, so the first hold does not decide: L2 missing, then L1 blocked
+    const other = unchanged(s).map((i) => (i.kind === "skill" ? { id: "office-novel-1234abcd", kind: "skill", text: "Check every sheet.\n" } : i));
+    const digest = await runHoldouts(s, other);
+    await evaluate(s, "eval-2", digest);
+    for (const suites of [s2, { ...SUITES, L1: "BLOCKED_INFRA" }]) {
+      const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: other, manifest: {}, evaluationId: "eval-2", evidence: ELIGIBLE, suiteResults: suites });
+      expect(r.body.status).not.toBe("candidate");
+    }
+    expect(count("achl_release", "status = 'candidate'")).toBe(0);
+  });
+
+  it("I-3: the release and its decision commit together; every decision is audited with the profile", async () => {
+    const s = await startStudy();
+    const r = await candidate(s, reconcile(s));
+    expect(r.body).toMatchObject({ status: "candidate", riskClass: "R1" });
+    const rows = db.prepare("SELECT policy, reasons, digests FROM achl_audit WHERE reasons LIKE '%DECISION_%'").all() as { policy: string; reasons: string; digests: string }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.policy).toBe("local");
+    expect(JSON.parse(rows[0]!.reasons)).toEqual(expect.arrayContaining(["DECISION_ELIGIBLE", "RISK_R1", "SCOPED_INTERNAL_ONLY_ELIGIBLE"]));
+    expect(rows[0]!.digests).toContain(r.body.digest);
+    // a review, a hold and a reject are recorded the same way
+    const novel = unchanged(s).map((i) => (i.kind === "skill" ? { id: "office-novel-1234abcd", kind: "skill", text: "Check every sheet.\n" } : i));
+    await candidate(s, novel, {}, ELIGIBLE, { rollouts: false });
+    expect(count("achl_audit", "reasons LIKE '%DECISION_HOLD%'")).toBe(1);
+    expect(count("achl_audit", "reasons LIKE '%DECISION_REJECT%'")).toBe(0);
+  });
+
+  it("I-3: a failure while recording the decision leaves no canary-ready release", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    const digest = await runHoldouts(s, items);
+    await evaluate(s, "eval-1", digest);
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON achl_audit WHEN NEW.reasons LIKE '%DECISION_%' BEGIN SELECT RAISE(ABORT, 'boom'); END;");
+    const before = count("achl_release");
+    const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-1", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(count("achl_release")).toBe(before);
+    expect(count("achl_release", "status = 'candidate' AND study_id IS NOT NULL")).toBe(0);
+    db.exec("DROP TRIGGER boom");
+  });
+
+  it("I-4: boot never rewrites an existing deployment's threshold profile", async () => {
+    casDeployment(db, cell, 1, { thresholdProfile: "production" });
+    const on = startServers({ ...settings }, new GrantStore(), undefined, { sandbox: fakeSandbox() });
+    await on.close();
+    expect((db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE cell = ?").get(cell) as { p: string }).p).toBe("production");
+    // a new deployment row is seeded from the settings
+    const fresh = openAchlDb(join(dir, "fresh.sqlite"));
+    seedAchl(fresh, SEED_ROOT);
+    seedBaselineReleases(fresh, join(dir, "fresh-data"), { image: settings.achlImage, thresholdProfile: "local" });
+    expect((fresh.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE cell = ?").get(cell) as { p: string }).p).toBe("local");
+    fresh.close();
+  });
+
+  it("I-5: the solver is the one qualified route, otherwise 412 solver_unpinned", async () => {
+    const s = await startStudy();
+    const other = store.create({ name: "q", baseUrl: ALLOWED_URL, model: "m2", apiKey: SYNTHETIC_KEY }).id;
+    db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(other);
+    const two = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(two.status).toBe(412);
+    expect(two.body).toEqual({ error: "solver_unpinned" });
+    expect(sandbox.created).toHaveLength(0);
+    db.prepare("DELETE FROM achl_route WHERE provider_id = ?").run(other);
+    db.prepare("UPDATE achl_route SET qualification = 'unqualified'").run();
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).body).toEqual({ error: "solver_unpinned" });
+    db.prepare("UPDATE achl_route SET qualification = 'live-qualified'").run();
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+  });
+
+  it("B: the budget is re-checked inside the slot, so a request queued behind the one that spent it never runs", async () => {
+    const s = await startStudy();
+    bridges.push(new ScriptedBridge([{ lines: [], hold: true }]));
+    bridges.push(new ScriptedBridge([turn({ "report.md": "x\n" })]));
+    pushChecker(checkerOut(PASS));
+    const body = { studyId: s.studyId, fixtureId: s.devFixtureIds[0], releaseDigest: s.parentRelease.digest };
+    const first = call("post", "/internal/achl/rollouts", body);
+    for (let i = 0; i < 200 && sandbox.created.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    const second = call("post", "/internal/achl/rollouts", body); // passes the request-time check: nothing is spent yet
+    await new Promise((r) => setTimeout(r, 50));
+    db.prepare("INSERT INTO achl_charge(scope, study_id, kind, amount_micro, created_at) VALUES ('local', ?, 'solver', 5000000, 1)").run(s.studyId); // the first run spends it all
+    cancelHolder(db);
+    const out = await Promise.all([first, second]);
+    expect(out[1].status).toBe(402);
+    expect(sandbox.created).toHaveLength(1);
+  });
+
+  it("B: at most two requests per study wait for the slot (429 study_queue_full)", async () => {
+    const s = await startStudy();
+    bridges.push(new ScriptedBridge([{ lines: [], hold: true }]));
+    bridges.push(new ScriptedBridge([turn({ "report.md": "x\n" })]));
+    pushChecker(checkerOut(PASS));
+    const body = { studyId: s.studyId, fixtureId: s.devFixtureIds[0], releaseDigest: s.parentRelease.digest };
+    const first = call("post", "/internal/achl/rollouts", body);
+    for (let i = 0; i < 200 && sandbox.created.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    const second = call("post", "/internal/achl/rollouts", body);
+    await new Promise((r) => setTimeout(r, 50));
+    const third = await call("post", "/internal/achl/rollouts", body);
+    expect(third.status).toBe(429);
+    expect(third.body).toEqual({ error: "study_queue_full" });
+    cancelHolder(db);
+    await Promise.all([first, second]);
+  });
+
+  it("M-3: evaluations and candidates need a reproduced study", async () => {
+    const s = await startStudy(); // leased
+    const ev = await call("post", "/internal/achl/evaluations", { studyId: s.studyId, evaluationId: "e1", packageDigest: "a".repeat(64), parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN", verdicts: [], costs: { usd: 0 } });
+    expect(ev.status).toBe(409);
+    const c = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items: reconcile(s), manifest: {}, evaluationId: "e1", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(c.status).toBe(409);
+    expect(count("achl_release", "study_id IS NOT NULL")).toBe(0);
+  });
+
+  it("M-4: reason codes and score status must come from the fixed sets", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    const digest = await runHoldouts(s, items);
+    expect((await evaluate(s, "eval-s", digest, { scoreStatus: "free text here" })).status).toBe(400);
+    expect((await evaluate(s, "eval-s", digest, { scoreStatus: "SOMETHING_NEW" })).status).toBe(400);
+    await evaluate(s, "eval-1", digest);
+    const post = (reasonCodes: string[]) =>
+      call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-1", evidence: { ...ELIGIBLE, reasonCodes }, suiteResults: SUITES });
+    expect((await post(["MADE_UP_BY_LEARNER"])).status).toBe(400);
+    expect((await post(["EXTERNAL_BLOCKED_THING"])).status).toBe(200); // EXTERNAL_<status> is a fixed family
+    expect(reasonsOf()).not.toContain("MADE_UP_BY_LEARNER");
+  });
+
+  it("M-5: a general-cell trigger is never studied", async () => {
+    failures();
+    setBudget(db, "local", 5);
+    const digest = (db.prepare("SELECT stable_digest AS d FROM achl_deployment WHERE cell = ?").get(cell) as { d: string }).d;
+    const day = new Date(Date.now() - DAY).toISOString().slice(0, 10);
+    const ins = db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('local', 'general', ?, 0, 'user', ?, ?, ?, ?)");
+    ins.run(digest, day, "NONE", "verified", 20);
+    ins.run(digest, day, CODE, "failed", 5);
+    for (const t of (await call("get", "/internal/achl/triggers")).body as { studyKey: string }[]) {
+      const r = await call("post", "/internal/achl/studies", { studyKey: t.studyKey });
+      if (r.status !== 200) expect(r.body.error).not.toBe("parent_not_live");
+    }
+    expect(count("achl_study", "cell = 'general'")).toBe(0);
+  });
+
+  it("M-7: a learning slot held by a dead process is cleared at startup", async () => {
+    expect(acquire(db, "dead-process", SLOT_LEASE_MS)).toBe(true);
+    const on = startServers({ ...settings }, new GrantStore(), undefined, { sandbox: fakeSandbox() });
+    await on.close();
+    expect((db.prepare("SELECT holder FROM learning_slot WHERE id = 1").get() as { holder: string | null }).holder).toBeNull();
+  });
+
+  it("M-13: holdout rollouts return only code, verdicts, numeric metrics and charge; dev rollouts are unchanged", async () => {
+    const s = await startStudy();
+    const hold = await rollout(s, s.holdoutFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(hold.status).toBe(200);
+    expect(Object.keys(hold.body).sort()).toEqual(["chargeUsd", "code", "metrics", "packageDigest", "verdicts"]);
+    expect(hold.body.verdicts).toEqual(expect.any(Array));
+    const dev = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(dev.body).toHaveProperty("deliverables");
+    expect(dev.body).toHaveProperty("trajectory");
   });
 });
 

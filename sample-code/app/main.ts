@@ -184,9 +184,9 @@ export function startServers(
   const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
   if (achlDb) {
     seedAchl(achlDb, SEED_ROOT);
-    seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage });
-    // The cell follows the configured profile (the seed row starts as `production`); the deployment revision is untouched.
-    achlDb.prepare("UPDATE achl_deployment SET threshold_profile = ? WHERE threshold_profile <> ?").run(settings.thresholdProfile, settings.thresholdProfile);
+    // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
+    seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
+    achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     wireGrantUsage(achlDb, grants); // proxy usage of study grants becomes study spend
     let realChecker: CheckerSandbox | null = null;
     const base = sandboxClientConfig(settings);

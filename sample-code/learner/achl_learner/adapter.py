@@ -59,6 +59,7 @@ class AchlFixtureAdapter:
         self.substrate = RustAgentSubstrate()
         self.spent_usd = 0.0
         self.rollout_parent = None  # parent digest the baseline rollouts ran on
+        self.lesson = None  # set when the adopted candidate carries one: it rides in every candidate package rollout
         self.parent_map = _parent_map(study["parentRelease"]["items"])
         self._fixtures = None
         channel = ChannelSpec("opencode", CHANNEL_MODEL)
@@ -122,11 +123,10 @@ class AchlFixtureAdapter:
             result = self.be.rollout(study_id, task_id, release_digest=self.rollout_parent)
         else:
             draft = self.draft(harness_dir)
-            result = self.be.rollout(
-                study_id,
-                task_id,
-                package_draft={"items": draft["items"], "manifest": draft["manifest"]},
-            )
+            package = {"items": draft["items"], "manifest": draft["manifest"]}
+            if self.lesson:
+                package["lesson"] = self.lesson
+            result = self.be.rollout(study_id, task_id, package_draft=package)
         self.spent_usd += float(result.get("chargeUsd") or 0.0)
         run_dir.mkdir(parents=True, exist_ok=True)
         for rel, text in (result.get("deliverables") or {}).items():
@@ -134,12 +134,18 @@ class AchlFixtureAdapter:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(text, encoding="utf-8")
         (run_dir / "trajectory.md").write_text(result.get("trajectory") or "", encoding="utf-8")
+        (run_dir / "digest.txt").write_text(result.get("packageDigest") or "", encoding="utf-8")
         code = result.get("code") or ""
         passed = code == "OK"
         outcome = {"status": "ok" if passed else "failed", "failedChecks": [] if passed else [code]}
         (run_dir / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
         (run_dir / "done").write_text("", encoding="utf-8")
         return run_dir
+
+    def package_digest(self, run_dir):
+        """Digest of the package the BE ran for this execution ("" when unknown)."""
+        path = Path(run_dir) / "digest.txt"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
 
     def outcome(self, run_dir):
         path = Path(run_dir) / "outcome.json"

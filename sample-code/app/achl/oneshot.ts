@@ -76,6 +76,7 @@ export interface RolloutResult {
   omittedDeliverables: number; // files left out because they are not valid UTF-8
   trajectory: string; // [ACTION] / [OBSERVATION] / [ERROR] lines, <= 50 000 chars
   chargeUsd: number | null;
+  packageDigest: string; // the package that ran (a draft is hashed by buildPackage)
 }
 
 const MAX_DELIVERABLES = 1024 * 1024;
@@ -374,6 +375,7 @@ export class OneShot {
     profile: RouteProfile;
     origin: "eval" | "sweep";
     studyId?: string;
+    guard?: () => void; // runs inside the slot right before the run; a throw cancels it (budget re-check)
   }): Promise<RolloutResult> {
     return this.serial(async () => {
       const { db, store, settings } = this.deps;
@@ -428,18 +430,18 @@ export class OneShot {
         }
         return {
           verdicts: s.verdicts, code: s.code, metrics: s.metrics, usage: s.usage, deliverables, omittedDeliverables: omitted,
-          trajectory: s.trajectory.slice(0, MAX_TRAJECTORY), chargeUsd: this.chargeOf(provider.id, route.revision, s.usage),
+          trajectory: s.trajectory.slice(0, MAX_TRAJECTORY), chargeUsd: this.chargeOf(provider.id, route.revision, s.usage), packageDigest: pkg.digest,
         };
       } finally {
         this.slotRun = null;
         this.release(ctx);
       }
-    });
+    }, input.guard);
   }
 
   // ---- editor session (Task 12) ---------------------------------------------------------------------------------
 
-  runEditor(input: { studyId: string; contextTar: Buffer; mission: string }): Promise<{ tree: Buffer; text: string; chargeUsd: number | null }> {
+  runEditor(input: { studyId: string; contextTar: Buffer; mission: string; guard?: () => void }): Promise<{ tree: Buffer; text: string; chargeUsd: number | null }> {
     return this.serial(async () => {
       const { db, store, settings, grants } = this.deps;
       if (!settings.achlEnabled) throw new Error("achl_disabled");
@@ -484,18 +486,19 @@ export class OneShot {
       }
       if (failure !== null || tree === null) throw new Error("editor_failed");
       return { tree, text, chargeUsd: this.chargeOf(provider.id, route.revision, usage) };
-    });
+    }, input.guard);
   }
 
   // ---- shared core --------------------------------------------------------------------------------------------
 
   // Eval and editor work: one at a time (FIFO) and holding the learning_slot row. User runs never come here.
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
+  private serial<T>(fn: () => Promise<T>, guard?: () => void): Promise<T> {
     const { db } = this.deps;
     return queue(async () => {
       const holder = `oneshot-${randomUUID()}`;
       if (!acquire(db, holder, SLOT_LEASE_MS)) throw new Error("learning_slot_busy");
       try {
+        guard?.();
         return await fn();
       } finally {
         releaseSlot(db, holder);
