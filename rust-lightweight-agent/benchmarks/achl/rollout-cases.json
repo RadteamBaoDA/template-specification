@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "expectedDriverRevision": "mock-driver-v1",
+  "note": "SPEC-ACHL-001 T15 canary, audit, RBAC, and emergency rollback contract cases (FR-REL-02..06, UI-01..02).",
+  "cases": [
+    { "caseId": "ro-race-double-promotion", "input": { "scenario": "race_double_promotion", "parentRev": "r1", "competitors": 2 }, "expected": { "disposition": "one_won_one_conflict", "acceptedPromotions": 1, "conflict": true } },
+    { "caseId": "ro-scope-revoked-mid-dispatch", "input": { "scenario": "scope_revoked_mid_dispatch" }, "expected": { "disposition": "fenced", "suspended": true, "expansionFrozen": true } },
+    { "caseId": "ro-monitoring-loss-freeze-and-revert", "input": { "scenario": "monitoring_loss", "fullWindowElapsed": true }, "expected": { "disposition": "frozen_then_reverted", "expansionFrozen": true, "reverted": true } },
+    { "caseId": "ro-exact-denominator-90-100", "input": { "scenario": "exact_denominator", "assigned": 100, "verified": 90, "cancelled": 5, "failed": 3, "absent": 2 }, "expected": { "disposition": "frozen", "verifiedCount": 90, "assignedCount": 100, "observedRate": "90/100", "expansionFrozen": true } },
+    { "caseId": "ro-stage-gates-5-20-50-100", "input": { "scenario": "stage_gates" }, "expected": { "disposition": "stage_schedule_valid", "stagesPct": [5, 20, 50, 100], "minHoursPerStage": 24, "minCompletionsPerArm": 100 } },
+    { "caseId": "ro-insufficient-stage-hold-and-7d-revert", "input": { "scenario": "insufficient_stage_7d" }, "expected": { "disposition": "reverted", "expansionFrozen": true, "reverted": true } },
+    { "caseId": "ro-quality-decline-over-3pp", "input": { "scenario": "quality_decline_3pp", "deltaPp": -3.5 }, "expected": { "disposition": "reverted", "reverted": true } },
+    { "caseId": "ro-isolation-violation-immediate-fence", "input": { "scenario": "isolation_violation" }, "expected": { "disposition": "suspended_immediately", "suspended": true, "reverted": true, "expansionFrozen": true, "grantsRevoked": true } },
+    { "caseId": "ro-rbac-role-separation-and-stale-ui", "input": { "scenario": "rbac_and_stale_ui" }, "expected": { "disposition": "denied_and_conflict", "conflict": true, "rawUserContentExposed": false, "privilegesSeparated": true } },
+    { "caseId": "ro-emergency-rollback-no-queue-no-cache", "input": { "scenario": "emergency_rollback_offline", "queueAvailable": false, "cacheAvailable": false }, "expected": { "disposition": "rolled_back", "reverted": true, "queueRequiredForRollback": false, "cacheRequiredForRollback": false, "pendingPromotionCancelled": true } },
+    { "caseId": "ro-cohort-pinned-across-retries", "input": { "scenario": "cohort_pinned" }, "expected": { "disposition": "pinned", "cohortConsistentAcrossRetries": true, "liveRevisionRechecked": true } }
+  ]
+}
