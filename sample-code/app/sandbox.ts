@@ -28,9 +28,16 @@ export interface ProvisionOptions {
   signal: AbortSignal;
 }
 
+export interface AchlProvisionOptions {
+  files: Array<{ path: string; data: string | Buffer; mode: number }>;
+  signal: AbortSignal;
+}
+
 export interface SandboxClient {
   create(runId: string, signal: AbortSignal): Promise<{ id: string }>;
   provision(id: string, opts: ProvisionOptions): Promise<RunSandbox>;
+  /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is root-owned (dirs 755, files 444); grant files go under /home/agent/.achl-secret (agent 700). */
+  provisionAchl(id: string, opts: AchlProvisionOptions): Promise<RunSandbox>;
   findByRun(runId: string): Promise<string[]>;
   destroy(id: string): Promise<void>;
 }
@@ -39,7 +46,7 @@ export interface SandboxClient {
 
 export interface SdkWriteEntry {
   path: string;
-  data: string;
+  data: string | Uint8Array;
   mode: number;
   owner: string;
   group: string;
@@ -263,6 +270,11 @@ const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
+const ACHL_DIR = "/achl";
+const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
+const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside the root-owned /achl
+const ACHL_PREFIXES = [ACHL_DIR, ACHL_SECRET_DIR, WORKSPACE];
+const ROOT = { owner: "root", group: "root" };
 // The SDK/server read mode as the decimal digits of an octal mode (default 755), not a numeric 0o value.
 
 export interface SandboxClientConfig {
@@ -368,6 +380,68 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
           servername: host,
           agentToken,
         };
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    },
+
+    async provisionAchl(id, opts) {
+      const handle = await sdk.connect(id, { readyTimeoutSeconds: READY_TIMEOUT_SECONDS, signal: opts.signal });
+      try {
+        const endpoint = await handle.getEndpoint(WSS_PORT);
+        const { host, port } = splitHostPort(endpoint.endpoint);
+        const tlsMaterial = await openssl(host);
+        const agentToken = randomBytes(32).toString("hex");
+        const paths = { cert: `${TLS_DIR}/cert.pem`, key: `${TLS_DIR}/key.pem`, token: `${TLS_DIR}/token` };
+        const proxy = splitHostPort(cfg.proxyProbeHostPort);
+        const mgmt = splitHostPort(cfg.managementHostPort);
+        const under = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
+        const inAchl = (p: string) => under(p, ACHL_DIR); // root-owned: the agent child cannot replace assignment or package
+        const skip = new Set(["/", "/home", "/home/agent", WORKSPACE]);
+        const dirs = new Map<string, { path: string; mode: number; owner: string; group: string }>();
+        dirs.set(TLS_DIR, { path: TLS_DIR, mode: 700, ...owner });
+        dirs.set(ACHL_DIR, { path: ACHL_DIR, mode: 755, ...ROOT });
+        dirs.set(ACHL_SECRET_DIR, { path: ACHL_SECRET_DIR, mode: 700, ...owner });
+        for (const f of opts.files) {
+          if (!f.path.startsWith("/") || f.path.split("/").includes("..")) throw new Error("achl file path must be absolute and normalized");
+          if (!ACHL_PREFIXES.some((d) => f.path.startsWith(`${d}/`))) throw new Error("achl file path not allowed");
+          for (let d = f.path.slice(0, f.path.lastIndexOf("/")); d && !skip.has(d); d = d.slice(0, d.lastIndexOf("/"))) {
+            if (!dirs.has(d)) dirs.set(d, inAchl(d) ? { path: d, mode: 755, ...ROOT } : { path: d, mode: 700, ...owner });
+          }
+        }
+        try {
+          await handle.createDirectories([...dirs.values()].sort((a, b) => a.path.length - b.path.length));
+          await handle.writeFiles([
+            { path: paths.cert, data: tlsMaterial.cert, mode: 600, ...owner },
+            { path: paths.key, data: tlsMaterial.key, mode: 600, ...owner },
+            { path: paths.token, data: agentToken, mode: 600, ...owner },
+            ...opts.files.map((f) =>
+              inAchl(f.path) ? { path: f.path, data: f.data, mode: 444, ...ROOT } : { path: f.path, data: f.data, mode: f.mode, ...owner },
+            ),
+          ]);
+          await handle.run(
+            [
+              "python3", ACHL_BRIDGE,
+              "--listen", `0.0.0.0:${WSS_PORT}`,
+              "--tls-cert", paths.cert,
+              "--tls-key", paths.key,
+              "--token-file", paths.token,
+            ],
+            { background: true, uid: AGENT_UID, gid: AGENT_UID, workingDirectory: WORKSPACE },
+            opts.signal,
+          );
+          await waitForTls(host, port, tlsMaterial.ca, host, opts.signal);
+          const probe = await handle.run(
+            ["bash", "-c", PROBE_SCRIPT, "probe", proxy.host, String(proxy.port), mgmt.host, String(mgmt.port), paths.token, ...(cfg.managementProbeExtra ?? [])],
+            { uid: AGENT_UID, gid: AGENT_UID },
+            opts.signal,
+          );
+          if (probe.exitCode !== 0) throw new Error(`sandbox probe failed: ${probe.stdout.trim()}`);
+        } catch (err) {
+          await handle.run(["rm", "-rf", TLS_DIR, ACHL_DIR, ACHL_SECRET_DIR], {}).catch(() => {});
+          throw err;
+        }
+        return { id, wssUrl: `wss://${host}:${port}/stream`, ca: tlsMaterial.ca, servername: host, agentToken };
       } finally {
         await handle.close().catch(() => {});
       }
