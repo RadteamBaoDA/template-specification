@@ -13,6 +13,7 @@ import { evaluate, type CheckerOutput, type ScanResult, type Verdict } from "./c
 import { nowMs, tx } from "./db.js";
 import { getFile, readFileBytes, storeOutput, type ScanStatus } from "./files.js";
 import { SEED_SCOPE } from "./fixtures.js";
+import { acquire, onCancel, queue, release as releaseSlot, SLOT_LEASE_MS } from "./learning-slot.js";
 import { roleProvider } from "./model-roles.js";
 import {
   buildAssignment,
@@ -55,6 +56,8 @@ export interface OneShotDeps {
   bridgeFactory?: () => Bridge;
   /** Reconciles a finished session whose cleanup is pending (RunLifecycle.retryCleanup in production). */
   retryCleanup?: (sessionId: string) => Promise<unknown>;
+  /** Delay between cleanup retries of an eval or editor run (default 5 s). */
+  retryMs?: number;
   startupMs?: number;
   totalMs?: number;
 }
@@ -73,6 +76,7 @@ export interface RolloutResult {
   omittedDeliverables: number; // files left out because they are not valid UTF-8
   trajectory: string; // [ACTION] / [OBSERVATION] / [ERROR] lines, <= 50 000 chars
   chargeUsd: number | null;
+  packageDigest: string; // the package that ran (a draft is hashed by buildPackage)
 }
 
 const MAX_DELIVERABLES = 1024 * 1024;
@@ -184,7 +188,8 @@ function mapSession(s: Pick<Solved, "outcome" | "code">): { outcome: "completed"
 export class OneShot {
   private readonly active = new Map<string, Ctx>();
   private readonly stopBeforeStart = new Map<string, "cancelled" | "killed">();
-  private chain: Promise<unknown> = Promise.resolve();
+  private slotRun: string | null = null; // run id that holds the learning slot now
+  private readonly retryMs: number;
   private readonly clock: () => number;
   private readonly startupMs: number;
   private readonly totalMs: number;
@@ -193,6 +198,11 @@ export class OneShot {
     this.clock = deps.clock ?? Date.now;
     this.startupMs = deps.startupMs ?? STARTUP_MS;
     this.totalMs = deps.totalMs ?? TOTAL_MS;
+    this.retryMs = deps.retryMs ?? 5_000;
+    // Emergency switch: stop the run that holds the learning slot.
+    onCancel(() => {
+      if (this.slotRun) this.stop(this.slotRun, "killed");
+    });
   }
 
   /** Proxy admission for runs that have no session row (eval and editor). */
@@ -365,6 +375,7 @@ export class OneShot {
     profile: RouteProfile;
     origin: "eval" | "sweep";
     studyId?: string;
+    guard?: () => void; // runs inside the slot right before the run; a throw cancels it (budget re-check)
   }): Promise<RolloutResult> {
     return this.serial(async () => {
       const { db, store, settings } = this.deps;
@@ -386,6 +397,7 @@ export class OneShot {
       if (!route) throw new Error("route_not_qualified");
       const runId = `fx-${randomUUID()}`;
       const ctx = this.newCtx(runId);
+      this.slotRun = runId;
       const inputs = Object.entries(fixture.inputs).map(([path, text]) => ({ path, data: Buffer.from(text, "utf8") }));
       const stable = getRelease(db, pkg.digest)?.status === "stable";
       try {
@@ -397,6 +409,7 @@ export class OneShot {
           },
           ctx,
         );
+        if (!s.cleanup.ok) await this.confirmCleanup(ctx);
         const deliverables: Record<string, string> = {};
         const utf8 = new TextDecoder("utf-8", { fatal: true });
         let omitted = 0;
@@ -417,17 +430,18 @@ export class OneShot {
         }
         return {
           verdicts: s.verdicts, code: s.code, metrics: s.metrics, usage: s.usage, deliverables, omittedDeliverables: omitted,
-          trajectory: s.trajectory.slice(0, MAX_TRAJECTORY), chargeUsd: this.chargeOf(provider.id, route.revision, s.usage),
+          trajectory: s.trajectory.slice(0, MAX_TRAJECTORY), chargeUsd: this.chargeOf(provider.id, route.revision, s.usage), packageDigest: pkg.digest,
         };
       } finally {
+        this.slotRun = null;
         this.release(ctx);
       }
-    });
+    }, input.guard);
   }
 
   // ---- editor session (Task 12) ---------------------------------------------------------------------------------
 
-  runEditor(input: { studyId: string; contextTar: Buffer; mission: string }): Promise<{ tree: Buffer; text: string; chargeUsd: number | null }> {
+  runEditor(input: { studyId: string; contextTar: Buffer; mission: string; guard?: () => void }): Promise<{ tree: Buffer; text: string; chargeUsd: number | null }> {
     return this.serial(async () => {
       const { db, store, settings, grants } = this.deps;
       if (!settings.achlEnabled) throw new Error("achl_disabled");
@@ -439,6 +453,7 @@ export class OneShot {
       const context = readTar(input.contextTar);
       const runId = `ed-${randomUUID()}`;
       const ctx = this.newCtx(runId);
+      this.slotRun = runId;
       const deadline = this.clock() + this.totalMs;
       let text = "";
       let tree: Buffer | null = null;
@@ -464,20 +479,46 @@ export class OneShot {
         failure = ctx.halt?.code ?? (e instanceof Fail ? e.code : "UNKNOWN");
       } finally {
         grants.revoke(runId);
-        await this.cleanup(ctx);
+        const done = await this.cleanup(ctx);
+        if (!done.ok) await this.confirmCleanup(ctx);
+        this.slotRun = null;
         this.release(ctx);
       }
       if (failure !== null || tree === null) throw new Error("editor_failed");
       return { tree, text, chargeUsd: this.chargeOf(provider.id, route.revision, usage) };
-    });
+    }, input.guard);
   }
 
   // ---- shared core --------------------------------------------------------------------------------------------
 
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn);
-    this.chain = run.then(() => undefined, () => undefined);
-    return run;
+  // Eval and editor work: one at a time (FIFO) and holding the learning_slot row. User runs never come here.
+  private serial<T>(fn: () => Promise<T>, guard?: () => void): Promise<T> {
+    const { db } = this.deps;
+    return queue(async () => {
+      const holder = `oneshot-${randomUUID()}`;
+      if (!acquire(db, holder, SLOT_LEASE_MS)) throw new Error("learning_slot_busy");
+      try {
+        guard?.();
+        return await fn();
+      } finally {
+        releaseSlot(db, holder);
+      }
+    }, db);
+  }
+
+  // Cleanup of an eval or editor run is retried (same idea as RunLifecycle.retryCleanup): a few tries inside the slot,
+  // then unref'd background tries. A run whose sandbox cannot be confirmed gone never silently counts as clean.
+  private async confirmCleanup(ctx: Ctx): Promise<boolean> {
+    for (let i = 0; i < 3; i++) {
+      await new Promise<void>((r) => this.timer(r, this.retryMs));
+      if ((await this.cleanup(ctx)).ok) return true;
+    }
+    const again = (left: number): void => {
+      if (left <= 0) return;
+      this.timer(() => void this.cleanup(ctx).then((r) => (r.ok ? undefined : again(left - 1)), () => again(left - 1)), this.retryMs);
+    };
+    again(20);
+    return false;
   }
 
   private newCtx(runId: string): Ctx {

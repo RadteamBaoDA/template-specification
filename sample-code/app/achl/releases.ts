@@ -565,6 +565,7 @@ export interface SeedEnv {
   image: string; // Settings.achlImage
   profile?: string;
   policy?: string;
+  thresholdProfile?: string; // only used when a deployment row is first created
 }
 
 export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">, env: SeedEnv): CellIdentity {
@@ -625,6 +626,6 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
     if (rel.status === "candidate") setReleaseStatus(db, built.digest, "stable", "system", ["BASELINE_SEED"]);
     db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES (?, ?)").run(`baseline:${cell}`, built.digest);
     const dep = db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell);
-    if (!dep) casDeployment(db, cell, 0, { stableDigest: built.digest });
+    if (!dep) casDeployment(db, cell, 0, { stableDigest: built.digest, ...(env.thresholdProfile ? { thresholdProfile: env.thresholdProfile } : {}) });
   }
 }

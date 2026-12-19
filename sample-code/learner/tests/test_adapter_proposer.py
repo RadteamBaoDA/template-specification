@@ -206,3 +206,27 @@ def test_malformed_base64_is_proposer_error(tmp_path):
             proposer.call("edit", ctx, "inv1.a1")
     finally:
         fake.stop()
+
+
+def test_holdout_reply_without_task_content_is_handled(tmp_path, be):
+    fake, client = be
+    adapter = AchlFixtureAdapter(client, STUDY, tmp_path)
+    run_dir = adapter.execute("h1", None, "hold-base")
+    assert adapter.outcome(run_dir) == {"status": "ok", "failedChecks": []}
+    assert adapter.deliverable_files(run_dir) == {} and adapter.trajectory(run_dir, obs_trunc=100) == ""
+    assert adapter.package_digest(run_dir) == STUDY["parentRelease"]["digest"]
+
+
+def test_lesson_travels_with_the_package_that_is_rolled_out(tmp_path, be):
+    fake, client = be
+    adapter = AchlFixtureAdapter(client, STUDY, tmp_path)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "systemprompt.md").write_text("p\n", encoding="utf-8")
+    adapter.lesson = {"cue": "c", "lesson": "l", "evidence": "e", "confidence": "high"}
+    run_dir = adapter.execute("h1", tree, "hold-cand")
+    assert fake.rollout_bodies[-1]["packageDraft"]["lesson"] == adapter.lesson
+    assert adapter.package_digest(run_dir) == "sha256:cand-lesson"
+    adapter.lesson = None
+    adapter.execute("h2", tree, "hold-plain")
+    assert "lesson" not in fake.rollout_bodies[-1]["packageDraft"]

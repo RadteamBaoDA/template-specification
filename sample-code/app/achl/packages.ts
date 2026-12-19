@@ -189,7 +189,17 @@ export function buildPackage(dataDir: string, input: PackageInput): { digest: st
   try {
     mkdirSync(join(tmp, "items"));
     for (const [path, buf] of all) writeFileSync(join(tmp, path), buf);
-    renameSync(tmp, dir);
+    // Windows can refuse the rename for a moment while a scanner holds the fresh files (EPERM/EBUSY): retry briefly.
+    for (let i = 0; ; i++) {
+      try {
+        renameSync(tmp, dir);
+        break;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (i >= 8 || (code !== "EPERM" && code !== "EBUSY")) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (i + 1));
+      }
+    }
   } catch (e) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;

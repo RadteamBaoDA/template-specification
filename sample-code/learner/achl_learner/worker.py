@@ -154,9 +154,13 @@ def _work(be, trigger, study, root):
 
     # 8. Holdout rollouts for baseline and candidate (never the fixtures that produced it).
     per_task = []
+    package_digest = ""
+    adapter.lesson = lesson  # the package that runs on holdout is the one that is submitted, lesson included
     for fid in study["holdoutFixtureIds"]:
         b = adapter.outcome(adapter.execute(fid, None, f"{study_id}/holdout-base/{fid}"))
-        c = adapter.outcome(adapter.execute(fid, candidate, f"{study_id}/holdout-cand/{fid}"))
+        cand_run = adapter.execute(fid, candidate, f"{study_id}/holdout-cand/{fid}")
+        package_digest = adapter.package_digest(cand_run) or package_digest
+        c = adapter.outcome(cand_run)
         per_task.append((fid, (b or {}).get("status") == "ok", (c or {}).get("status") == "ok"))
 
     # 9. Evidence decision with the official suites registered as UNSUPPORTED_DOMAIN.
@@ -190,6 +194,7 @@ def _work(be, trigger, study, root):
     be.evaluation({
         "studyId": study_id,
         "evaluationId": evaluation_id,
+        "packageDigest": package_digest,
         "parentDigest": parent,
         "scoreStatus": "UNSUPPORTED_DOMAIN",
         "verdicts": [{"fixtureId": f, "baseline": b, "candidate": c} for f, b, c in per_task],

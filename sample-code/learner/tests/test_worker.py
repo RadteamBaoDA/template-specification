@@ -50,6 +50,21 @@ def test_resolved_arm_skips_full_recursion(tmp_path, monkeypatch):
     status, fake = _cycle(tmp_path, monkeypatch,
                           lambda req: {"resolved": True, "tree": cand, "lesson": None}, calls)
     assert calls == [] and status == "review" and len(fake.candidates) == 1
+    # the evaluation names the package the BE ran on holdout; the lesson (none here) travels with that package
+    assert fake.evaluations[0]["packageDigest"] == "sha256:cand-plain"
+
+
+def test_lesson_candidate_is_evaluated_with_its_lesson(tmp_path, monkeypatch):
+    cand = tmp_path / "cand"
+    cand.mkdir()
+    (cand / "systemprompt.md").write_text("fixed\n", encoding="utf-8")
+    lesson = {"cue": "c", "lesson": "l", "evidence": "e", "confidence": "high"}
+    status, fake = _cycle(tmp_path, monkeypatch,
+                          lambda req: {"resolved": True, "tree": cand, "lesson": lesson}, [])
+    holdout = [b for b in fake.rollout_bodies if b["fixtureId"].startswith("h") and "packageDraft" in b]
+    assert holdout and all(b["packageDraft"]["lesson"] == lesson for b in holdout)
+    assert fake.evaluations[0]["packageDigest"] == "sha256:cand-lesson"
+    assert fake.candidates[0]["lesson"] == lesson
 
 
 def test_unresolved_arm_runs_full_recursion(tmp_path, monkeypatch):
