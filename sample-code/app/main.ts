@@ -50,14 +50,14 @@ function hostAndOriginGuard(req: Request, res: Response, next: NextFunction): vo
 }
 
 export function createApp(settings: Settings): Express {
-  const store = new ProviderStore(settings.dbPath, settings.masterKey);
+  const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   const sessions = new Set<string>();
   const app = express();
   app.disable("x-powered-by");
   app.use(hostAndOriginGuard);
-  app.use(express.json({ limit: "64kb" }));
+  const parseJson = express.json({ limit: "64kb" });
 
-  app.post("/api/login", (req, res) => {
+  app.post("/api/login", parseJson, (req, res) => {
     const token: unknown = req.body?.token;
     if (typeof token !== "string" || !sameSecret(token, settings.operatorToken)) {
       res.status(401).json({ error: "unauthorized" });
@@ -82,8 +82,12 @@ export function createApp(settings: Settings): Express {
     }
     next();
   });
+  app.use("/api", parseJson);
 
   app.use("/api/providers", providerRouter(store, settings));
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "not_found" });
+  });
   app.use(errorHandler);
   app.locals.store = store;
   return app;

@@ -6,6 +6,14 @@ export interface Settings {
   trustedLocalUrls: string[];
 }
 
+// Single source of truth for "may this exact URL be used as a provider endpoint".
+export function isBaseUrlAllowed(
+  value: string,
+  s: Pick<Settings, "allowedBaseUrls" | "trustedLocalUrls">,
+): boolean {
+  return (value.startsWith("https://") && s.allowedBaseUrls.includes(value)) || s.trustedLocalUrls.includes(value);
+}
+
 function list(value: string | undefined): string[] {
   return (value ?? "")
     .split(",")

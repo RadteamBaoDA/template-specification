@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isBaseUrlAllowed, type Settings } from "./config.js";
 
 // Error with a stable machine code only. Never carries input values.
 export class ApiError extends Error {
@@ -70,6 +71,7 @@ export class ProviderStore {
   constructor(
     dbPath: string,
     private readonly masterKey: Buffer,
+    private readonly allowlist: Pick<Settings, "allowedBaseUrls" | "trustedLocalUrls">,
   ) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
@@ -89,7 +91,7 @@ export class ProviderStore {
     return this.tx(() => {
       this.assertNameFree(input.name, null);
       const id = randomUUID();
-      const enc = input.apiKey === null ? null : this.encrypt(input.apiKey);
+      const enc = input.apiKey === null ? null : this.encrypt(input.apiKey, id, input.baseUrl);
       this.db
         .prepare(
           "INSERT INTO providers (id, name, base_url, model, api_key_iv, api_key_tag, api_key_ct) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -114,7 +116,7 @@ export class ProviderStore {
       if (patch.apiKey === null) {
         iv = tag = ct = null;
       } else if (typeof patch.apiKey === "string") {
-        const enc = this.encrypt(patch.apiKey);
+        const enc = this.encrypt(patch.apiKey, id, patch.baseUrl ?? current.base_url);
         iv = enc.iv;
         tag = enc.tag;
         ct = enc.ct;
@@ -145,6 +147,8 @@ export class ProviderStore {
 
   resolve(id: string): ResolvedProvider {
     const row = this.row(id);
+    // The operator may have removed this endpoint since it was saved.
+    if (!isBaseUrlAllowed(row.base_url, this.allowlist)) throw new Error("provider endpoint is no longer allowed");
     return {
       id: row.id,
       name: row.name,
@@ -178,14 +182,20 @@ export class ProviderStore {
       this.db.exec("COMMIT");
       return result;
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // keep the original error
+      }
       throw err;
     }
   }
 
-  private encrypt(plaintext: string): { iv: Buffer; tag: Buffer; ct: Buffer } {
+  // AAD binds the ciphertext to its row id and endpoint: a swapped row or edited URL fails authentication.
+  private encrypt(plaintext: string, id: string, baseUrl: string): { iv: Buffer; tag: Buffer; ct: Buffer } {
     const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.masterKey, iv);
+    const cipher = createCipheriv("aes-256-gcm", this.masterKey, iv, { authTagLength: 16 });
+    cipher.setAAD(Buffer.from(id + "\n" + baseUrl));
     const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     return { iv, tag: cipher.getAuthTag(), ct };
   }
@@ -193,8 +203,10 @@ export class ProviderStore {
   private decrypt(row: ProviderRow): string {
     // Any authentication failure is fatal: no plaintext or partial fallback.
     try {
-      const decipher = createDecipheriv("aes-256-gcm", this.masterKey, row.api_key_iv as Uint8Array);
-      decipher.setAuthTag(row.api_key_tag as Uint8Array);
+      if (row.api_key_tag?.length !== 16) throw new Error("bad tag");
+      const decipher = createDecipheriv("aes-256-gcm", this.masterKey, row.api_key_iv as Uint8Array, { authTagLength: 16 });
+      decipher.setAAD(Buffer.from(row.id + "\n" + row.base_url));
+      decipher.setAuthTag(row.api_key_tag);
       return Buffer.concat([decipher.update(row.api_key_ct as Uint8Array), decipher.final()]).toString("utf8");
     } catch {
       throw new Error("stored provider key is unreadable");

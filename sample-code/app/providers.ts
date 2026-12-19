@@ -1,5 +1,5 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
-import type { Settings } from "./config.js";
+import { isBaseUrlAllowed, type Settings } from "./config.js";
 import { ApiError, type ProviderPatch, type ProviderStore } from "./store.js";
 
 // Validation errors name the field only, never the submitted value.
@@ -21,9 +21,7 @@ function requireUrl(value: unknown, settings: Settings): string {
     invalid("baseUrl");
   }
   if (url.username || url.password || url.search || url.hash) invalid("baseUrl");
-  const exactAllowed = url.protocol === "https:" && settings.allowedBaseUrls.includes(value);
-  const trustedLocal = settings.trustedLocalUrls.includes(value);
-  if (!exactAllowed && !trustedLocal) invalid("baseUrl");
+  if (!isBaseUrlAllowed(value, settings)) invalid("baseUrl");
   return value;
 }
 
