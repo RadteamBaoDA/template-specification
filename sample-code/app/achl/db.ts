@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS achl_run (
   PRIMARY KEY (scope, run_id, attempt)
 );
 CREATE TABLE IF NOT EXISTS achl_receipt (
-  scope TEXT NOT NULL, run_id TEXT NOT NULL, accepted_attempt INTEGER NOT NULL, outcome TEXT NOT NULL, code TEXT,
+  scope TEXT NOT NULL, run_id TEXT NOT NULL, accepted_attempt INTEGER NOT NULL, generation INTEGER, outcome TEXT NOT NULL, code TEXT,
   first_code TEXT, projection TEXT, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (scope, run_id)
 );

@@ -34,7 +34,7 @@ function commit(db: DatabaseSync, l: Lease, events: LedgerEvent[], over: CommitO
   return commitReceipt(db, {
     lease: l,
     ledger: ledgerFor(l, events),
-    outcome: "ok",
+    outcome: "verified",
     code: "OK",
     firstCode: null,
     projection: PROJECTION,
@@ -44,12 +44,13 @@ function commit(db: DatabaseSync, l: Lease, events: LedgerEvent[], over: CommitO
 }
 
 // The lease row exists before any receipt; expiry is recorded against it.
-function seedRun(db: DatabaseSync, l: Lease): void {
-  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch) VALUES ('default', ?, ?, ?, ?)").run(
+function seedRun(db: DatabaseSync, l: Lease, leaseExpiresAt: number | null = 500): void {
+  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('default', ?, ?, ?, ?, ?)").run(
     l.runId,
     l.attempt,
     l.generation,
     l.epoch,
+    leaseExpiresAt,
   );
 }
 
@@ -116,10 +117,10 @@ describe("lifecycle: receipts and ledger", () => {
 
   it("stale generation after retry", () => {
     seedRun(db, lease());
-    commit(db, lease(), [ev(1, "d1")], { outcome: "ok" });
+    commit(db, lease(), [ev(1, "d1")], { outcome: "verified" });
     const before = db.prepare("SELECT accepted_attempt, outcome, code, projection FROM achl_receipt").all();
 
-    const r = commit(db, lease(), [ev(1, "d1", { generation: 1 })], { outcome: "stale" });
+    const r = commit(db, lease(), [ev(1, "d1", { generation: 1 })], { outcome: "failed" });
     expect(r).toMatchObject({ disposition: "rejected", receiptAccepted: false, acceptedCount: 0 });
     expect(r.reasonCodes).toEqual(["STALE_GENERATION"]);
     expect(db.prepare("SELECT accepted_attempt, outcome, code, projection FROM achl_receipt").all()).toEqual(before);
@@ -194,7 +195,7 @@ describe("lifecycle: receipts and ledger", () => {
   });
 
   it("crash after commit recovered by rescan", () => {
-    const r = commit(db, lease(), [ev(1, "d1"), ev(2, "d2")], { failPostCommit: true });
+    const r = commit(db, lease(), [ev(1, "d1"), ev(2, "d2")], { deferProcessing: true });
     expect(r).toMatchObject({ disposition: "accepted", receiptAccepted: true, acceptedCount: 1, contiguousAckSeq: 2 });
     expect(rescanCommitted(db)).toBe(1);
     expect(rescanCommitted(db)).toBe(0);
@@ -202,7 +203,7 @@ describe("lifecycle: receipts and ledger", () => {
   });
 
   it("lost wakeup recovered by sweeper", () => {
-    const r = commit(db, lease(), [ev(1, "d1")], { failPostCommit: true });
+    const r = commit(db, lease(), [ev(1, "d1")], { deferProcessing: true });
     expect(r).toMatchObject({ disposition: "accepted", receiptAccepted: true, acceptedCount: 1, contiguousAckSeq: 1 });
     expect(sweepOutbox(db)).toBe(1);
     expect(sweepOutbox(db)).toBe(0);
@@ -219,6 +220,78 @@ describe("lifecycle: receipts and ledger", () => {
   });
 });
 
+describe("fix round 1", () => {
+  const g1 = () => lease({ generation: 1 });
+  const g1ev = (seq: number, d: string) => ev(seq, d, { generation: 1 });
+
+  it("DB fence A: gen-1 caller after gen-2 receipt is stale, not deduplicated", () => {
+    seedRun(db, lease());
+    commit(db, lease(), [ev(1, "d1")]);
+    const r = commit(db, g1(), [g1ev(1, "d1")]);
+    expect(r).toMatchObject({ disposition: "rejected", receiptAccepted: false, acceptedCount: 0 });
+    expect(r.reasonCodes).toEqual(["STALE_GENERATION"]);
+    expect(count(db, "achl_receipt")).toBe(1);
+  });
+
+  it("DB fence B: gen-1 commits first, gen-2 result is still accepted", () => {
+    seedRun(db, lease());
+    const stale = commit(db, g1(), [g1ev(1, "d1")]);
+    expect(stale.reasonCodes).toEqual(["STALE_GENERATION"]);
+    expect(count(db, "achl_receipt")).toBe(0);
+    expect(commit(db, lease(), [ev(1, "d1")])).toMatchObject({ disposition: "accepted", acceptedCount: 1 });
+    expect(db.prepare("SELECT generation, accepted_attempt FROM achl_receipt").get()).toEqual({ generation: 2, accepted_attempt: 1 });
+  });
+
+  it("DB fence: epoch behind and generation/epoch ahead", () => {
+    seedRun(db, lease({ epoch: 2 }));
+    expect(commit(db, lease(), [ev(1, "d1")]).reasonCodes).toEqual(["STALE_EPOCH"]);
+    const l3 = lease({ generation: 3, epoch: 2 });
+    expect(commit(db, l3, [ev(1, "d1", { generation: 3, epoch: 2 })]).reasonCodes).toEqual(["INVALID_GENERATION"]);
+    expect(commit(db, lease({ epoch: 3 }), [ev(1, "d1", { epoch: 3 })]).reasonCodes).toEqual(["INVALID_EPOCH"]);
+    expect(count(db, "achl_receipt")).toBe(0);
+  });
+
+  it("expireProjections honours its cutoff: fresh run kept, old one expired", () => {
+    seedRun(db, lease(), Date.now() + 60_000);
+    commit(db, lease(), [ev(1, "d1")]);
+    expireProjections(db, Date.now());
+    expect(commit(db, lease(), [ev(1, "d1")]).reasonCodes).toEqual(["REPLAY_IDEMPOTENT"]);
+    expireProjections(db, Date.now() + 8 * 86_400_000);
+    expect(commit(db, lease(), [ev(1, "d1")]).reasonCodes).toEqual(["DUPLICATE_POST_EXPIRY"]);
+  });
+
+  it("expireProjections expires a run whose lease expired", () => {
+    seedRun(db, lease(), 500);
+    expireProjections(db, 1000);
+    expect(commit(db, lease(), [ev(1, "d1")]).reasonCodes).toEqual(["UNPROCESSED_POST_EXPIRY_GAP"]);
+  });
+
+  it("replay with different outcome, code or attempt is REPLAY_CONFLICT", () => {
+    commit(db, lease(), [ev(1, "d1")]);
+    for (const over of [{ outcome: "failed" }, { code: "OTHER" }, { firstCode: "FIRST" }] as CommitOver[]) {
+      const r = commit(db, lease(), [ev(1, "d1")], over);
+      expect(r).toMatchObject({ disposition: "rejected", receiptAccepted: false, acceptedCount: 0 });
+      expect(r.reasonCodes).toEqual(["REPLAY_CONFLICT"]);
+    }
+    const r = commit(db, lease({ attempt: 2 }), [ev(1, "d1")]);
+    expect(r.reasonCodes).toEqual(["REPLAY_CONFLICT"]);
+    expect(count(db, "achl_receipt")).toBe(1);
+  });
+
+  it("replay reports projectionAccepted from the stored projection", () => {
+    commit(db, lease(), [ev(1, "d1")], { projection: { schema: 1, turns: -1 } });
+    const r = commit(db, lease(), [ev(1, "d1")], { projection: { schema: 1, turns: -1 } });
+    expect(r).toMatchObject({ disposition: "deduplicated", projectionAccepted: false });
+  });
+
+  it("outcome must be one of the design enum", () => {
+    expect(() => commit(db, lease(), [ev(1, "d1")], { outcome: "ok" as never })).toThrow("achl_invalid_reason_token");
+    for (const o of ["verified", "incomplete", "failed", "cancelled", "expired", "killed"] as const) {
+      expect(() => commit(db, lease({ runId: o }), [ev(1, "d1")], { outcome: o })).not.toThrow();
+    }
+  });
+});
+
 describe("validateProjection", () => {
   it("accepts only the numeric schema", () => {
     expect(validateProjection(PROJECTION).ok).toBe(true);
@@ -232,7 +305,7 @@ describe("validateProjection", () => {
   });
 
   it("admits BE-only fields only in oneshot mode", () => {
-    const be = { ...PROJECTION, outcome: "OK", code: "OK", firstCode: null, invalidCalls: 0, repairs: 1, durationMs: 250 };
+    const be = { ...PROJECTION, outcome: "verified", code: "OK", firstCode: null, invalidCalls: 0, repairs: 1, durationMs: 250 };
     expect(validateProjection(be).ok).toBe(false);
     expect(validateProjection(be, { oneshot: true }).ok).toBe(true);
   });

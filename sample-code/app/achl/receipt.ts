@@ -4,6 +4,15 @@ import { nowMs, tx } from "./db.js";
 // ponytail: single scope and cell until the multi-tenant learning cells land; callers may pass `cell`.
 const SCOPE = "default";
 const DEFAULT_CELL = "default";
+// Raw retention window (plan global constraints: raw 7 d).
+const RAW_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Design §5.1 outcome enum.
+export const ACHL_OUTCOMES = ["verified", "incomplete", "failed", "cancelled", "expired", "killed"] as const;
+export type AchlOutcome = (typeof ACHL_OUTCOMES)[number];
+function isOutcome(v: unknown): v is AchlOutcome {
+  return typeof v === "string" && (ACHL_OUTCOMES as readonly string[]).includes(v);
+}
 
 export interface Lease {
   runId: string;
@@ -119,7 +128,7 @@ export interface Projection {
   inputTokens: number;
   outputTokens: number;
   usageKnown: boolean;
-  outcome?: string;
+  outcome?: AchlOutcome;
   code?: string;
   firstCode?: string | null;
   invalidCalls?: number;
@@ -150,7 +159,7 @@ export function validateProjection(raw: unknown, opts: { oneshot?: boolean } = {
   if (r.schema !== 1 || typeof r.usageKnown !== "boolean") return { ok: false };
   if (!BASE_COUNTS.every((k) => isCount(r[k]))) return { ok: false };
   if (opts.oneshot) {
-    if (r.outcome !== undefined && !isToken(r.outcome)) return { ok: false };
+    if (r.outcome !== undefined && !isOutcome(r.outcome)) return { ok: false };
     if (r.code !== undefined && !isToken(r.code)) return { ok: false };
     if (r.firstCode !== undefined && r.firstCode !== null && !isToken(r.firstCode)) return { ok: false };
     if (!BE_COUNTS.every((k) => r[k] === undefined || isCount(r[k]))) return { ok: false };
@@ -174,7 +183,7 @@ export interface ReceiptResult {
 export interface CommitInput {
   lease: Lease;
   ledger: EventLedger;
-  outcome: string;
+  outcome: AchlOutcome;
   code: string;
   firstCode: string | null;
   projection: unknown;
@@ -182,8 +191,8 @@ export interface CommitInput {
   killedBeforeUpload?: boolean;
   oneshot?: boolean;
   cell?: string;
-  // Test hook: skip inline post-commit processing to simulate a crash or a dropped wakeup.
-  failPostCommit?: boolean;
+  // Crash staging: skip inline post-commit processing to simulate a crash or a dropped wakeup.
+  deferProcessing?: boolean;
 }
 
 interface Decision {
@@ -199,7 +208,7 @@ function writeGap(db: DatabaseSync, cell: string, reason: string): void {
 export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResult {
   const { lease, ledger } = input;
   const cell = input.cell ?? DEFAULT_CELL;
-  if (!isToken(input.outcome) || !isToken(input.code) || (input.firstCode !== null && !isToken(input.firstCode))) {
+  if (!isOutcome(input.outcome) || !isToken(input.code) || (input.firstCode !== null && !isToken(input.firstCode))) {
     throw new Error("achl_invalid_reason_token");
   }
 
@@ -224,18 +233,39 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     // 1. Fencing: any rejection from the ledger ends the run with nothing written.
     if (ledger.rejectedCode) return reject(ledger.rejectedCode);
 
-    const hasReceipt = db.prepare("SELECT 1 FROM achl_receipt WHERE scope = ? AND run_id = ?").get(SCOPE, lease.runId) !== undefined;
+    // 2. DB fence: the lease must match the current (highest-attempt) run row; behind is stale, ahead is invalid.
+    const cur = db
+      .prepare("SELECT generation, epoch FROM achl_run WHERE scope = ? AND run_id = ? ORDER BY attempt DESC LIMIT 1")
+      .get(SCOPE, lease.runId) as { generation: number; epoch: number } | undefined;
+    if (cur) {
+      if (lease.generation !== cur.generation) return reject(lease.generation < cur.generation ? "STALE_GENERATION" : "INVALID_GENERATION");
+      if (lease.epoch !== cur.epoch) return reject(lease.epoch < cur.epoch ? "STALE_EPOCH" : "INVALID_EPOCH");
+    }
+
+    const stored = db
+      .prepare("SELECT accepted_attempt, outcome, code, first_code, projection FROM achl_receipt WHERE scope = ? AND run_id = ?")
+      .get(SCOPE, lease.runId) as
+      | { accepted_attempt: number; outcome: string; code: string | null; first_code: string | null; projection: string | null }
+      | undefined;
     const expired =
       db.prepare("SELECT 1 FROM achl_projection_expiry WHERE scope = ? AND run_id = ?").get(SCOPE, lease.runId) !== undefined;
 
-    // 2. Replay and expiry. A replay never inserts a second receipt or outbox row.
-    if (hasReceipt) {
+    // 3. Replay and expiry. A replay never inserts a second receipt or outbox row; it must match the stored receipt exactly.
+    if (stored) {
       if (expired) return reject("DUPLICATE_POST_EXPIRY");
+      if (
+        stored.accepted_attempt !== lease.attempt ||
+        stored.outcome !== input.outcome ||
+        stored.code !== input.code ||
+        stored.first_code !== input.firstCode
+      ) {
+        return reject("REPLAY_CONFLICT");
+      }
       return {
         result: {
           disposition: "deduplicated",
           receiptAccepted: true,
-          projectionAccepted: true,
+          projectionAccepted: stored.projection !== null,
           acceptedCount: 1,
           contiguousAckSeq: ack,
           collectionGapPersisted: false,
@@ -250,7 +280,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
       return reject("UNPROCESSED_POST_EXPIRY_GAP", { collectionGapPersisted: true });
     }
 
-    // 3. Server-side template authorization.
+    // 4. Server-side template authorization.
     if (!lease.templateId) {
       return {
         result: {
@@ -267,7 +297,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
       };
     }
 
-    // 4. Kill versus final upload.
+    // 5. Kill versus final upload.
     if (input.killedBeforeUpload) {
       return {
         result: {
@@ -284,7 +314,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
       };
     }
 
-    // 5. Projection: an invalid one keeps the receipt and records a gap; an absent one is not validated.
+    // 6. Projection: an invalid one keeps the receipt and records a gap; an absent one is not validated.
     const proj = input.projection === undefined ? { ok: true as const, value: null } : validateProjection(input.projection, { oneshot: input.oneshot });
     const projOk = proj.ok;
     const reasons: string[] = [];
@@ -295,11 +325,12 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     const disposition: Disposition = ledger.hadDuplicate && projOk && !ledger.hadReorder ? "deduplicated" : "accepted";
 
     db.prepare(
-      "INSERT INTO achl_receipt(scope, run_id, accepted_attempt, outcome, code, first_code, projection, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO achl_receipt(scope, run_id, accepted_attempt, generation, outcome, code, first_code, projection, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
       SCOPE,
       lease.runId,
       lease.attempt,
+      lease.generation,
       input.outcome,
       input.code,
       input.firstCode,
@@ -325,7 +356,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     };
   });
 
-  if (decision.outboxId !== null && !input.failPostCommit) processOutbox(db, decision.outboxId);
+  if (decision.outboxId !== null && !input.deferProcessing) processOutbox(db, decision.outboxId);
   return decision.result;
 }
 
@@ -356,10 +387,14 @@ export function sweepOutbox(db: DatabaseSync): number {
   return drain(db, "SELECT id FROM achl_outbox WHERE processed_at IS NULL");
 }
 
-// Expires projections for every known run. ponytail: no per-run cutoff yet; add a created_at cutoff with the retention job.
+// Expires receipts older than the raw retention window and runs whose lease has expired by `now`.
 export function expireProjections(db: DatabaseSync, now: number): void {
   tx(db, () => {
-    db.prepare("INSERT OR IGNORE INTO achl_projection_expiry(scope, run_id, expired_at) SELECT scope, run_id, ? FROM achl_run").run(now);
-    db.prepare("INSERT OR IGNORE INTO achl_projection_expiry(scope, run_id, expired_at) SELECT scope, run_id, ? FROM achl_receipt").run(now);
+    db.prepare(
+      "INSERT OR IGNORE INTO achl_projection_expiry(scope, run_id, expired_at) SELECT scope, run_id, ? FROM achl_run WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= ?",
+    ).run(now, now);
+    db.prepare(
+      "INSERT OR IGNORE INTO achl_projection_expiry(scope, run_id, expired_at) SELECT scope, run_id, ? FROM achl_receipt WHERE created_at <= ?",
+    ).run(now, now - RAW_RETENTION_MS);
   });
 }
