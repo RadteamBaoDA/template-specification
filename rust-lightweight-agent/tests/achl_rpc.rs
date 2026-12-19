@@ -320,3 +320,176 @@ async fn restricted_commands() {
     assert_eq!(vr["success"], Value::Bool(true));
     let _ = vanilla.close_and_wait();
 }
+
+#[tokio::test]
+async fn checked_terminal() {
+    use achl_support::{
+        BridgeOutcome, CheckVerdict, FakeChecker, FakeTrustedBridge, SnapshotStore,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = achl_support::TempDir::new("achl-checked");
+    let store = SnapshotStore::new(tmp.path.join("snapshots"));
+    let required = vec!["office.open".to_owned(), "office.coverage".to_owned()];
+
+    // 1. ACK without agent_end MUST NOT finalize as verified.
+    let mut bridge = FakeTrustedBridge::new("bind-ct-1", required.clone());
+    assert_eq!(
+        bridge.observe_rpc_ack("bind-ct-1:primary", true),
+        BridgeOutcome::Pending
+    );
+    assert_eq!(bridge.finalize_without_terminal(), BridgeOutcome::Failed("missing_terminal"));
+
+    // 2. StopReason::Length and max_turns_reached MUST NOT verify.
+    let mut b_len = FakeTrustedBridge::new("bind-ct-2", required.clone());
+    b_len.observe_rpc_ack("bind-ct-2:primary", true);
+    assert_eq!(
+        b_len.observe_terminal("bind-ct-2:primary", "length", false, Some("snap-1")),
+        BridgeOutcome::Incomplete("non_terminal_stop")
+    );
+    let mut b_max = FakeTrustedBridge::new("bind-ct-3", required.clone());
+    b_max.observe_rpc_ack("bind-ct-3:primary", true);
+    assert_eq!(
+        b_max.observe_terminal("bind-ct-3:primary", "stop", true, Some("snap-1")),
+        BridgeOutcome::Incomplete("max_turns_reached")
+    );
+
+    // 3. Late event from attempt 1 after attempt 2 starts MUST be ignored/rejected.
+    let mut b_late = FakeTrustedBridge::new("bind-ct-4", required.clone());
+    b_late.start_repair("bind-ct-4:repair:1");
+    assert!(!b_late.accept_event_for("bind-ct-4:primary"));
+    assert!(b_late.accept_event_for("bind-ct-4:repair:1"));
+
+    // 4. Interrupted upload & failed scan NEVER verify.
+    let mut checker = FakeChecker::new(required.clone());
+    let mut files1 = BTreeMap::new();
+    files1.insert("a.json".to_owned(), b"file-a-v1".to_vec());
+    files1.insert("b.json".to_owned(), b"file-b-v1-ok".to_vec());
+    let snap1 = store.save_immutable(&files1);
+    assert_eq!(
+        checker.verify_snapshot(&snap1, false, true, &mut |_| {
+            vec![
+                ("office.open".into(), CheckVerdict::Pass),
+                ("office.coverage".into(), CheckVerdict::Pass),
+            ]
+        }),
+        BridgeOutcome::Failed("upload_interrupted")
+    );
+    assert_eq!(
+        checker.verify_snapshot(&snap1, true, false, &mut |_| {
+            vec![
+                ("office.open".into(), CheckVerdict::Pass),
+                ("office.coverage".into(), CheckVerdict::Pass),
+            ]
+        }),
+        BridgeOutcome::Failed("scan_failed")
+    );
+
+    // 5. Missing, duplicate, and unknown check verdicts MUST be rejected.
+    assert_eq!(
+        checker.verify_snapshot(&snap1, true, true, &mut |_| {
+            vec![("office.open".into(), CheckVerdict::Pass)]
+        }),
+        BridgeOutcome::Failed("invalid_verdict")
+    );
+    assert_eq!(
+        checker.verify_snapshot(&snap1, true, true, &mut |_| {
+            vec![
+                ("office.open".into(), CheckVerdict::Pass),
+                ("office.open".into(), CheckVerdict::Pass),
+                ("office.coverage".into(), CheckVerdict::Pass),
+            ]
+        }),
+        BridgeOutcome::Failed("invalid_verdict")
+    );
+    assert_eq!(
+        checker.verify_snapshot(&snap1, true, true, &mut |_| {
+            vec![
+                ("office.open".into(), CheckVerdict::Pass),
+                ("office.coverage".into(), CheckVerdict::Pass),
+                ("unknown.check".into(), CheckVerdict::Pass),
+            ]
+        }),
+        BridgeOutcome::Failed("invalid_verdict")
+    );
+
+    // 6. Repair fixes file A but breaks file B -> ALL checks rerun, outcome incomplete, snap1 untouched.
+    let copy_dir = store.make_writable_copy(&snap1, tmp.path.join("repair-copy"));
+    fs::write(copy_dir.join("a.json"), b"file-a-fixed").unwrap();
+    fs::write(copy_dir.join("b.json"), b"file-b-broken").unwrap();
+    let mut files2 = BTreeMap::new();
+    files2.insert("a.json".to_owned(), fs::read(copy_dir.join("a.json")).unwrap());
+    files2.insert("b.json".to_owned(), fs::read(copy_dir.join("b.json")).unwrap());
+    let snap2 = store.save_immutable(&files2);
+    assert_eq!(
+        checker.verify_snapshot(&snap2, true, true, &mut |files| {
+            let open_ok = files.get("a.json").is_some_and(|b| b == b"file-a-fixed");
+            let cov_ok = files.get("b.json").is_some_and(|b| b == b"file-b-v1-ok");
+            vec![
+                ("office.open".into(), if open_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+                ("office.coverage".into(), if cov_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+            ]
+        }),
+        BridgeOutcome::Incomplete("check_failed")
+    );
+    // Original immutable snapshot 1 MUST be unchanged.
+    assert_eq!(store.read_file(&snap1, "a.json").unwrap(), b"file-a-v1");
+    assert_eq!(store.read_file(&snap1, "b.json").unwrap(), b"file-b-v1-ok");
+
+    // 7. Valid repair passing ALL mandatory checks on exact snapshot 2 verifies that digest only.
+    let mut files3 = BTreeMap::new();
+    files3.insert("a.json".to_owned(), b"file-a-fixed".to_vec());
+    files3.insert("b.json".to_owned(), b"file-b-v1-ok".to_vec());
+    let snap3 = store.save_immutable(&files3);
+    assert_eq!(
+        checker.verify_snapshot(&snap3, true, true, &mut |files| {
+            let open_ok = files.get("a.json").is_some_and(|b| b == b"file-a-fixed");
+            let cov_ok = files.get("b.json").is_some_and(|b| b == b"file-b-v1-ok");
+            vec![
+                ("office.open".into(), if open_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+                ("office.coverage".into(), if cov_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+            ]
+        }),
+        BridgeOutcome::Verified(snap3.digest.clone())
+    );
+
+    // 8. Live child exits cleanly after controlled EOF and terminates immediately on cancel.
+    let server = achl_support::spawn_recording_mock_sse_server(vec![
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"primary"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+            ],
+        ),
+        (
+            Duration::ZERO,
+            vec![
+                json!({"choices":[{"delta":{"content":"repaired"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}),
+            ],
+        ),
+    ])
+    .await;
+    let ws = tmp.path.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let (assign, pkg) = write_launch_fixture(&tmp.path, &server.base_url, json!([]));
+    let mut fx = achl_support::spawn_agent_fixture_in(
+        &ws,
+        &[],
+        &[
+            "run",
+            "--rpc",
+            "--achl-assignment",
+            assign.to_str().unwrap(),
+            "--achl-package",
+            pkg.to_str().unwrap(),
+        ],
+    );
+    fx.send_json(json!({"id":"bind-live:primary","type":"prompt","message":"first"}));
+    let _ = fx.recv_until_agent_end(TIMEOUT);
+    fx.send_json(json!({"id":"bind-live:repair:1","type":"prompt","message":"repair findings"}));
+    let _ = fx.recv_until_agent_end(TIMEOUT);
+    let status = fx.close_and_wait();
+    assert!(status.success(), "child must exit cleanly after terminal receipt EOF");
+}

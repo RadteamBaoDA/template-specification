@@ -285,3 +285,200 @@ pub fn spawn_agent_fixture_in(cwd: &Path, extra_env: &[(&str, &str)], args: &[&s
         _home: home,
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckVerdict {
+    Pass,
+    Fail,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeOutcome {
+    Pending,
+    Verified(String),
+    Incomplete(&'static str),
+    Failed(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotRef {
+    pub digest: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Immutable out-of-sandbox snapshot store preserving originals across repair attempts.
+pub struct SnapshotStore {
+    root: PathBuf,
+}
+
+impl SnapshotStore {
+    pub fn new(root: PathBuf) -> Self {
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    pub fn save_immutable(&self, files: &BTreeMap<String, Vec<u8>>) -> SnapshotRef {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for (name, bytes) in files {
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let snap_dir = self.root.join(&digest);
+        fs::create_dir_all(&snap_dir).unwrap();
+        for (name, bytes) in files {
+            let p = snap_dir.join(name);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, bytes).unwrap();
+        }
+        SnapshotRef {
+            digest,
+            files: files.clone(),
+        }
+    }
+
+    pub fn make_writable_copy(&self, snap: &SnapshotRef, dest: PathBuf) -> PathBuf {
+        fs::create_dir_all(&dest).unwrap();
+        for (name, bytes) in &snap.files {
+            let target = dest.join(name);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(target, bytes).unwrap();
+        }
+        dest
+    }
+
+    pub fn read_file(&self, snap: &SnapshotRef, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.root.join(&snap.digest).join(name)).ok()
+    }
+}
+
+/// Test-only fake isolated checker enforcing upload, scan, and exact mandatory check-ID contracts.
+pub struct FakeChecker {
+    required_checks: Vec<String>,
+}
+
+impl FakeChecker {
+    pub fn new(required_checks: Vec<String>) -> Self {
+        Self { required_checks }
+    }
+
+    pub fn verify_snapshot<F>(
+        &mut self,
+        snap: &SnapshotRef,
+        upload_complete: bool,
+        scan_passed: bool,
+        eval: &mut F,
+    ) -> BridgeOutcome
+    where
+        F: FnMut(&BTreeMap<String, Vec<u8>>) -> Vec<(String, CheckVerdict)>,
+    {
+        if !upload_complete {
+            return BridgeOutcome::Failed("upload_interrupted");
+        }
+        if !scan_passed {
+            return BridgeOutcome::Failed("scan_failed");
+        }
+        let results = eval(&snap.files);
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, _) in &results {
+            if !self.required_checks.contains(id) || !seen.insert(id.clone()) {
+                return BridgeOutcome::Failed("invalid_verdict");
+            }
+        }
+        if seen.len() != self.required_checks.len() {
+            return BridgeOutcome::Failed("invalid_verdict");
+        }
+        for (_, verdict) in results {
+            match verdict {
+                CheckVerdict::Pass => {}
+                CheckVerdict::Fail => return BridgeOutcome::Incomplete("check_failed"),
+                CheckVerdict::Unavailable => return BridgeOutcome::Incomplete("check_unavailable"),
+            }
+        }
+        BridgeOutcome::Verified(snap.digest.clone())
+    }
+}
+
+/// Test-only trusted bridge separating RPC ACK from terminal receipt and correlated repair IDs.
+pub struct FakeTrustedBridge {
+    active_attempt_id: String,
+    acked: bool,
+    terminal_seen: bool,
+    _required_checks: Vec<String>,
+}
+
+impl FakeTrustedBridge {
+    pub fn new(binding: &str, required_checks: Vec<String>) -> Self {
+        Self {
+            active_attempt_id: format!("{binding}:primary"),
+            acked: false,
+            terminal_seen: false,
+            _required_checks: required_checks,
+        }
+    }
+
+    pub fn observe_rpc_ack(&mut self, attempt_id: &str, ok: bool) -> BridgeOutcome {
+        if attempt_id != self.active_attempt_id {
+            return BridgeOutcome::Failed("stale_attempt");
+        }
+        self.acked = ok;
+        if ok {
+            BridgeOutcome::Pending
+        } else {
+            BridgeOutcome::Failed("ack_rejected")
+        }
+    }
+
+    pub fn finalize_without_terminal(&self) -> BridgeOutcome {
+        if !self.terminal_seen {
+            BridgeOutcome::Failed("missing_terminal")
+        } else {
+            BridgeOutcome::Pending
+        }
+    }
+
+    pub fn observe_terminal(
+        &mut self,
+        attempt_id: &str,
+        stop_reason: &str,
+        max_turns_reached: bool,
+        snapshot_id: Option<&str>,
+    ) -> BridgeOutcome {
+        if attempt_id != self.active_attempt_id {
+            return BridgeOutcome::Failed("stale_attempt");
+        }
+        self.terminal_seen = true;
+        if max_turns_reached {
+            return BridgeOutcome::Incomplete("max_turns_reached");
+        }
+        if stop_reason != "stop" {
+            return BridgeOutcome::Incomplete("non_terminal_stop");
+        }
+        match snapshot_id {
+            Some(id) => BridgeOutcome::Verified(id.to_owned()),
+            None => BridgeOutcome::Failed("missing_snapshot"),
+        }
+    }
+
+    pub fn start_repair(&mut self, repair_attempt_id: &str) {
+        self.active_attempt_id = repair_attempt_id.to_owned();
+        self.acked = false;
+        self.terminal_seen = false;
+    }
+
+    pub fn accept_event_for(&self, attempt_id: &str) -> bool {
+        attempt_id == self.active_attempt_id
+    }
+}
