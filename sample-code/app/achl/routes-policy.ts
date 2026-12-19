@@ -49,10 +49,14 @@ const FAULTS: Record<RouteFault, [string, string, string]> = {
 
 export function judgeRoute(input: { profile: RouteProfile; fault?: RouteFault; billedCostUsd?: number | null; [k: string]: unknown }): RouteReply {
   const modelUsed = input.profile.profileId;
-  if (!input.fault) return { status: "ok", disposition: "eligible", reasonCodes: ["ROUTE_OK"], modelUsed, observedCounters: { billedCostUsd: input.billedCostUsd ?? 0 } };
+  if (!input.fault) {
+    const cost = typeof input.billedCostUsd === "number" && Number.isFinite(input.billedCostUsd) ? input.billedCostUsd : null;
+    if (cost === null) return { status: "blocked", disposition: "held", reasonCodes: ["MISSING_OR_OVERLAPPING_USAGE"], modelUsed, observedCounters: { billedCostUsd: null } };
+    return { status: "ok", disposition: "eligible", reasonCodes: ["ROUTE_OK"], modelUsed, observedCounters: { billedCostUsd: cost } };
+  }
   const [status, disposition, reason] = FAULTS[input.fault];
   const nullBilled = input.fault === "quota_error" || input.fault === "usage_overlap";
-  return { status, disposition, reasonCodes: [reason], modelUsed, observedCounters: { billedCostUsd: nullBilled ? null : (input.billedCostUsd ?? 0) } };
+  return { status, disposition, reasonCodes: [reason], modelUsed, observedCounters: { billedCostUsd: nullBilled || typeof input.billedCostUsd !== "number" ? null : input.billedCostUsd } };
 }
 
 const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
@@ -78,17 +82,21 @@ export function qualifyCell(profile: RouteProfile, _workload: string, probe: Rou
     : { status: "mocked", disposition: "mocked_ok", reasonCodes: ["NO_LIVE_PROBE"], modelUsed: profile.profileId, observedCounters };
 }
 
+const QUALIFIED = new Set(["live-qualified", "mocked", "mocked_ok"]);
+
 // Fail closed: a provider with no route row is not allowed through the policy.
 // ponytail: scope is not carried on Grant, so the latest route row for the provider wins.
 export function enforce(db: DatabaseSync, grant: Grant, body: unknown): PolicyResult {
   const deny = (code: string): PolicyResult => ({ ok: false, status: 403, code });
   const b = (typeof body === "object" && body !== null ? body : {}) as { model?: unknown; response_format?: { type?: unknown } };
   if (b.model !== grant.model) return deny("model_not_allowed");
+  if (!grant.achl) return deny("route_not_bound");
   const row = db
-    .prepare("SELECT route_revision, capabilities, local_only, region FROM achl_route WHERE provider_id = ? ORDER BY route_revision DESC LIMIT 1")
-    .get(grant.providerId) as { route_revision: number; capabilities: string | null; local_only: number; region: string | null } | undefined;
+    .prepare("SELECT route_revision, capabilities, local_only, region, qualification FROM achl_route WHERE provider_id = ? ORDER BY route_revision DESC LIMIT 1")
+    .get(grant.providerId) as { route_revision: number; capabilities: string | null; local_only: number; region: string | null; qualification: string | null } | undefined;
   if (!row) return deny("route_not_qualified");
-  if (grant.routeRevision !== undefined && grant.routeRevision !== row.route_revision) return deny("route_drift");
+  if (!QUALIFIED.has(row.qualification ?? "")) return deny("route_not_qualified");
+  if (grant.achl.routeRevision !== String(row.route_revision)) return deny("route_drift");
   if (row.local_only === 1 && row.region !== "local") return deny("unauthorized_region");
   const fmt = b.response_format?.type;
   if (typeof fmt === "string") {
@@ -101,4 +109,9 @@ export function enforce(db: DatabaseSync, grant: Grant, body: unknown): PolicyRe
     if (!Array.isArray(caps) || !caps.includes(fmt)) return deny("unsupported_format");
   }
   return { ok: true };
+}
+
+// Production proxy policy. ACHL grants are checked against the route table; legacy chat grants pass untouched.
+export function achlPolicy(db: DatabaseSync | null): (g: Grant, body: unknown) => PolicyResult {
+  return (g, body) => (!g.achl ? { ok: true } : db ? enforce(db, g, body) : { ok: false, status: 403, code: "achl_disabled" });
 }

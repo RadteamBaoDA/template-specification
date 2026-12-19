@@ -18,7 +18,7 @@ export interface Grant {
   controllers: Set<AbortController>;
   purpose: GrantPurpose;
   studyId?: string;
-  routeRevision?: number;
+  achl?: { routeRevision: string };
 }
 
 export type GrantPurpose = "run" | "eval" | "editor";
@@ -30,7 +30,7 @@ export interface Usage {
 export interface IssueOpts {
   purpose?: GrantPurpose;
   studyId?: string;
-  routeRevision?: number;
+  achl?: { routeRevision: string };
 }
 export type PolicyResult = { ok: true } | { ok: false; status: number; code: string };
 
@@ -124,6 +124,8 @@ export class GrantStore {
 
   // Returns the bearer once; it is never stored or retrievable afterwards.
   issue(runId: string, sandboxId: string, providerId: string, model: string, expiresAt: number, opts: IssueOpts = {}): string {
+    const purpose = opts.purpose ?? "run";
+    if (purpose !== "run" && !opts.achl) throw new Error("achl_binding_required");
     this.revoke(runId);
     this.totals.delete(runId);
     const bearer = randomBytes(32).toString("base64url");
@@ -131,7 +133,7 @@ export class GrantStore {
     // Expiry revokes: aborts in-flight upstream calls and evicts the grant.
     const timer = setTimeout(() => this.revoke(runId), Math.max(0, expiresAt - Date.now()));
     timer.unref();
-    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, digest: key, timer, controllers: new Set(), purpose: opts.purpose ?? "run", studyId: opts.studyId, routeRevision: opts.routeRevision };
+    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, digest: key, timer, controllers: new Set(), purpose, studyId: opts.studyId, achl: opts.achl };
     this.byDigest.set(key, grant);
     this.byRun.set(runId, grant);
     return bearer;
@@ -266,12 +268,14 @@ async function forward(deps: ProxyDeps, grant: Grant, req: Request, res: Respons
     });
   } catch {
     grant.controllers.delete(controller);
+    deps.grants.record(grant, { input: 0, output: 0, known: false });
     fail(502, "provider_failed");
     return;
   }
 
   if (!upstream.ok || upstream.body === null) {
     grant.controllers.delete(controller);
+    deps.grants.record(grant, { input: 0, output: 0, known: false });
     await upstream.body?.cancel().catch(() => undefined);
     fail(502, "provider_failed");
     return;

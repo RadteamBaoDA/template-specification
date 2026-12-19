@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
 import { roleProvider, setRole } from "../../app/achl/model-roles.js";
 import { enforce, judgeRoute, qualifyCell, type RouteFault } from "../../app/achl/routes-policy.js";
+import { startServers } from "../../app/main.js";
 import { createProxy, GrantStore } from "../../app/proxy.js";
 import { ALLOWED_URL, SYNTHETIC_KEY, makeFixture } from "../fixtures.js";
 
@@ -19,7 +20,7 @@ const TABLE: [RouteFault, string, string, string][] = [
 
 describe("judgeRoute", () => {
   it.each(TABLE)("%s", (fault, status, disposition, reason) => {
-    const r = judgeRoute({ profile, fault });
+    const r = judgeRoute({ profile, fault, billedCostUsd: 0.1 });
     expect([r.status, r.disposition, r.reasonCodes, r.modelUsed]).toEqual([status, disposition, [reason], "openai-gpt-5"]);
     if (fault === "quota_error" || fault === "usage_overlap") expect(r.observedCounters.billedCostUsd).toBeNull();
     else expect(Number.isFinite(r.observedCounters.billedCostUsd)).toBe(true);
@@ -47,6 +48,7 @@ describe("qualifyCell", () => {
 describe("model roles and enforce", () => {
   it("roles round-trip and replace", () => {
     const db = openAchlDb(":memory:");
+    db.exec("CREATE TABLE providers (id TEXT PRIMARY KEY); INSERT INTO providers VALUES ('p1'),('p2')");
     expect(roleProvider(db, "editor")).toBeNull();
     setRole(db, "editor", "p1");
     setRole(db, "editor", "p2");
@@ -54,17 +56,17 @@ describe("model roles and enforce", () => {
   });
   it("enforce checks route row, revision, region and format", () => {
     const db = openAchlDb(":memory:");
-    const grant = { providerId: "p", model: "m", routeRevision: 1 } as never;
+    const grant = { providerId: "p", model: "m", achl: { routeRevision: "1" } } as never;
     const body = { model: "m" };
     expect(enforce(db, grant, body)).toMatchObject({ ok: false, code: "route_not_qualified" });
-    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,capabilities,local_only,region) VALUES ('default','p',1,'[\"json_object\"]',0,'us')").run();
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,capabilities,local_only,region,qualification) VALUES ('default','p',1,'[\"json_object\"]',0,'us','live-qualified')").run();
     expect(enforce(db, grant, body)).toEqual({ ok: true });
     expect(enforce(db, grant, { model: "x" })).toMatchObject({ ok: false, code: "model_not_allowed" });
     expect(enforce(db, grant, { model: "m", response_format: { type: "json_object" } })).toEqual({ ok: true });
     expect(enforce(db, grant, { model: "m", response_format: { type: "json_schema" } })).toMatchObject({ ok: false, code: "unsupported_format" });
-    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,local_only,region) VALUES ('default','p',2,1,'eu')").run();
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,local_only,region,qualification) VALUES ('default','p',2,1,'eu','live-qualified')").run();
     expect(enforce(db, grant, body)).toMatchObject({ ok: false, code: "route_drift" });
-    expect(enforce(db, { ...(grant as object), routeRevision: 2 } as never, body)).toMatchObject({ ok: false, code: "unauthorized_region" });
+    expect(enforce(db, { ...(grant as object), achl: { routeRevision: "2" } } as never, body)).toMatchObject({ ok: false, code: "unauthorized_region" });
   });
 });
 
@@ -118,7 +120,7 @@ describe("proxy usage meter", () => {
     const { app, grants, providerId } = setup(() => sseRes(sseBody('data: {"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n')));
     const seen: string[] = [];
     grants.onUsage = (g) => void seen.push(g.purpose);
-    const b = grants.issue("r", "s", providerId, "m", Date.now() + 60000, { purpose: "editor", studyId: "st" });
+    const b = grants.issue("r", "s", providerId, "m", Date.now() + 60000, { purpose: "editor", studyId: "st", achl: { routeRevision: "1" } });
     await call(app, b, { model: "m", stream: true, messages: [] });
     expect(seen).toEqual(["editor"]);
   });
@@ -132,5 +134,88 @@ describe("proxy usage meter", () => {
     expect(grants.lookup(b)?.purpose).toBe("run");
     const res = await request(app).post("/v1/chat/completions").set("authorization", "Bearer " + b).send({ model: "m" });
     expect([res.status, res.body, n]).toEqual([403, { error: "unsupported_format" }, 0]);
+  });
+});
+
+describe("fix round 1", () => {
+  const mkdb = () => {
+    const db = openAchlDb(":memory:");
+    db.prepare("INSERT INTO achl_route(scope,provider_id,route_revision,qualification) VALUES ('default','p',1,?)").run("live-qualified");
+    return db;
+  };
+  it("judgeRoute no-fault with null cost is held, not promotable", () => {
+    const r = judgeRoute({ profile, billedCostUsd: null });
+    expect([r.status, r.disposition, r.reasonCodes]).toEqual(["blocked", "held", ["MISSING_OR_OVERLAPPING_USAGE"]]);
+    expect(r.observedCounters.billedCostUsd).toBeNull();
+    expect(judgeRoute({ profile }).disposition).toBe("held");
+    expect(judgeRoute({ profile, billedCostUsd: 0.5 }).disposition).toBe("eligible");
+  });
+  it("eval/editor grants must carry achl binding", () => {
+    const g = new GrantStore();
+    expect(() => g.issue("r", "s", "p", "m", Date.now() + 1000, { purpose: "eval" })).toThrow();
+    expect(() => g.issue("r", "s", "p", "m", Date.now() + 1000, { purpose: "editor" })).toThrow();
+    expect(typeof g.issue("r", "s", "p", "m", Date.now() + 1000, { purpose: "eval", achl: { routeRevision: "1" } })).toBe("string");
+    expect(typeof g.issue("r2", "s", "p", "m", Date.now() + 1000)).toBe("string");
+  });
+  it("enforce: unbound grant denied, achl grant always drift-checked", () => {
+    const db = mkdb();
+    expect(enforce(db, { providerId: "p", model: "m" } as never, { model: "m" })).toMatchObject({ ok: false, code: "route_not_bound" });
+    expect(enforce(db, { providerId: "p", model: "m", achl: { routeRevision: "9" } } as never, { model: "m" })).toMatchObject({ ok: false, code: "route_drift" });
+    expect(enforce(db, { providerId: "p", model: "m", achl: { routeRevision: "1" } } as never, { model: "m" })).toEqual({ ok: true });
+  });
+  it("enforce denies unqualified route states", () => {
+    for (const q of ["failed", "blocked", null, "weird"]) {
+      const db = mkdb();
+      db.prepare("UPDATE achl_route SET qualification = ?").run(q);
+      expect(enforce(db, { providerId: "p", model: "m", achl: { routeRevision: "1" } } as never, { model: "m" })).toMatchObject({ ok: false, code: "route_not_qualified" });
+    }
+    const db = mkdb();
+    db.prepare("UPDATE achl_route SET qualification = 'mocked'").run();
+    expect(enforce(db, { providerId: "p", model: "m", achl: { routeRevision: "1" } } as never, { model: "m" })).toEqual({ ok: true });
+  });
+  it("setRole rejects unknown provider", () => {
+    const db = openAchlDb(":memory:");
+    db.exec("CREATE TABLE providers (id TEXT PRIMARY KEY)");
+    expect(() => setRole(db, "editor", "nope")).toThrowError(expect.objectContaining({ status: 404, code: "provider_not_found" }));
+    expect(roleProvider(db, "editor")).toBeNull();
+  });
+  it("dispatched call with no usage evidence turns usage unknown", async () => {
+    for (const mode of ["throw", "notok"]) {
+      const fx = makeFixture();
+      const providerId = fx.store.create({ name: "P", baseUrl: ALLOWED_URL, model: "m", apiKey: SYNTHETIC_KEY }).id;
+      const grants = new GrantStore();
+      const seen: boolean[] = [];
+      grants.onUsage = (_g, u) => void seen.push(u.known);
+      const fetchFn = (async () => {
+        if (mode === "throw") throw new Error("abort");
+        return new Response("no", { status: 500 });
+      }) as typeof fetch;
+      const app = createProxy({ store: fx.store, grants, isLive: () => true, fetch: fetchFn });
+      const b = grants.issue("r", "s", providerId, "m", Date.now() + 60000);
+      await request(app).post("/v1/chat/completions").set("authorization", "Bearer " + b).send({ model: "m" });
+      expect(grants.usage("r")).toEqual({ input: 0, output: 0, known: false });
+      expect(seen).toEqual([false]);
+    }
+  });
+  it("production wiring: startServers enforces policy on achl grants, legacy untouched", async () => {
+    for (const enabled of [true, false]) {
+      const fx = makeFixture();
+      const providerId = fx.store.create({ name: "P", baseUrl: ALLOWED_URL, model: "m", apiKey: SYNTHETIC_KEY }).id;
+      const grants = new GrantStore();
+      const running = startServers({ ...fx.settings, achlEnabled: enabled }, grants, () => true);
+      try {
+        await new Promise((r) => (running.servers[1].listening ? r(0) : running.servers[1].once("listening", () => r(0))));
+        const port = (running.servers[1].address() as { port: number }).port;
+        const post = (b: string) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer " + b, "content-type": "application/json" }, body: JSON.stringify({ model: "m" }) });
+        const b = grants.issue("r", "s", providerId, "m", Date.now() + 60000, { purpose: "eval", achl: { routeRevision: "1" } });
+        const res = await post(b);
+        expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, enabled ? "route_not_qualified" : "achl_disabled"]);
+        const legacy = grants.issue("r2", "s", providerId, "m", Date.now() + 60000);
+        expect((await post(legacy)).status).not.toBe(403);
+      } finally {
+        await running.close();
+        fx.close();
+      }
+    }
   });
 });

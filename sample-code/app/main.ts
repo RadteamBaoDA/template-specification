@@ -8,6 +8,8 @@ import { mountStatic } from "./static.js";
 import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
+import { openAchlDb } from "./achl/db.js";
+import { achlPolicy } from "./achl/routes-policy.js";
 import { errorHandler, providerRouter } from "./providers.js";
 import { createSandboxClient, type SandboxClient } from "./sandbox.js";
 import type { SocketFactory } from "./agent.js";
@@ -163,7 +165,8 @@ export function startServers(
   void lifecycle.recover().catch(() => undefined);
   const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
   const live = isLive ?? ((runId: string) => isLiveRun(store, runId));
-  const proxy = createProxy({ store, grants, isLive: live, fetch }).listen(settings.proxyPort, settings.proxyHost);
+  const achlDb = settings.achlEnabled ? openAchlDb(settings.dbPath) : null;
+  const proxy = createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb) }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
   const close = async () => {
     lifecycle.dispose();
@@ -173,6 +176,7 @@ export function startServers(
         s.close(() => resolve());
       })),
     );
+    achlDb?.close();
     store.close();
   };
   return { close, servers };
