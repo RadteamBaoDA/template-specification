@@ -1,0 +1,18 @@
+# Fix wave Z4 — developer wiki, slice17 audit must-fix (closing by replay)
+
+Source of truth: D:/Project/AIProject/template-specification/deepwiki-open/experiment-evidence/umwelt-os/accuracy-audit-developer-slice17.md (Task 3 removal table, Task 5 residual W, must-fix list at the end; sites below). Live run: `slice17-design_run_report.json` (`pre_check_pages`, `removed_units`) and `slice17-design_pages/`; earlier run `slice13-design_run_report.json`. Source repo, read-only: C:/Users/doana/.adalflow/repo/RadteamBaoDA_Umwelt-OS.
+
+Read `implementer-rules.md` here first, then fix-wave-y13, y14, z3 reports for the checks you touch. Files: engine v2 only (page_checks, validate, writer and helpers) + new `tests/backend/understanding/test_und_fixwave_z4.py`. Functional files and engine v1 unchanged. No existing assertion changed (else BLOCKED).
+
+**Precision first.** Each rule: must-fire tests from the audit sites AND must-not-fire tests from past false removals of the same check family (audits slice10-17 Task 3). Replay with the real `validate._clean` on slice17 and slice13 `pre_check_pages`: report every changed removal, classed right/false. Target: slice17 false removals #17, #53, #54 no longer removed; 0 new false removals on both replays. A rule that cannot reach that is dropped (say so).
+
+## Items
+1. **Caller check, ambiguous first span (#17).** When the sentence's first code span names a function defined more than once in the snapshot (`delete_task`), do not move the caller role to a later span (`_locked_goal_ids`); keep the sentence (D-41: unresolved means keep).
+2. **Identifier check skips expressions (#53, and #54 with it).** A code span that contains `(`, `...`/`…`, or a space is an expression, not a name: never "unknown identifier". Site: `session.scalar(select(Task.goal_id)...)`.
+3. **File-attribution list (item L, core-auth `:69`, 4 sentences).** A sentence "`<file>` defines / contains / declares / provides X, Y, …" (also "It also contains …" continuing it) is removed when at least one named function/class is defined in another snapshot file and not in `<file>`. Must not fire: all names defined in `<file>`; a name defined nowhere in the snapshot (keep, D-41); "uses/calls/imports" verbs.
+4. **Return-None exemption (slice11-5, core-auth `:208`).** The Y14 exemption keeps a "returns None when …" claim for an annotated function. Narrow it: the exemption does not cover a named condition whose guard path calls a helper that raises (`_lock_owner` -> `_raise_if_owner_lock_busy` raises 409; `_lock_auth_session` raises 401). If deciding this needs more than the existing guard facts, skip the item and say so.
+5. **Dangling openers.** Extend the dangling chain to "Within those/these", "Of those/these", "Among those/these", and in-sentence "this client"/"this <noun>" when its antecedent sentence was removed — after every removal kind, including whole-sentence identifier removals. Sites: overview `:30`, web goals `:31` (after #63).
+6. **Blank-line runs.** After removals, collapse 3+ consecutive blank lines to one blank line (architecture `:186-189`). Never inside code fences.
+7. **"Not named in source" cells.** A table cell that holds only the internal label "Not named in source" (web goals) is rendered as an em dash `—`. Find where the label leaks and fix there.
+
+Report to `fix-wave-z4-report.md` here. Reply only with status, one-line suite summary (`.venv/Scripts/python -m pytest tests/backend/understanding tests/backend/services tests/backend/routers tests/backend/schemas -q -p no:cacheprovider`, baseline 1261), gates, replay results (slice17: #17/#53/#54 kept?, W sites now removed, new false; slice13: new fires right/false), concerns.

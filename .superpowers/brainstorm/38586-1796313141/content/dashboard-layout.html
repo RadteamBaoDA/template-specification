@@ -1,0 +1,107 @@
+<style>
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}
+  .kpi{border:1px solid rgba(128,128,128,.4);border-radius:8px;padding:10px}
+  .kpi b{display:block;font-size:20px}
+  .kpi small{opacity:.7}
+  .row{display:grid;grid-template-columns:2fr 1fr;gap:10px;margin:12px 0}
+  .box{border:1px solid rgba(128,128,128,.4);border-radius:8px;padding:10px}
+  .bars{display:flex;align-items:flex-end;gap:4px;height:110px}
+  .bars i{flex:1;background:rgba(90,140,255,.75);border-radius:2px 2px 0 0}
+  .bars i.o{background:rgba(255,160,60,.75)}
+  .tool{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .pill{border:1px solid rgba(128,128,128,.5);border-radius:999px;padding:2px 10px;font-size:12px}
+  .pill.on{background:rgba(90,140,255,.3)}
+  table.t{width:100%;border-collapse:collapse;font-size:13px}
+  table.t th,table.t td{text-align:left;padding:5px 6px;border-bottom:1px solid rgba(128,128,128,.25)}
+  table.t td.n,table.t th.n{text-align:right}
+  .hbar{height:8px;background:rgba(90,140,255,.75);border-radius:4px}
+</style>
+
+<h2>Token dashboard: bố cục đề xuất</h2>
+<p class="subtitle">Hai màn hình. Xem bố cục và thông tin hiển thị, chưa phải màu sắc cuối. Trả lời trong terminal: thiếu gì, thừa gì, sai gì.</p>
+
+<div class="mockup">
+  <div class="mockup-header">1. "Usage của tôi" (mọi user, chỉ thấy dữ liệu của mình)</div>
+  <div class="mockup-body">
+    <div class="tool">
+      <span class="pill">Hôm nay</span><span class="pill">7 ngày</span><span class="pill on">30 ngày</span><span class="pill">Tháng này</span><span class="pill">Năm nay</span><span class="pill">Tùy chọn…</span>
+      <span style="flex:1"></span>
+      <span class="pill">Gộp theo: Ngày ▾</span><span class="pill">Model: tất cả ▾</span>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><small>Tổng token</small><b>1.84M</b><small>▲ 12% so với kỳ trước</small></div>
+      <div class="kpi"><small>Input / Output</small><b>1.52M / 0.32M</b><small>cached: 0.41M</small></div>
+      <div class="kpi"><small>Số câu hỏi RAG</small><b>612</b><small>~3.0K token / câu</small></div>
+      <div class="kpi"><small>Chi phí ước tính</small><b>$4.37</b><small>▲ 9%</small></div>
+    </div>
+    <div class="row">
+      <div class="box">
+        <div class="label">Token theo ngày (xanh = input, cam = output)</div>
+        <div class="bars">
+          <i style="height:40%"></i><i class="o" style="height:10%"></i><i style="height:55%"></i><i class="o" style="height:14%"></i><i style="height:30%"></i><i class="o" style="height:8%"></i><i style="height:70%"></i><i class="o" style="height:20%"></i><i style="height:90%"></i><i class="o" style="height:25%"></i><i style="height:60%"></i><i class="o" style="height:15%"></i><i style="height:45%"></i><i class="o" style="height:12%"></i><i style="height:20%"></i><i class="o" style="height:5%"></i>
+        </div>
+      </div>
+      <div class="box">
+        <div class="label">Theo loại call</div>
+        <table class="t">
+          <tr><td>Chat / trả lời</td><td class="n">71%</td></tr>
+          <tr><td>Embedding</td><td class="n">18%</td></tr>
+          <tr><td>Rerank</td><td class="n">6%</td></tr>
+          <tr><td>Rewrite / khác</td><td class="n">5%</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="box">
+      <div class="label">Theo model</div>
+      <table class="t">
+        <tr><th>Model</th><th class="n">Call</th><th class="n">Input</th><th class="n">Output</th><th class="n">Chi phí</th></tr>
+        <tr><td>gpt-4.1</td><td class="n">640</td><td class="n">1.10M</td><td class="n">0.30M</td><td class="n">$3.90</td></tr>
+        <tr><td>text-embedding-3-large</td><td class="n">1,902</td><td class="n">0.33M</td><td class="n">-</td><td class="n">$0.04</td></tr>
+        <tr><td>gpt-4.1-mini</td><td class="n">611</td><td class="n">0.09M</td><td class="n">0.02M</td><td class="n">$0.43</td></tr>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="mockup">
+  <div class="mockup-header">2. "Usage hệ thống" (chỉ admin)</div>
+  <div class="mockup-body">
+    <div class="tool">
+      <span class="pill">Hôm nay</span><span class="pill">7 ngày</span><span class="pill on">30 ngày</span><span class="pill">Tháng này</span><span class="pill">Năm nay</span><span class="pill">Tùy chọn…</span>
+      <span style="flex:1"></span>
+      <span class="pill">Gộp theo: Ngày ▾</span><span class="pill">Model ▾</span><span class="pill">Xuất CSV</span>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><small>Tổng token</small><b>412M</b><small>▲ 7%</small></div>
+      <div class="kpi"><small>Chi phí ước tính</small><b>$1,286</b><small>▲ 5%</small></div>
+      <div class="kpi"><small>User hoạt động</small><b>3,418</b><small>/ 5,200 user</small></div>
+      <div class="kpi"><small>Số câu hỏi RAG</small><b>148K</b><small>lỗi: 0.6%</small></div>
+    </div>
+    <div class="row">
+      <div class="box">
+        <div class="label">Token + chi phí theo ngày</div>
+        <div class="bars">
+          <i style="height:50%"></i><i style="height:62%"></i><i style="height:58%"></i><i style="height:75%"></i><i style="height:80%"></i><i style="height:30%"></i><i style="height:25%"></i><i style="height:66%"></i><i style="height:72%"></i><i style="height:85%"></i><i style="height:90%"></i><i style="height:78%"></i><i style="height:35%"></i><i style="height:28%"></i>
+        </div>
+      </div>
+      <div class="box">
+        <div class="label">Chi phí theo model</div>
+        <table class="t">
+          <tr><td>gpt-4.1</td><td class="n">$1,020</td></tr>
+          <tr><td>gpt-4.1-mini</td><td class="n">$214</td></tr>
+          <tr><td>embedding</td><td class="n">$52</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="box">
+      <div class="label">Xếp hạng user (sắp xếp được theo token / chi phí / số câu hỏi; tìm theo tên; bấm 1 dòng để mở màn hình 1 của user đó)</div>
+      <table class="t">
+        <tr><th>#</th><th>User</th><th>Phòng ban</th><th style="width:25%"></th><th class="n">Token</th><th class="n">Câu hỏi</th><th class="n">Chi phí</th></tr>
+        <tr><td>1</td><td>an.nguyen</td><td>R&amp;D</td><td><div class="hbar" style="width:100%"></div></td><td class="n">9.2M</td><td class="n">2,104</td><td class="n">$31.40</td></tr>
+        <tr><td>2</td><td>binh.tran</td><td>Sales</td><td><div class="hbar" style="width:74%"></div></td><td class="n">6.8M</td><td class="n">1,560</td><td class="n">$22.10</td></tr>
+        <tr><td>3</td><td>chi.le</td><td>Support</td><td><div class="hbar" style="width:51%"></div></td><td class="n">4.7M</td><td class="n">1,988</td><td class="n">$12.75</td></tr>
+        <tr><td>…</td><td colspan="6">phân trang; đổi chiều sắp xếp để xem user dùng ít nhất</td></tr>
+      </table>
+    </div>
+  </div>
+</div>
