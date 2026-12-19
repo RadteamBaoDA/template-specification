@@ -124,14 +124,21 @@ async fn baseline_visibility() {
                 && e["event"]["type"] == "tool_execution_end"
                 && e["event"]["toolName"] == "ls"
         })
-        .map(|e| e["event"]["result"]["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        .map(|e| {
+            e["event"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
         .unwrap();
     assert!(default_listing.contains("alpha.txt"));
     assert!(default_listing.contains("beta.txt"));
     assert_eq!(extract_assistant_text(&default_events), "listed");
     assert_eq!(count_tool_errors(&default_events), 0);
     assert!(default_state["data"]["turns"].as_u64().unwrap() >= 2);
-    let default_est = default_breakdown["data"]["systemTools"]["tokens"].as_u64().unwrap();
+    let default_est = default_breakdown["data"]["systemTools"]["tokens"]
+        .as_u64()
+        .unwrap();
 
     // Arm 2: --tools read,ls
     let scoped_server = achl_support::spawn_recording_mock_sse_server(vec![
@@ -190,13 +197,20 @@ async fn baseline_visibility() {
                 && e["event"]["type"] == "tool_execution_end"
                 && e["event"]["toolName"] == "ls"
         })
-        .map(|e| e["event"]["result"]["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        .map(|e| {
+            e["event"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
         .unwrap();
     assert_eq!(scoped_listing, default_listing);
     assert!(scoped_bytes < default_bytes);
     assert_eq!(count_tool_errors(&scoped_events), 0);
     assert!(scoped_state["data"]["turns"].as_u64().unwrap() >= 2);
-    let scoped_est = scoped_breakdown["data"]["systemTools"]["tokens"].as_u64().unwrap();
+    let scoped_est = scoped_breakdown["data"]["systemTools"]["tokens"]
+        .as_u64()
+        .unwrap();
 
     // Arm 3: --tools read,ls --defer-tools ls (successful discovery)
     let defer_server = achl_support::spawn_recording_mock_sse_server(vec![
@@ -267,11 +281,18 @@ async fn baseline_visibility() {
                 && e["event"]["type"] == "tool_execution_end"
                 && e["event"]["toolName"] == "ls"
         })
-        .map(|e| e["event"]["result"]["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        .map(|e| {
+            e["event"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
         .unwrap();
     assert_eq!(defer_listing, default_listing);
     assert_eq!(count_tool_errors(&defer_events), 0);
-    let defer_est = defer_breakdown["data"]["systemTools"]["tokens"].as_u64().unwrap();
+    let defer_est = defer_breakdown["data"]["systemTools"]["tokens"]
+        .as_u64()
+        .unwrap();
 
     // Arm 4: unsuccessful discovery
     let miss_server = achl_support::spawn_recording_mock_sse_server(vec![
@@ -328,7 +349,12 @@ async fn baseline_visibility() {
                 && e["event"]["type"] == "tool_execution_end"
                 && e["event"]["toolName"] == "tool_search"
         })
-        .map(|e| e["event"]["result"]["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        .map(|e| {
+            e["event"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
         .unwrap();
     assert!(search_text.contains("No deferred tools matched"));
     assert_eq!(extract_assistant_text(&miss_events), "not_found");

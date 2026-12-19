@@ -279,8 +279,11 @@ async fn projection_boundary() {
         "repairs": metrics_val["repairs"],
         "firstCode": "OFFICE_COVERAGE"
     });
-    let proj = validate_projection(&projected_json, metrics_val["usageKnown"].as_bool().unwrap())
-        .expect("strict projection should pass");
+    let proj = validate_projection(
+        &projected_json,
+        metrics_val["usageKnown"].as_bool().unwrap(),
+    )
+    .expect("strict projection should pass");
     assert_eq!(proj.outcome, Outcome::Verified);
     assert_eq!(proj.code, ReasonCode::OK);
     assert_eq!(proj.first_code, Some(ReasonCode::OFFICE_COVERAGE));

@@ -363,7 +363,10 @@ impl VerifiedLaunch {
     }
 }
 
-pub fn load_launch(assignment_path: &Path, package_dir: &Path) -> Result<VerifiedLaunch, LaunchError> {
+pub fn load_launch(
+    assignment_path: &Path,
+    package_dir: &Path,
+) -> Result<VerifiedLaunch, LaunchError> {
     let assignment_bytes = read_regular_bounded(assignment_path, HARD_MAX_ASSIGNMENT_BYTES)?;
     reject_duplicate_json_keys(&assignment_bytes)?;
     let assignment: AssignmentRecord = parse_closed_json(&assignment_bytes)?;
@@ -427,10 +430,7 @@ pub fn load_launch(assignment_path: &Path, package_dir: &Path) -> Result<Verifie
     }
 
     // Validate limits against strict host ceilings.
-    let max_turns = assignment
-        .limits
-        .as_ref()
-        .map_or(200, |l| l.max_turns);
+    let max_turns = assignment.limits.as_ref().map_or(200, |l| l.max_turns);
     let max_repairs = assignment
         .limits
         .as_ref()
@@ -1013,7 +1013,9 @@ fn strip_frontmatter_body(raw: &str) -> &str {
 
 /// Named trusted ACHL sections in strict precedence order:
 /// `host_guardrails`, `task_contract`, `workflow`, optional `lesson`.
-pub fn trusted_named_sections(launch: &VerifiedLaunch) -> Result<Vec<(String, String)>, LaunchError> {
+pub fn trusted_named_sections(
+    launch: &VerifiedLaunch,
+) -> Result<Vec<(String, String)>, LaunchError> {
     let manifest = launch.manifest();
     let contract = launch.contract();
 

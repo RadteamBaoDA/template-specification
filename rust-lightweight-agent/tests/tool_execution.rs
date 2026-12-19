@@ -34,12 +34,14 @@ async fn achl_budget_stop() {
     // Atomic single-credit reservation under concurrent racing callers.
     let budget = AchlRunBudget::new(3, Some(1), None);
     let credits = budget.remaining_tool_calls.clone();
-    let (a, b) = tokio::join!(
-        async { try_reserve_credit(&credits) },
-        async { try_reserve_credit(&credits) },
-    );
+    let (a, b) = tokio::join!(async { try_reserve_credit(&credits) }, async {
+        try_reserve_credit(&credits)
+    },);
     let winners = usize::from(a) + usize::from(b);
-    assert_eq!(winners, 1, "exactly one caller may reserve the last tool credit");
+    assert_eq!(
+        winners, 1,
+        "exactly one caller may reserve the last tool credit"
+    );
     assert_eq!(credits.load(Ordering::SeqCst), 0);
     assert!(!try_reserve_credit(&credits));
 

@@ -171,9 +171,12 @@ impl RpcFixture {
             let rem = deadline
                 .checked_duration_since(Instant::now())
                 .expect("timed out waiting for rpc response");
-            let msg = self
-                .recv_json(rem)
-                .unwrap_or_else(|| panic!("rpc stream closed before response id={id}; stderr={}", self.stderr()));
+            let msg = self.recv_json(rem).unwrap_or_else(|| {
+                panic!(
+                    "rpc stream closed before response id={id}; stderr={}",
+                    self.stderr()
+                )
+            });
             if msg["type"] == "response" && msg["id"].as_str() == Some(id) {
                 return msg;
             }
@@ -187,9 +190,12 @@ impl RpcFixture {
             let rem = deadline
                 .checked_duration_since(Instant::now())
                 .expect("timed out waiting for agent_end");
-            let msg = self
-                .recv_json(rem)
-                .unwrap_or_else(|| panic!("rpc stream closed before agent_end; events={out:?}; stderr={}", self.stderr()));
+            let msg = self.recv_json(rem).unwrap_or_else(|| {
+                panic!(
+                    "rpc stream closed before agent_end; events={out:?}; stderr={}",
+                    self.stderr()
+                )
+            });
             let done = msg["type"] == "event" && msg["event"]["type"] == "agent_end";
             out.push(msg);
             if done {

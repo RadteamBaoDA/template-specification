@@ -25,16 +25,13 @@ fn future_unix_secs() -> u64 {
         + 3600
 }
 
-fn write_launch_fixture(
-    root: &Path,
-    proxy_url: &str,
-    mcp_servers: Value,
-) -> (PathBuf, PathBuf) {
+fn write_launch_fixture(root: &Path, proxy_url: &str, mcp_servers: Value) -> (PathBuf, PathBuf) {
     let pkg = root.join("package");
     fs::create_dir_all(pkg.join("prompts")).unwrap();
     fs::create_dir_all(pkg.join("skills")).unwrap();
     let prompt_bytes = b"ACHL_CONTRACT_MARKER: Follow task rules.\n".to_vec();
-    let skill_bytes = b"---\nname: reader\ndescription: Read workspace files\n---\nUse read.\n".to_vec();
+    let skill_bytes =
+        b"---\nname: reader\ndescription: Read workspace files\n---\nUse read.\n".to_vec();
     fs::write(pkg.join("prompts/p.md"), &prompt_bytes).unwrap();
     fs::write(pkg.join("skills/s.md"), &skill_bytes).unwrap();
 
@@ -206,18 +203,34 @@ async fn restricted_commands() {
 
     for (id, cmd) in [
         ("c1", json!({"id":"c1","type":"set_model","modelId":"evil"})),
-        ("c2", json!({"id":"c2","type":"set_permission_mode","mode":"bypass"})),
-        ("c3", json!({"id":"c3","type":"set_project_trust","trusted":true})),
-        ("c4", json!({"id":"c4","type":"load_session","path":"old.jsonl"})),
+        (
+            "c2",
+            json!({"id":"c2","type":"set_permission_mode","mode":"bypass"}),
+        ),
+        (
+            "c3",
+            json!({"id":"c3","type":"set_project_trust","trusted":true}),
+        ),
+        (
+            "c4",
+            json!({"id":"c4","type":"load_session","path":"old.jsonl"}),
+        ),
         ("c5", json!({"id":"c5","type":"steer","message":"redirect"})),
-        ("c6", json!({"id":"c6","type":"follow_up","message":"extra"})),
+        (
+            "c6",
+            json!({"id":"c6","type":"follow_up","message":"extra"}),
+        ),
         ("c7", json!({"id":"c7","type":"continue"})),
         ("c8", json!({"id":"c8","type":"save_session"})),
         ("c9", json!({"id":"c9","type":"reset"})),
     ] {
         fx.send_json(cmd);
         let resp = fx.recv_response(id, TIMEOUT);
-        assert_eq!(resp["success"], Value::Bool(false), "command {id} must be denied: {resp}");
+        assert_eq!(
+            resp["success"],
+            Value::Bool(false),
+            "command {id} must be denied: {resp}"
+        );
     }
 
     // get_state and get_context_breakdown still work.
@@ -244,7 +257,10 @@ async fn restricted_commands() {
     assert_eq!(ab["success"], Value::Bool(true));
 
     let status = fx.close_and_wait();
-    assert!(status.success(), "controlled EOF should exit 0, got {status}");
+    assert!(
+        status.success(),
+        "controlled EOF should exit 0, got {status}"
+    );
 
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
@@ -295,7 +311,11 @@ async fn restricted_commands() {
     slow_fx.send_json(json!({"id":"pm1","type":"prompt","message":"first"}));
     slow_fx.send_json(json!({"id":"pm2","type":"prompt","message":"second during mcp"}));
     let pm2 = slow_fx.recv_response("pm2", Duration::from_secs(5));
-    assert_eq!(pm2["success"], Value::Bool(false), "second prompt during pending MCP must fail immediately: {pm2}");
+    assert_eq!(
+        pm2["success"],
+        Value::Bool(false),
+        "second prompt during pending MCP must fail immediately: {pm2}"
+    );
     slow_fx.send_json(json!({"id":"ab-slow","type":"abort"}));
     let _ = slow_fx.close_and_wait();
 
@@ -338,7 +358,10 @@ async fn checked_terminal() {
         bridge.observe_rpc_ack("bind-ct-1:primary", true),
         BridgeOutcome::Pending
     );
-    assert_eq!(bridge.finalize_without_terminal(), BridgeOutcome::Failed("missing_terminal"));
+    assert_eq!(
+        bridge.finalize_without_terminal(),
+        BridgeOutcome::Failed("missing_terminal")
+    );
 
     // 2. StopReason::Length and max_turns_reached MUST NOT verify.
     let mut b_len = FakeTrustedBridge::new("bind-ct-2", required.clone());
@@ -418,16 +441,36 @@ async fn checked_terminal() {
     fs::write(copy_dir.join("a.json"), b"file-a-fixed").unwrap();
     fs::write(copy_dir.join("b.json"), b"file-b-broken").unwrap();
     let mut files2 = BTreeMap::new();
-    files2.insert("a.json".to_owned(), fs::read(copy_dir.join("a.json")).unwrap());
-    files2.insert("b.json".to_owned(), fs::read(copy_dir.join("b.json")).unwrap());
+    files2.insert(
+        "a.json".to_owned(),
+        fs::read(copy_dir.join("a.json")).unwrap(),
+    );
+    files2.insert(
+        "b.json".to_owned(),
+        fs::read(copy_dir.join("b.json")).unwrap(),
+    );
     let snap2 = store.save_immutable(&files2);
     assert_eq!(
         checker.verify_snapshot(&snap2, true, true, &mut |files| {
             let open_ok = files.get("a.json").is_some_and(|b| b == b"file-a-fixed");
             let cov_ok = files.get("b.json").is_some_and(|b| b == b"file-b-v1-ok");
             vec![
-                ("office.open".into(), if open_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
-                ("office.coverage".into(), if cov_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+                (
+                    "office.open".into(),
+                    if open_ok {
+                        CheckVerdict::Pass
+                    } else {
+                        CheckVerdict::Fail
+                    },
+                ),
+                (
+                    "office.coverage".into(),
+                    if cov_ok {
+                        CheckVerdict::Pass
+                    } else {
+                        CheckVerdict::Fail
+                    },
+                ),
             ]
         }),
         BridgeOutcome::Incomplete("check_failed")
@@ -446,8 +489,22 @@ async fn checked_terminal() {
             let open_ok = files.get("a.json").is_some_and(|b| b == b"file-a-fixed");
             let cov_ok = files.get("b.json").is_some_and(|b| b == b"file-b-v1-ok");
             vec![
-                ("office.open".into(), if open_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
-                ("office.coverage".into(), if cov_ok { CheckVerdict::Pass } else { CheckVerdict::Fail }),
+                (
+                    "office.open".into(),
+                    if open_ok {
+                        CheckVerdict::Pass
+                    } else {
+                        CheckVerdict::Fail
+                    },
+                ),
+                (
+                    "office.coverage".into(),
+                    if cov_ok {
+                        CheckVerdict::Pass
+                    } else {
+                        CheckVerdict::Fail
+                    },
+                ),
             ]
         }),
         BridgeOutcome::Verified(snap3.digest.clone())
@@ -491,5 +548,8 @@ async fn checked_terminal() {
     fx.send_json(json!({"id":"bind-live:repair:1","type":"prompt","message":"repair findings"}));
     let _ = fx.recv_until_agent_end(TIMEOUT);
     let status = fx.close_and_wait();
-    assert!(status.success(), "child must exit cleanly after terminal receipt EOF");
+    assert!(
+        status.success(),
+        "child must exit cleanly after terminal receipt EOF"
+    );
 }

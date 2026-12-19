@@ -1277,18 +1277,21 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         ];
         for key in FORBIDDEN_ENVS {
             if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
-                return Err(format!("Environment override {key} is forbidden in ACHL mode"));
+                return Err(format!(
+                    "Environment override {key} is forbidden in ACHL mode"
+                ));
             }
         }
 
-        let launch = crate::achl::load_launch(&assign_path, &pkg_dir)
-            .map_err(|e| e.code().to_owned())?;
+        let launch =
+            crate::achl::load_launch(&assign_path, &pkg_dir).map_err(|e| e.code().to_owned())?;
         let route = launch
             .route()
             .ok_or_else(|| crate::achl::LaunchError::InvalidRoute.code().to_owned())?
             .clone();
 
-        let mut provider = OpenAiCompatibleConfig::new(route.proxy_url.clone(), route.model_id.clone());
+        let mut provider =
+            OpenAiCompatibleConfig::new(route.proxy_url.clone(), route.model_id.clone());
         provider.provider_name = route.provider.clone();
         provider.api_protocol = ApiProtocol::OpenaiCompletions;
         provider.context_window = route.context_window;
@@ -1296,7 +1299,9 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         provider.auto_retry = false;
         provider.max_retries = 0;
         if let Some(ref grant_env) = route.scoped_grant_env {
-            provider.api_key = std::env::var(grant_env).ok().filter(|v| !v.trim().is_empty());
+            provider.api_key = std::env::var(grant_env)
+                .ok()
+                .filter(|v| !v.trim().is_empty());
         }
         crate::achl::validate_profile(&launch, &provider.active_model_spec())
             .map_err(|e| e.code().to_owned())?;

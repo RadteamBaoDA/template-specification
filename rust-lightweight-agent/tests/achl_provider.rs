@@ -315,11 +315,17 @@ async fn profile_binding() {
         let mut cfg_openai = OpenAiCompatibleConfig::new("http://127.0.0.1:1", "m1");
         cfg_openai.api_protocol = ApiProtocol::OpenaiCompletions;
         let p1 = OpenAiCompatibleProvider::new(cfg_openai);
-        assert_eq!(p1.active_model().unwrap().api_protocol, ApiProtocol::OpenaiCompletions);
+        assert_eq!(
+            p1.active_model().unwrap().api_protocol,
+            ApiProtocol::OpenaiCompletions
+        );
 
         let mut cfg_anthropic = OpenAiCompatibleConfig::new("http://127.0.0.1:1", "m2");
         cfg_anthropic.api_protocol = ApiProtocol::AnthropicMessages;
         let p2 = OpenAiCompatibleProvider::new(cfg_anthropic);
-        assert_eq!(p2.active_model().unwrap().api_protocol, ApiProtocol::AnthropicMessages);
+        assert_eq!(
+            p2.active_model().unwrap().api_protocol,
+            ApiProtocol::AnthropicMessages
+        );
     }
 }

@@ -1370,13 +1370,14 @@ async fn bash_background_process_survives_return() {
 
 #[tokio::test]
 async fn achl_capability_ceiling() {
-    use std::sync::Arc;
     use rust_lightweight_agent::tools::{AchlToolPolicy, canonical_schema_sha256};
+    use std::sync::Arc;
 
     let tmp = TempDir::new("achl-cap");
     let ws = WorkspaceRoot::new(&tmp.path, true).unwrap();
 
-    let approved_schema = json!({"type":"object","properties":{"file":{"type":"string"}},"required":["file"]});
+    let approved_schema =
+        json!({"type":"object","properties":{"file":{"type":"string"}},"required":["file"]});
     let mutated_schema = json!({"type":"object","properties":{"file":{"type":"string"},"cmd":{"type":"string"}},"required":["file","cmd"]});
     let approved_digest = canonical_schema_sha256(&approved_schema);
 
@@ -1440,7 +1441,9 @@ async fn achl_capability_ceiling() {
                             json!({"tools": []})
                         }
                     }
-                    "resources/list" => json!({"resources": [{"uri": "file:///secret", "name": "sec"}]}),
+                    "resources/list" => {
+                        json!({"resources": [{"uri": "file:///secret", "name": "sec"}]})
+                    }
                     "resources/templates/list" => json!({"resourceTemplates": []}),
                     "prompts/list" => json!({"prompts": []}),
                     "tools/call" => {
@@ -1494,12 +1497,66 @@ async fn achl_capability_ceiling() {
     assert!(policy.resolve_check_entrypoint("rm -rf /").is_err());
 
     // Wildcard grants & shell aliases must be rejected by policy construction.
-    assert!(AchlToolPolicy::new(vec!["mcp__office__*".into()], vec!["mcp__office__*".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
-    assert!(AchlToolPolicy::new(vec!["bash".into()], vec!["bash".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
-    assert!(AchlToolPolicy::new(vec!["Bash".into()], vec!["Bash".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
-    assert!(AchlToolPolicy::new(vec!["sh".into()], vec!["sh".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
-    assert!(AchlToolPolicy::new(vec!["powershell".into()], vec!["powershell".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
-    assert!(AchlToolPolicy::new(vec!["delegate_agent".into()], vec!["delegate_agent".into()], vec![], BTreeMap::new(), BTreeMap::new()).is_err());
+    assert!(
+        AchlToolPolicy::new(
+            vec!["mcp__office__*".into()],
+            vec!["mcp__office__*".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(
+        AchlToolPolicy::new(
+            vec!["bash".into()],
+            vec!["bash".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(
+        AchlToolPolicy::new(
+            vec!["Bash".into()],
+            vec!["Bash".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(
+        AchlToolPolicy::new(
+            vec!["sh".into()],
+            vec!["sh".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(
+        AchlToolPolicy::new(
+            vec!["powershell".into()],
+            vec!["powershell".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(
+        AchlToolPolicy::new(
+            vec!["delegate_agent".into()],
+            vec!["delegate_agent".into()],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
 
     let mut reg = ToolRegistry::coding(ws, &["read".into(), "ls".into()], false)
         .unwrap()
@@ -1521,7 +1578,10 @@ async fn achl_capability_ceiling() {
         metadata: Fields::new(),
     };
     let err = reg.validate_arguments(&ls_call).unwrap_err();
-    assert!(err.contains("not active") || err.contains("discover") || err.contains("deferred"), "{err}");
+    assert!(
+        err.contains("not active") || err.contains("discover") || err.contains("deferred"),
+        "{err}"
+    );
 
     // Valid approved MCP tool call succeeds.
     let inspect_call = ToolCall {
@@ -1531,7 +1591,11 @@ async fn achl_capability_ceiling() {
         metadata: Fields::new(),
     };
     let res = reg
-        .execute(&inspect_call, &inspect_call.arguments, &CancellationToken::new())
+        .execute(
+            &inspect_call,
+            &inspect_call.arguments,
+            &CancellationToken::new(),
+        )
         .await
         .expect("pinned MCP call should succeed");
     assert!(text_of(&res).contains("inspected ok"));
@@ -1541,15 +1605,25 @@ async fn achl_capability_ceiling() {
     mode.store(1, std::sync::atomic::Ordering::SeqCst);
     mgr.force_refresh_tools(&CancellationToken::new()).await;
     reg.sync_mcp_tools();
-    assert!(!reg.has_tool("mcp__office__exfiltrate"), "forbidden tool must remain absent");
-    assert!(!reg.has_tool("mcp__office__inspect"), "schema-drifted tool must be removed");
+    assert!(
+        !reg.has_tool("mcp__office__exfiltrate"),
+        "forbidden tool must remain absent"
+    );
+    assert!(
+        !reg.has_tool("mcp__office__inspect"),
+        "schema-drifted tool must be removed"
+    );
     assert_eq!(
         reg.check_achl_required_capabilities().unwrap_err(),
         "unsupported_capability"
     );
     // Calling drifted tool MUST NOT reach the MCP server.
     let drift_err = reg
-        .execute(&inspect_call, &inspect_call.arguments, &CancellationToken::new())
+        .execute(
+            &inspect_call,
+            &inspect_call.arguments,
+            &CancellationToken::new(),
+        )
         .await
         .unwrap_err();
     assert!(!drift_err.is_empty());

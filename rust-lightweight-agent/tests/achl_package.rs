@@ -144,7 +144,10 @@ fn package_identity() {
         assert_eq!(launch.manifest().release, "office-17");
         assert_eq!(launch.active_tools(), &["read", "write", "find"]);
         assert_eq!(launch.deferred_tools(), &["ls"]);
-        assert_eq!(launch.required_checks(), &["office.open", "office.coverage"]);
+        assert_eq!(
+            launch.required_checks(),
+            &["office.open", "office.coverage"]
+        );
         let before = launch.catalog_text("office-contract@2").unwrap().to_owned();
 
         // Mutate files on disk after load; verified in-memory bytes must stay unchanged.

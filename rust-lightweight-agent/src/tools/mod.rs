@@ -144,7 +144,9 @@ impl AchlToolPolicy {
         for name in allowed_tools {
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed.contains('*') {
-                return Err(format!("ACHL tool policy rejects wildcard or empty tool {name:?}"));
+                return Err(format!(
+                    "ACHL tool policy rejects wildcard or empty tool {name:?}"
+                ));
             }
             let lower = trimmed.to_ascii_lowercase();
             if FORBIDDEN_ACHL_TOOLS.contains(&lower.as_str()) {
@@ -155,13 +157,16 @@ impl AchlToolPolicy {
         let mut required_active = BTreeSet::new();
         for name in active_tools {
             if !allowed_canonical.contains(name.as_str()) {
-                return Err(format!("ACHL active tool {name:?} is outside allowed tools"));
+                return Err(format!(
+                    "ACHL active tool {name:?} is outside allowed tools"
+                ));
             }
             required_active.insert(name);
         }
         let mut allowed_deferred = BTreeSet::new();
         for name in deferred_tools {
-            if !allowed_canonical.contains(name.as_str()) || required_active.contains(name.as_str()) {
+            if !allowed_canonical.contains(name.as_str()) || required_active.contains(name.as_str())
+            {
                 return Err(format!("ACHL deferred tool {name:?} conflicts with policy"));
             }
             allowed_deferred.insert(name);
@@ -660,7 +665,10 @@ impl ToolRegistry {
     pub fn validate_arguments(&self, prepared: &ToolCall) -> Result<Fields, String> {
         if let Some(ref policy) = self.achl_policy {
             if !policy.allows_tool(&prepared.name) {
-                return Err(format!("policy_denied: tool '{}' is not allowed", prepared.name));
+                return Err(format!(
+                    "policy_denied: tool '{}' is not allowed",
+                    prepared.name
+                ));
             }
             if self.deferred.lock().unwrap().contains(&prepared.name) {
                 return Err(format!(

@@ -349,9 +349,7 @@ impl QueueHandle {
 /// Atomically reserve one credit from a shared budget counter before spawning work.
 pub fn try_reserve_credit(counter: &std::sync::atomic::AtomicUsize) -> bool {
     counter
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-            cur.checked_sub(1)
-        })
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_sub(1))
         .is_ok()
 }
 
@@ -370,11 +368,7 @@ pub struct AchlRunBudget {
 }
 
 impl AchlRunBudget {
-    pub fn new(
-        turns: usize,
-        tool_calls: Option<usize>,
-        deadline_unix_secs: Option<u64>,
-    ) -> Self {
+    pub fn new(turns: usize, tool_calls: Option<usize>, deadline_unix_secs: Option<u64>) -> Self {
         Self {
             remaining_turns: Arc::new(std::sync::atomic::AtomicUsize::new(turns)),
             remaining_tool_calls: Arc::new(std::sync::atomic::AtomicUsize::new(
@@ -692,8 +686,8 @@ impl Harness {
         // explicit trust decision, not the default that trusts every workspace.
         let env_extra = collect_env_extra(workspace.root(), project_trust.explicitly_trusted());
         let (prompt_state, system_prompt, system_sections) = if let Some(ref launch) = config.achl {
-            let named = crate::achl::trusted_named_sections(launch)
-                .map_err(|e| e.code().to_owned())?;
+            let named =
+                crate::achl::trusted_named_sections(launch).map_err(|e| e.code().to_owned())?;
             let wrapped: Vec<(String, String)> = named
                 .into_iter()
                 .map(|(k, v)| {
@@ -1274,8 +1268,8 @@ impl Harness {
 
     fn rebuild_system_message(&mut self) -> Result<(), String> {
         if let Some(ref launch) = self.config.achl {
-            let named = crate::achl::trusted_named_sections(launch)
-                .map_err(|e| e.code().to_owned())?;
+            let named =
+                crate::achl::trusted_named_sections(launch).map_err(|e| e.code().to_owned())?;
             let wrapped: Vec<(String, String)> = named
                 .into_iter()
                 .map(|(k, v)| {
@@ -1950,9 +1944,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
                     }
-                    if !saw_usage
-                        && let Some(ref mut budget) = self.achl_budget
-                    {
+                    if !saw_usage && let Some(ref mut budget) = self.achl_budget {
                         budget.usage_known = false;
                     }
                 }
@@ -2094,17 +2086,17 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     }));
                 }
             }
-            let allowed = launch
-                .allowed_tools()
-                .iter()
-                .any(|t| t == &tool_call.name);
+            let allowed = launch.allowed_tools().iter().any(|t| t == &tool_call.name);
             let is_shell = matches!(
                 tool_call.name.as_str(),
                 "bash" | "powershell" | "shell_output" | "shell_kill"
             );
             if !allowed || is_shell {
                 return Ok(Some(ToolBlock {
-                    reason: Some(format!("policy_denied: tool '{}' is not permitted in ACHL mode", tool_call.name)),
+                    reason: Some(format!(
+                        "policy_denied: tool '{}' is not permitted in ACHL mode",
+                        tool_call.name
+                    )),
                     terminate: false,
                 }));
             }
@@ -2131,9 +2123,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         is_error: bool,
     ) -> Result<Option<ToolResultPatch>, String> {
         if self.config.achl.is_some() {
-            if is_error
-                && let Some(ref mut budget) = self.achl_budget
-            {
+            if is_error && let Some(ref mut budget) = self.achl_budget {
                 let canon_args = serde_json::to_string(args).unwrap_or_default();
                 if budget.record_failure(&tool_call.name, &canon_args) {
                     return Ok(Some(ToolResultPatch {
@@ -3041,10 +3031,7 @@ fn compute_context_breakdown(
 }
 
 /// Conservative text token estimator for ACHL profiles (handles multibyte UTF-8 such as Vietnamese).
-pub fn estimate_achl_text_tokens(
-    text: &str,
-    budget: &crate::achl::ContextBudgetConfig,
-) -> u64 {
+pub fn estimate_achl_text_tokens(text: &str, budget: &crate::achl::ContextBudgetConfig) -> u64 {
     let mut ascii_bytes = 0u64;
     let mut non_ascii_chars = 0u64;
     for ch in text.chars() {
@@ -3325,11 +3312,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if let Some(ref launch) = self.config.achl
             && let Some(budget) = launch.context_budget()
         {
-            let required: BTreeSet<String> = launch
-                .active_tools()
-                .iter()
-                .cloned()
-                .collect();
+            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
             fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
         }
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
@@ -3349,15 +3332,12 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
         // have `prepare_next_turn` compact the loop's own context the same way.
         let plan = self.registry.plan_snapshot();
-        let compacted = compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
+        let compacted =
+            compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
         if let Some(ref launch) = self.config.achl
             && let Some(budget) = launch.context_budget()
         {
-            let required: BTreeSet<String> = launch
-                .active_tools()
-                .iter()
-                .cloned()
-                .collect();
+            let required: BTreeSet<String> = launch.active_tools().iter().cloned().collect();
             fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
         } else if !compacted {
             return Err(err);

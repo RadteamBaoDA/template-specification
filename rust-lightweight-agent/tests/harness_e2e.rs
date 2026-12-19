@@ -2524,7 +2524,10 @@ async fn achl_context_reserve() {
     let cb = launch_vn.context_budget().unwrap();
     let est_vn = estimate_achl_text_tokens(vn, cb);
     let naive_bytes_div4 = (vn.len() as u64).div_ceil(4);
-    assert!(est_vn > naive_bytes_div4, "Vietnamese estimate {est_vn} must exceed bytes/4 {naive_bytes_div4}");
+    assert!(
+        est_vn > naive_bytes_div4,
+        "Vietnamese estimate {est_vn} must exceed bytes/4 {naive_bytes_div4}"
+    );
 
     // 2. Mandatory contract over capacity NEVER reaches mock provider (0 HTTP calls).
     {
@@ -2553,14 +2556,22 @@ async fn achl_context_reserve() {
         cfg.auto_discover_mcp = false;
         cfg.achl = Some(launch_over);
         let mut h = Harness::new(cfg).unwrap();
-        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let mut p =
+            OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
         let err = h
             .prompt("xin chào", &mut p, None, CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(err.starts_with("capacity_exceeded"), "expected capacity_exceeded, got {err}");
+        assert!(
+            err.starts_with("capacity_exceeded"),
+            "expected capacity_exceeded, got {err}"
+        );
         let sent = req_rx.try_recv().unwrap_or_default();
-        assert_eq!(sent.len(), 0, "oversized mandatory request must never reach provider");
+        assert_eq!(
+            sent.len(),
+            0,
+            "oversized mandatory request must never reach provider"
+        );
     }
 
     // 3. Progressive trimming drops optional lesson while keeping mandatory contract + source handle.
@@ -2593,16 +2604,25 @@ async fn achl_context_reserve() {
         let h = Harness::new(cfg).unwrap();
         let mut msgs = h.messages().to_vec();
         msgs.push(Message::User {
-            content: rust_lightweight_agent::agent::types::UserContent::Text("Kiểm tra bảng tính doanh thu và hoàn tiền".into()),
+            content: rust_lightweight_agent::agent::types::UserContent::Text(
+                "Kiểm tra bảng tính doanh thu và hoàn tiền".into(),
+            ),
             metadata: rust_lightweight_agent::agent::types::Fields::new(),
         });
         let mut tools = h.registry().declarations();
-        let required: std::collections::BTreeSet<String> = ["read".to_owned()].into_iter().collect();
+        let required: std::collections::BTreeSet<String> =
+            ["read".to_owned()].into_iter().collect();
         let fitted = fit_achl_request(&mut msgs, &mut tools, cb, &required)
             .expect("progressive trimming should fit request");
-        assert!(fitted.dropped_lesson, "optional lesson should be dropped first");
+        assert!(
+            fitted.dropped_lesson,
+            "optional lesson should be dropped first"
+        );
         let sys_text = match &msgs[0] {
-            Message::System { content: rust_lightweight_agent::agent::types::UserContent::Text(t), .. } => t.clone(),
+            Message::System {
+                content: rust_lightweight_agent::agent::types::UserContent::Text(t),
+                ..
+            } => t.clone(),
             _ => String::new(),
         };
         assert!(sys_text.contains("CONTRACT_SURVIVES"));
@@ -2674,13 +2694,21 @@ async fn achl_context_reserve() {
         cfg.auto_discover_mcp = false;
         cfg.achl = Some(launch_ov);
         let mut h = Harness::new(cfg).unwrap();
-        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let mut p =
+            OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
         let err = h
             .prompt("test overflow", &mut p, None, CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(err.contains("capacity_exceeded"), "expected capacity_exceeded, got {err}");
-        assert!(hits.load(Ordering::SeqCst) <= 2, "must allow at most 1 overflow retry (got {})", hits.load(Ordering::SeqCst));
+        assert!(
+            err.contains("capacity_exceeded"),
+            "expected capacity_exceeded, got {err}"
+        );
+        assert!(
+            hits.load(Ordering::SeqCst) <= 2,
+            "must allow at most 1 overflow retry (got {})",
+            hits.load(Ordering::SeqCst)
+        );
     }
 }
 
@@ -2793,7 +2821,8 @@ async fn achl_budget_stop() {
         cfg.auto_discover_mcp = false;
         cfg.achl = Some(launch);
         let mut h = Harness::new(cfg).unwrap();
-        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let mut p =
+            OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
         h.prompt("first", &mut p, None, CancellationToken::new())
             .await
             .expect("first turn uses the 1 turn credit");
@@ -2801,7 +2830,10 @@ async fn achl_budget_stop() {
             .prompt("repair attempt", &mut p, None, CancellationToken::new())
             .await
             .unwrap_err();
-        assert!(err.contains("budget_exhausted"), "second prompt must share turn budget, got: {err}");
+        assert!(
+            err.contains("budget_exhausted"),
+            "second prompt must share turn budget, got: {err}"
+        );
     }
 
     // 2. Two parallel tool calls with 1 tool credit left: only 1 executes, 2nd blocked.
@@ -2827,7 +2859,8 @@ async fn achl_budget_stop() {
         cfg.tool_execution_mode = ToolExecutionMode::Parallel;
         cfg.achl = Some(launch);
         let mut h = Harness::new(cfg).unwrap();
-        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let mut p =
+            OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
         let msgs = h
             .prompt("read both", &mut p, None, CancellationToken::new())
             .await
@@ -2835,11 +2868,17 @@ async fn achl_budget_stop() {
         let tool_results: Vec<_> = msgs
             .iter()
             .filter_map(|m| match m {
-                Message::ToolResult { is_error, content, .. } => {
-                    let txt = content.iter().filter_map(|b| match b {
-                        Block::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    }).collect::<Vec<_>>().join("");
+                Message::ToolResult {
+                    is_error, content, ..
+                } => {
+                    let txt = content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
                     Some((*is_error, txt))
                 }
                 _ => None,
@@ -2847,8 +2886,15 @@ async fn achl_budget_stop() {
             .collect();
         assert_eq!(tool_results.len(), 2);
         let errors = tool_results.iter().filter(|(e, _)| *e).count();
-        assert_eq!(errors, 1, "expected exactly 1 blocked tool result: {tool_results:?}");
-        assert!(tool_results.iter().any(|(e, t)| *e && t.contains("budget_exhausted")));
+        assert_eq!(
+            errors, 1,
+            "expected exactly 1 blocked tool result: {tool_results:?}"
+        );
+        assert!(
+            tool_results
+                .iter()
+                .any(|(e, t)| *e && t.contains("budget_exhausted"))
+        );
     }
 
     // 3. Repeated identical failed action stops after the 2nd identical failure.
@@ -2878,7 +2924,8 @@ async fn achl_budget_stop() {
         cfg.auto_discover_mcp = false;
         cfg.achl = Some(launch);
         let mut h = Harness::new(cfg).unwrap();
-        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
+        let mut p =
+            OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(base_url, "mock-local"));
         let msgs = h
             .prompt("loop", &mut p, None, CancellationToken::new())
             .await
@@ -2890,6 +2937,10 @@ async fn achl_budget_stop() {
                 _ => None,
             })
             .collect();
-        assert_eq!(tool_errs.len(), 2, "must stop after 2nd identical failure: {tool_errs:?}");
+        assert_eq!(
+            tool_errs.len(),
+            2,
+            "must stop after 2nd identical failure: {tool_errs:?}"
+        );
     }
 }

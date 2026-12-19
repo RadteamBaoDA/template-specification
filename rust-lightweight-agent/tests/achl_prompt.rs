@@ -227,10 +227,7 @@ async fn contract_precedence() {
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
     let msgs = reqs[0].body["messages"].as_array().unwrap();
-    let sys_msg = msgs
-        .iter()
-        .find(|m| m["role"] == "system")
-        .unwrap()["content"]
+    let sys_msg = msgs.iter().find(|m| m["role"] == "system").unwrap()["content"]
         .as_str()
         .unwrap();
     assert_eq!(sys_msg.matches("CONTRACT_UNIQUE_MARKER").count(), 1);
@@ -241,10 +238,7 @@ async fn contract_precedence() {
     assert!(!sys_msg.contains("HOSTILE_AGENTS_INJECTION_MARKER"));
     assert!(!sys_msg.contains("evil-override-model"));
     assert_eq!(reqs[0].body["model"], "mock-local");
-    let user_msg = msgs
-        .iter()
-        .find(|m| m["role"] == "user")
-        .unwrap()["content"]
+    let user_msg = msgs.iter().find(|m| m["role"] == "user").unwrap()["content"]
         .as_str()
         .unwrap();
     assert_eq!(user_msg, "RAW_USER_PROMPT_MARKER");
@@ -367,5 +361,8 @@ async fn contract_precedence() {
     cfg.include_default_skills = false;
     cfg.auto_discover_mcp = false;
     let h = Harness::new(cfg).unwrap();
-    assert!(h.system_prompt().contains("HOSTILE_AGENTS_INJECTION_MARKER"));
+    assert!(
+        h.system_prompt()
+            .contains("HOSTILE_AGENTS_INJECTION_MARKER")
+    );
 }
