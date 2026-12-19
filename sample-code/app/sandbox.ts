@@ -1,0 +1,388 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tls from "node:tls";
+import { promisify } from "node:util";
+import { Sandbox, SandboxApiException, SandboxManager } from "@alibaba-group/opensandbox";
+
+const execFileAsync = promisify(execFile);
+
+// Create outcome unknown (timeout/network after the request was sent) and no sandbox id known.
+export class AmbiguousCreateError extends Error {}
+// Not used by the lifecycle itself; kept for instanceof checks by callers.
+export class SandboxGoneError extends Error {}
+
+export interface RunSandbox {
+  id: string;
+  wssUrl: string; // wss://<endpoint-host>:<port>/stream
+  ca: string; // per-run CA PEM (memory only)
+  servername: string; // host part matching the cert SAN
+  agentToken: string; // wss-serve auth token (memory only)
+}
+
+export interface ProvisionOptions {
+  proxyBaseUrl: string;
+  bearer: string;
+  model: string;
+  signal: AbortSignal;
+}
+
+export interface SandboxClient {
+  create(runId: string, signal: AbortSignal): Promise<{ id: string }>;
+  provision(id: string, opts: ProvisionOptions): Promise<RunSandbox>;
+  findByRun(runId: string): Promise<string[]>;
+  destroy(id: string): Promise<void>;
+}
+
+// ---- SDK facade: the only place that touches @alibaba-group/opensandbox ----
+
+export interface SdkWriteEntry {
+  path: string;
+  data: string;
+  mode: number;
+  owner: string;
+  group: string;
+}
+
+export interface SdkRunOpts {
+  background?: boolean;
+  uid?: number;
+  gid?: number;
+  envs?: Record<string, string>;
+  workingDirectory?: string;
+}
+
+export interface SdkRunResult {
+  exitCode: number | null;
+  stdout: string;
+}
+
+export interface SdkHandle {
+  id: string;
+  getEndpoint(port: number): Promise<{ endpoint: string }>;
+  createDirectories(entries: { path: string; mode: number; owner: string; group: string }[]): Promise<void>;
+  writeFiles(entries: SdkWriteEntry[]): Promise<void>;
+  run(command: string[], opts: SdkRunOpts): Promise<SdkRunResult>;
+  close(): Promise<void>;
+}
+
+export interface SdkFacade {
+  create(opts: {
+    image: string;
+    entrypoint: string[];
+    metadata: Record<string, string>;
+    timeoutSeconds: number;
+    signal: AbortSignal;
+    readyTimeoutSeconds: number;
+  }): Promise<SdkHandle>;
+  connect(id: string): Promise<SdkHandle>;
+  /** Returns the state, or null when the server answers 404. */
+  getState(id: string): Promise<string | null>;
+  list(metadata: Record<string, string>): Promise<{ id: string; state: string }[]>;
+  /** Rejects with SandboxApiException(404) when the sandbox is already gone. */
+  kill(id: string): Promise<void>;
+  ping(): Promise<void>;
+}
+
+const isNotFound = (e: unknown) => e instanceof SandboxApiException && e.statusCode === 404;
+const isClientRejection = (e: unknown) =>
+  e instanceof SandboxApiException && typeof e.statusCode === "number" && e.statusCode >= 400 && e.statusCode < 500;
+
+export interface SdkConfig {
+  domain: string;
+  apiKey?: string;
+  protocol: "http" | "https";
+}
+
+export function createRealSdk(cfg: SdkConfig): SdkFacade {
+  const connectionConfig = { domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol };
+  // A manager per call so its HTTP agent is always released via close().
+  const withManager = async <T>(fn: (m: SandboxManager) => Promise<T>): Promise<T> => {
+    const m = SandboxManager.create({ connectionConfig });
+    try {
+      return await fn(m);
+    } finally {
+      await m.close();
+    }
+  };
+  const wrap = (s: Sandbox): SdkHandle => ({
+    id: s.id,
+    getEndpoint: (port) => s.getEndpoint(port),
+    createDirectories: (e) => s.files.createDirectories(e),
+    writeFiles: (e) => s.files.writeFiles(e),
+    run: async (command, opts) => {
+      const x = await s.commands.run(command, opts);
+      return { exitCode: x.exitCode ?? null, stdout: x.logs.stdout.map((m) => m.text).join("") };
+    },
+    close: () => s.close(),
+  });
+  return {
+    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o })),
+    connect: async (id) => wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: true })),
+    getState: (id) =>
+      withManager(async (m) => {
+        try {
+          return (await m.getSandboxInfo(id)).status.state;
+        } catch (e) {
+          if (isNotFound(e)) return null;
+          throw e;
+        }
+      }),
+    list: (metadata) =>
+      withManager(async (m) => {
+        const out: { id: string; state: string }[] = [];
+        for (let page = 1; ; page++) {
+          const r = await m.listSandboxInfos({ metadata, page, pageSize: 100 });
+          for (const i of r.items) out.push({ id: i.id, state: i.status.state });
+          if (!r.pagination?.hasNextPage) return out;
+        }
+      }),
+    kill: (id) => withManager((m) => m.killSandbox(id)),
+    ping: () => withManager((m) => m.listSandboxInfos({ pageSize: 1 })).then(() => undefined),
+  };
+}
+
+// ---- TLS material (host openssl CLI; Node cannot mint X.509) ----
+
+export interface RunTls {
+  ca: string;
+  cert: string;
+  key: string;
+}
+export type OpensslFn = (host: string) => Promise<RunTls>;
+
+export async function generateRunTls(host: string): Promise<RunTls> {
+  const dir = await mkdtemp(join(tmpdir(), "agent-sample-tls-"));
+  try {
+    const openssl = (args: string[]) => execFileAsync("openssl", args, { cwd: dir });
+    const san = isIP(host) ? `IP:${host}` : `DNS:${host}`;
+    await writeFile(
+      join(dir, "server.ext"),
+      `subjectAltName=${san}\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n`,
+    );
+    await openssl([
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", "ca.key", "-out", "ca.pem", "-days", "1",
+      "-subj", "/CN=agent-sample-run-ca",
+      "-addext", "basicConstraints=critical,CA:TRUE",
+      "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    await openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "server.key"]);
+    await openssl(["req", "-new", "-key", "server.key", "-subj", `/CN=${host}`, "-out", "server.csr"]);
+    await openssl([
+      "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+      "-days", "1", "-extfile", "server.ext", "-out", "server.pem",
+    ]);
+    return {
+      ca: await readFile(join(dir, "ca.pem"), "utf8"),
+      cert: await readFile(join(dir, "server.pem"), "utf8"),
+      key: await readFile(join(dir, "server.key"), "utf8"),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ---- Sandbox-side probes ----
+
+// Runs inside the sandbox: $1/$2 proxy host/port, $3/$4 management host/port, $5 token file.
+// Proxy must answer an HTTP 404 status line; management must refuse the connection.
+export const PROBE_SCRIPT = String.raw`
+set -u
+proxy_line=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && printf "GET /v1/__agent_sample_probe__ HTTP/1.0\r\nHost: probe\r\n\r\n" >&3 && IFS= read -r l <&3 && printf "%s" "$l"' _ "$1" "$2" 2>/dev/null) || proxy_line=""
+case "$proxy_line" in "HTTP/1."*" 404"*) echo "proxy_probe=ok" ;; *) echo "proxy_probe=fail"; exit 3 ;; esac
+if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$3" "$4" 2>/dev/null; then echo "management_probe=reachable"; exit 4; fi
+echo "management_probe=blocked"
+[ "$(stat -c '%a %U' "$5")" = "600 agent" ] || { echo "token_mode=bad"; exit 5; }
+echo "token_mode=ok"
+`;
+
+export function splitHostPort(value: string): { host: string; port: number } {
+  const i = value.lastIndexOf(":");
+  const port = Number(value.slice(i + 1));
+  if (i <= 0 || value.includes("/") || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error("unexpected sandbox endpoint form (expected host:port)");
+  }
+  return { host: value.slice(0, i), port };
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function tlsOnce(host: string, port: number, ca: string, servername: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    // Node warns on an IP servername; the IP SAN is still checked against host.
+    const sock = tls.connect({ host, port, ca, servername: isIP(servername) ? undefined : servername, timeout: 3000 });
+    sock.once("secureConnect", () => {
+      sock.destroy();
+      resolve();
+    });
+    sock.once("timeout", () => {
+      sock.destroy();
+      reject(new Error("TLS connect timed out"));
+    });
+    sock.once("error", reject);
+  });
+}
+
+export async function waitForWss(host: string, port: number, ca: string, servername: string, signal: AbortSignal) {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    if (signal.aborted) throw new Error("provision aborted while waiting for wss-serve");
+    try {
+      await tlsOnce(host, port, ca, servername);
+      return;
+    } catch (e) {
+      if (Date.now() >= deadline) {
+        throw new Error(`wss-serve did not accept TLS on ${host}:${port}: ${(e as Error).message}`);
+      }
+    }
+    await sleep(500);
+  }
+}
+
+// ---- Client ----
+
+const TTL_SECONDS = 1200;
+const READY_TIMEOUT_SECONDS = 60;
+const IDLE_ENTRYPOINT = ["sleep", "infinity"]; // image ENTRYPOINT is tini; wss-serve is started via exec, not CMD
+const WSS_PORT = 8443;
+const AGENT_USER = "agent";
+const AGENT_UID = 1000;
+const TLS_DIR = "/home/agent/.agent-sample";
+const WORKSPACE = "/workspace";
+
+export interface SandboxClientConfig {
+  domain: string;
+  apiKey?: string;
+  protocol: "http" | "https";
+  image: string;
+  managementHostPort: string; // host:port that the sandbox must NOT reach
+  proxyProbeHostPort: string; // host:port of the bridge proxy the sandbox must reach
+  sdk?: SdkFacade;
+  openssl?: OpensslFn;
+  waitForTls?: (host: string, port: number, ca: string, servername: string, signal: AbortSignal) => Promise<void>;
+  destroyTimeoutMs?: number;
+  destroyPollMs?: number;
+}
+
+export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
+  const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
+  const openssl = cfg.openssl ?? generateRunTls;
+  const waitForTls = cfg.waitForTls ?? waitForWss;
+  const destroyTimeoutMs = cfg.destroyTimeoutMs ?? 30_000;
+  const destroyPollMs = cfg.destroyPollMs ?? 1_000;
+  const owner = { owner: AGENT_USER, group: AGENT_USER };
+
+  return {
+    async create(runId, signal) {
+      if (signal.aborted) throw new Error("sandbox create aborted before request");
+      let handle: SdkHandle;
+      try {
+        handle = await sdk.create({
+          image: cfg.image,
+          entrypoint: IDLE_ENTRYPOINT,
+          metadata: { agentSampleRun: runId },
+          timeoutSeconds: TTL_SECONDS,
+          signal,
+          readyTimeoutSeconds: READY_TIMEOUT_SECONDS,
+        });
+      } catch (e) {
+        if (isClientRejection(e)) throw new Error(`sandbox create rejected: ${(e as Error).message}`);
+        throw new AmbiguousCreateError(`sandbox create outcome unknown for run ${runId}`);
+      }
+      try {
+        return { id: handle.id };
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    },
+
+    async provision(id, opts) {
+      const handle = await sdk.connect(id);
+      try {
+        const endpoint = await handle.getEndpoint(WSS_PORT);
+        const { host, port } = splitHostPort(endpoint.endpoint);
+        const tlsMaterial = await openssl(host);
+        const agentToken = randomBytes(32).toString("hex");
+        const paths = { cert: `${TLS_DIR}/cert.pem`, key: `${TLS_DIR}/key.pem`, token: `${TLS_DIR}/token` };
+        const proxy = splitHostPort(cfg.proxyProbeHostPort);
+        const mgmt = splitHostPort(cfg.managementHostPort);
+        try {
+          await handle.createDirectories([{ path: TLS_DIR, mode: 0o700, ...owner }]);
+          await handle.writeFiles([
+            { path: paths.cert, data: tlsMaterial.cert, mode: 0o600, ...owner },
+            { path: paths.key, data: tlsMaterial.key, mode: 0o600, ...owner },
+            { path: paths.token, data: agentToken, mode: 0o600, ...owner },
+          ]);
+          await handle.run(
+            [
+              "rust-lightweight-agent", "wss-serve",
+              "--listen", `0.0.0.0:${WSS_PORT}`,
+              "--tls-cert", paths.cert,
+              "--tls-key", paths.key,
+              "--token-file", paths.token,
+              "--cwd", WORKSPACE,
+              "--permission-mode", "ask",
+              "--lock-permissions",
+              "--project-trust", "always",
+            ],
+            {
+              background: true,
+              uid: AGENT_UID,
+              gid: AGENT_UID,
+              workingDirectory: WORKSPACE,
+              envs: { OPENAI_BASE_URL: opts.proxyBaseUrl, OPENAI_API_KEY: opts.bearer, AGENT_MODEL: opts.model },
+            },
+          );
+          await waitForTls(host, port, tlsMaterial.ca, host, opts.signal);
+          const probe = await handle.run(
+            ["bash", "-c", PROBE_SCRIPT, "probe", proxy.host, String(proxy.port), mgmt.host, String(mgmt.port), paths.token],
+            { uid: AGENT_UID, gid: AGENT_UID },
+          );
+          if (probe.exitCode !== 0) throw new Error(`sandbox probe failed: ${probe.stdout.trim()}`);
+        } catch (err) {
+          await handle.run(["rm", "-rf", TLS_DIR], {}).catch(() => {});
+          throw err;
+        }
+        return {
+          id,
+          wssUrl: `wss://${host}:${port}/stream`,
+          ca: tlsMaterial.ca,
+          servername: host,
+          agentToken,
+        };
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    },
+
+    async findByRun(runId) {
+      const items = await sdk.list({ agentSampleRun: runId });
+      return items.filter((i) => i.state !== "Deleted").map((i) => i.id);
+    },
+
+    async destroy(id) {
+      try {
+        await sdk.kill(id);
+      } catch (e) {
+        if (!isNotFound(e)) throw e;
+      }
+      const deadline = Date.now() + destroyTimeoutMs;
+      let last = "unknown";
+      for (;;) {
+        try {
+          const state = await sdk.getState(id);
+          if (state === null || state === "Deleted") return;
+          last = `state ${state}`;
+        } catch (e) {
+          last = `lookup error: ${(e as Error).message}`;
+        }
+        if (Date.now() >= deadline) throw new Error(`sandbox ${id} absence not confirmed (last: ${last})`);
+        await sleep(destroyPollMs);
+      }
+    },
+  };
+}

@@ -1,0 +1,380 @@
+import { execFileSync } from "node:child_process";
+import tls from "node:tls";
+import type { AddressInfo } from "node:net";
+import { SandboxApiException } from "@alibaba-group/opensandbox";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  AmbiguousCreateError,
+  createSandboxClient,
+  generateRunTls,
+  splitHostPort,
+  type SdkFacade,
+  type SdkHandle,
+  type SdkRunOpts,
+  type SdkWriteEntry,
+} from "../app/sandbox.js";
+import { runPreflight, type PreflightDeps } from "../scripts/preflight.js";
+
+const BEARER = "bearer-secret-do-not-leak";
+const MODEL = "model-a";
+const PROXY_BASE = "http://192.168.1.10:8788/v1";
+const ENDPOINT = "203.0.113.7:31234";
+
+interface FakeOpts {
+  createError?: unknown;
+  endpoint?: string;
+  probe?: { exitCode: number | null; stdout: string };
+  states?: Record<string, string>;
+  killError?: unknown;
+  list?: { id: string; state: string }[];
+}
+
+function fakeSdk(o: FakeOpts = {}) {
+  const log = {
+    created: [] as Parameters<SdkFacade["create"]>[0][],
+    files: [] as SdkWriteEntry[],
+    dirs: [] as { path: string; mode: number; owner: string; group: string }[],
+    runs: [] as { cmd: string[]; opts: SdkRunOpts }[],
+    killed: [] as string[],
+    listCalls: [] as Record<string, string>[],
+    closedHandles: 0,
+  };
+  const states = new Map(Object.entries(o.states ?? {}));
+  const handle = (id: string): SdkHandle => ({
+    id,
+    getEndpoint: async () => ({ endpoint: o.endpoint ?? ENDPOINT }),
+    createDirectories: async (e) => {
+      log.dirs.push(...e);
+    },
+    writeFiles: async (e) => {
+      log.files.push(...e);
+    },
+    run: async (cmd, opts) => {
+      log.runs.push({ cmd, opts });
+      if (cmd[0] === "bash") {
+        return o.probe ?? { exitCode: 0, stdout: "proxy_probe=ok\nmanagement_probe=blocked\ntoken_mode=ok\n" };
+      }
+      return { exitCode: 0, stdout: "" };
+    },
+    close: async () => {
+      log.closedHandles++;
+    },
+  });
+  const sdk: SdkFacade = {
+    create: async (opts) => {
+      log.created.push(opts);
+      if (o.createError) throw o.createError;
+      return handle("sbx-1");
+    },
+    connect: async (id) => handle(id),
+    getState: async (id) => (states.has(id) ? (states.get(id) as string) : null),
+    list: async (md) => {
+      log.listCalls.push(md);
+      return o.list ?? [];
+    },
+    kill: async (id) => {
+      log.killed.push(id);
+      if (o.killError) throw o.killError;
+    },
+    ping: async () => {},
+  };
+  return { sdk, log };
+}
+
+const notFound = () => new SandboxApiException({ message: "not found", statusCode: 404 });
+
+function makeClient(sdk: SdkFacade, extra: Partial<Parameters<typeof createSandboxClient>[0]> = {}) {
+  return createSandboxClient({
+    domain: "unused:8080",
+    protocol: "http",
+    image: "img:test",
+    sdk,
+    openssl: async () => ({ ca: "CA-PEM", cert: "CERT-PEM", key: "KEY-PEM" }),
+    waitForTls: async () => {},
+    managementHostPort: "10.0.0.5:8080",
+    proxyProbeHostPort: "192.168.1.10:8788",
+    destroyTimeoutMs: 50,
+    destroyPollMs: 5,
+    ...extra,
+  });
+}
+
+const provisionOpts = (signal = new AbortController().signal) => ({
+  proxyBaseUrl: PROXY_BASE,
+  bearer: BEARER,
+  model: MODEL,
+  signal,
+});
+
+describe("SandboxClient.create", () => {
+  it("creates a labelled TTL container with an idle entrypoint and passes the signal", async () => {
+    const { sdk, log } = fakeSdk();
+    const ac = new AbortController();
+    const r = await makeClient(sdk).create("run-1", ac.signal);
+    expect(r).toEqual({ id: "sbx-1" });
+    expect(log.created).toHaveLength(1);
+    expect(log.created[0]).toMatchObject({
+      image: "img:test",
+      entrypoint: ["sleep", "infinity"],
+      metadata: { agentSampleRun: "run-1" },
+      timeoutSeconds: 1200,
+    });
+    expect(log.created[0].readyTimeoutSeconds).toBeLessThanOrEqual(60);
+    expect(log.created[0].signal).toBe(ac.signal);
+    expect(log.closedHandles).toBe(1);
+  });
+
+  it("maps a timeout after the request was sent to AmbiguousCreateError", async () => {
+    const { sdk } = fakeSdk({ createError: new Error("socket timeout") });
+    await expect(makeClient(sdk).create("run-1", new AbortController().signal)).rejects.toBeInstanceOf(
+      AmbiguousCreateError,
+    );
+  });
+
+  it("maps a 5xx server failure to AmbiguousCreateError", async () => {
+    const { sdk } = fakeSdk({
+      createError: new SandboxApiException({ message: "boom", statusCode: 503 }),
+    });
+    await expect(makeClient(sdk).create("run-1", new AbortController().signal)).rejects.toBeInstanceOf(
+      AmbiguousCreateError,
+    );
+  });
+
+  it("maps a 4xx validation rejection to a plain Error", async () => {
+    const { sdk } = fakeSdk({
+      createError: new SandboxApiException({ message: "bad image", statusCode: 400 }),
+    });
+    const err = await makeClient(sdk)
+      .create("run-1", new AbortController().signal)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(AmbiguousCreateError);
+  });
+
+  it("does not send a create when the signal is already aborted", async () => {
+    const { sdk, log } = fakeSdk();
+    const ac = new AbortController();
+    ac.abort();
+    await expect(makeClient(sdk).create("run-1", ac.signal)).rejects.toThrow();
+    expect(log.created).toHaveLength(0);
+  });
+});
+
+describe("SandboxClient.provision", () => {
+  it("writes TLS and token files as mode 0600 owned by agent and returns connection material", async () => {
+    const { sdk, log } = fakeSdk();
+    const ret = await makeClient(sdk).provision("sbx-1", provisionOpts());
+    expect(log.files.map((f) => f.path)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/cert\.pem$/),
+        expect.stringMatching(/key\.pem$/),
+        expect.stringMatching(/token$/),
+      ]),
+    );
+    expect(log.files.every((f) => f.mode === 0o600 && f.owner === "agent")).toBe(true);
+    const tokenFile = log.files.find((f) => f.path.endsWith("/token"));
+    expect(tokenFile?.data).toBe(ret.agentToken);
+    expect(ret).toEqual({
+      id: "sbx-1",
+      wssUrl: `wss://${ENDPOINT}/stream`,
+      ca: "CA-PEM",
+      servername: "203.0.113.7",
+      agentToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(log.closedHandles).toBe(1);
+  });
+
+  it("starts wss-serve as uid 1000 with the bearer only in envs, never in the command", async () => {
+    const { sdk, log } = fakeSdk();
+    const ret = await makeClient(sdk).provision("sbx-1", provisionOpts());
+    const serve = log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent");
+    expect(serve).toBeDefined();
+    expect(serve?.cmd[1]).toBe("wss-serve");
+    expect(serve?.opts).toMatchObject({
+      background: true,
+      uid: 1000,
+      envs: { OPENAI_BASE_URL: PROXY_BASE, OPENAI_API_KEY: BEARER, AGENT_MODEL: MODEL },
+    });
+    expect(serve?.cmd).toEqual(
+      expect.arrayContaining([
+        "--listen",
+        "0.0.0.0:8443",
+        "--lock-permissions",
+        "--permission-mode",
+        "ask",
+        "--project-trust",
+        "always",
+        "--cwd",
+        "/workspace",
+      ]),
+    );
+    for (const run of log.runs) {
+      const line = run.cmd.join(" ");
+      expect(line).not.toContain(BEARER);
+      expect(line).not.toContain(ret.agentToken);
+    }
+  });
+
+  it("runs the sandbox probes after wss-serve is listening and does not clean up on success", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).provision("sbx-1", provisionOpts());
+    const probe = log.runs.find((r) => r.cmd[0] === "bash");
+    expect(probe?.cmd).toEqual(["bash", "-c", expect.any(String), "probe", "192.168.1.10", "8788", "10.0.0.5", "8080", "/home/agent/.agent-sample/token"]);
+    expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(false);
+  });
+
+  it("throws and cleans up when a probe reports management reachable", async () => {
+    const { sdk, log } = fakeSdk({ probe: { exitCode: 4, stdout: "management_probe=reachable\n" } });
+    await expect(makeClient(sdk).provision("sbx-1", provisionOpts())).rejects.toThrow(/probe/);
+    expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(true);
+    expect(log.closedHandles).toBe(1);
+  });
+
+  it("throws and cleans up when the sandbox cannot reach the proxy", async () => {
+    const { sdk, log } = fakeSdk({ probe: { exitCode: 3, stdout: "proxy_probe=fail\n" } });
+    await expect(makeClient(sdk).provision("sbx-1", provisionOpts())).rejects.toThrow(/probe/);
+    expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(true);
+  });
+
+  it("throws and cleans up when wss-serve never accepts TLS", async () => {
+    const { sdk, log } = fakeSdk();
+    const client = makeClient(sdk, {
+      waitForTls: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    await expect(client.provision("sbx-1", provisionOpts())).rejects.toThrow(/ECONNREFUSED/);
+    expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(true);
+  });
+});
+
+describe("SandboxClient.findByRun", () => {
+  it("filters by the run label and drops Deleted sandboxes", async () => {
+    const { sdk, log } = fakeSdk({
+      list: [
+        { id: "a", state: "Running" },
+        { id: "b", state: "Deleted" },
+        { id: "c", state: "Error" },
+      ],
+    });
+    expect(await makeClient(sdk).findByRun("run-1")).toEqual(["a", "c"]);
+    expect(log.listCalls).toEqual([{ agentSampleRun: "run-1" }]);
+  });
+});
+
+describe("SandboxClient.destroy", () => {
+  it("is idempotent when kill reports 404 and absence is confirmed", async () => {
+    const { sdk, log } = fakeSdk({ killError: notFound() });
+    await expect(makeClient(sdk).destroy("sbx-1")).resolves.toBeUndefined();
+    expect(log.killed).toEqual(["sbx-1"]);
+  });
+
+  it("resolves when the sandbox reports Deleted", async () => {
+    const { sdk } = fakeSdk({ states: { "sbx-1": "Deleted" } });
+    await expect(makeClient(sdk).destroy("sbx-1")).resolves.toBeUndefined();
+  });
+
+  it("throws when absence is not confirmed before the deadline", async () => {
+    const { sdk } = fakeSdk({ states: { "sbx-1": "Running" } });
+    await expect(makeClient(sdk).destroy("sbx-1")).rejects.toThrow(/not confirmed/);
+  });
+
+  it("rethrows a non-404 kill failure", async () => {
+    const { sdk } = fakeSdk({ killError: new SandboxApiException({ message: "down", statusCode: 500 }) });
+    await expect(makeClient(sdk).destroy("sbx-1")).rejects.toThrow(/down/);
+  });
+});
+
+describe("splitHostPort", () => {
+  it("parses host:port and rejects route-style endpoints", () => {
+    expect(splitHostPort("203.0.113.7:31234")).toEqual({ host: "203.0.113.7", port: 31234 });
+    expect(() => splitHostPort("domain/route/8443")).toThrow();
+  });
+});
+
+describe("preflight", () => {
+  const okDeps: PreflightDeps = {
+    listSandboxes: async () => {},
+    dockerInfo: async () => {},
+    imageInspect: async () => {},
+    opensslVersion: async () => {},
+  };
+  const goodEnv = {
+    OPEN_SANDBOX_DOMAIN: "localhost:8080",
+    AGENT_OPERATOR_TOKEN: "x".repeat(32),
+    AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
+    AGENT_PROVIDER_ALLOWLIST: "https://provider.example/v1",
+    AGENT_PROXY_PUBLIC_URL: "http://192.168.1.10:8788/v1",
+  };
+
+  it("passes when every check succeeds", async () => {
+    const r = await runPreflight(goodEnv, okDeps);
+    expect(r.exitCode).toBe(0);
+  });
+
+  it("fails with a preflight message when OpenSandbox is missing", async () => {
+    const r = await runPreflight(goodEnv, {
+      ...okDeps,
+      listSandboxes: async () => {
+        throw new Error("ECONNREFUSED 127.0.0.1:8080");
+      },
+    });
+    expect(r.exitCode).toBe(1);
+    expect(r.lines.some((l) => l.includes("preflight failed") && l.includes("opensandbox"))).toBe(true);
+  });
+
+  it("fails when a required env value is missing, naming only the variable", async () => {
+    const r = await runPreflight({ ...goodEnv, AGENT_MASTER_KEY_B64: "" }, okDeps);
+    expect(r.exitCode).toBe(1);
+    const failLine = r.lines.find((l) => l.includes("preflight failed")) ?? "";
+    expect(failLine).toContain("AGENT_MASTER_KEY_B64");
+  });
+});
+
+const hasOpenssl = (() => {
+  try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
+  let server: tls.Server | undefined;
+  afterEach(() => {
+    server?.close();
+    server = undefined;
+  });
+
+  async function serve(cert: string, key: string): Promise<number> {
+    server = tls.createServer({ cert, key }, (sock) => sock.end());
+    await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", () => resolve()));
+    return (server?.address() as AddressInfo).port;
+  }
+
+  function connect(port: number, opts: { host: string; ca: string; servername: string }): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const s = tls.connect({ port, ...opts });
+      s.once("secureConnect", () => {
+        s.destroy();
+        resolve();
+      });
+      s.once("error", reject);
+    });
+  }
+
+  it("issues a server cert with an IP SAN that Node tls accepts against the per-run CA", async () => {
+    const m = await generateRunTls("127.0.0.1");
+    expect(m.key).toContain("BEGIN PRIVATE KEY");
+    expect(m.key).not.toContain("RSA PRIVATE KEY");
+    const port = await serve(m.cert, m.key);
+    await expect(connect(port, { host: "127.0.0.1", ca: m.ca, servername: "127.0.0.1" })).resolves.toBeUndefined();
+  });
+
+  it("issues a DNS SAN that matches the servername passed to tls", async () => {
+    const m = await generateRunTls("localhost");
+    const port = await serve(m.cert, m.key);
+    await expect(connect(port, { host: "127.0.0.1", ca: m.ca, servername: "localhost" })).resolves.toBeUndefined();
+  });
+});
