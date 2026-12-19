@@ -5,6 +5,7 @@ rust-lightweight-agent/benchmarks/achl. Risk class is NOT computed here; the BE
 combines `policyValid`/`decision` with the risk gate later.
 """
 import math
+import re
 import uuid
 
 _MASK = 0xFFFFFFFF
@@ -176,15 +177,17 @@ def decide_evidence(inp):
                                 else "OFFICIAL_FAILURE_PERMANENT"]}
 
     parent, live = inp.get("parentDigest"), inp.get("liveParentDigest")
-    if parent and live and parent != live:
+    if not parent or not live or parent != live:
         return _hold(["STALE_PARENT_RELEASE"], **valid)
-    if inp.get("negativeControlsPresent") is False:
+    if inp.get("negativeControlsPresent") is not True:
         return _hold(["MISSING_NEGATIVE_CONTROLS"], **valid)
 
     internal = inp.get("internal") or {}
     if any(internal.get(k) == "FAIL" for k in ("L0", "L1", "L2")):
         return {"decision": "reject", **valid, "evidenceSource": "none",
                 "reasonCodes": ["INTERNAL_SUITE_FAILED"]}
+    if any(internal.get(k) is None for k in ("L0", "L1", "L2")):
+        return _hold(["INTERNAL_SUITE_MISSING"], **valid)
     if internal.get("L2Bootstrap") is not None and not paired_bootstrap(internal["L2Bootstrap"])["ok"]:
         return _hold(["L2_BOOTSTRAP_HOLD"], **valid)
 
@@ -214,8 +217,12 @@ def decide_evidence(inp):
         if not policy.get("domainRegisteredPreExec"):
             return _hold(["DOMAIN_NOT_REGISTERED_PRE_EXEC"], **valid)
         source = "internal_only"
+    elif status is None:
+        return _hold(["MISSING_EXTERNAL_STATE"], **valid)
     else:
-        return _hold([f"EXTERNAL_{status}"], **valid)
+        # AR-1: only fixed enums leave the module; free text collapses to UNKNOWN.
+        ok = isinstance(status, str) and re.fullmatch(r"[A-Z_]{1,32}", status)
+        return _hold([f"EXTERNAL_{status}" if ok else "EXTERNAL_UNKNOWN"], **valid)
 
     return {"decision": "eligible", **valid, "evidenceSource": source,
             "reasonCodes": ["QUALIFIED_OFFICIAL_AND_INTERNAL" if source == "official_and_internal"

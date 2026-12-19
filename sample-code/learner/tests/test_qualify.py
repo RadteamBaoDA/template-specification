@@ -250,6 +250,33 @@ class DecideEvidenceTests(unittest.TestCase):
         out = decide_evidence(_base(negativeControlsPresent=False))
         self.assertEqual(out["evidenceSource"], "none")
 
+    def test_missing_evidence_holds(self):
+        for key, code in (("parentDigest", "STALE_PARENT_RELEASE"),
+                          ("liveParentDigest", "STALE_PARENT_RELEASE"),
+                          ("negativeControlsPresent", "MISSING_NEGATIVE_CONTROLS")):
+            with self.subTest(key=key):
+                inp = _base()
+                inp.pop(key, None)
+                out = decide_evidence(inp)
+                self.assertEqual(out["decision"], "hold")
+                self.assertEqual(out["reasonCodes"], [code])
+        for lvl in ("L0", "L1", "L2"):
+            with self.subTest(level=lvl):
+                inp = _base()
+                inp["internal"] = {k: v for k, v in inp["internal"].items() if k != lvl}
+                out = decide_evidence(inp)
+                self.assertEqual(out["decision"], "hold")
+                self.assertEqual(out["reasonCodes"], ["INTERNAL_SUITE_MISSING"])
+
+    def test_external_status_is_enum_only(self):
+        out = decide_evidence(_base(externalHistory=[{"status": "secret token abc"}]))
+        self.assertEqual(out["reasonCodes"], ["EXTERNAL_UNKNOWN"])
+        out = decide_evidence(_base(externalHistory=[{"status": "TIMEOUT"}]))
+        self.assertEqual(out["reasonCodes"], ["EXTERNAL_TIMEOUT"])
+        for latest in ({}, {"status": None}):
+            out = decide_evidence(_base(externalHistory=[latest]))
+            self.assertEqual(out["reasonCodes"], ["MISSING_EXTERNAL_STATE"])
+
 
 class EvaluationIdTests(unittest.TestCase):
     def test_format(self):
