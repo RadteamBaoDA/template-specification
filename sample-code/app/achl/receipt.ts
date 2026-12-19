@@ -301,6 +301,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
 
     // 5. Kill versus final upload.
     if (input.killedBeforeUpload) {
+      db.prepare("UPDATE achl_run SET terminal_state = 'killed' WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(SCOPE, lease.runId);
       return {
         result: {
           disposition: "incomplete",

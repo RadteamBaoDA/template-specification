@@ -43,3 +43,18 @@ it("ACHL_ENABLED=0 at boot: no projector and no retention timer (nothing writes)
   expect(r.started).not.toContain(5000);
   expect(r.started).not.toContain(RETENTION_MS);
 });
+
+it("A-M4: a persisted emergency skips the boot-time writers (seed, slot clear)", async () => {
+  const first = startServers(settings(true), new GrantStore(), undefined, { sandbox: fakeSandbox() });
+  await first.close();
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(join(dir, "t.sqlite"));
+  raw.prepare("INSERT OR REPLACE INTO achl_meta(key, value) VALUES ('emergency_off', '1')").run();
+  raw.prepare("INSERT OR REPLACE INTO learning_slot(id, holder, acquired_at) VALUES (1, 'stale', 1)").run();
+  raw.close();
+  const second = startServers(settings(true), new GrantStore(), undefined, { sandbox: fakeSandbox() });
+  await second.close();
+  const check = new DatabaseSync(join(dir, "t.sqlite"));
+  expect((check.prepare("SELECT holder FROM learning_slot WHERE id = 1").get() as { holder: string | null }).holder).toBe("stale");
+  check.close();
+});

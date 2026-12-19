@@ -60,6 +60,11 @@ def _plugins(entropy):
 def _secret_findings(path, text):
     """-> [(type, start, end, lang)]. `path` is a temp file under a neutral name holding `text`, so detect-secrets'
     name-based filters (svg, lock files, ...) never skip it."""
+    # detect-secrets swallows read/decode errors inside scan_file and reports no findings; prove the file is readable
+    # first, so an unscanned file can never come back clean.
+    with open(path, encoding="utf-8") as fh:
+        if text.strip() and not fh.read().strip():
+            raise Failed("SECRET_SCAN_FAILED")
     from detect_secrets import SecretsCollection
     sc = SecretsCollection()
     sc.scan_file(str(path))

@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { expireProjections } from "./receipt.js";
@@ -9,7 +11,9 @@ const DAY_MS = 86_400_000;
 
 // Expires raw per-run data and aggregate buckets past their window. Qualified evidence (studies, evaluations, releases) is kept.
 // expireProjections opens its own transaction, so it runs before ours.
-export function enforce(db: DatabaseSync, now: number): { rawProjections: number; rawAssignments: number; aggregate: number; audit: number } {
+export function enforce(
+  db: DatabaseSync, now: number, dataDir?: string,
+): { rawProjections: number; rawAssignments: number; aggregate: number; audit: number; files: number } {
   expireProjections(db, now);
   const rawCutoff = now - RETENTION_DAYS.raw * DAY_MS;
   const aggregateCutoff = new Date(now - RETENTION_DAYS.aggregate * DAY_MS).toISOString().slice(0, 10);
@@ -48,8 +52,34 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
     );
     const aggregate = Number(db.prepare("DELETE FROM achl_bucket WHERE day < ?").run(aggregateCutoff).changes);
     const audit = Number(db.prepare("DELETE FROM achl_audit WHERE created_at <= ?").run(auditCutoff).changes);
-    return { rawProjections, rawAssignments, aggregate, audit };
+    // User files past their expiry (held secret_blocked/pii_warn outputs included) go with their rows; a content-addressed
+    // blob goes only when no remaining row names its sha.
+    const gone = db.prepare("SELECT DISTINCT sha256 FROM achl_file WHERE expires_at <= ?").all(now) as { sha256: string }[];
+    const files = Number(db.prepare("DELETE FROM achl_file WHERE expires_at <= ?").run(now).changes);
+    const out = { rawProjections, rawAssignments, aggregate, audit, files };
+    if (dataDir !== undefined) {
+      for (const { sha256 } of gone) {
+        if (db.prepare("SELECT 1 FROM achl_file WHERE sha256 = ?").get(sha256) === undefined) rmSync(join(dataDir, "files", sha256), { force: true });
+      }
+      pruneDraftPackages(db, dataDir, now);
+    }
+    return out;
   });
+}
+
+// Draft packages (built, never released) older than a day are dead weight: remove dirs no release names.
+function pruneDraftPackages(db: DatabaseSync, dataDir: string, now: number): void {
+  const root = join(dataDir, "packages");
+  if (!existsSync(root)) return;
+  const known = new Set((db.prepare("SELECT digest FROM achl_release").all() as { digest: string }[]).map((r) => r.digest));
+  for (const name of readdirSync(root)) {
+    if (known.has(name)) continue;
+    try {
+      if (now - statSync(join(root, name)).mtimeMs > DAY_MS) rmSync(join(root, name), { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
 }
 
 // Explicit erasure invalidates lineage (design §6): the study's releases and catalog items, every release that

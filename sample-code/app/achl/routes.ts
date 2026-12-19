@@ -52,8 +52,9 @@ function header(req: Request, name: string): string | undefined {
 export function achlRouter(deps: AchlRouteDeps): Router {
   const { settings, store } = deps;
   const router = Router();
-  const need = (): { db: DatabaseSync; start: (i: UserRunInput) => Promise<void> } => {
-    if (!settings.achlEnabled || !deps.achl) throw new ApiError(503, "achl_disabled");
+  // `readable`: existing receipts and outputs stay readable under the emergency switch (only the boot-time absence of ACHL blocks them).
+  const need = (readable = false): { db: DatabaseSync; start: (i: UserRunInput) => Promise<void> } => {
+    if (!deps.achl || (!readable && !settings.achlEnabled)) throw new ApiError(503, "achl_disabled");
     return deps.achl;
   };
 
@@ -89,7 +90,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
 
   // Download. Refusals carry a code only, never anything about findings.
   router.get("/files/:id", (req, res) => {
-    const { db } = need();
+    const { db } = need(true);
     const f = getFile(db, String(req.params.id));
     if (!f || f.expiresAt <= nowMs()) throw new ApiError(404, "not_found");
     // A file belongs to its conversation: the caller names the same one, or the file has none and the caller names none.
