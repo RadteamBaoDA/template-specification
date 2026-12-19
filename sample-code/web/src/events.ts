@@ -1,0 +1,178 @@
+export type Json = Record<string, unknown>;
+
+export interface UiEvent {
+  seq: number;
+  type: string;
+  data: Json;
+}
+
+export interface ToolView {
+  toolCallId: string;
+  name: string;
+  summary: string;
+  status: "running" | "finished";
+  isError?: boolean;
+}
+
+export interface InteractionView {
+  requestId: string;
+  kind: string;
+  summary: string;
+  decisions: string[];
+  choices?: string[];
+  status: "pending" | "resolved";
+}
+
+export interface TrackerView {
+  id: string;
+  status: string;
+  summary: string;
+}
+
+export interface Usage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+export interface UiState {
+  lastSeq: number;
+  /** Set when an event arrived after a missing seq. Caller must reopen from lastSeq. */
+  gap: boolean;
+  /** Concatenated current assistant text. */
+  text: string;
+  /** Assistant text keyed by `${messageId}#${contentIndex}`, in arrival order. */
+  parts: Record<string, string>;
+  tools: Record<string, ToolView>;
+  interactions: Record<string, InteractionView>;
+  plan: Record<string, TrackerView>;
+  subagents: Record<string, TrackerView>;
+  usage?: Usage;
+  status?: string;
+  cleanup?: string;
+  finished: boolean;
+  outcome?: string;
+  elapsedMs?: number;
+  errorCode?: string | null;
+}
+
+export const initialState: UiState = {
+  lastSeq: 0,
+  gap: false,
+  text: "",
+  parts: {},
+  tools: {},
+  interactions: {},
+  plan: {},
+  subagents: {},
+  finished: false,
+};
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const num = (v: unknown): number | null => (typeof v === "number" ? v : null);
+
+function upsert<T extends { id: string }>(map: Record<string, T>, item: T): Record<string, T> {
+  return { ...map, [item.id]: { ...map[item.id], ...item } };
+}
+
+/**
+ * Pure reducer. Duplicate seq values are ignored. A seq beyond lastSeq+1 sets `gap`
+ * and is NOT applied; the caller reopens the stream from lastSeq.
+ */
+export function applyEvent(state: UiState, event: UiEvent): UiState {
+  if (event.seq <= state.lastSeq) return state;
+  if (event.seq > state.lastSeq + 1) return { ...state, gap: true };
+
+  const d = event.data;
+  const base: UiState = { ...state, lastSeq: event.seq, gap: false };
+
+  switch (event.type) {
+    case "message.delta": {
+      // Partial text is keyed by message and content index; the final snapshot replaces it.
+      const key = `${str(d.messageId)}#${str(d.contentIndex)}`;
+      const parts = { ...state.parts, [key]: (state.parts[key] ?? "") + str(d.delta) };
+      return withText(base, parts);
+    }
+    case "message.completed": {
+      const key = `${str(d.messageId)}#${str(d.contentIndex)}`;
+      const parts = { ...state.parts, [key]: str(d.text) };
+      return withText(base, parts);
+    }
+    case "tool.started":
+    case "tool.updated":
+    case "tool.finished": {
+      const id = str(d.toolCallId);
+      const prev = state.tools[id];
+      const next = {
+        toolCallId: id,
+        name: str(d.name) || prev?.name || "",
+        summary: str(d.summary) || prev?.summary || "",
+        status: event.type === "tool.finished" ? ("finished" as const) : (prev?.status ?? "running"),
+        ...(event.type === "tool.finished" ? { isError: d.isError === true } : {}),
+      };
+      return { ...base, tools: { ...state.tools, [id]: { ...prev, ...next } } };
+    }
+    case "interaction.requested":
+      return {
+        ...base,
+        interactions: {
+          ...state.interactions,
+          [str(d.requestId)]: {
+            requestId: str(d.requestId),
+            kind: str(d.kind),
+            summary: str(d.summary),
+            decisions: Array.isArray(d.decisions) ? (d.decisions as string[]) : [],
+            choices: Array.isArray(d.choices) ? (d.choices as string[]) : undefined,
+            status: "pending",
+          },
+        },
+      };
+    case "interaction.resolved": {
+      const id = str(d.requestId);
+      const prev = state.interactions[id];
+      if (!prev) return base;
+      return { ...base, interactions: { ...state.interactions, [id]: { ...prev, status: "resolved" } } };
+    }
+    case "plan.updated":
+      return { ...base, plan: upsert(state.plan, tracker(d)) };
+    case "subagent.updated":
+      return { ...base, subagents: upsert(state.subagents, tracker(d)) };
+    case "usage.updated": {
+      const input = num(d.inputTokens);
+      const output = num(d.outputTokens);
+      // Null means unknown, never zero. Keep prior values for fields the event does not report.
+      if (input === null && output === null && !state.usage) return base;
+      return {
+        ...base,
+        usage: {
+          inputTokens: input ?? state.usage?.inputTokens ?? null,
+          outputTokens: output ?? state.usage?.outputTokens ?? null,
+        },
+      };
+    }
+    case "run.status":
+      return {
+        ...base,
+        status: str(d.status),
+        cleanup: str(d.cleanup) || state.cleanup,
+      };
+    case "run.finished":
+      return {
+        ...base,
+        finished: true,
+        outcome: str(d.outcome),
+        cleanup: str(d.cleanup),
+        elapsedMs: num(d.elapsedMs) ?? undefined,
+        errorCode: typeof d.errorCode === "string" ? d.errorCode : null,
+      };
+    default:
+      return base; // unknown types advance the cursor and change nothing visible
+  }
+}
+
+function tracker(d: Json): TrackerView {
+  return { id: str(d.id), status: str(d.status), summary: str(d.summary) };
+}
+
+function withText(state: UiState, parts: Record<string, string>): UiState {
+  return { ...state, parts, text: Object.values(parts).join("") };
+}
