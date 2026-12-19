@@ -1,0 +1,83 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { Grant, GrantStore, Usage } from "../proxy.js";
+import { tx } from "./db.js";
+
+export const CHARGE_KINDS = ["solver", "editor", "teacher", "judge"] as const;
+export type ChargeKind = (typeof CHARGE_KINDS)[number];
+const LEARNING_BUDGET_KIND = "study";
+const MICRO = 1_000_000;
+
+// Sets the learning spend ceiling for a scope, in USD.
+export function setBudget(db: DatabaseSync, scope: string, limitUsd: number): void {
+  if (!Number.isFinite(limitUsd) || limitUsd < 0) throw new Error("achl_invalid_budget");
+  db.prepare(
+    "INSERT INTO achl_budget(scope, kind, ceiling_micro) VALUES (?, ?, ?) ON CONFLICT(scope, kind) DO UPDATE SET ceiling_micro = excluded.ceiling_micro",
+  ).run(scope, LEARNING_BUDGET_KIND, Math.round(limitUsd * MICRO));
+}
+
+// Sets the per-route price (USD per million tokens) used to cost a charge.
+export function setRoutePrice(
+  db: DatabaseSync,
+  scope: string,
+  providerId: string,
+  routeRevision: number,
+  inputUsdPerMtok: number,
+  outputUsdPerMtok: number,
+): void {
+  db.prepare(
+    "INSERT INTO achl_route_price(scope, provider_id, route_revision, input_usd_per_mtok, output_usd_per_mtok) VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET input_usd_per_mtok = excluded.input_usd_per_mtok, output_usd_per_mtok = excluded.output_usd_per_mtok",
+  ).run(scope, providerId, routeRevision, inputUsdPerMtok, outputUsdPerMtok);
+}
+
+function studyScope(db: DatabaseSync, studyId: string): string | null {
+  const row = db.prepare("SELECT scope FROM achl_study WHERE id = ?").get(studyId) as { scope: string } | undefined;
+  return row?.scope ?? null;
+}
+
+// Records one charge. A null cost is recorded as unknown and blocks further paid work for the scope.
+export function charge(db: DatabaseSync, studyId: string, kind: ChargeKind, usd: number | null): void {
+  if (!(CHARGE_KINDS as readonly string[]).includes(kind)) throw new Error("achl_invalid_charge_kind");
+  const scope = studyScope(db, studyId);
+  if (scope === null) throw new Error("achl_unknown_study");
+  tx(db, () => {
+    if (usd === null) {
+      db.prepare("INSERT INTO achl_charge_unknown(scope, study_id, kind, created_at) VALUES (?, ?, ?, ?)").run(scope, studyId, kind, Date.now());
+      return;
+    }
+    if (!Number.isFinite(usd) || usd < 0) throw new Error("achl_invalid_charge");
+    const micro = Math.round(usd * MICRO);
+    db.prepare("INSERT INTO achl_charge(scope, study_id, kind, amount_micro, created_at) VALUES (?, ?, ?, ?, ?)").run(scope, studyId, kind, micro, Date.now());
+    db.prepare("UPDATE achl_study SET spend_micro = spend_micro + ? WHERE scope = ? AND id = ?").run(micro, scope, studyId);
+  });
+}
+
+// Remaining scope budget in USD, or null when the budget is unset or the study has an unknown charge.
+export function remaining(db: DatabaseSync, studyId: string): number | null {
+  const scope = studyScope(db, studyId);
+  if (scope === null) return null;
+  const unknown = (db.prepare("SELECT COUNT(*) AS n FROM achl_charge_unknown WHERE scope = ? AND study_id = ?").get(scope, studyId) as { n: number }).n;
+  if (unknown > 0) return null;
+  const budget = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = ?").get(scope, LEARNING_BUDGET_KIND) as
+    | { ceiling_micro: number }
+    | undefined;
+  if (!budget) return null;
+  const spent = (db.prepare("SELECT COALESCE(SUM(amount_micro), 0) AS s FROM achl_charge WHERE scope = ?").get(scope) as { s: number }).s;
+  return (budget.ceiling_micro - spent) / MICRO;
+}
+
+// Wires GrantStore usage into charge. Grants without a study are not charged; an unknown usage or an unpriced route is an unknown charge.
+export function wireGrantUsage(db: DatabaseSync, grants: GrantStore): void {
+  grants.onUsage = (g: Grant, u: Usage) => {
+    if (!g.studyId) return;
+    const scope = studyScope(db, g.studyId);
+    if (scope === null) return;
+    const kind: ChargeKind = g.purpose === "editor" ? "editor" : g.purpose === "eval" ? "judge" : "solver";
+    const price = g.achl
+      ? (db
+          .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
+          .get(scope, g.providerId, Number(g.achl.routeRevision)) as { i: number; o: number } | undefined)
+      : undefined;
+    const usd = u.known && price ? (u.input * price.i + u.output * price.o) / MICRO : null;
+    charge(db, g.studyId, kind, usd);
+  };
+}

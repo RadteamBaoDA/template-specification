@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
+import { projectOutboxRow } from "./projector.js";
 
 // ponytail: single scope and cell until the multi-tenant learning cells land; callers may pass `cell`.
 const SCOPE = "default";
@@ -356,13 +357,14 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     };
   });
 
-  if (decision.outboxId !== null && !input.deferProcessing) processOutbox(db, decision.outboxId);
+  const outboxId = decision.outboxId;
+  if (outboxId !== null && !input.deferProcessing) tx(db, () => processOutbox(db, outboxId));
   return decision.result;
 }
 
-// ponytail: "processing" only marks the outbox row; numeric bucket aggregation lands with the aggregate task.
+// Post-commit step for one outbox row: projects it into achl_bucket. Callers wrap it in a transaction.
 function processOutbox(db: DatabaseSync, id: number): number {
-  return Number(db.prepare("UPDATE achl_outbox SET processed_at = ? WHERE id = ? AND processed_at IS NULL").run(nowMs(), id).changes);
+  return projectOutboxRow(db, id);
 }
 
 function drain(db: DatabaseSync, sql: string): number {
