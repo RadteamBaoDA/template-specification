@@ -145,7 +145,7 @@ class Bridge:
             if not (os.path.isfile(asg) and os.path.isdir(pkg)):
                 raise Refused("assignment_missing")
             return ["rust-lightweight-agent", "run", "--rpc", "--achl-assignment", asg, "--achl-package", pkg,
-                    "--cwd", "/workspace", "--no-mcp"]
+                    "--cwd", "/workspace"]  # ACHL mode rejects any other flag; the binary itself forces no-MCP/untrusted
         return ["rust-lightweight-agent"] + EDITOR_FLAGS
 
     def launch(self, mode, expires):

@@ -21,7 +21,7 @@ afterEach(() => {
   servers = [];
 });
 
-async function setup(onMsg: (m: Msg, s: tls.TLSSocket) => void, opts: { authOk?: boolean; dropAfterAuth?: boolean } = {}) {
+async function setup(onMsg: (m: Msg, s: tls.TLSSocket) => void, opts: { authOk?: boolean; dropAfterAuth?: boolean; stallReauth?: boolean } = {}) {
   const stats = { connections: 0 };
   const srv = tls.createServer({ cert: readFileSync(join(certs, "server.pem")), key: readFileSync(join(certs, "server.key")) }, (s) => {
     stats.connections++;
@@ -34,7 +34,8 @@ async function setup(onMsg: (m: Msg, s: tls.TLSSocket) => void, opts: { authOk?:
         const m = JSON.parse(buf.slice(0, i)) as Msg;
         buf = buf.slice(i + 1);
         if (m.op === "auth") {
-          if (opts.authOk === false) s.destroy();
+          if (opts.stallReauth && stats.connections > 1) setTimeout(() => s.destroy(), 1500); // TLS up, never auth_ok
+          else if (opts.authOk === false) s.destroy();
           else {
             s.write(line({ kind: "auth_ok" }));
             if (opts.dropAfterAuth && stats.connections > 1) setTimeout(() => s.destroy(), 20);
@@ -90,6 +91,15 @@ describe("BridgeClient treats bridge frames as hostile", () => {
     client.kill(); // server drops us after every successful auth
     expect((await drain(client))?.message).toMatch(/reconnect failed/);
     expect(stats.connections).toBeLessThanOrEqual(11);
+  }, 20_000);
+
+  it("a request written after secureConnect but before auth_ok on a failing reconnect settles", async () => {
+    const { client, sb } = await setup((_m, s) => s.destroy(), { stallReauth: true });
+    await client.connect(sb);
+    client.kill(); // server drops us; the reconnect's TLS comes up but auth never completes
+    await new Promise((r) => setTimeout(r, 450)); // past RECONNECT_DELAY_MS, inside the pre-auth window
+    const r = await Promise.race([client.rpc({ type: "get_state", id: "z" }).then(() => "ok", () => "rejected"), new Promise((x) => setTimeout(() => x("hung"), 1000))]);
+    expect(r).toBe("rejected");
   }, 20_000);
 
   it("snapshot chunks must be contiguous", async () => {

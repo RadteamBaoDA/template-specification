@@ -80,7 +80,6 @@ export class BridgeClient {
       }, AUTH_TIMEOUT_MS);
       sock.setEncoding("utf8");
       sock.once("secureConnect", () => {
-        this.sock = sock;
         sock.write(JSON.stringify({ op: "auth", token: sb.agentToken, resumeAfter: this.ackedSeq }) + "\n");
       });
       sock.on("data", (chunk: string) => {
@@ -93,6 +92,7 @@ export class BridgeClient {
           if (!up) {
             if (line === '{"kind":"auth_ok"}') {
               up = true;
+              this.sock = sock; // writable only once authenticated; earlier requests fail fast instead of hanging
               clearTimeout(timer);
               resolve();
               continue;

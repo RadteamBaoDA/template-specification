@@ -169,12 +169,38 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("--no-mcp", cmd)
         self.assertEqual(cmd[cmd.index("--tools") + 1], "read,write,edit,ls,find,grep")
 
-    def test_achl_flags_no_mcp(self):
+    def test_achl_argv_is_exact_allowlist(self):
         b = load_bridge()
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "package"))
             open(os.path.join(d, "assignment.json"), "w").close()
-            self.assertIn("--no-mcp", b.Bridge("t", d, "/workspace", None).command("achl"))
+            cmd = b.Bridge("t", d, "/workspace", None).command("achl")
+        self.assertEqual(cmd, ["rust-lightweight-agent", "run", "--rpc",
+                               "--achl-assignment", os.path.join(d, "assignment.json"),
+                               "--achl-package", os.path.join(d, "package"), "--cwd", "/workspace"])
+
+    def _real_bin(self):
+        p = os.environ.get("ACHL_RUST_BIN") or "D:/Project/AIProject/template-specification/rust-lightweight-agent/target/debug/rust-lightweight-agent.exe"
+        if not os.path.isfile(p):
+            self.skipTest("real rust-lightweight-agent binary not available")
+        return p
+
+    def _not_forbidden(self, argv):
+        r = subprocess.run([self._real_bin()] + argv[1:], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                           env={k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "AGENT_"))})
+        self.assertNotIn("forbidden in ACHL mode", r.stdout + r.stderr)
+        self.assertNotIn("unknown flag", (r.stdout + r.stderr).lower())
+
+    def test_real_binary_accepts_achl_argv(self):
+        b = load_bridge()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "package"))
+            open(os.path.join(d, "assignment.json"), "w").close()
+            self._not_forbidden(b.Bridge("t", d, "/workspace", None).command("achl"))
+
+    def test_real_binary_accepts_editor_argv(self):
+        b = load_bridge()
+        self._not_forbidden(b.Bridge("t", "/nonexistent", "/workspace", None).command("editor"))
 
     def test_agent_cmd_hook_needs_test_flag(self):
         b = load_bridge()
