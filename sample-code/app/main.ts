@@ -183,7 +183,7 @@ export function startServers(
           start: (input) => (oneshot ? oneshot.startUserRun(input) : Promise.resolve()),
           grants,
           // Default production fence: revoke the grant, then kill the attempt.
-          fence: { revoke: (id) => grants.revoke(id), stop: (id) => oneshot?.stop(id, "killed") },
+          fence: { revoke: (id) => grants.revoke(id), stop: (id) => { if (oneshot?.isLive(id)) oneshot.stop(id, "killed"); } },
           readOnly: !envEnabled,
         }
       : undefined,

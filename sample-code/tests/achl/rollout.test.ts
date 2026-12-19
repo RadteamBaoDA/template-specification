@@ -69,7 +69,7 @@ function release(db: DatabaseSync, name: string, skill = "workbook-enumerate@1",
 function canaryCell(db: DatabaseSync, opts: { percent?: number; stageStartedAt?: number; profile?: "production" | "local"; candidatePercent?: number } = {}) {
   const stable = release(db, "stable-d");
   setReleaseStatus(db, stable, "stable", "test", []);
-  const cand = release(db, "canary-d", "workbook-reconcile@1");
+  const cand = release(db, "canary-d", "workbook-reconcile@1", stable);
   setReleaseStatus(db, cand, "canary", "test", []);
   const r = casDeployment(db, CELL, 0, {
     stableDigest: stable,
@@ -534,7 +534,7 @@ describe("R1-2 isolation fencing", () => {
   const LEASE: Lease = { runId: "run-iso", attempt: 1, allocation: "a1", generation: 2, epoch: 1, policyRev: "p1", deploymentRev: "d1", templateId: "t1" };
   function violated(db: DatabaseSync, cand: string) {
     recordAssignment(db, { runId: "run-iso", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
-    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-iso', 1, 2, 1, ?)").run(NOW + HOUR);
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-iso', 1, 2, 1, ?)").run(Date.now() + HOUR);
   }
 
   it("a late receipt from a fenced attempt is rejected", () => {
@@ -872,8 +872,10 @@ describe("R2-3/4/5 safety route digest, fence run set, audit", () => {
     const res = await safety(app, { signal: "isolation_violation", digest: stable });
     expect(res.body).toMatchObject({ disposition: "suspended" });
     expect(statusOf(db, stable)).toBe("suspended");
-    expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: cand });
+    expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: null });
+    expect(statusOf(db, cand)).toBe("suspended");
     expect(auditCount(db, "%ISOLATION_VIOLATION%")).toBeGreaterThan(0);
+    expect(auditCount(db, "%STALE_PARENT_RELEASE%")).toBe(1);
   });
 
   it("scope_revoked naming the stable suspends it too", async () => {
@@ -896,12 +898,13 @@ describe("R2-3/4/5 safety route digest, fence run set, audit", () => {
     expect(statusOf(db, stable)).toBe("stable");
   });
 
-  it("the fence covers only live runs: no RELEASE_MOVED or terminal ids", () => {
+  it("the fence covers only live runs: a RELEASE_MOVED-style run (expired lease, no receipt) and terminal ids are not stopped", () => {
     const db = openDb();
     const { cand } = canaryCell(db, { percent: 100 });
-    for (const id of ["run-live", "run-dead", "run-done"]) recordAssignment(db, { runId: id, cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
-    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-live', 1, 1, 1, ?)").run(NOW + HOUR);
-    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at, terminal_state) VALUES ('local', 'run-done', 1, 1, 1, ?, 'failed')").run(NOW + HOUR);
+    for (const id of ["run-live", "run-moved", "run-done"]) recordAssignment(db, { runId: id, cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-live', 1, 1, 1, ?)").run(Date.now() + HOUR);
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-moved', 1, 1, 1, ?)").run(Date.now() - HOUR);
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at, terminal_state) VALUES ('local', 'run-done', 1, 1, 1, ?, 'failed')").run(Date.now() + HOUR);
     const stopped: string[] = [];
     applySafety(db, CELL, { isolationViolation: true }, { stop: (id) => stopped.push(id) });
     expect(stopped).toEqual(["run-live"]);
@@ -915,5 +918,58 @@ describe("R2-3/4/5 safety route digest, fence run set, audit", () => {
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((r) => r.actor === "admin")).toBe(true);
     expect(rows.some((r) => r.revision === dep(db).revision)).toBe(true);
+  });
+});
+
+describe("R3 scope revocation, stale canary, candidate path", () => {
+  it("scope_revoked on a cell with only a stable release drops it to the baseline, never the previous release", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    db.prepare("UPDATE achl_release SET status = 'stable' WHERE scope = 'local' AND digest = ?").run(stable); // restorable previous
+    expect(applySafety(db, CELL, { scopeRevoked: true })).not.toBe("none");
+    expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: null });
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(auditCount(db, "%ISOLATION_FALLBACK_RESTORED%")).toBe(0);
+  });
+
+  it("scope_revoked with a stable and a canary drops both, with or without a digest", () => {
+    for (const named of [false, true]) {
+      const db = openDb();
+      const { stable, cand } = canaryCell(db, { percent: 5 });
+      const stopped: string[] = [];
+      recordAssignment(db, { runId: "run-c", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
+      db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-c', 1, 1, 1, ?)").run(Date.now() + HOUR);
+      expect(applySafety(db, CELL, { scopeRevoked: true, ...(named ? { digest: stable } : {}) }, { stop: (id) => stopped.push(id) })).not.toBe("none");
+      expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: null });
+      expect(statusOf(db, stable)).toBe("suspended");
+      expect(statusOf(db, cand)).toBe("suspended");
+      expect(stopped).toEqual(["run-c"]);
+      expect(auditCount(db, "%ISOLATION_FALLBACK_RESTORED%")).toBe(0);
+    }
+  });
+
+  it("scope_revoked on the candidate path suspends through the audited status change and fences its runs", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db, { percent: 5 });
+    db.prepare("UPDATE achl_deployment SET stable_digest = NULL WHERE scope = 'local' AND cell = ?").run(CELL);
+    const stopped: string[] = [];
+    recordAssignment(db, { runId: "run-c", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-c', 1, 1, 1, ?)").run(Date.now() + HOUR);
+    applySafety(db, CELL, { scopeRevoked: true }, { stop: (id) => stopped.push(id) });
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(stopped).toEqual(["run-c"]);
+    expect(auditCount(db, "%SCOPE_REVOKED%")).toBe(2); // the status change (setReleaseStatus) and the deployment revision row
+  });
+
+  it("tick reverts a canary whose parent is no longer the stable release; it cannot promote", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    db.prepare("UPDATE achl_deployment SET stable_digest = NULL WHERE scope = 'local' AND cell = ?").run(CELL);
+    expect(stable).not.toBe(cand);
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: null });
+    expect(auditCount(db, "%STALE_PARENT_RELEASE%")).toBe(2); // status change + deployment clear
   });
 });
