@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Express } from "express";
 import request from "supertest";
 import { WebSocketServer } from "ws";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentConnection, type SocketFactory, type SocketOptions } from "../app/agent.js";
 import { createApp } from "../app/main.js";
 import type { RunService } from "../app/runs.js";
@@ -331,7 +331,9 @@ describe("agent transport and interactions", () => {
     const { sid, done } = await start(h, quick);
     const first = h.sockets[0];
     for (const f of scenario("permission").slice(0, 6)) first.receive(f);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Wait for the deadline to fire rather than sleeping: drive() schedules the expiry timer
+    // asynchronously, so a fixed sleep can start before the 20ms timer exists and lose the race.
+    await vi.waitFor(() => expect(first.sent.some((f) => f.type === "interaction_response")).toBe(true));
 
     expect(first.sent.filter((f) => f.type === "interaction_response")).toEqual([
       expect.objectContaining({ requestId: "int-0", decision: "deny" }),
