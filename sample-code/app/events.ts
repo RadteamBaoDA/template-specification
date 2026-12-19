@@ -12,7 +12,7 @@ export class EventHub {
     readonly store: ProviderStore,
     readonly heartbeatMs = 15_000,
   ) {
-    this.emitter.setMaxListeners(0);
+    this.emitter.setMaxListeners(50);
   }
 
   // Commit first, then wake readers, so a woken reader always finds the row.
@@ -28,6 +28,10 @@ export class EventHub {
 
   readAfter(sessionId: string, seq: number, limit = PAGE_SIZE): StoredEvent[] {
     return this.store.readEvents(sessionId, seq, limit);
+  }
+
+  listenerCount(sessionId: string): number {
+    return this.emitter.listenerCount(sessionId);
   }
 
   subscribe(sessionId: string, listener: () => void): () => void {
@@ -54,6 +58,10 @@ export async function streamEvents(res: Response, hub: EventHub, sessionId: stri
   while (!closed) {
     const page = hub.readAfter(sessionId, cursor);
     if (page.length === 0) {
+      if (hub.store.getSession(sessionId)?.finishedAt != null) {
+        res.end();
+        return;
+      }
       await waitForEvents(res, hub, sessionId, cursor);
       continue;
     }

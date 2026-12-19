@@ -1,10 +1,11 @@
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Express } from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp, type AppOptions } from "../app/main.js";
+import { EventHub, streamEvents } from "../app/events.js";
 import { isLiveRun, type RunService } from "../app/runs.js";
 import { ProviderStore } from "../app/store.js";
 import { ALLOWED_URL, SYNTHETIC_KEY, makeFixture, type Fixture } from "./fixtures.js";
@@ -104,7 +105,7 @@ describe("agent sessions and SSE events", () => {
       headers,
       signal: controller.signal,
     });
-    return { res, reader: new SseReader(res.body!), abort: () => controller.abort() };
+    return { res, reader: new SseReader(res.body ?? new ReadableStream<Uint8Array>({ start: (c) => c.close() })), abort: () => controller.abort() };
   }
 
   beforeEach(() => {
@@ -209,6 +210,7 @@ describe("agent sessions and SSE events", () => {
     expect((await s.reader.event())!.seq).toBe(1);
     s.abort();
     await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((app.locals.hub as EventHub).listenerCount(id)).toBe(0);
 
     expect(runs().append(id, "message.delta", { text: "b" })).toBe(2);
     expect(runs().append(id, "message.delta", { text: "c" })).toBe(3);
@@ -267,5 +269,96 @@ describe("agent sessions and SSE events", () => {
   it("returns 404 for unknown sessions and their event streams", async () => {
     expect((await request(app).get("/api/agent/sessions/missing").set(bearer())).status).toBe(404);
     expect((await request(app).get("/api/agent/sessions/missing/events").set(bearer())).status).toBe(404);
+  });
+
+  it("rejects appends and status changes after finish", () => {
+    const id = sessionWithEvents(1);
+    finishDone(id);
+    const count = () => fx.store.readEvents(id, 0, 100).length;
+    const before = count();
+    expect(() => fx.store.appendEvent(id, "message.delta", {})).toThrowError(expect.objectContaining({ status: 409, code: "already_finished" }));
+    expect(count()).toBe(before);
+    expect(() => fx.store.setStatus(id, "running")).toThrowError(expect.objectContaining({ status: 409 }));
+    expect(isLiveRun(fx.store, id)).toBe(false);
+    expect(count()).toBe(before);
+  });
+
+  it("answers 204 when the cursor is at or past the head of a finished session", async () => {
+    const id = sessionWithEvents(2);
+    finishDone(id);
+    await listen(app);
+    const atHead = await stream(id, { lastEventId: "3" });
+    expect(atHead.res.status).toBe(204);
+    const beyond = await stream(id, { after: "999" });
+    expect(beyond.res.status).toBe(204);
+  });
+
+  it("marks the session failed when startRun rejects, keeping the slot until cleanup", async () => {
+    app = build({ startRun: () => Promise.reject(new Error("boom")) });
+    const sent = await send("work");
+    const id: string = sent.body.id;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const detail = await request(app).get(`/api/agent/sessions/${id}`).set(bearer());
+    expect(detail.body).toMatchObject({ status: "failed", errorCode: "start_failed", cleanup: "pending" });
+    const types = fx.store.readEvents(id, 0, 100).map((e) => e.type);
+    expect(types[types.length - 1]).toBe("run.finished");
+    expect((await send("again")).status).toBe(409);
+    runs().confirmCleanup(id);
+    expect((await send("again")).status).toBe(202);
+  });
+
+  it("validates cursors strictly", async () => {
+    const id = sessionWithEvents(3);
+    finishDone(id);
+    for (const bad of ["0x10", "1e3", "%202%20", "-1", "abc"]) {
+      const r = await request(app).get(`/api/agent/sessions/${id}/events?after=${bad}`).set(bearer());
+      expect(r.status).toBe(422);
+      expect(r.body).toEqual({ error: "invalid_after" });
+    }
+    await listen(app);
+    const s = await stream(id, { lastEventId: "0x10" });
+    expect(await s.reader.readAll()).toEqual([1, 2, 3, 4]);
+  });
+
+  it("uses the higher cursor when Last-Event-ID is lower than after", async () => {
+    const id = sessionWithEvents(4);
+    finishDone(id);
+    await listen(app);
+    const s = await stream(id, { after: "3", lastEventId: "1" });
+    expect(await s.reader.readAll()).toEqual([4, 5]);
+  });
+
+  it("blocks patching a provider pinned by a live session", async () => {
+    expect((await send("work")).status).toBe(202);
+    const res = await request(app).patch(`/api/providers/${providerId}`).set(bearer()).send({ model: "model-b" });
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({ error: "provider_in_use" });
+  });
+
+  it("requires auth on session routes", async () => {
+    expect((await request(app).get("/api/agent/sessions")).status).toBe(401);
+    expect((await request(app).post("/api/agent/sessions").send({ providerId, message: "x" })).status).toBe(401);
+  });
+
+  it("waits for drain before writing more when write reports backpressure", async () => {
+    const id = sessionWithEvents(2);
+    finishDone(id);
+    const hub = app.locals.hub as EventHub;
+    const res = Object.assign(new EventEmitter(), {
+      writes: [] as string[],
+      ended: false,
+      status() { return this; },
+      setHeader() {},
+      flushHeaders() {},
+      write(chunk: string) { this.writes.push(chunk); return this.writes.length > 1; },
+      end() { this.ended = true; },
+    });
+    const done = streamEvents(res as never, hub, id, 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(res.writes.length).toBe(1);
+    res.emit("drain");
+    await done;
+    expect(res.writes.length).toBe(3);
+    expect(res.ended).toBe(true);
   });
 });

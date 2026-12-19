@@ -24,7 +24,13 @@ export class RunService {
     // Fire-and-forget: the run reports its own failures; they never reach the 202 reply.
     void Promise.resolve()
       .then(() => this.startRun(id))
-      .catch(() => undefined);
+      .catch(() => {
+        try {
+          this.finish(id, { outcome: "failed", cleanup: "pending", errorCode: "start_failed" });
+        } catch {
+          // already finished by the run itself
+        }
+      });
     return id;
   }
 
@@ -32,12 +38,12 @@ export class RunService {
     return this.hub.append(sessionId, type, data);
   }
 
-  setStatus(sessionId: string, status: RunStatus): void {
+  setStatus(sessionId: string, status: "starting" | "running" | "waiting" | "cleaning"): void {
     this.store.setStatus(sessionId, status);
     this.hub.notify(sessionId);
   }
 
-  finish(sessionId: string, input: { outcome: string; cleanup: Cleanup; errorCode: string | null }): number {
+  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null }): number {
     const seq = this.store.finish(sessionId, input);
     this.hub.notify(sessionId);
     return seq;
@@ -48,10 +54,11 @@ export class RunService {
   }
 }
 
-function cursorOf(value: unknown): number {
-  if (typeof value !== "string") return 0;
+// undefined/invalid -> null so callers choose between ignoring and rejecting.
+function cursorOf(value: unknown): number | null {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
   const n = Number(value);
-  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  return Number.isSafeInteger(n) ? n : null;
 }
 
 export function sessionRouter(runs: RunService, store: ProviderStore, hub: EventHub): Router {
@@ -95,8 +102,16 @@ export function sessionRouter(runs: RunService, store: ProviderStore, hub: Event
 
   router.get("/:id/events", (req, res) => {
     const id = String(req.params.id);
-    if (!store.getSession(id)) throw new ApiError(404, "not_found");
-    const from = Math.max(cursorOf(req.query.after), cursorOf(req.headers["last-event-id"]));
+    const session = store.getSession(id);
+    if (!session) throw new ApiError(404, "not_found");
+    const after = cursorOf(req.query.after);
+    if (req.query.after !== undefined && after === null) throw new ApiError(422, "invalid_after");
+    const from = Math.max(after ?? 0, cursorOf(req.headers["last-event-id"]) ?? 0);
+    // Finished and nothing left to send: 204 makes EventSource stop reconnecting.
+    if (session.finishedAt !== null && hub.readAfter(id, from, 1).length === 0) {
+      res.status(204).end();
+      return;
+    }
     void streamEvents(res, hub, id, from).catch(() => {
       if (!res.writableEnded) res.destroy();
     });

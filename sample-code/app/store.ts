@@ -231,21 +231,22 @@ export class ProviderStore {
 
   appendEvent(sessionId: string, type: string, data: unknown): number {
     return this.tx(() => {
-      this.sessionRow(sessionId);
+      if (this.sessionRow(sessionId).finished_at !== null) throw new ApiError(409, "already_finished");
       return this.insertEvent(sessionId, type, data);
     });
   }
 
-  setStatus(sessionId: string, status: RunStatus): number {
+  setStatus(sessionId: string, status: "starting" | "running" | "waiting" | "cleaning"): number {
     return this.tx(() => {
       const session = this.sessionRow(sessionId);
+      if (session.finished_at !== null) throw new ApiError(409, "already_finished");
       this.db.prepare("UPDATE sessions SET status = ? WHERE id = ?").run(status, sessionId);
       return this.insertEvent(sessionId, "run.status", { status, cleanup: session.cleanup });
     });
   }
 
   // Terminal state, run.finished and (only when cleanup is done) slot release: one transaction.
-  finish(sessionId: string, input: { outcome: string; cleanup: Cleanup; errorCode: string | null }): number {
+  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null }): number {
     return this.tx(() => {
       const session = this.sessionRow(sessionId);
       if (session.finished_at !== null) throw new ApiError(409, "already_finished");

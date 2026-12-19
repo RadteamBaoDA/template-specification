@@ -106,6 +106,7 @@ export function createApp(
   app.use(errorHandler);
   app.locals.store = store;
   app.locals.runs = runs;
+  app.locals.hub = hub;
   return app;
 }
 
