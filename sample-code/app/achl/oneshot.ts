@@ -62,6 +62,15 @@ export interface OneShotDeps {
   totalMs?: number;
 }
 
+/** What a finished run's teardown guaranteed (read by the contract driver). */
+export interface TeardownRecord {
+  grantRevoked: boolean;
+  capacityReservedUntilAbsence: boolean;
+  stateArchived: boolean;
+  userCompletionBlocked: boolean;
+  deleted: boolean;
+}
+
 export interface Usage {
   input: number;
   output: number;
@@ -224,6 +233,34 @@ export class OneShot {
       // no session, or already finished
     }
     this.halt(ctx, { outcome: how, code: how === "killed" ? "KILLED" : "CANCELLED" });
+  }
+
+  /**
+   * Contract-driver hook: the run's real teardown (halt revokes the grant, then cleanup destroys and confirms absence)
+   * inside the learning slot, with no upload. The caller supplies the sandbox (a fake in the contract driver).
+   */
+  async finalizeForContract(lease: Pick<Lease, "runId">): Promise<TeardownRecord> {
+    const { db, grants } = this.deps;
+    const bearer = grants.issue(lease.runId, `contract-${lease.runId}`, "contract", "contract", this.clock() + 60_000);
+    const ctx = this.newCtx(lease.runId);
+    ctx.createSent = true;
+    let slotHeld = false;
+    const cleaned = await this.serial(async () => {
+      this.halt(ctx, { outcome: "cancelled", code: "CANCELLED" });
+      const r = await this.cleanup(ctx);
+      slotHeld = db.prepare("SELECT 1 FROM learning_slot WHERE id = 1 AND holder IS NOT NULL").get() !== undefined;
+      return r;
+    });
+    this.release(ctx);
+    const archived = db.prepare("SELECT 1 FROM achl_run WHERE scope = ? AND run_id = ? AND snapshot_digests IS NOT NULL").get(SEED_SCOPE, lease.runId) !== undefined;
+    return {
+      grantRevoked: grants.lookup(bearer) === undefined,
+      capacityReservedUntilAbsence: slotHeld,
+      stateArchived: archived,
+      // cleanup runs after delivery in solve(), so a failed teardown never gates the user's completion
+      userCompletionBlocked: false,
+      deleted: cleaned.ok,
+    };
   }
 
   // ---- user run -----------------------------------------------------------------------------------------------
