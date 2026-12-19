@@ -4,14 +4,19 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
 import { loadSettings, sandboxClientConfig, type Settings } from "./config.js";
+import type { DatabaseSync } from "node:sqlite";
 import { mountStatic } from "./static.js";
 import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
 import { openAchlDb } from "./achl/db.js";
+import { seedAchl } from "./achl/fixtures.js";
+import { OneShot, type Bridge, type UserRunInput } from "./achl/oneshot.js";
+import { seedBaselineReleases } from "./achl/releases.js";
+import { achlRouter, rawUpload } from "./achl/routes.js";
 import { achlPolicy } from "./achl/routes-policy.js";
 import { errorHandler, providerRouter } from "./providers.js";
-import { createSandboxClient, type SandboxClient } from "./sandbox.js";
+import { createCheckerSandbox, createSandboxClient, type CheckerSandbox, type SandboxClient } from "./sandbox.js";
 import type { SocketFactory } from "./agent.js";
 import { isLiveRun, RunLifecycle, RunService, sessionRouter } from "./runs.js";
 import { ProviderStore } from "./store.js";
@@ -25,8 +30,11 @@ export interface AppOptions {
   interactionDeadlineMs?: number;
   // React build directory; false disables. Default: <sample-code>/web/dist when it exists.
   staticDir?: string | false;
+  // ACHL user API: the learning database and the starter of a verified run. Absent: every /api/achl route answers 503.
+  achl?: { db: DatabaseSync; start: (input: UserRunInput) => Promise<void> };
 }
 
+const SEED_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../achl-seed");
 const DEFAULT_WEB_DIST = resolve(dirname(fileURLToPath(import.meta.url)), "../web/dist");
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -108,10 +116,13 @@ export function createApp(
     }
     next();
   });
+  // Raw, 20 MiB: only the ACHL upload. Registered before the JSON parser, which then skips the already-read body.
+  app.post("/api/achl/files", rawUpload());
   app.use("/api", parseJson);
 
   app.use("/api/providers", providerRouter(store, settings));
   app.use("/api/agent/sessions", sessionRouter(runs, store, hub));
+  app.use("/api/achl", achlRouter({ settings, store, achl: options.achl ?? null }));
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "not_found" });
   });
@@ -127,6 +138,8 @@ export function createApp(
 export interface StartDeps {
   // Tests inject a fake; production builds the OpenSandbox client from settings.
   sandbox?: SandboxClient;
+  checker?: CheckerSandbox;
+  bridgeFactory?: () => Bridge;
   socketFactory?: SocketFactory;
   clock?: () => number;
   retryMs?: number;
@@ -143,17 +156,20 @@ export function startServers(
 ): { close: () => Promise<void>; servers: Server[] } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   let lifecycle!: RunLifecycle;
+  let oneshot: OneShot | null = null;
+  const achlDb = settings.achlEnabled ? openAchlDb(settings.dbPath) : null;
   const app = createApp(settings, store, {
     startRun: (id) => lifecycle.startRun(id),
-    stopRun: (id) => lifecycle.stop(id),
+    // Verified runs are driven by the one-shot, not by RunLifecycle.
+    stopRun: (id) => (store.getSession(id)?.profile === "achl" && oneshot ? oneshot.stop(id) : lifecycle.stop(id)),
+    achl: achlDb ? { db: achlDb, start: (input) => (oneshot ? oneshot.startUserRun(input) : Promise.resolve()) } : undefined,
   });
+  const sandbox = deps.sandbox ?? createSandboxClient(sandboxClientConfig(settings));
   lifecycle = new RunLifecycle({
     store,
     runs: app.locals.runs as RunService,
     grants,
-    sandbox:
-      deps.sandbox ??
-      createSandboxClient(sandboxClientConfig(settings)),
+    sandbox,
     proxyBaseUrl: settings.proxyPublicUrl,
     socketFactory: deps.socketFactory,
     clock: deps.clock,
@@ -164,8 +180,28 @@ export function startServers(
   // Interrupted runs are settled and admission stays closed for their slots before anything listens.
   void lifecycle.recover().catch(() => undefined);
   const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
-  const live = isLive ?? ((runId: string) => isLiveRun(store, runId));
-  const achlDb = settings.achlEnabled ? openAchlDb(settings.dbPath) : null;
+  if (achlDb) {
+    seedAchl(achlDb, SEED_ROOT);
+    seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage });
+    let realChecker: CheckerSandbox | null = null;
+    const base = sandboxClientConfig(settings);
+    // The checker must not reach the management plane, the proxy or the gateway; built on first use.
+    const checker: CheckerSandbox = deps.checker ?? {
+      run: (input, signal) =>
+        (realChecker ??= createCheckerSandbox({
+          domain: settings.openSandboxDomain,
+          apiKey: settings.openSandboxApiKey,
+          protocol: settings.openSandboxProtocol,
+          image: settings.checkerImage,
+          probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
+        })).run(input, signal),
+    };
+    oneshot = new OneShot({
+      db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
+      clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
+    });
+  }
+  const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
   const proxy = createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb) }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
   const close = async () => {
