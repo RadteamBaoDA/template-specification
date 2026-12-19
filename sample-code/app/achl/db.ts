@@ -181,8 +181,12 @@ export function openAchlDb(path: string): DatabaseSync {
 }
 
 // Runs fn inside BEGIN IMMEDIATE ... COMMIT; any throw rolls back and rethrows.
+// Nested calls join the open transaction: the outermost one commits or rolls back for all of them.
+const inTx = new WeakSet<DatabaseSync>();
 export function tx<T>(db: DatabaseSync, fn: () => T): T {
+  if (inTx.has(db)) return fn();
   db.exec("BEGIN IMMEDIATE");
+  inTx.add(db);
   try {
     const result = fn();
     db.exec("COMMIT");
@@ -194,6 +198,21 @@ export function tx<T>(db: DatabaseSync, fn: () => T): T {
       // keep the original error
     }
     throw err;
+  } finally {
+    inTx.delete(db);
+  }
+}
+
+// True when the file already holds the ACHL schema (the audit table), without creating anything.
+export function hasAchlSchema(path: string): boolean {
+  let probe: DatabaseSync | undefined;
+  try {
+    probe = new DatabaseSync(path, { readOnly: true });
+    return probe.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'achl_audit'").get() !== undefined;
+  } catch {
+    return false;
+  } finally {
+    probe?.close();
   }
 }
 

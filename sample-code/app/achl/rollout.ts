@@ -1,7 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { TOKEN_EDGES } from "./projector.js";
-import { RELEASE_SCOPE, audit, casDeployment, getRelease, setReleaseStatus } from "./releases.js";
+import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, setReleaseStatus } from "./releases.js";
+
+// The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
+export const EMERGENCY_KEY = "emergency_off";
+export const isEmergencyOff = (db: DatabaseSync): boolean => db.prepare("SELECT 1 FROM achl_meta WHERE key = ?").get(EMERGENCY_KEY) !== undefined;
 
 // Canary stages (FR-REL-03). A stage advances only when its gates pass; the deployment moves by compare-and-swap.
 export const STAGES = [5, 20, 50, 100] as const;
@@ -24,6 +28,8 @@ export interface StageInput {
   p95Ratio: number;
   tokenRatio: number;
   missingCheckDelta: number;
+  // No day-bucket rows for an arm that completed runs: the projector is down or lagging.
+  monitoringMissing?: boolean;
 }
 export interface StageDecision {
   disposition: "reverted" | "hold" | "stage_advance_eligible";
@@ -36,6 +42,9 @@ export function evaluateStage(live: StageInput, profile: StageProfile): StageDec
   if (live.stableRate - live.candidateRate > QUALITY_DECLINE + 1e-9) return { disposition: "reverted", reason: "QUALITY_DECLINE_GT_3PP" };
   const countsShort = live.completedCandidate < min.runs || live.completedStable < min.runs;
   if (live.hoursAtStage >= MAX_STAGE_HOURS && countsShort) return { disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" };
+  if (live.monitoringMissing) {
+    return live.hoursAtStage >= MAX_STAGE_HOURS ? { disposition: "reverted", reason: "MONITORING_MISSING_7D" } : { disposition: "hold", reason: "MONITORING_MISSING" };
+  }
   if (live.p95Ratio > RATIO_LIMIT || live.tokenRatio > RATIO_LIMIT || live.missingCheckDelta > 0) {
     return { disposition: "hold", reason: "RESOURCE_OR_MISSING_GUARDRAIL" };
   }
@@ -90,15 +99,22 @@ interface ArmSignal {
   known: number;
   sum: number;
   missing: number;
+  runs: number;
 }
 
-// Live signals from the day buckets of the stage window. Buckets are day-granular, so the window starts at its UTC day.
-function bucketSignals(db: DatabaseSync, cell: string, cand: string, stable: string | null, sinceMs: number): { p95Ratio: number; tokenRatio: number; missingCheckDelta: number } {
+// Live signals from the day buckets of the stage window. Buckets are day-granular, so the window starts at its UTC day
+// (runs from earlier that day are included: an accepted approximation). Only user-origin traffic counts: eval and sweep
+// runs of the stable release must not stand in for contemporaneous user traffic.
+// tokenRatio is the ratio of mean tokens per usage-known run (bucket sums). p95 stays histogram-based: the bins are
+// 1k/4k/16k/64k/128k, so p95Ratio only moves when the p95 bin changes (open point: finer bins).
+function bucketSignals(
+  db: DatabaseSync, cell: string, cand: string, stable: string | null, sinceMs: number, completed: { candidate: number; stable: number },
+): { p95Ratio: number; tokenRatio: number; missingCheckDelta: number; monitoringMissing: boolean } {
   const day = new Date(sinceMs).toISOString().slice(0, 10);
   const rows = db
     .prepare(
       `SELECT release_digest, code, runs, usage_known_runs, sum_value, histogram FROM achl_bucket
-        WHERE scope = ? AND cell = ? AND release_digest IN (?, ?) AND day >= ?`,
+        WHERE scope = ? AND cell = ? AND release_digest IN (?, ?) AND day >= ? AND origin IN ('user', 'synthetic_traffic')`,
     )
     .all(RELEASE_SCOPE, cell, cand, stable ?? "", day) as {
     release_digest: string;
@@ -109,9 +125,10 @@ function bucketSignals(db: DatabaseSync, cell: string, cand: string, stable: str
     histogram: string | null;
   }[];
   const arm = (digest: string | null): ArmSignal => {
-    const a: ArmSignal = { hist: new Array<number>(BIN_TOKENS.length).fill(0), known: 0, sum: 0, missing: 0 };
+    const a: ArmSignal = { hist: new Array<number>(BIN_TOKENS.length).fill(0), known: 0, sum: 0, missing: 0, runs: 0 };
     for (const r of rows) {
       if (r.release_digest !== digest) continue;
+      a.runs += r.runs;
       if (r.code === "CHECK_UNAVAILABLE") a.missing += r.runs;
       a.known += r.usage_known_runs;
       a.sum += r.sum_value;
@@ -136,11 +153,16 @@ function bucketSignals(db: DatabaseSync, cell: string, cand: string, stable: str
   const si = s ? p95(s.hist) : -1;
   const p95Ratio = ci >= 0 && si >= 0 ? BIN_TOKENS[ci]! / BIN_TOKENS[si]! : 1;
   const tokenRatio = s && c.known > 0 && s.known > 0 && s.sum > 0 ? c.sum / c.known / (s.sum / s.known) : 1;
-  return { p95Ratio, tokenRatio, missingCheckDelta: c.missing - (s?.missing ?? 0) };
+  // Rates, not counts: at a 5 % split the arms differ in size by an order of magnitude.
+  const delta = (c.runs > 0 ? c.missing / c.runs : 0) - (s && s.runs > 0 ? s.missing / s.runs : 0);
+  const monitoringMissing = (completed.candidate > 0 && c.runs === 0) || (stable !== null && completed.stable > 0 && (s?.runs ?? 0) === 0);
+  return { p95Ratio, tokenRatio, missingCheckDelta: delta > 1e-9 ? delta : 0, monitoringMissing };
 }
 
 export type Disposition = "suspended" | "reverted" | "none";
 export interface SafetySignal {
+  // Names the violating release when it is the stable one (default: the candidate, else the stable).
+  digest?: string;
   scopeRevoked?: boolean;
   isolationViolation?: boolean;
   emergencyRollbackRequested?: boolean;
@@ -177,12 +199,45 @@ function activeRuns(db: DatabaseSync, cell: string, digest: string): string[] {
 }
 
 // Synchronous and self-contained: one SQLite transaction, no queue, no cache. Resolve reads the database on every call.
+// Fences the attempts still running a release: the epoch moves, so a late receipt from them is STALE_EPOCH.
+// A run with no achl_run row has no lease to fence here; its grant is revoked by the caller's fence.
+function fenceRuns(db: DatabaseSync, runs: string[]): void {
+  for (const runId of runs) {
+    db.prepare("UPDATE achl_run SET terminal_state = 'fenced', lease_owner = NULL, epoch = epoch + 1 WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(RELEASE_SCOPE, runId);
+  }
+}
+
+// Deployment changes here bypass casDeployment on purpose: a safety action always wins, and the revision bump invalidates
+// any in-flight compare-and-set (an operator or tick holding the old revision fails and retries).
 export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fence: Fence = {}): Disposition {
   if (!s.isolationViolation && !s.emergencyRollbackRequested && !s.scopeRevoked) return "none";
-  const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
-    | { candidate_digest: string | null }
+  const dep = db.prepare("SELECT candidate_digest, stable_digest, previous_stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
+    | { candidate_digest: string | null; stable_digest: string | null; previous_stable_digest: string | null }
     | undefined;
-  const digest = dep?.candidate_digest ?? null;
+  if (!dep) return "none";
+  // A violating stable release (no candidate, or named by the signal) is suspended at once; the cell falls back to a
+  // clean previous release or to none.
+  if (s.isolationViolation && dep.stable_digest !== null && (dep.candidate_digest === null || s.digest === dep.stable_digest)) {
+    const stableDigest = dep.stable_digest;
+    const runs = activeRuns(db, cell, stableDigest);
+    tx(db, () => {
+      if (getRelease(db, stableDigest)?.status === "stable") setReleaseStatus(db, stableDigest, "suspended", "system", ["ISOLATION_VIOLATION"]);
+      const prev = dep.previous_stable_digest;
+      let next: string | null = null;
+      if (prev !== null && restorable(db, prev)) {
+        setReleaseStatus(db, prev, "stable", "system", ["ISOLATION_FALLBACK_RESTORED"]);
+        next = prev;
+      }
+      db.prepare("UPDATE achl_deployment SET stable_digest = ?, previous_stable_digest = NULL, revision = revision + 1 WHERE scope = ? AND cell = ?").run(next, RELEASE_SCOPE, cell);
+      fenceRuns(db, runs);
+    });
+    for (const runId of runs) {
+      fence.revoke?.(runId);
+      fence.stop?.(runId);
+    }
+    return "suspended";
+  }
+  const digest = dep.candidate_digest;
   if (digest === null) return "none";
   const reason = s.isolationViolation ? "ISOLATION_VIOLATION" : s.emergencyRollbackRequested ? "EMERGENCY_ROLLBACK" : "SCOPE_REVOKED";
   const runs = s.isolationViolation ? activeRuns(db, cell, digest) : [];
@@ -192,9 +247,7 @@ export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fen
     db.prepare(
       "UPDATE achl_deployment SET candidate_digest = NULL, percent = 0, stage_started_at = NULL, revision = revision + 1 WHERE scope = ? AND cell = ?",
     ).run(RELEASE_SCOPE, cell);
-    for (const runId of runs) {
-      db.prepare("UPDATE achl_run SET terminal_state = 'fenced', lease_owner = NULL WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(RELEASE_SCOPE, runId);
-    }
+    fenceRuns(db, runs);
   });
   for (const runId of runs) {
     fence.revoke?.(runId);
@@ -203,15 +256,44 @@ export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fen
   return s.isolationViolation ? "suspended" : "reverted";
 }
 
+// One transaction, compare-and-set first: a lost race changes no release status (never two stable releases).
 function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
-  if (getRelease(db, digest)?.status === "canary") setReleaseStatus(db, digest, "stable", "system", ["CANARY_PROMOTED"]);
-  const r = casDeployment(db, d.cell, d.revision, { stableDigest: digest, previousStableDigest: d.stable_digest, candidateDigest: null, percent: 0, stageStartedAt: null });
-  if (!r.ok) return false;
-  if (d.stable_digest && d.stable_digest !== digest && getRelease(db, d.stable_digest)?.status === "stable") {
-    setReleaseStatus(db, d.stable_digest, "retired", "system", ["SUPERSEDED"]);
+  return tx(db, () => {
+    const r = casDeployment(db, d.cell, d.revision, { stableDigest: digest, previousStableDigest: d.stable_digest, candidateDigest: null, percent: 0, stageStartedAt: null });
+    if (!r.ok) return false;
+    if (getRelease(db, digest)?.status === "canary") setReleaseStatus(db, digest, "stable", "system", ["CANARY_PROMOTED"]);
+    if (d.stable_digest && d.stable_digest !== digest && getRelease(db, d.stable_digest)?.status === "stable") {
+      setReleaseStatus(db, d.stable_digest, "retired", "system", ["SUPERSEDED"]);
+    }
+    audit(db, { actor: "system", reasons: ["STAGE_PROMOTED_STABLE"], digests: [digest], revision: r.revision });
+    return true;
+  });
+}
+
+// An R0/R1 release that qualified (status candidate) enters the 5 % stage of its cell; one canary per cell, oldest first.
+// R2 stays in review until an approver approves it. A rejected or suspended digest is never admitted.
+function admitCandidates(db: DatabaseSync, now: number): number {
+  const rows = db
+    .prepare("SELECT digest, cell FROM achl_release WHERE scope = ? AND status = 'candidate' AND risk_class IN ('R0', 'R1') AND cell <> ? ORDER BY created_at, digest")
+    .all(RELEASE_SCOPE, GENERAL_CELL) as { digest: string; cell: string }[];
+  let n = 0;
+  const busy = new Set<string>();
+  for (const r of rows) {
+    if (busy.has(r.cell) || !admitCandidate(db, r.digest)) continue;
+    const d = db.prepare("SELECT revision, candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
+      | { revision: number; candidate_digest: string | null }
+      | undefined;
+    busy.add(r.cell);
+    if (d?.candidate_digest) continue;
+    const admitted = tx(db, () => {
+      const cas = casDeployment(db, r.cell, d?.revision ?? 0, { candidateDigest: r.digest, percent: STAGES[0], stageStartedAt: now });
+      if (!cas.ok) return false;
+      setReleaseStatus(db, r.digest, "canary", "system", ["CANARY_ADMITTED"]);
+      return true;
+    });
+    if (admitted) n++;
   }
-  audit(db, { actor: "system", reasons: ["STAGE_PROMOTED_STABLE"], digests: [digest], revision: r.revision });
-  return true;
+  return n;
 }
 
 // A candidate whose release is no longer canary is cleared from the deployment; a canary that fails a gate is suspended first.
@@ -228,6 +310,7 @@ function suspendCandidate(db: DatabaseSync, d: DepRow, digest: string, reason: s
 // Every 60 s (startRollout): evaluates each canary against the contemporaneous stable and moves the deployment by CAS.
 // Only one writer wins a revision; a conflict is retried on the next tick.
 export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number } {
+  if (isEmergencyOff(db)) return { acted: 0 }; // the emergency switch: no writers
   const rows = db
     .prepare(
       "SELECT cell, revision, stable_digest, candidate_digest, previous_stable_digest, percent, stage_started_at, threshold_profile FROM achl_deployment WHERE scope = ? AND candidate_digest IS NOT NULL",
@@ -252,7 +335,7 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
     const since = d.stage_started_at ?? now;
     const c = ledgerFor(db, d.cell, digest, since);
     const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since) : { assigned: 0, verified: 0, cancelled: 0, failed: 0, absent: 0 };
-    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since);
+    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.assigned - c.absent, stable: s.assigned - s.absent });
     const decision = evaluateStage(
       {
         hoursAtStage: (now - since) / HOUR,
@@ -263,6 +346,7 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
         p95Ratio: sig.p95Ratio,
         tokenRatio: sig.tokenRatio,
         missingCheckDelta: sig.missingCheckDelta + (c.absent > 0 ? 1 : 0),
+        monitoringMissing: sig.monitoringMissing,
       },
       profile,
     );
@@ -283,7 +367,7 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
       }
     }
   }
-  return { acted };
+  return { acted: acted + admitCandidates(db, now) };
 }
 
 // Starts the 60 s rollout timer. Unref'd, so it never keeps the process alive; a failed pass is counted and retried next tick.
@@ -325,8 +409,8 @@ export function revertDeployments(db: DatabaseSync): void {
     }
     if (stable !== null && statusOf(stable) !== "stable") {
       reasons.push("ERASE_STABLE_REVERTED");
-      if (previous !== null && statusOf(previous) === "retired") {
-        db.prepare("UPDATE achl_release SET status = 'stable' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, previous);
+      if (previous !== null && restorable(db, previous)) {
+        setReleaseStatus(db, previous, "stable", "system", ["ERASE_FALLBACK_RESTORED"]);
         stable = previous;
         previous = null;
       } else {

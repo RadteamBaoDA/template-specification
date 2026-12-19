@@ -344,7 +344,8 @@ export function audit(db: DatabaseSync, entry: AuditEntry): void {
 }
 
 // Allowed status edges (FR-REL-04). `rejected` is terminal. A suspended release leaves suspension only through
-// reactivateRelease, which needs an explicit admin approval. `retired` returns to `stable` only as a rollback.
+// reactivateRelease, which needs an explicit admin approval. `retired` returns to `stable` only as a rollback, and only
+// when restorable() holds (no revoked item, lineage intact); revokeItem and erasure suspend retired releases too.
 export const TRANSITIONS: Record<ReleaseStatus, readonly ReleaseStatus[]> = {
   candidate: ["evaluating", "held", "review", "rejected", "canary", "stable", "suspended"],
   evaluating: ["held", "review", "rejected", "canary", "suspended"],
@@ -353,7 +354,7 @@ export const TRANSITIONS: Record<ReleaseStatus, readonly ReleaseStatus[]> = {
   canary: ["stable", "suspended"],
   stable: ["retired", "suspended"],
   retired: ["stable"],
-  suspended: ["retired"],
+  suspended: [],
   rejected: [],
 };
 
@@ -378,10 +379,30 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
   });
 }
 
-// Marks the item revoked and suspends every live release that references it. Held, rejected, suspended
-// and retired releases keep their status.
+// True when a retired release may serve again (rollback or erasure fallback): every item still approved, the study and
+// evaluation evidence still present, and no suspended ancestor.
+export function restorable(db: DatabaseSync, digest: string): boolean {
+  const r = getRelease(db, digest);
+  if (!r || r.status !== "retired") return false;
+  for (const id of r.itemIds) {
+    const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
+    if (!it || it.status === "revoked" || it.status === "suspended") return false;
+  }
+  if (r.studyId !== null && db.prepare("SELECT 1 FROM achl_study WHERE id = ?").get(r.studyId) === undefined) return false;
+  if (r.evaluationId !== null && db.prepare("SELECT 1 FROM achl_evaluation WHERE id = ?").get(r.evaluationId) === undefined) return false;
+  for (let p = r.parent, hops = 0; p !== null && hops < 100; hops++) {
+    const parent = getRelease(db, p);
+    if (!parent) break;
+    if (parent.status === "suspended") return false;
+    p = parent.parent;
+  }
+  return true;
+}
+
+// Marks the item revoked and suspends every release that references it, retired ones included (a rollback must never
+// serve a revoked item). Held and rejected releases keep their status.
 // ponytail: linear scan of all releases in scope; add an item_ids index if the release count grows.
-const SUSPENDABLE = ["candidate", "evaluating", "review", "canary", "stable"];
+const SUSPENDABLE = ["candidate", "evaluating", "review", "canary", "stable", "retired"];
 export function revokeItem(db: DatabaseSync, itemId: string): void {
   tx(db, () => {
     db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE scope = ? AND item_ref = ?").run(RELEASE_SCOPE, itemId);

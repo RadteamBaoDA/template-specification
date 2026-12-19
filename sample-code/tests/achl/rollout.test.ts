@@ -6,18 +6,21 @@ import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApp, type Settings } from "../../app/main.js";
+import { createApp, startServers, type Settings } from "../../app/main.js";
 import { GrantStore } from "../../app/proxy.js";
 import { ProviderStore } from "../../app/store.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { acquire, cancelHolder, release as releaseSlot } from "../../app/achl/learning-slot.js";
 import { resolveRelease, recordAssignment } from "../../app/achl/resolve.js";
-import { casDeployment, cellKey, getRelease, registerCell, setReleaseStatus, type CellIdentity } from "../../app/achl/releases.js";
+import { casDeployment, cellKey, getRelease, registerCell, revokeItem, setReleaseStatus, type CellIdentity } from "../../app/achl/releases.js";
+import { EventLedger, commitReceipt, type Lease } from "../../app/achl/receipt.js";
+import { achlPolicy } from "../../app/achl/routes-policy.js";
+import { onCancel } from "../../app/achl/learning-slot.js";
 import { enforce } from "../../app/achl/retention.js";
 import { erase } from "../../app/achl/retention.js";
-import { admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, tick } from "../../app/achl/rollout.js";
-import { authorize, ROLE_ACTIONS } from "../../app/achl/admin.js";
+import { admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
+import { authorize, roleOf, ROLE_ACTIONS } from "../../app/achl/admin.js";
 import { OFFICE, OFFICE_CELL, addItem, create, mkDraft, registerOffice } from "./release-helpers.js";
 import type { PackageManifest } from "../../app/achl/packages.js";
 
@@ -29,7 +32,9 @@ const TOKEN = randomBytes(24).toString("hex");
 
 const dirs: string[] = [];
 const dbs: DatabaseSync[] = [];
+const stores: ProviderStore[] = [];
 afterEach(() => {
+  for (const st of stores.splice(0)) st.close();
   for (const d of dbs.splice(0)) d.close();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
@@ -100,6 +105,25 @@ const dep = (db: DatabaseSync) =>
     stage_started_at: number | null;
   };
 const statusOf = (db: DatabaseSync, digest: string) => getRelease(db, digest)?.status;
+
+// Day buckets of the stage window. `ok` verified runs and `missing` CHECK_UNAVAILABLE runs for one arm and origin.
+function bucket(db: DatabaseSync, digest: string, o: { ok?: number; missing?: number; origin?: string; at?: number; sum?: number }): void {
+  const day = new Date(o.at ?? NOW - 20 * HOUR).toISOString().slice(0, 10);
+  const origin = o.origin ?? "user";
+  const put = (code: string, outcome: string, n: number): void => {
+    if (n === 0) return;
+    const hist = [0, n, 0, 0, 0];
+    db.prepare(
+      "INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram, revision) VALUES ('local', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    ).run(CELL, digest, origin, day, code, outcome, n, n, o.sum ?? n * 1000, JSON.stringify(hist));
+  };
+  put("OK", "verified", o.ok ?? 0);
+  put("CHECK_UNAVAILABLE", "failed", o.missing ?? 0);
+}
+const okBuckets = (db: DatabaseSync, cand: string, stable: string): void => {
+  bucket(db, cand, { ok: 100 });
+  bucket(db, stable, { ok: 100 });
+};
 
 const stageLive = (over: Partial<Parameters<typeof evaluateStage>[0]> = {}) => ({
   hoursAtStage: 30,
@@ -251,7 +275,7 @@ describe("rejected and suspended releases", () => {
 describe("retention keeps the rollout window", () => {
   it("keeps assignments of a live canary past 7 days and expires the rest", () => {
     const db = openDb();
-    const { cand } = canaryCell(db, { percent: 20 });
+    const { cand } = canaryCell(db, { percent: 20, stageStartedAt: NOW - 9 * DAY });
     recordAssignment(db, { runId: "keep-1", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
     db.prepare("UPDATE achl_assignment SET assigned_at = ? WHERE run_id = 'keep-1'").run(NOW - 8 * DAY);
     recordAssignment(db, { runId: "drop-1", cell: CELL, digest: "gone-digest", arm: "candidate", bucket: 1, origin: "user" });
@@ -269,6 +293,7 @@ describe("tick", () => {
     const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
     runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
     runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
     tick(db, NOW);
     expect(dep(db)).toMatchObject({ percent: 20, candidate_digest: cand, stage_started_at: NOW });
   });
@@ -395,5 +420,415 @@ describe("emergency switch and admin API", () => {
     expect(res.status).toBe(200);
     expect(statusOf(db, cand)).toBe("suspended");
     expect(dep(db).candidate_digest).toBeNull();
+  });
+});
+
+// ---- fix round 1 -------------------------------------------------------------------------------------------------
+
+function mkAdmin(opts: { grants?: GrantStore; fence?: Fence; readOnly?: boolean; enabled?: boolean } = {}) {
+  const d = mkdtempSync(join(tmpdir(), "achl-r1-"));
+  dirs.push(d);
+  DATA = d;
+  const settings: Settings = {
+    operatorToken: TOKEN, masterKey: randomBytes(32), dbPath: join(d, "t.sqlite"), allowedBaseUrls: [], trustedLocalUrls: [],
+    proxyHost: "127.0.0.1", proxyPort: 0, mgmtPort: 0, mgmtProbeExtra: [], openSandboxDomain: "127.0.0.1:8080", openSandboxProtocol: "http",
+    sandboxImage: "img", proxyPublicUrl: "http://host.docker.internal:8788/v1", achlEnabled: opts.enabled ?? true, learnerPort: 0, learnerToken: null,
+    thresholdProfile: "local", achlImage: "agent-sample-achl:local", checkerImage: "chk", dataDir: d,
+  };
+  const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+  stores.push(store);
+  const db = openAchlDb(settings.dbPath);
+  dbs.push(db);
+  seedAchl(db, SEED_ROOT);
+  for (const [id, kind] of [["workbuddy_office-base@1", "prompt"], ["workbook-enumerate@1", "skill"], ["workbook-reconcile@1", "skill"]]) addItem(db, id, kind);
+  registerOffice(db);
+  const app = createApp(settings, store, { staticDir: false, achl: { db, start: async () => undefined, grants: opts.grants, fence: opts.fence, readOnly: opts.readOnly } });
+  return { settings, db, app };
+}
+const AUTH = { Authorization: `Bearer ${TOKEN}` };
+
+// Promotes the canary: cand is stable, the old stable is retired and recorded as the previous stable.
+function promoteCand(db: DatabaseSync, stable: string, cand: string): void {
+  setReleaseStatus(db, cand, "stable", "test", []);
+  setReleaseStatus(db, stable, "retired", "test", []);
+  const r = casDeployment(db, CELL, dep(db).revision, { stableDigest: cand, previousStableDigest: stable, candidateDigest: null, percent: 0, stageStartedAt: null });
+  if (!r.ok) throw new Error("promote cas failed");
+}
+const auditCount = (db: DatabaseSync, like = "%"): number =>
+  (db.prepare("SELECT COUNT(*) AS n FROM achl_audit WHERE reasons LIKE ? OR digests LIKE ?").get(like, like) as { n: number }).n;
+
+describe("R1-1 revoked content is never restored", () => {
+  it("revokeItem suspends a retired release and rollback to it is refused", async () => {
+    const { db, app } = mkAdmin();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    revokeItem(db, "workbook-enumerate@1");
+    expect(statusOf(db, stable)).toBe("suspended");
+    const res = await request(app).post(`/api/achl/admin/cells/${CELL}/rollback`).set(AUTH).send({ expectedRevision: dep(db).revision });
+    expect(res.status).toBe(409);
+    expect(dep(db).stable_digest).toBe(cand);
+    expect(statusOf(db, cand)).toBe("stable");
+  });
+
+  it("a retired release with a revoked item (raw) or erased lineage is refused too", async () => {
+    const { db, app } = mkAdmin();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-enumerate@1'").run();
+    let res = await request(app).post(`/api/achl/admin/cells/${CELL}/rollback`).set(AUTH).send({ expectedRevision: dep(db).revision });
+    expect(res.status).toBe(409);
+    expect(statusOf(db, stable)).toBe("retired");
+    db.prepare("UPDATE achl_catalog_item SET status = 'approved' WHERE item_ref = 'workbook-enumerate@1'").run();
+    db.prepare("UPDATE achl_release SET study_id = 'ghost-study' WHERE digest = ?").run(stable);
+    res = await request(app).post(`/api/achl/admin/cells/${CELL}/rollback`).set(AUTH).send({ expectedRevision: dep(db).revision });
+    expect(res.status).toBe(409);
+    expect(statusOf(db, stable)).toBe("retired");
+  });
+
+  it("suspended never goes to retired", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db);
+    setReleaseStatus(db, cand, "suspended", "test", []);
+    expect(() => setReleaseStatus(db, cand, "retired", "test", [])).toThrow(/illegal release transition/);
+  });
+
+  it("erasure fallback never resurrects a revoked or suspended previous release", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    db.prepare("UPDATE achl_release SET status = 'suspended' WHERE digest = ?").run(cand);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-enumerate@1'").run();
+    revertDeployments(db);
+    expect(dep(db).stable_digest).toBeNull();
+    expect(statusOf(db, stable)).toBe("retired");
+  });
+
+  it("erasure fallback to a clean previous release goes through the audited status change", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    db.prepare("UPDATE achl_release SET status = 'suspended' WHERE digest = ?").run(cand);
+    revertDeployments(db);
+    expect(dep(db).stable_digest).toBe(stable);
+    expect(statusOf(db, stable)).toBe("stable");
+    expect((db.prepare("SELECT COUNT(*) AS n FROM achl_audit WHERE reasons LIKE '%ERASE_FALLBACK_RESTORED%' AND digests LIKE ?").get(`%${stable}%`) as { n: number }).n).toBe(1);
+  });
+
+  it("a clean stable rollback works, suspends the replaced release and is atomic on a stale revision", async () => {
+    const { db, app } = mkAdmin();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    const stale = await request(app).post(`/api/achl/admin/cells/${CELL}/rollback`).set(AUTH).send({ expectedRevision: dep(db).revision + 5 });
+    expect(stale.status).toBe(409);
+    expect(statusOf(db, stable)).toBe("retired");
+    expect(statusOf(db, cand)).toBe("stable");
+    const ok = await request(app).post(`/api/achl/admin/cells/${CELL}/rollback`).set(AUTH).send({ expectedRevision: dep(db).revision });
+    expect(ok.body).toMatchObject({ outcome: "stable_rolled_back" });
+    expect(statusOf(db, stable)).toBe("stable");
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(dep(db).stable_digest).toBe(stable);
+  });
+});
+
+describe("R1-2 isolation fencing", () => {
+  const LEASE: Lease = { runId: "run-iso", attempt: 1, allocation: "a1", generation: 2, epoch: 1, policyRev: "p1", deploymentRev: "d1", templateId: "t1" };
+  function violated(db: DatabaseSync, cand: string) {
+    recordAssignment(db, { runId: "run-iso", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-iso', 1, 2, 1, ?)").run(NOW + HOUR);
+  }
+
+  it("a late receipt from a fenced attempt is rejected", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db, { percent: 100 });
+    violated(db, cand);
+    expect(applySafety(db, CELL, { isolationViolation: true })).toBe("suspended");
+    const ledger = new EventLedger(LEASE);
+    ledger.accept({ seq: 1, generation: 2, epoch: 1, digest: "d1" });
+    const r = commitReceipt(db, {
+      lease: LEASE, ledger, outcome: "verified", code: "OK", firstCode: null,
+      projection: { schema: 1, turns: 2, toolCalls: 3, inputTokens: 100, outputTokens: 20, usageKnown: true }, deletionConfirmed: true,
+    });
+    expect(r.reasonCodes).toEqual(["STALE_EPOCH"]);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM achl_receipt").get() as { n: number }).n).toBe(0);
+  });
+
+  it("a violating stable release is suspended and the cell reverts to a clean previous release", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    expect(applySafety(db, CELL, { isolationViolation: true })).toBe("suspended");
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(dep(db)).toMatchObject({ stable_digest: stable, candidate_digest: null });
+    expect(statusOf(db, stable)).toBe("stable");
+  });
+
+  it("a violating stable release with no clean previous leaves the cell without a stable", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    promoteCand(db, stable, cand);
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE item_ref = 'workbook-enumerate@1'").run();
+    expect(applySafety(db, CELL, { isolationViolation: true })).toBe("suspended");
+    expect(dep(db).stable_digest).toBeNull();
+    expect(statusOf(db, stable)).toBe("retired");
+    expect(statusOf(db, cand)).toBe("suspended");
+  });
+
+  it("the admin safety route is the production caller: approver only, applies the default fence", async () => {
+    const revoked: string[] = [];
+    const stopped: string[] = [];
+    const { db, app } = mkAdmin({ fence: { revoke: (id) => revoked.push(id), stop: (id) => stopped.push(id) } });
+    const { cand } = canaryCell(db, { percent: 100 });
+    violated(db, cand);
+    const denied = await request(app).post(`/api/achl/admin/cells/${CELL}/safety`).set(AUTH).set("x-achl-role", "operator").send({ signal: "isolation_violation" });
+    expect(denied.status).toBe(403);
+    const res = await request(app).post(`/api/achl/admin/cells/${CELL}/safety`).set(AUTH).send({ signal: "isolation_violation" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ disposition: "suspended" });
+    expect(revoked).toEqual(["run-iso"]);
+    expect(stopped).toEqual(["run-iso"]);
+    expect(statusOf(db, cand)).toBe("suspended");
+    const bad = await request(app).post(`/api/achl/admin/cells/${CELL}/safety`).set(AUTH).send({ signal: "nope" });
+    expect(bad.status).toBe(422);
+  });
+});
+
+describe("R1-3/4/5 monitoring and metrics", () => {
+  it("missing monitoring holds expansion (no bucket rows for an arm that completed runs)", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+
+  it("missing monitoring for a full window reverts", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 169 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(dep(db).candidate_digest).toBeNull();
+  });
+
+  it("missing-check delta compares rates, not counts, at a 5 % split", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    bucket(db, cand, { ok: 95, missing: 5 }); // 5 % unavailable
+    bucket(db, stable, { ok: 1890, missing: 10 }); // 0.5 % unavailable: 10x better, but more in absolute terms
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+
+  it("equal missing-check rates still advance", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    bucket(db, cand, { ok: 99, missing: 1 });
+    bucket(db, stable, { ok: 1881, missing: 19 });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(20);
+  });
+
+  it("eval and sweep buckets do not count against the canary", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
+    bucket(db, cand, { missing: 5, origin: "eval" });
+    bucket(db, stable, { ok: 500, origin: "sweep", sum: 500 * 90_000 });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(20);
+  });
+});
+
+describe("R1-6 retention window", () => {
+  it("keeps raw assignments only for a live candidate cell and only from the stage start", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 20, stageStartedAt: NOW - 8 * DAY });
+    const put = (id: string, digest: string, at: number): void => {
+      recordAssignment(db, { runId: id, cell: CELL, digest, arm: digest === cand ? "candidate" : "stable", bucket: 1, origin: "user" });
+      db.prepare("UPDATE achl_assignment SET assigned_at = ? WHERE run_id = ?").run(at, id);
+    };
+    put("stable-in", stable, NOW - 8 * DAY + HOUR);
+    put("stable-before", stable, NOW - 9 * DAY);
+    put("cand-in", cand, NOW - 8 * DAY + HOUR);
+    enforce(db, NOW);
+    const left = (db.prepare("SELECT run_id FROM achl_assignment ORDER BY run_id").all() as { run_id: string }[]).map((r) => r.run_id);
+    expect(left).toEqual(["cand-in", "stable-in"]);
+    // no candidate: a long-lived stable keeps no raw assignments past 7 d
+    db.prepare("UPDATE achl_deployment SET candidate_digest = NULL, percent = 0, stage_started_at = NULL WHERE cell = ?").run(CELL);
+    enforce(db, NOW);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM achl_assignment").get() as { n: number }).n).toBe(0);
+  });
+});
+
+describe("R1-7 emergency switch", () => {
+  it("tick performs no writes while off; grants are revoked and the slot canceler runs", async () => {
+    const grants = new GrantStore();
+    const { db, app } = mkAdmin({ grants });
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
+    const achl = grants.issue("run-achl", "sb", "prov", "m", Date.now() + HOUR, { achl: { routeRevision: "1" } });
+    const legacy = grants.issue("run-legacy", "sb", "prov", "m", Date.now() + HOUR);
+    let cancelled = 0;
+    const off = onCancel(() => void cancelled++);
+    try {
+      const res = await request(app).post("/api/achl/admin/emergency").set(AUTH).send({ enabled: false });
+      expect(res.status).toBe(200);
+    } finally {
+      off();
+    }
+    expect(cancelled).toBe(1);
+    expect(grants.lookup(achl)).toBeUndefined();
+    expect(grants.lookup(legacy)).toBeDefined();
+    const rev = dep(db).revision;
+    const audits = auditCount(db);
+    expect(tick(db, NOW).acted).toBe(0);
+    expect(dep(db)).toMatchObject({ revision: rev, percent: 5, candidate_digest: cand });
+    expect(auditCount(db)).toBe(audits);
+  });
+
+  it("the proxy policy denies ACHL grants while the switch is off", () => {
+    const db = openDb();
+    const grants = new GrantStore();
+    const g = grants.lookup(grants.issue("run-p", "sb", "prov", "m", Date.now() + HOUR, { achl: { routeRevision: "1" } }))!;
+    expect(achlPolicy(db, { achlEnabled: false } as Settings)(g, {})).toEqual({ ok: false, status: 403, code: "achl_disabled" });
+    expect(achlPolicy(db, { achlEnabled: true } as Settings)(g, {})).not.toEqual({ ok: false, status: 403, code: "achl_disabled" });
+    const legacy = grants.lookup(grants.issue("run-l", "sb", "prov", "m", Date.now() + HOUR))!;
+    expect(achlPolicy(db, { achlEnabled: false } as Settings)(legacy, {})).toEqual({ ok: true });
+  });
+});
+
+describe("R1-8 ACHL_ENABLED=0 keeps audit readable", () => {
+  it("the read-only admin router answers GET and refuses writers while the user API is 503", async () => {
+    const { db, app } = mkAdmin({ enabled: false, readOnly: true });
+    canaryCell(db, { percent: 5 });
+    expect((await request(app).get("/api/achl/admin/audit").set(AUTH)).status).toBe(200);
+    expect((await request(app).get("/api/achl/admin/cells").set(AUTH)).status).toBe(200);
+    expect((await request(app).post(`/api/achl/admin/cells/${CELL}/pause`).set(AUTH).send({ expectedRevision: dep(db).revision })).status).toBe(503);
+    expect((await request(app).post("/api/achl/admin/emergency").set(AUTH).send({ enabled: true })).status).toBe(503);
+    expect((await request(app).post("/api/achl/runs").set(AUTH).send({})).status).toBe(503);
+  });
+
+  it("startServers with the env flag off still opens the database and mounts the audit", async () => {
+    const { settings } = mkAdmin();
+    const running = startServers({ ...settings, achlEnabled: false }, new GrantStore(), undefined, { sandbox: {} as never });
+    try {
+      await Promise.all(running.servers.map((sv) => (sv.listening ? undefined : new Promise((r) => sv.once("listening", r)))));
+      const base = `http://127.0.0.1:${(running.servers[0]!.address() as { port: number }).port}`;
+      expect((await request(base).get("/api/achl/admin/audit").set(AUTH)).status).toBe(200);
+      expect((await request(base).post("/api/achl/runs").set(AUTH).send({})).status).toBe(503);
+    } finally {
+      await running.close();
+    }
+  });
+});
+
+describe("R1-9 R0/R1 candidates enter canary", () => {
+  it("tick admits a candidate R1 release into the 5 % stage", () => {
+    const db = openDb();
+    const stable = release(db, "stable-d");
+    setReleaseStatus(db, stable, "stable", "test", []);
+    casDeployment(db, CELL, 0, { stableDigest: stable, percent: 0, thresholdProfile: "production" });
+    const cand = release(db, "cand-d", "workbook-reconcile@1");
+    db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(cand);
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+    expect(dep(db)).toMatchObject({ candidate_digest: cand, percent: 5, stage_started_at: NOW });
+    expect((db.prepare("SELECT COUNT(*) AS n FROM achl_audit WHERE reasons LIKE '%CANARY_ADMITTED%'").get() as { n: number }).n).toBe(1);
+  });
+
+  it("an R2 candidate stays, and only one canary runs per cell", () => {
+    const db = openDb();
+    const r2 = release(db, "r2-d", "workbook-reconcile@1");
+    db.prepare("UPDATE achl_release SET risk_class = 'R2' WHERE digest = ?").run(r2);
+    tick(db, NOW);
+    expect(statusOf(db, r2)).toBe("candidate");
+    db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(r2);
+    const other = release(db, "r1-other");
+    db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(other);
+    tick(db, NOW);
+    tick(db, NOW);
+    expect([r2, other].filter((d) => statusOf(db, d) === "canary")).toHaveLength(1);
+  });
+
+  it("a rejected release is never admitted", () => {
+    const db = openDb();
+    const d = release(db, "rej2-d");
+    setReleaseStatus(db, d, "rejected", "test", []);
+    tick(db, NOW);
+    expect(statusOf(db, d)).toBe("rejected");
+  });
+});
+
+describe("R1-10 admin API hardening", () => {
+  it("roleOf only accepts own roles", () => {
+    const r = (v: string) => roleOf({ headers: { "x-achl-role": v } } as never);
+    expect(r("toString")).toBe("viewer");
+    expect(r("__proto__")).toBe("viewer");
+    expect(r("operator")).toBe("operator");
+  });
+
+  it("RBAC answers before any 404 or 422", async () => {
+    const { db, app } = mkAdmin();
+    canaryCell(db, { percent: 5 });
+    const v = (url: string, body: object = {}) => request(app).post(`/api/achl/admin${url}`).set(AUTH).set("x-achl-role", "viewer").send(body);
+    expect((await v(`/releases/${"0".repeat(64)}/approve`)).status).toBe(403);
+    expect((await v("/cells/not-a-cell/pause")).status).toBe(403);
+    expect((await v(`/cells/${CELL}/rollback`)).status).toBe(403);
+    expect((await request(app).get("/api/achl/admin/releases/nope").set(AUTH).set("x-achl-role", "viewer")).status).toBe(404);
+  });
+
+  it("two approvals at one revision: the second loses and its release stays in review", async () => {
+    const { db, app } = mkAdmin();
+    const stable = release(db, "stable-d");
+    setReleaseStatus(db, stable, "stable", "test", []);
+    casDeployment(db, CELL, 0, { stableDigest: stable, percent: 0, thresholdProfile: "production" });
+    const a = release(db, "ra", "workbook-reconcile@1");
+    const b = release(db, "rb", "workbook-enumerate@1");
+    for (const d of [a, b]) {
+      db.prepare("UPDATE achl_release SET risk_class = 'R2' WHERE digest = ?").run(d);
+      setReleaseStatus(db, d, "review", "test", []);
+    }
+    const rev = dep(db).revision;
+    const first = await request(app).post(`/api/achl/admin/releases/${a}/approve`).set(AUTH).send({ expectedRevision: rev });
+    const second = await request(app).post(`/api/achl/admin/releases/${b}/approve`).set(AUTH).send({ expectedRevision: rev });
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(409);
+    expect(statusOf(db, b)).toBe("review");
+    expect(dep(db).candidate_digest).toBe(a);
+  });
+
+  it("fixtures, roles, budget and file release routes work and are audited", async () => {
+    const { db, app } = mkAdmin();
+    const post = (url: string, body: object) => request(app).post(`/api/achl/admin${url}`).set(AUTH).send(body);
+    const created = await post("/fixtures", { id: "fx-r1", family: "workbuddy_office", split: "dev", codes: ["OFFICE_COVERAGE"], prompt: "do it", requiredChecks: [] });
+    expect(created.status).toBe(201);
+    expect((await post("/fixtures/fx-r1/approve", {})).body).toMatchObject({ status: "approved" });
+    expect((await post("/fixtures/fx-r1/revoke", {})).body).toMatchObject({ status: "revoked" });
+    expect((await request(app).get("/api/achl/admin/fixtures").set(AUTH)).status).toBe(200);
+    db.prepare("INSERT INTO providers(id, name, base_url, model) VALUES ('p1', 'n', 'http://x', 'm')").run();
+    expect((await request(app).put("/api/achl/admin/roles/editor").set(AUTH).send({ providerId: "p1" })).status).toBe(200);
+    expect((await request(app).put("/api/achl/admin/roles/nope").set(AUTH).send({ providerId: "p1" })).status).toBe(422);
+    expect((await request(app).put("/api/achl/admin/budget").set(AUTH).send({ limitUsd: 5 })).body).toEqual({ limitUsd: 5 });
+    expect((await request(app).put("/api/achl/admin/budget").set(AUTH).send({ limitUsd: -1 })).status).toBe(422);
+    db.prepare(
+      "INSERT INTO achl_file(scope, id, owner, role, sha256, size, scan_status, created_at, expires_at) VALUES ('local', 'file-1', 'o', 'input', 'x', 1, 'secret_blocked', 1, 2)",
+    ).run();
+    expect((await post("/files/file-1/release", {})).status).toBe(200);
+    expect((await post("/files/file-1/release", {})).status).toBe(404);
+    const row = db.prepare("SELECT reasons, digests FROM achl_audit WHERE reasons LIKE '%FILE_RELEASED%'").get() as { reasons: string; digests: string };
+    expect(JSON.parse(row.digests)).toEqual(["file-1"]);
+    for (const reason of ["FIXTURE_DRAFTED", "FIXTURE_APPROVED", "FIXTURE_REVOKED", "ROLE_SET", "BUDGET_SET"]) expect(auditCount(db, `%${reason}%`)).toBe(1);
   });
 });

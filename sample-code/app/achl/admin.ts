@@ -9,8 +9,9 @@ import { listFixtures, SEED_SCOPE } from "./fixtures.js";
 import { setBudget } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
-import { checkLedger, ledgerFor, applySafety, STAGES } from "./rollout.js";
-import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease } from "./releases.js";
+import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, type Fence } from "./rollout.js";
+import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable } from "./releases.js";
+import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
 
 // feedback_down_high: at least FEEDBACK_MIN votes in the last 7 UTC days and more than half of them down (D-11: admin signal only).
@@ -54,13 +55,11 @@ export function roleOf(req: Request): Role {
   const h = req.headers["x-achl-role"];
   if (h === undefined) return "approver";
   const v = String(h);
-  if (!(v in RANK)) return "viewer";
+  if (!Object.hasOwn(RANK, v)) return "viewer";
   return v as Role;
 }
 
-const EMERGENCY_KEY = "emergency_off";
-export const isEmergencyOff = (db: DatabaseSync): boolean =>
-  db.prepare("SELECT 1 FROM achl_meta WHERE key = ?").get(EMERGENCY_KEY) !== undefined;
+export { isEmergencyOff };
 
 // Startup: a switch thrown at runtime stays thrown until an approver turns it back on.
 export function applyPersistedEmergency(db: DatabaseSync, settings: Settings): void {
@@ -70,6 +69,12 @@ export function applyPersistedEmergency(db: DatabaseSync, settings: Settings): v
 export interface AdminDeps {
   db: DatabaseSync;
   settings: Settings;
+  // Emergency switch: outstanding ACHL grants are revoked with it.
+  grants?: GrantStore;
+  // Revokes the grant and stops an attempt that a safety action fenced.
+  fence?: Fence;
+  // ACHL_ENABLED=0 at boot: the router answers GET only (audit, cells, releases, fixtures).
+  readOnly?: boolean;
 }
 
 const ID = /^[\w.:@-]{1,100}$/;
@@ -83,6 +88,12 @@ const revisionIn = (b: Record<string, unknown>): number => {
 export function achlAdminRouter(deps: AdminDeps): Router {
   const { db, settings } = deps;
   const router = Router();
+  if (deps.readOnly) {
+    router.use((req, res, next) => {
+      if (req.method === "GET") next();
+      else res.status(503).json({ error: "achl_disabled" });
+    });
+  }
   const now = (): number => nowMs();
 
   const revisionOf = (cell: string): number =>
@@ -109,6 +120,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     });
     settings.achlEnabled = enabled;
     if (!enabled) {
+      deps.grants?.revokeAchl();
       // Stop the learning slot holder, then end every live study: no new adaptive work until re-enabled.
       cancelHolder(db);
       db.prepare("UPDATE achl_study SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL WHERE scope = ? AND status IN ('leased', 'reproduced')").run(SEED_SCOPE);
@@ -143,6 +155,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
 
   // review -> canary at the first stage, or a suspended release is reactivated to review (FR-REL-04: explicit approval).
   router.post("/releases/:digest/approve", (req, res) => {
+    if (!gate(req, res, "approve", undefined)) return;
     const digest = String(req.params.digest);
     const r = getRelease(db, digest);
     if (!r) throw new ApiError(404, "not_found");
@@ -157,16 +170,21 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (r.status !== "review") throw new ApiError(409, "not_approvable");
     const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as { candidate_digest: string | null } | undefined;
     if (dep?.candidate_digest) throw new ApiError(409, "candidate_in_progress");
-    const cas = casDeployment(db, r.cell, expected, { candidateDigest: digest, percent: STAGES[0], stageStartedAt: now() });
+    // One transaction, compare-and-set first: a lost race leaves the release in review.
+    const cas = tx(db, () => {
+      const c = casDeployment(db, r.cell, expected, { candidateDigest: digest, percent: STAGES[0], stageStartedAt: now() });
+      if (c.ok) setReleaseStatus(db, digest, "canary", "admin", ["ADMIN_APPROVED"]);
+      return c;
+    });
     if (!cas.ok) {
       res.status(409).json({ error: "stale_revision" });
       return;
     }
-    setReleaseStatus(db, digest, "canary", "admin", ["ADMIN_APPROVED"]);
     res.json({ digest, status: "canary", revision: cas.revision });
   });
 
   router.post("/cells/:cell/pause", (req, res) => {
+    if (!gate(req, res, "pause", undefined)) return;
     const cell = String(req.params.cell);
     if (!CELL.test(cell)) throw new ApiError(404, "not_found");
     const b = bodyOf(req);
@@ -182,6 +200,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
   });
 
   router.post("/cells/:cell/rollback", (req, res) => {
+    if (!gate(req, res, "rollback", undefined)) return;
     const cell = String(req.params.cell);
     if (!CELL.test(cell)) throw new ApiError(404, "not_found");
     const b = bodyOf(req);
@@ -199,15 +218,34 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     }
     const prev = dep.previous_stable_digest;
     if (dep.stable_digest === null || prev === null || getRelease(db, prev)?.status !== "retired") throw new ApiError(409, "nothing_to_roll_back");
+    // Never re-serve revoked content or a release whose evidence was erased.
+    if (!restorable(db, prev)) throw new ApiError(409, "release_not_restorable");
     const cur = dep.stable_digest;
-    setReleaseStatus(db, prev, "stable", "admin", ["ROLLBACK_RESTORED"]);
-    const cas = casDeployment(db, cell, expected, { stableDigest: prev, previousStableDigest: null });
+    // One transaction, compare-and-set first: a lost race changes no status, and there is never a second stable release.
+    const cas = tx(db, () => {
+      const c = casDeployment(db, cell, expected, { stableDigest: prev, previousStableDigest: null });
+      if (!c.ok) return c;
+      if (getRelease(db, cur)?.status === "stable") setReleaseStatus(db, cur, "suspended", "admin", ["ROLLBACK_SUSPENDED"]);
+      setReleaseStatus(db, prev, "stable", "admin", ["ROLLBACK_RESTORED"]);
+      return c;
+    });
     if (!cas.ok) {
       res.status(409).json({ error: "stale_revision" });
       return;
     }
-    setReleaseStatus(db, cur, "suspended", "admin", ["ROLLBACK_SUSPENDED"]);
     res.json({ cell, outcome: "stable_rolled_back", revision: cas.revision });
+  });
+
+  // Production caller of the safety signals (isolation or capability violation, revoked scope). The fence revokes the
+  // grants and stops the attempts of the suspended release; their late receipts then fail the epoch fence.
+  router.post("/cells/:cell/safety", (req, res) => {
+    if (!gate(req, res, "emergency", undefined)) return;
+    const cell = String(req.params.cell);
+    if (!CELL.test(cell)) throw new ApiError(404, "not_found");
+    const signal = bodyOf(req).signal;
+    if (signal !== "isolation_violation" && signal !== "scope_revoked") throw new ApiError(422, "invalid_signal");
+    const disposition = applySafety(db, cell, signal === "isolation_violation" ? { isolationViolation: true } : { scopeRevoked: true }, deps.fence);
+    res.json({ cell, disposition });
   });
 
   router.get("/fixtures", (req, res) => {

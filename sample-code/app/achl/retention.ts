@@ -32,7 +32,8 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
       db.prepare("UPDATE achl_receipt SET projection = NULL WHERE created_at <= ? AND projection IS NOT NULL").run(rawCutoff).changes,
     );
     db.prepare("DELETE FROM achl_outbox WHERE processed_at IS NOT NULL AND created_at <= ?").run(rawCutoff);
-    // Assignments of a live canary or stable release stay: the rollout ledger reads them for up to a 168 h stage.
+    // The rollout ledger reads only the current stage window: both arms of a cell with a live candidate keep their raw
+    // assignments from stage_started_at on. Everything else expires with the 7 d raw window.
     const rawAssignments = Number(
       db
         .prepare(
@@ -40,6 +41,7 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
              SELECT 1 FROM achl_outbox o WHERE o.scope = achl_assignment.scope AND o.receipt_run_id = achl_assignment.run_id AND o.processed_at IS NULL)
            AND NOT EXISTS (
              SELECT 1 FROM achl_deployment d WHERE d.scope = achl_assignment.scope AND d.cell = achl_assignment.cell
+              AND d.candidate_digest IS NOT NULL AND d.stage_started_at IS NOT NULL AND achl_assignment.assigned_at >= d.stage_started_at
               AND (d.candidate_digest = achl_assignment.release_digest OR d.stable_digest = achl_assignment.release_digest))`,
         )
         .run(rawCutoff).changes,

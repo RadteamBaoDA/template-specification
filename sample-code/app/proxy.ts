@@ -151,6 +151,11 @@ export class GrantStore {
     this.byDigest.delete(grant.digest);
   }
 
+  // Emergency switch: every outstanding ACHL grant ends now (legacy chat grants are untouched).
+  revokeAchl(): void {
+    for (const g of [...this.byRun.values()]) if (g.achl) this.revoke(g.runId);
+  }
+
   lookup(bearer: string): Grant | undefined {
     const grant = this.byDigest.get(digest(bearer));
     if (!grant || Date.now() >= grant.expiresAt) return undefined;
