@@ -165,6 +165,8 @@ export interface SafetySignal {
   digest?: string;
   scopeRevoked?: boolean;
   isolationViolation?: boolean;
+  // Audit actor of the actions: "system" for the automatic paths, "admin" when an operator signalled it.
+  actor?: "system" | "admin";
   emergencyRollbackRequested?: boolean;
   // A promotion computed before this signal is not applied: the deployment revision moves below, so its CAS fails.
   pendingPromotion?: boolean;
@@ -186,13 +188,16 @@ interface DepRow {
   threshold_profile: string;
 }
 
-// Runs assigned to the release that have no receipt yet.
+// Runs assigned to the release that are still live: no receipt and an achl_run row that is not terminal. Assignments
+// without a lease (RELEASE_MOVED, never started) and finished runs are not fenced, so the stop list cannot grow.
 function activeRuns(db: DatabaseSync, cell: string, digest: string): string[] {
   return (
     db
       .prepare(
         `SELECT a.run_id FROM achl_assignment a WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ?
-           AND NOT EXISTS (SELECT 1 FROM achl_receipt r WHERE r.scope = a.scope AND r.run_id = a.run_id)`,
+           AND NOT EXISTS (SELECT 1 FROM achl_receipt r WHERE r.scope = a.scope AND r.run_id = a.run_id)
+           AND EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL)
+         ORDER BY a.run_id`,
       )
       .all(RELEASE_SCOPE, cell, digest) as { run_id: string }[]
   ).map((r) => r.run_id);
@@ -211,24 +216,30 @@ function fenceRuns(db: DatabaseSync, runs: string[]): void {
 // any in-flight compare-and-set (an operator or tick holding the old revision fails and retries).
 export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fence: Fence = {}): Disposition {
   if (!s.isolationViolation && !s.emergencyRollbackRequested && !s.scopeRevoked) return "none";
+  const actor = s.actor ?? "system";
   const dep = db.prepare("SELECT candidate_digest, stable_digest, previous_stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
     | { candidate_digest: string | null; stable_digest: string | null; previous_stable_digest: string | null }
     | undefined;
   if (!dep) return "none";
   // A violating stable release (no candidate, or named by the signal) is suspended at once; the cell falls back to a
   // clean previous release or to none.
-  if (s.isolationViolation && dep.stable_digest !== null && (dep.candidate_digest === null || s.digest === dep.stable_digest)) {
+  // A scope revocation acts on the stable release only when the signal names it.
+  const stableHit = (s.isolationViolation && (dep.candidate_digest === null || s.digest === dep.stable_digest)) || (s.scopeRevoked && s.digest === dep.stable_digest);
+  if (stableHit && dep.stable_digest !== null) {
     const stableDigest = dep.stable_digest;
+    const stableReason = s.isolationViolation ? "ISOLATION_VIOLATION" : "SCOPE_REVOKED";
     const runs = activeRuns(db, cell, stableDigest);
     tx(db, () => {
-      if (getRelease(db, stableDigest)?.status === "stable") setReleaseStatus(db, stableDigest, "suspended", "system", ["ISOLATION_VIOLATION"]);
+      if (getRelease(db, stableDigest)?.status === "stable") setReleaseStatus(db, stableDigest, "suspended", actor, [stableReason]);
       const prev = dep.previous_stable_digest;
       let next: string | null = null;
       if (prev !== null && restorable(db, prev)) {
-        setReleaseStatus(db, prev, "stable", "system", ["ISOLATION_FALLBACK_RESTORED"]);
+        setReleaseStatus(db, prev, "stable", actor, ["ISOLATION_FALLBACK_RESTORED"]);
         next = prev;
       }
       db.prepare("UPDATE achl_deployment SET stable_digest = ?, previous_stable_digest = NULL, revision = revision + 1 WHERE scope = ? AND cell = ?").run(next, RELEASE_SCOPE, cell);
+      const rev = (db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { revision: number }).revision;
+      audit(db, { actor, reasons: [stableReason], digests: [stableDigest], revision: rev });
       fenceRuns(db, runs);
     });
     for (const runId of runs) {
@@ -243,7 +254,7 @@ export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fen
   const runs = s.isolationViolation ? activeRuns(db, cell, digest) : [];
   tx(db, () => {
     db.prepare("UPDATE achl_release SET status = 'suspended' WHERE scope = ? AND digest = ? AND status = 'canary'").run(RELEASE_SCOPE, digest);
-    audit(db, { actor: "system", reasons: [reason], digests: [digest] });
+    audit(db, { actor, reasons: [reason], digests: [digest] });
     db.prepare(
       "UPDATE achl_deployment SET candidate_digest = NULL, percent = 0, stage_started_at = NULL, revision = revision + 1 WHERE scope = ? AND cell = ?",
     ).run(RELEASE_SCOPE, cell);
@@ -274,17 +285,25 @@ function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
 // R2 stays in review until an approver approves it. A rejected or suspended digest is never admitted.
 function admitCandidates(db: DatabaseSync, now: number): number {
   const rows = db
-    .prepare("SELECT digest, cell FROM achl_release WHERE scope = ? AND status = 'candidate' AND risk_class IN ('R0', 'R1') AND cell <> ? ORDER BY created_at, digest")
-    .all(RELEASE_SCOPE, GENERAL_CELL) as { digest: string; cell: string }[];
+    .prepare("SELECT digest, cell, parent FROM achl_release WHERE scope = ? AND status = 'candidate' AND risk_class IN ('R0', 'R1') AND cell <> ? ORDER BY created_at, digest")
+    .all(RELEASE_SCOPE, GENERAL_CELL) as { digest: string; cell: string; parent: string | null }[];
   let n = 0;
   const busy = new Set<string>();
   for (const r of rows) {
     if (busy.has(r.cell) || !admitCandidate(db, r.digest)) continue;
-    const d = db.prepare("SELECT revision, candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
-      | { revision: number; candidate_digest: string | null }
+    const d = db.prepare("SELECT revision, candidate_digest, stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
+      | { revision: number; candidate_digest: string | null; stable_digest: string | null }
       | undefined;
+    if (d?.candidate_digest) {
+      busy.add(r.cell);
+      continue;
+    }
+    // Risk was computed against the parent. When the stable release has moved on, the label no longer describes the diff.
+    if (r.parent !== (d?.stable_digest ?? null)) {
+      setReleaseStatus(db, r.digest, "held", "system", ["STALE_PARENT_RELEASE"]);
+      continue;
+    }
     busy.add(r.cell);
-    if (d?.candidate_digest) continue;
     const admitted = tx(db, () => {
       const cas = casDeployment(db, r.cell, d?.revision ?? 0, { candidateDigest: r.digest, percent: STAGES[0], stageStartedAt: now });
       if (!cas.ok) return false;

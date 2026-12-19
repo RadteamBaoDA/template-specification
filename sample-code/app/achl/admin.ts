@@ -168,8 +168,12 @@ export function achlAdminRouter(deps: AdminDeps): Router {
       return;
     }
     if (r.status !== "review") throw new ApiError(409, "not_approvable");
-    const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as { candidate_digest: string | null } | undefined;
+    const dep = db.prepare("SELECT candidate_digest, stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
+      | { candidate_digest: string | null; stable_digest: string | null }
+      | undefined;
     if (dep?.candidate_digest) throw new ApiError(409, "candidate_in_progress");
+    // The risk class was computed against the parent: refuse a release that no longer sits on the served stable release.
+    if (r.parent !== (dep?.stable_digest ?? null)) throw new ApiError(409, "stale_parent");
     // One transaction, compare-and-set first: a lost race leaves the release in review.
     const cas = tx(db, () => {
       const c = casDeployment(db, r.cell, expected, { candidateDigest: digest, percent: STAGES[0], stageStartedAt: now() });
@@ -212,7 +216,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (!dep) throw new ApiError(404, "not_found");
     if (dep.candidate_digest !== null) {
       // The canary is reverted at once: no queue, no cache.
-      applySafety(db, cell, { emergencyRollbackRequested: true });
+      applySafety(db, cell, { emergencyRollbackRequested: true, actor: "admin" });
       res.json({ cell, outcome: "canary_reverted" });
       return;
     }
@@ -244,7 +248,17 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (!CELL.test(cell)) throw new ApiError(404, "not_found");
     const signal = bodyOf(req).signal;
     if (signal !== "isolation_violation" && signal !== "scope_revoked") throw new ApiError(422, "invalid_signal");
-    const disposition = applySafety(db, cell, signal === "isolation_violation" ? { isolationViolation: true } : { scopeRevoked: true }, deps.fence);
+    const digest = bodyOf(req).digest;
+    if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) throw new ApiError(422, "invalid_digest");
+    if (digest !== undefined) {
+      const d = db.prepare("SELECT stable_digest, candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
+        | { stable_digest: string | null; candidate_digest: string | null }
+        | undefined;
+      // Nothing is contained for a digest that is not served in this cell.
+      if (!d || (digest !== d.stable_digest && digest !== d.candidate_digest)) throw new ApiError(409, "digest_not_deployed");
+    }
+    const sig = signal === "isolation_violation" ? { isolationViolation: true } : { scopeRevoked: true };
+    const disposition = applySafety(db, cell, { ...sig, ...(digest === undefined ? {} : { digest }), actor: "admin" }, deps.fence);
     res.json({ cell, disposition });
   });
 

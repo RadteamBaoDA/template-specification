@@ -58,9 +58,9 @@ const manifest = (release: string): PackageManifest => ({
   prompt: "workbuddy_office-base@1", skill: "workbook-enumerate@1", active: ["read"], deferred: [], checks: [],
   limits: { turns: 10, repairs: 1, delegates: 0 },
 });
-function release(db: DatabaseSync, name: string, skill = "workbook-enumerate@1"): string {
+function release(db: DatabaseSync, name: string, skill = "workbook-enumerate@1", parent: string | null = null): string {
   const m = manifest(name);
-  const d = mkDraft({ ...m, skill }, [["workbuddy_office-base@1", "prompt"], [skill, "skill"]], CELL);
+  const d = mkDraft({ ...m, skill }, [["workbuddy_office-base@1", "prompt"], [skill, "skill"]], CELL, parent);
   create(db, DATA, d);
   return d.digest;
 }
@@ -740,7 +740,7 @@ describe("R1-9 R0/R1 candidates enter canary", () => {
     const stable = release(db, "stable-d");
     setReleaseStatus(db, stable, "stable", "test", []);
     casDeployment(db, CELL, 0, { stableDigest: stable, percent: 0, thresholdProfile: "production" });
-    const cand = release(db, "cand-d", "workbook-reconcile@1");
+    const cand = release(db, "cand-d", "workbook-reconcile@1", stable);
     db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(cand);
     tick(db, NOW);
     expect(statusOf(db, cand)).toBe("canary");
@@ -794,8 +794,8 @@ describe("R1-10 admin API hardening", () => {
     const stable = release(db, "stable-d");
     setReleaseStatus(db, stable, "stable", "test", []);
     casDeployment(db, CELL, 0, { stableDigest: stable, percent: 0, thresholdProfile: "production" });
-    const a = release(db, "ra", "workbook-reconcile@1");
-    const b = release(db, "rb", "workbook-enumerate@1");
+    const a = release(db, "ra", "workbook-reconcile@1", stable);
+    const b = release(db, "rb", "workbook-enumerate@1", stable);
     for (const d of [a, b]) {
       db.prepare("UPDATE achl_release SET risk_class = 'R2' WHERE digest = ?").run(d);
       setReleaseStatus(db, d, "review", "test", []);
@@ -830,5 +830,90 @@ describe("R1-10 admin API hardening", () => {
     const row = db.prepare("SELECT reasons, digests FROM achl_audit WHERE reasons LIKE '%FILE_RELEASED%'").get() as { reasons: string; digests: string };
     expect(JSON.parse(row.digests)).toEqual(["file-1"]);
     for (const reason of ["FIXTURE_DRAFTED", "FIXTURE_APPROVED", "FIXTURE_REVOKED", "ROLE_SET", "BUDGET_SET"]) expect(auditCount(db, `%${reason}%`)).toBe(1);
+  });
+});
+
+describe("R2-1/2 stale parent", () => {
+  it("a queued candidate whose parent is no longer the stable release is held, not admitted", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 100 });
+    const c = release(db, "queued-c", "workbook-reconcile@1", stable);
+    db.prepare("UPDATE achl_release SET risk_class = 'R1' WHERE digest = ?").run(c);
+    promoteCand(db, stable, cand);
+    tick(db, NOW);
+    expect(statusOf(db, c)).toBe("held");
+    expect(dep(db).candidate_digest).toBeNull();
+    expect(auditCount(db, "%STALE_PARENT_RELEASE%")).toBe(1);
+  });
+
+  it("admin approve refuses a release whose parent is not the current stable", async () => {
+    const { db, app } = mkAdmin();
+    const stable = release(db, "stable-d");
+    setReleaseStatus(db, stable, "stable", "test", []);
+    casDeployment(db, CELL, 0, { stableDigest: stable, percent: 0, thresholdProfile: "production" });
+    const other = release(db, "other-p");
+    const a = release(db, "stale-a", "workbook-reconcile@1", other);
+    db.prepare("UPDATE achl_release SET risk_class = 'R2' WHERE digest = ?").run(a);
+    setReleaseStatus(db, a, "review", "test", []);
+    const res = await request(app).post(`/api/achl/admin/releases/${a}/approve`).set(AUTH).send({ expectedRevision: dep(db).revision });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: "stale_parent" });
+    expect(statusOf(db, a)).toBe("review");
+    expect(dep(db).candidate_digest).toBeNull();
+  });
+});
+
+describe("R2-3/4/5 safety route digest, fence run set, audit", () => {
+  const safety = (app: ReturnType<typeof mkAdmin>["app"], body: object) => request(app).post(`/api/achl/admin/cells/${CELL}/safety`).set(AUTH).send(body);
+
+  it("a digest naming the stable suspends it even while a canary is live", async () => {
+    const { db, app } = mkAdmin();
+    const { stable, cand } = canaryCell(db, { percent: 5 });
+    const res = await safety(app, { signal: "isolation_violation", digest: stable });
+    expect(res.body).toMatchObject({ disposition: "suspended" });
+    expect(statusOf(db, stable)).toBe("suspended");
+    expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: cand });
+    expect(auditCount(db, "%ISOLATION_VIOLATION%")).toBeGreaterThan(0);
+  });
+
+  it("scope_revoked naming the stable suspends it too", async () => {
+    const { db, app } = mkAdmin();
+    const { stable } = canaryCell(db, { percent: 5 });
+    expect((await safety(app, { signal: "scope_revoked", digest: stable })).body).toMatchObject({ disposition: "suspended" });
+    expect(statusOf(db, stable)).toBe("suspended");
+  });
+
+  it("a digest naming the canary acts on the canary; a bad or undeployed digest is refused", async () => {
+    const { db, app } = mkAdmin();
+    const { stable, cand } = canaryCell(db, { percent: 5 });
+    expect((await safety(app, { signal: "isolation_violation", digest: "XYZ" })).body).toMatchObject({ error: "invalid_digest" });
+    const missing = await safety(app, { signal: "isolation_violation", digest: "a".repeat(64) });
+    expect(missing.status).toBe(409);
+    expect(missing.body).toMatchObject({ error: "digest_not_deployed" });
+    expect(statusOf(db, stable)).toBe("stable");
+    expect((await safety(app, { signal: "isolation_violation", digest: cand })).body).toMatchObject({ disposition: "suspended" });
+    expect(statusOf(db, cand)).toBe("suspended");
+    expect(statusOf(db, stable)).toBe("stable");
+  });
+
+  it("the fence covers only live runs: no RELEASE_MOVED or terminal ids", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db, { percent: 100 });
+    for (const id of ["run-live", "run-dead", "run-done"]) recordAssignment(db, { runId: id, cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'run-live', 1, 1, 1, ?)").run(NOW + HOUR);
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at, terminal_state) VALUES ('local', 'run-done', 1, 1, 1, ?, 'failed')").run(NOW + HOUR);
+    const stopped: string[] = [];
+    applySafety(db, CELL, { isolationViolation: true }, { stop: (id) => stopped.push(id) });
+    expect(stopped).toEqual(["run-live"]);
+  });
+
+  it("route actions are audited as admin and the stable path records the new revision", async () => {
+    const { db, app } = mkAdmin();
+    const { stable } = canaryCell(db, { percent: 5 });
+    await safety(app, { signal: "isolation_violation", digest: stable });
+    const rows = db.prepare("SELECT actor, revision FROM achl_audit WHERE reasons LIKE '%ISOLATION_VIOLATION%'").all() as { actor: string; revision: number | null }[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.actor === "admin")).toBe(true);
+    expect(rows.some((r) => r.revision === dep(db).revision)).toBe(true);
   });
 });
