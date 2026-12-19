@@ -138,6 +138,18 @@ CREATE TABLE IF NOT EXISTS achl_projection_expiry (
   scope TEXT NOT NULL, run_id TEXT NOT NULL, expired_at INTEGER NOT NULL,
   PRIMARY KEY (scope, run_id)
 );
+-- Task 11 (additive): charges whose cost was unknown, and per-route prices used to cost a charge.
+CREATE TABLE IF NOT EXISTS achl_charge_unknown (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, study_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS achl_charge_reconcile (
+  unknown_id INTEGER PRIMARY KEY, amount_micro INTEGER, reconciled_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS achl_route_price (
+  scope TEXT NOT NULL, provider_id TEXT NOT NULL, route_revision INTEGER NOT NULL,
+  input_usd_per_mtok REAL NOT NULL, output_usd_per_mtok REAL NOT NULL,
+  PRIMARY KEY (scope, provider_id, route_revision)
+);
 CREATE TABLE IF NOT EXISTS achl_meta (
   key TEXT PRIMARY KEY, value TEXT NOT NULL
 );
