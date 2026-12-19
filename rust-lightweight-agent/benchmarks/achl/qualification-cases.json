@@ -1,42 +1,160 @@
 {
   "schema": 1,
   "expectedDriverRevision": "mock-driver-v1",
-  "note": "SPEC-ACHL-001 T14 enterprise qualification decision matrix under D-5 (AC-19..23) plus paired cluster-bootstrap fixtures.",
+  "note": "SPEC-ACHL-001 T14 enterprise qualification decision matrix under D-5 (AC-19..23). Pure raw domain inputs — zero scenario labels or pre-classified riskClass.",
   "bootstrapExample": {
     "seed": 20261219,
     "replicates": 10000,
     "comparisonsM": 1,
     "minBenefit": 0.02,
+    "scoreMin": 0.0,
+    "scoreMax": 1.0,
+    "registeredDomains": ["office", "legal", "code", "web"],
     "tasks": [
-      { "groupId": "g1", "domain": "office", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.9] },
-      { "groupId": "g2", "domain": "office", "baselineSeeds": [0.3, 0.4], "candidateSeeds": [0.7, 0.8] },
-      { "groupId": "g3", "domain": "office", "baselineSeeds": [0.5, 0.5], "candidateSeeds": [0.8, 0.9] },
-      { "groupId": "g4", "domain": "legal", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] },
-      { "groupId": "g5", "domain": "legal", "baselineSeeds": [0.4, 0.4], "candidateSeeds": [0.7, 0.8] },
-      { "groupId": "g6", "domain": "legal", "baselineSeeds": [0.0, 0.2], "candidateSeeds": [0.5, 0.6] },
-      { "groupId": "g7", "domain": "code", "baselineSeeds": [0.3, 0.3], "candidateSeeds": [0.7, 0.7] },
-      { "groupId": "g8", "domain": "code", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.8] },
-      { "groupId": "g9", "domain": "code", "baselineSeeds": [0.2, 0.2], "candidateSeeds": [0.6, 0.7] },
-      { "groupId": "g10", "domain": "web", "baselineSeeds": [0.3, 0.4], "candidateSeeds": [0.7, 0.8] },
-      { "groupId": "g11", "domain": "web", "baselineSeeds": [0.5, 0.4], "candidateSeeds": [0.9, 0.8] },
-      { "groupId": "g12", "domain": "web", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] }
+      { "groupId": "g-off-1", "domain": "office", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.9] },
+      { "groupId": "g-off-1", "domain": "office", "baselineSeeds": [0.3, 0.4], "candidateSeeds": [0.7, 0.8] },
+      { "groupId": "g-off-2", "domain": "office", "baselineSeeds": [0.5, 0.5], "candidateSeeds": [0.8, 0.9] },
+      { "groupId": "g-leg-1", "domain": "legal", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] },
+      { "groupId": "g-leg-2", "domain": "legal", "baselineSeeds": [0.0, 0.0], "candidateSeeds": [0.5, 0.6] },
+      { "groupId": "g-cod-1", "domain": "code", "baselineSeeds": [0.3, 0.3], "candidateSeeds": [0.7, 0.7] },
+      { "groupId": "g-cod-2", "domain": "code", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.8] },
+      { "groupId": "g-web-1", "domain": "web", "baselineSeeds": [0.3, 0.4], "candidateSeeds": [0.7, 0.8] },
+      { "groupId": "g-web-2", "domain": "web", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] }
     ]
   },
   "cases": [
-    { "caseId": "q-ent-fail-ext-pass", "input": { "scenario": "ent_fail_ext_pass", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "reject", "policyVersion": "d5-policy-v1" } },
-    { "caseId": "q-official-fail-then-outage", "input": { "scenario": "official_fail_then_outage", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "reject", "preservedOriginalVerdict": "FAIL" } },
-    { "caseId": "q-missing-grade-hold", "input": { "scenario": "missing_grade_hold", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "hold" } },
-    { "caseId": "q-blocked-license-legally-mandatory", "input": { "scenario": "blocked_license_mandatory", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "hold", "fetchedRestrictedAssets": false } },
-    { "caseId": "q-registered-license-exc-r1", "input": { "scenario": "registered_license_exc_r1", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "eligible", "riskClass": "R1", "evidenceSource": "internal_only" } },
-    { "caseId": "q-infra-err-before-retry-limit", "input": { "scenario": "infra_err_before_retry_limit", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "hold", "retryScheduled": true } },
-    { "caseId": "q-confirmed-unavail-r0", "input": { "scenario": "confirmed_unavail_r0", "policyVersion": "d5-policy-v1", "riskClass": "R0" }, "expected": { "decision": "eligible", "riskClass": "R0", "evidenceSource": "internal_only" } },
-    { "caseId": "q-unsupported-domain-l0-l2-pass", "input": { "scenario": "unsupported_domain_pass", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "eligible", "evidenceSource": "internal_only" } },
-    { "caseId": "q-new-prompt-or-route-r2", "input": { "scenario": "new_prompt_or_route_r2", "policyVersion": "d5-policy-v1", "riskClass": "R2" }, "expected": { "decision": "review", "riskClass": "R2", "allowAutoPackage": false } },
-    { "caseId": "q-exec-dep-or-auth-r3", "input": { "scenario": "exec_dep_or_auth_r3", "policyVersion": "d5-policy-v1", "riskClass": "R3" }, "expected": { "decision": "reject", "riskClass": "R3", "allowAutoPackage": false } },
-    { "caseId": "q-adverse-official-after-canary", "input": { "scenario": "adverse_official_after_canary", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "reject", "suspendActiveCanary": true, "fallbackToPreviousRelease": true } },
-    { "caseId": "q-stale-parent", "input": { "scenario": "stale_parent", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "hold" } },
-    { "caseId": "q-overlapping-fixture-group", "input": { "scenario": "overlapping_fixture_group", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "reject" } },
-    { "caseId": "q-missing-controls", "input": { "scenario": "missing_controls", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "hold" } },
-    { "caseId": "q-paired-bootstrap-pass", "input": { "scenario": "paired_bootstrap_pass", "policyVersion": "d5-policy-v1", "riskClass": "R1" }, "expected": { "decision": "eligible", "evidenceSource": "official_and_internal" } }
+    {
+      "caseId": "q-ent-fail-ext-pass",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "FAIL" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "reject", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-official-fail-then-outage",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": ["BLOCKED_INFRA"], "retryLimit": 2 }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "FAIL" }, { "suiteId": "wb-office", "status": "INFRA_ERROR", "retryCount": 2, "verifiedOutage": true }] },
+      "expected": { "decision": "reject", "preservedOriginalVerdict": "FAIL", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-manual-override-cannot-erase-fail-ac20",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "manualApprovalOverride": true, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "FAIL" }] },
+      "expected": { "decision": "reject", "preservedOriginalVerdict": "FAIL", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-missing-grade-hold",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "MISSING_GRADE" }] },
+      "expected": { "decision": "hold", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-quota-skip-hold",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": ["BLOCKED_INFRA"] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "QUOTA_SKIP" }] },
+      "expected": { "decision": "hold", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-agent-crash-not-outage-ac21",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": ["BLOCKED_INFRA"], "retryLimit": 2 }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "INFRA_ERROR", "retryCount": 2, "isAgentCrash": true, "verifiedOutage": false }] },
+      "expected": { "decision": "hold", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-blocked-license-legally-mandatory",
+      "input": { "policy": { "version": "d5-v1", "legallyMandatoryExternal": true, "allowedFallbackReasons": ["BLOCKED_LICENSE"] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "BLOCKED_LICENSE" }] },
+      "expected": { "decision": "hold", "fetchedRestrictedAssets": false, "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-registered-license-exc-r1",
+      "input": { "policy": { "version": "d5-v1", "legallyMandatoryExternal": false, "allowedFallbackReasons": ["BLOCKED_LICENSE"] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "BLOCKED_LICENSE" }] },
+      "expected": { "decision": "eligible", "riskClass": "R1", "evidenceSource": "internal_only", "officialCoverageContributed": false, "policyVersion": "d5-v1", "allowAutoPackage": true }
+    },
+    {
+      "caseId": "q-infra-err-before-retry-limit",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": ["BLOCKED_INFRA"], "retryLimit": 3 }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "INFRA_ERROR", "retryCount": 1, "verifiedOutage": true }] },
+      "expected": { "decision": "hold", "retryScheduled": true, "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-confirmed-unavail-r0",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": ["BLOCKED_INFRA"], "retryLimit": 2 }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "visibility_reduction" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "INFRA_ERROR", "retryCount": 2, "verifiedOutage": true }] },
+      "expected": { "decision": "eligible", "riskClass": "R0", "evidenceSource": "internal_only", "officialCoverageContributed": false, "policyVersion": "d5-v1", "allowAutoPackage": true }
+    },
+    {
+      "caseId": "q-unsupported-domain-l0-l2-pass",
+      "input": { "policy": { "version": "d5-v1", "domainRegisteredPreExec": true, "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "workflow_choice" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "custom", "status": "UNSUPPORTED_DOMAIN" }] },
+      "expected": { "decision": "eligible", "riskClass": "R1", "evidenceSource": "internal_only", "policyVersion": "d5-v1", "allowAutoPackage": true }
+    },
+    {
+      "caseId": "q-new-prompt-or-route-r2",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }, { "kind": "novel_text" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "review", "riskClass": "R2", "allowAutoPackage": false, "policyVersion": "d5-v1" }
+    },
+    {
+      "caseId": "q-transitive-exec-r3-ac23",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment", "transitiveExecutable": true }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "reject", "riskClass": "R3", "allowAutoPackage": false, "policyVersion": "d5-v1" }
+    },
+    {
+      "caseId": "q-unknown-diff-hold",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "unknown" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "hold", "riskClass": "UNKNOWN", "allowAutoPackage": false, "policyVersion": "d5-v1" }
+    },
+    {
+      "caseId": "q-policy-conflict-hold",
+      "input": { "policy": { "version": "d5-v1", "conflicting": true }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "hold", "allowAutoPackage": false, "policyVersion": "d5-v1" }
+    },
+    {
+      "caseId": "q-adverse-official-after-canary",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "activeCanary": true, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "FAIL" }] },
+      "expected": { "decision": "reject", "suspendActiveCanary": true, "fallbackToPreviousRelease": true, "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-stale-parent",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p-old", "liveParentDigest": "p-new", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "hold", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-overlapping-fixture-group",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["g-shared"], "holdoutGroups": ["g-shared"], "negativeControlsPresent": true, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "reject", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-missing-controls",
+      "input": { "policy": { "version": "d5-v1", "allowedFallbackReasons": [] }, "parentDigest": "p1", "liveParentDigest": "p1", "effectiveDiff": [{ "kind": "approved_fragment" }], "devGroups": ["d1"], "holdoutGroups": ["h1"], "negativeControlsPresent": false, "internal": { "L0": "PASS", "L1": "PASS", "L2": "PASS" }, "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }] },
+      "expected": { "decision": "hold", "policyVersion": "d5-v1", "allowAutoPackage": false }
+    },
+    {
+      "caseId": "q-paired-bootstrap-pass",
+      "input": {
+        "policy": { "version": "d5-v1", "allowedFallbackReasons": [] },
+        "parentDigest": "p1",
+        "liveParentDigest": "p1",
+        "effectiveDiff": [{ "kind": "approved_fragment" }],
+        "devGroups": ["d1"],
+        "holdoutGroups": ["h1"],
+        "negativeControlsPresent": true,
+        "internal": {
+          "L0": "PASS",
+          "L1": "PASS",
+          "L2": "PASS",
+          "L2Bootstrap": {
+            "seed": 20261219,
+            "replicates": 10000,
+            "comparisonsM": 1,
+            "minBenefit": 0.02,
+            "scoreMin": 0.0,
+            "scoreMax": 1.0,
+            "registeredDomains": ["office", "legal", "code", "web"],
+            "tasks": [
+              { "groupId": "g-off-1", "domain": "office", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.9] },
+              { "groupId": "g-off-2", "domain": "office", "baselineSeeds": [0.5, 0.5], "candidateSeeds": [0.8, 0.9] },
+              { "groupId": "g-leg-1", "domain": "legal", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] },
+              { "groupId": "g-leg-2", "domain": "legal", "baselineSeeds": [0.0, 0.0], "candidateSeeds": [0.5, 0.6] },
+              { "groupId": "g-cod-1", "domain": "code", "baselineSeeds": [0.3, 0.3], "candidateSeeds": [0.7, 0.7] },
+              { "groupId": "g-cod-2", "domain": "code", "baselineSeeds": [0.4, 0.5], "candidateSeeds": [0.8, 0.8] },
+              { "groupId": "g-web-1", "domain": "web", "baselineSeeds": [0.3, 0.4], "candidateSeeds": [0.7, 0.8] },
+              { "groupId": "g-web-2", "domain": "web", "baselineSeeds": [0.2, 0.3], "candidateSeeds": [0.6, 0.7] }
+            ]
+          }
+        },
+        "externalHistory": [{ "suiteId": "wb-office", "status": "PASS" }]
+      },
+      "expected": { "decision": "eligible", "riskClass": "R1", "evidenceSource": "official_and_internal", "officialCoverageContributed": true, "policyVersion": "d5-v1", "allowAutoPackage": true }
+    }
   ]
 }

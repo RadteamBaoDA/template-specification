@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -9,6 +9,49 @@ use serde_json::{Value, json};
 
 const FIXTURE_PATH: &str = "tests/fixtures/achl/lifecycle.json";
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+fn resolve_expected_revision(fallback: &str) -> Result<String, String> {
+    let from_env = std::env::var("ACHL_EXPECTED_DRIVER_REVISION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let require_real = std::env::var("ACHL_REQUIRE_REAL_DRIVER").ok().as_deref() == Some("1");
+    if require_real {
+        let rev = from_env
+            .ok_or("ACHL_EXPECTED_DRIVER_REVISION must be set when ACHL_REQUIRE_REAL_DRIVER=1")?;
+        if rev.to_ascii_lowercase().starts_with("mock-") {
+            return Err(format!(
+                "mock driver revision {rev} is forbidden when ACHL_REQUIRE_REAL_DRIVER=1"
+            ));
+        }
+        return Ok(rev);
+    }
+    let rev = from_env.unwrap_or_else(|| fallback.trim().to_owned());
+    if rev.is_empty() {
+        return Err("expectedDriverRevision must be non-empty".into());
+    }
+    Ok(rev)
+}
+
+fn read_bounded(mut reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(format!("output exceeded {max_bytes} bytes"));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
 
 fn run_driver(driver_path: &Path, requests: &[Value]) -> Result<String, String> {
     if !driver_path.is_absolute() || !driver_path.is_file() {
@@ -19,7 +62,11 @@ fn run_driver(driver_path: &Path, requests: &[Value]) -> Result<String, String> 
     let is_js = driver_path
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs") || ext.eq_ignore_ascii_case("js"));
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("cjs")
+        });
     let mut cmd = if is_js {
         let mut c = Command::new("node");
         c.arg(driver_path);
@@ -52,42 +99,45 @@ fn run_driver(driver_path: &Path, requests: &[Value]) -> Result<String, String> 
     let stdout = child.stdout.take().ok_or("missing driver stdout")?;
     let stderr = child.stderr.take().ok_or("missing driver stderr")?;
 
+    let deadline = Instant::now() + DRIVER_TIMEOUT;
+
+    let payload: Vec<u8> = requests
+        .iter()
+        .map(|r| {
+            serde_json::to_string(r)
+                .map(|s| format!("{s}\n"))
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .concat()
+        .into_bytes();
+
+    // Write stdin on a dedicated thread so a non-reading child cannot block the deadline.
+    let writer_thread = std::thread::spawn(move || {
+        let _ = stdin.write_all(&payload);
+        let _ = stdin.flush();
+    });
+
     let (out_tx, out_rx) = mpsc::channel();
     let out_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(l) => {
-                    buf.push_str(&l);
-                    buf.push('\n');
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = out_tx.send(buf);
+        let res = read_bounded(stdout, MAX_STDOUT_BYTES);
+        let _ = out_tx.send(res);
     });
     let err_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if buf.len() < 4096 {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-        }
-        buf
+        let mut cap = stderr.take(MAX_STDERR_BYTES as u64);
+        let mut buf = Vec::new();
+        let _ = cap.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
-    for req in requests {
-        let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        let _ = writeln!(stdin, "{line}");
-    }
-    let _ = stdin.flush();
-    drop(stdin);
-
-    let deadline = Instant::now() + DRIVER_TIMEOUT;
-    let raw_out = loop {
+    let raw_bytes = loop {
         match out_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(data) => break data,
+            Ok(Ok(data)) => break data,
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("driver stdout rejected: {e}"));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
             Err(e) => {
                 let _ = child.kill();
@@ -99,25 +149,32 @@ fn run_driver(driver_path: &Path, requests: &[Value]) -> Result<String, String> 
     let status = child
         .wait()
         .map_err(|e| format!("wait driver failed: {e}"))?;
+    let _ = writer_thread.join();
     let _ = out_thread.join();
     let err_tail = err_thread.join().unwrap_or_default();
     if !status.success() {
         return Err(format!("driver exited with {status}: {err_tail}"));
     }
-    Ok(raw_out)
+    String::from_utf8(raw_bytes).map_err(|e| format!("invalid UTF-8 stdout: {e}"))
 }
 
-fn validate_lifecycle_output(raw_stdout: &str, fixture: &Value) -> Result<usize, String> {
+fn validate_lifecycle_output(
+    raw_stdout: &str,
+    fixture: &Value,
+    expected_rev: &str,
+) -> Result<usize, String> {
+    if expected_rev.trim().is_empty() {
+        return Err("expectedDriverRevision must be non-empty".into());
+    }
     let cases = fixture["cases"]
         .as_array()
         .ok_or("fixture.cases must be array")?;
-    let expected_rev = fixture["expectedDriverRevision"]
-        .as_str()
-        .ok_or("missing expectedDriverRevision")?;
     let mut expected_map: BTreeMap<&str, &Value> = BTreeMap::new();
     for c in cases {
         let cid = c["caseId"].as_str().ok_or("case missing caseId")?;
-        expected_map.insert(cid, c);
+        if expected_map.insert(cid, c).is_some() {
+            return Err(format!("duplicate caseId in fixture: {cid}"));
+        }
     }
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -139,8 +196,17 @@ fn validate_lifecycle_output(raw_stdout: &str, fixture: &Value) -> Result<usize,
         if reply["driverRevision"].as_str() != Some(expected_rev) {
             return Err(format!("stale driverRevision on {cid}"));
         }
-        if !reply["reasonCodes"].is_array() {
-            return Err(format!("reasonCodes must be array on {cid}"));
+        let reasons = reply["reasonCodes"]
+            .as_array()
+            .ok_or_else(|| format!("reasonCodes must be array on {cid}"))?;
+        if reasons.is_empty()
+            || !reasons
+                .iter()
+                .all(|r| r.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(format!(
+                "reasonCodes must contain non-empty strings on {cid}"
+            ));
         }
 
         // Universal lifecycle invariants
@@ -157,6 +223,20 @@ fn validate_lifecycle_output(raw_stdout: &str, fixture: &Value) -> Result<usize,
         }
         if reply["userCompletionBlocked"] != Value::Bool(false) {
             return Err(format!("userCompletionBlocked must be false on {cid}"));
+        }
+        if reply["grantRevoked"] != Value::Bool(true) {
+            return Err(format!("grantRevoked must be true on terminal frame {cid}"));
+        }
+        if reply["deletionReconciled"] != Value::Bool(true) {
+            return Err(format!(
+                "deletionReconciled must be true when confirmed on {cid}"
+            ));
+        }
+        // Cross-field invariant: receiptAccepted == false => acceptedCount == 0
+        if reply["receiptAccepted"] == Value::Bool(false) && reply["acceptedCount"] != json!(0) {
+            return Err(format!(
+                "unaccepted receipt must have acceptedCount==0 on {cid}"
+            ));
         }
 
         let exp = case_def["expected"]
@@ -186,7 +266,7 @@ fn naive_lifecycle_driver_is_rejected() {
         "expectedDriverRevision": "mock-driver-v1",
         "cases": [{
             "caseId": "lc-stale",
-            "expected": { "disposition": "rejected", "acceptedCount": 0, "stateArchived": false }
+            "expected": { "disposition": "rejected", "receiptAccepted": false, "acceptedCount": 0, "stateArchived": false }
         }]
     });
     let valid = json!({
@@ -195,37 +275,44 @@ fn naive_lifecycle_driver_is_rejected() {
         "driverRevision": "mock-driver-v1",
         "reasonCodes": ["STALE_GENERATION"],
         "disposition": "rejected",
+        "receiptAccepted": false,
+        "projectionAccepted": false,
         "acceptedCount": 0,
         "doubleCount": false,
         "stateArchived": false,
         "capacityReservedUntilAbsence": true,
-        "userCompletionBlocked": false
+        "userCompletionBlocked": false,
+        "grantRevoked": true,
+        "deletionReconciled": true
     });
     assert_eq!(
-        validate_lifecycle_output(&valid.to_string(), &fixture).unwrap(),
+        validate_lifecycle_output(&valid.to_string(), &fixture, "mock-driver-v1").unwrap(),
         1
     );
 
-    // Stale frame accepted -> rejected
     let mut stale_acc = valid.clone();
     stale_acc["disposition"] = json!("accepted");
+    stale_acc["receiptAccepted"] = json!(true);
     stale_acc["acceptedCount"] = json!(1);
-    assert!(validate_lifecycle_output(&stale_acc.to_string(), &fixture).is_err());
+    assert!(validate_lifecycle_output(&stale_acc.to_string(), &fixture, "mock-driver-v1").is_err());
 
-    // Double count -> rejected
     let mut dbl = valid.clone();
     dbl["doubleCount"] = json!(true);
-    assert!(validate_lifecycle_output(&dbl.to_string(), &fixture).is_err());
+    assert!(validate_lifecycle_output(&dbl.to_string(), &fixture, "mock-driver-v1").is_err());
 
-    // State archive -> rejected
     let mut arch = valid.clone();
     arch["stateArchived"] = json!(true);
-    assert!(validate_lifecycle_output(&arch.to_string(), &fixture).is_err());
+    assert!(validate_lifecycle_output(&arch.to_string(), &fixture, "mock-driver-v1").is_err());
 
-    // Duplicate & missing -> rejected
+    let mut bad_receipt = valid.clone();
+    bad_receipt["acceptedCount"] = json!(1);
+    assert!(
+        validate_lifecycle_output(&bad_receipt.to_string(), &fixture, "mock-driver-v1").is_err()
+    );
+
     let dup = format!("{valid}\n{valid}");
-    assert!(validate_lifecycle_output(&dup, &fixture).is_err());
-    assert!(validate_lifecycle_output("", &fixture).is_err());
+    assert!(validate_lifecycle_output(&dup, &fixture, "mock-driver-v1").is_err());
+    assert!(validate_lifecycle_output("", &fixture, "mock-driver-v1").is_err());
 }
 
 #[test]
@@ -234,6 +321,13 @@ fn lifecycle_contract() {
         .expect("ACHL_CONTRACT_DRIVER must be set to an existing absolute driver path");
     let raw_fixture = std::fs::read_to_string(FIXTURE_PATH).expect("read lifecycle fixture");
     let fixture: Value = serde_json::from_str(&raw_fixture).expect("parse lifecycle fixture");
+    let expected_rev = resolve_expected_revision(
+        fixture["expectedDriverRevision"]
+            .as_str()
+            .unwrap_or_default(),
+    )
+    .expect("resolve expected driver revision");
+
     let requests: Vec<Value> = fixture["cases"]
         .as_array()
         .unwrap()
@@ -249,6 +343,7 @@ fn lifecycle_contract() {
         .collect();
 
     let raw_out = run_driver(Path::new(&driver_env), &requests).expect("run lifecycle driver");
-    let count = validate_lifecycle_output(&raw_out, &fixture).expect("validate lifecycle output");
-    assert_eq!(count, 11);
+    let count = validate_lifecycle_output(&raw_out, &fixture, &expected_rev)
+        .expect("validate lifecycle output");
+    assert_eq!(count, 16);
 }

@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseJsonlReplies, requireAbsoluteDriverPath, runDriver } from "./contract-driver-lib.mjs";
+import {
+  parseJsonlReplies,
+  requireAbsoluteDriverPath,
+  resolveExpectedDriverRevision,
+  runDriver,
+} from "./contract-driver-lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CASES_DOC = JSON.parse(fs.readFileSync(path.join(HERE, "route-cases.json"), "utf8"));
@@ -14,8 +19,9 @@ function isNonNegInt(n) {
   return typeof n === "number" && Number.isInteger(n) && n >= 0;
 }
 
-function validateDriverOutput(rawStdout, casesDoc, { allowLive = false } = {}) {
-  const replies = parseJsonlReplies(rawStdout, casesDoc.cases, casesDoc.expectedDriverRevision);
+function validateDriverOutput(rawStdout, casesDoc, { allowLive = false, expectedRevision } = {}) {
+  const rev = expectedRevision ?? casesDoc.expectedDriverRevision;
+  const replies = parseJsonlReplies(rawStdout, casesDoc.cases, rev);
   const expectedMap = new Map(casesDoc.cases.map((c) => [c.caseId, c]));
   const profileMap = new Map((casesDoc.profiles ?? []).map((p) => [p.profileId, p]));
 
@@ -166,6 +172,24 @@ test("contract validator rejects incomplete, stale, malformed, cross-model, over
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, driverRevision: "old-v0" }), miniDoc), /stale driver revision/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, solverVersion: "old-s0" }), miniDoc), /stale solverVersion/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: "MOCK_STR" }), miniDoc), /reasonCodes must be an array/);
+  assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, reasonCodes: [""] }), miniDoc), /reasonCodes must be an array/);
+  assert.throws(() => parseJsonlReplies(validLine, miniDoc.cases, ""), /expectedDriverRevision/);
+  assert.throws(
+    () => parseJsonlReplies(validLine, [miniDoc.cases[0], miniDoc.cases[0]], "mock-driver-v1"),
+    /duplicate caseId in fixture/,
+  );
+  const prevReqReal = process.env.ACHL_REQUIRE_REAL_DRIVER;
+  const prevExpRev = process.env.ACHL_EXPECTED_DRIVER_REVISION;
+  try {
+    process.env.ACHL_REQUIRE_REAL_DRIVER = "1";
+    process.env.ACHL_EXPECTED_DRIVER_REVISION = "mock-driver-v1";
+    assert.throws(() => resolveExpectedDriverRevision("mock-driver-v1"), /forbidden/);
+  } finally {
+    if (prevReqReal === undefined) delete process.env.ACHL_REQUIRE_REAL_DRIVER;
+    else process.env.ACHL_REQUIRE_REAL_DRIVER = prevReqReal;
+    if (prevExpRev === undefined) delete process.env.ACHL_EXPECTED_DRIVER_REVISION;
+    else process.env.ACHL_EXPECTED_DRIVER_REVISION = prevExpRev;
+  }
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, status: "live-qualified", reasonCodes: [] }), miniDoc), /falsely claimed live-qualified/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "" }), miniDoc), /missing modelUsed/);
   assert.throws(() => validateDriverOutput(JSON.stringify({ ...validObj, modelUsed: "openai-gpt-5" }), miniDoc), /cross-model fallback forbidden/);
@@ -213,7 +237,9 @@ test("ACHL_CONTRACT_DRIVER passes all 25 solver x workload cells plus 7 negative
     input: c.input,
   }));
   const raw = await runDriver(driverPath, requests);
-  const replies = validateDriverOutput(raw, CASES_DOC, { allowLive: false });
+  const expectedRevision = resolveExpectedDriverRevision(CASES_DOC.expectedDriverRevision);
+  const allowLive = process.env.ACHL_REQUIRE_REAL_DRIVER === "1";
+  const replies = validateDriverOutput(raw, CASES_DOC, { allowLive, expectedRevision });
   assert.equal(replies.length, 32);
   assert.equal(
     replies.filter((r) => r.status === "live-qualified").length,
