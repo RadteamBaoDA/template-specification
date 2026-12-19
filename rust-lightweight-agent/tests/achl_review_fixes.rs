@@ -767,8 +767,8 @@ async fn c1_achl_tool_search_activates_deferred_tool_and_denied_call_keeps_credi
     let launch = Arc::new(load_launch(&a, &p).unwrap());
     let mut cfg = HarnessConfig::default();
     cfg.cwd = tmp.path.clone();
-    // Register `write` in ToolRegistry so it passes prepare/validate and actually hits
-    // `HarnessLoopHost::before_tool_call`, proving policy denial runs before credit reservation.
+    // Register `write` in ToolRegistry so ACHL policy denial (`validate_arguments` /
+    // `before_tool_call` defense-in-depth) is exercised without consuming tool credits.
     cfg.selected_tools = vec!["read".into(), "ls".into(), "write".into()];
     cfg.deferred_tools = vec!["ls".into()];
     cfg.achl = Some(launch);
@@ -1265,4 +1265,133 @@ async fn i4_i7_i8_harness_achl_guards() {
         1,
         "auto_compaction must not issue extra provider calls in ACHL mode"
     );
+}
+
+#[tokio::test]
+async fn i6_unreachable_deferred_mcp_server_fails_prompt_closed() {
+    use rust_lightweight_agent::mcp_client::{McpManager, McpServerConfig, McpTransportConfig};
+
+    let dead_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let tmp = achl_support::TempDir::new("i6-deferred-mcp");
+    let server = achl_support::spawn_recording_mock_sse_server(vec![(
+        Duration::ZERO,
+        vec![json!({"choices":[{"delta":{"content":"should not run"},"finish_reason":"stop"}]})],
+    )])
+    .await;
+
+    let mcp_cfg = McpServerConfig {
+        name: "office".into(),
+        transport: McpTransportConfig::Http {
+            url: format!("http://{dead_addr}/mcp"),
+            headers: BTreeMap::new(),
+        },
+        instructions: None,
+        defer_tools: true,
+        active_tools: Vec::new(),
+        sse_url: None,
+        enable_sse_push: false,
+        timeout: Some(500),
+        enabled: true,
+        cwd: None,
+    };
+    let (a, p) = make_pkg(
+        &tmp.path,
+        &server.base_url,
+        "contract",
+        None,
+        json!(["read", "mcp__office__inspect"]),
+        json!(["read"]),
+        json!(["mcp__office__inspect"]),
+        json!({"turns": 3, "repairs": 1, "delegates": 0}),
+        None,
+        None,
+        json!([mcp_cfg]),
+        json!({"mcp__office__inspect": "00".repeat(32)}),
+    );
+
+    // 1. Library `Harness::attach_mcp` rejects disconnected enabled deferred-only server.
+    let mut cfg = HarnessConfig::default();
+    cfg.cwd = tmp.path.clone();
+    cfg.selected_tools = vec!["read".into()];
+    cfg.mcp_servers = vec![mcp_cfg.clone()];
+    cfg.achl = Some(Arc::new(load_launch(&a, &p).unwrap()));
+    let mut h = Harness::new(cfg).unwrap();
+    let mgr = McpManager::connect(&tmp.path, &[mcp_cfg], Vec::new(), &[]).await;
+    let attach_err = h.attach_mcp(mgr).unwrap_err();
+    assert!(
+        attach_err.contains("unsupported_capability"),
+        "expected unsupported_capability from attach_mcp, got: {attach_err}"
+    );
+
+    // 2. RPC `wait_and_attach` arm fails first prompt closed and persists error for second prompt.
+    let mut fx1 = achl_support::spawn_agent_fixture_in(
+        &tmp.path,
+        &[],
+        &[
+            "run",
+            "--rpc",
+            "--achl-assignment",
+            a.to_str().unwrap(),
+            "--achl-package",
+            p.to_str().unwrap(),
+        ],
+    );
+    fx1.send_json(json!({"id":"p1","type":"prompt","message":"go"}));
+    let r1 = fx1.recv_response("p1", TIMEOUT);
+    assert_eq!(r1["success"], Value::Bool(false), "{r1}");
+    assert!(
+        r1["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("unsupported_capability")),
+        "expected unsupported_capability on p1: {r1}"
+    );
+    fx1.send_json(json!({"id":"p2","type":"prompt","message":"retry"}));
+    let r2 = fx1.recv_response("p2", TIMEOUT);
+    assert_eq!(r2["success"], Value::Bool(false), "{r2}");
+    assert!(
+        r2["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("unsupported_capability")),
+        "expected persisted unsupported_capability on p2: {r2}"
+    );
+    let _ = fx1.close_and_wait();
+    assert_eq!(server.requests().len(), 0);
+
+    // 3. RPC idle `await_mcp` arm emits `mcp_ready` and persists attach error before prompt arrives.
+    let mut fx2 = achl_support::spawn_agent_fixture_in(
+        &tmp.path,
+        &[],
+        &[
+            "run",
+            "--rpc",
+            "--achl-assignment",
+            a.to_str().unwrap(),
+            "--achl-package",
+            p.to_str().unwrap(),
+        ],
+    );
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let rem = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("timed out waiting for mcp_ready");
+        let msg = fx2.recv_json(rem).expect("rpc closed before mcp_ready");
+        if msg["type"] == "event" && msg["event"]["type"] == "mcp_ready" {
+            break;
+        }
+    }
+    fx2.send_json(json!({"id":"p1","type":"prompt","message":"go"}));
+    let r = fx2.recv_response("p1", TIMEOUT);
+    assert_eq!(r["success"], Value::Bool(false), "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("unsupported_capability")),
+        "expected unsupported_capability after idle mcp_ready: {r}"
+    );
+    let _ = fx2.close_and_wait();
+    assert_eq!(server.requests().len(), 0);
 }
