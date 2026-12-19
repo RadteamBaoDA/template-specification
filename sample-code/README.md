@@ -155,7 +155,7 @@ Chain: browser -> `mgmt-gateway` (socat, own network `mgmt-gw`, published on hos
 
 **Sandbox isolation (verified 2026-12-19, hardened v0.6).** Docker Desktop does not isolate bridge networks, and `host.docker.internal` reaches every Windows loopback listener. The `sandbox-firewall` compose service (host netns, `NET_ADMIN`, runs before the server; script `deploy/sandbox-firewall.sh`) installs two chains for `docker0`:
 
-- `SANDBOX-FW` (in `DOCKER-USER`, forwarded traffic): drops private/CGNAT/link-local destinations; established replies and DNS (port 53, any destination) pass.
+- `SANDBOX-FW` (in `DOCKER-USER`, forwarded traffic): drops private/CGNAT/link-local destinations; established replies and DNS (port 53) to the host's own resolvers pass (from `/run/systemd/resolve/resolv.conf` if present, else `/etc/resolv.conf`; non-loopback IPv4 only).
 - `SANDBOX-IN` (in `INPUT`, traffic to the VM/host itself, e.g. `172.17.0.1:111`): only the proxy (`PROXY_PORT`, 8788), DNS and established replies pass; everything else is dropped.
 
 It refuses to run (exit 1) if `docker0` has a global IPv6 address. The provisioning probe additionally checks `AGENT_MGMT_PROBE_EXTRA` (compose sets `host.docker.internal:${AGENT_UI_PORT:-8790}` and the pinned gateway `172.28.250.10:8787`) from inside every sandbox and fails provisioning if any is reachable. Flows already established before the firewall was applied survive (conntrack).

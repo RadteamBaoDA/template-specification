@@ -10,7 +10,7 @@ services:
   # Firewall for sandboxes on the default bridge (docker0). Why: Docker Desktop does not isolate bridge networks,
   # and host.docker.internal reaches every Windows loopback listener (the published UI gateway, unrelated tools);
   # on Linux this also keeps sandboxes off the LAN. Rules: sandbox-firewall.sh. FORWARD (DOCKER-USER): private/CGNAT/
-  # link-local destinations dropped, DNS and established replies allowed. INPUT (traffic to the VM itself): only the
+  # link-local destinations dropped, DNS only to the host's resolvers, established replies allowed. INPUT (traffic to the VM itself): only the
   # proxy port and DNS allowed. The rules affect ALL default-bridge containers on this Docker host. They live until
   # reboot or Docker restart and are re-applied on every `up`; remove with the fw-off service below.
   # Because the rules vanish on a Docker/VM restart, the services that depend on them use restart "no": nothing comes
@@ -29,6 +29,8 @@ services:
       PROXY_PORT: "8788"
     volumes:
       - ./sandbox-firewall.sh:/sandbox-firewall.sh:ro
+      # systemd-resolved hosts: real upstream resolvers (absent elsewhere, e.g. Docker Desktop: empty dir, script falls back)
+      - /run/systemd/resolve:/run/systemd/resolve:ro
     command: ["sh", "/sandbox-firewall.sh"]
 
   # Removes the firewall: docker compose --profile fw-off run --rm sandbox-firewall-off
