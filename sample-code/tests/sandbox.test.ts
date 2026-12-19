@@ -421,3 +421,29 @@ describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
     await expect(connect(port, { host: "127.0.0.1", ca: m.ca, servername: "localhost" })).resolves.toBeUndefined();
   });
 });
+
+describe("SandboxClient.provisionAchl", () => {
+  it("writes package files root-owned 444, starts the bridge as uid 1000 and keeps wss-serve out", async () => {
+    const { sdk, log } = fakeSdk();
+    const files = [
+      { path: "/achl/assignment.json", data: "{}", mode: 600 },
+      { path: "/achl/package/a/x.md", data: Buffer.from("x"), mode: 600 },
+    ];
+    const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: new AbortController().signal });
+    expect(sb.servername).toBe("203.0.113.7");
+    const pkg = log.files.find((f) => f.path === "/achl/package/a/x.md")!;
+    expect(pkg).toMatchObject({ mode: 444, owner: "root" });
+    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 600, owner: "agent" });
+    expect(log.dirs.find((d) => d.path === "/achl/package/a")).toMatchObject({ owner: "root" });
+    const start = log.runs.find((r) => r.cmd[0] === "python3")!;
+    expect(start.cmd[1]).toBe("/opt/achl/achl-bridge.py");
+    expect(start.opts).toMatchObject({ background: true, uid: 1000 });
+    expect(log.runs.some((r) => r.cmd[0] === "rust-lightweight-agent")).toBe(false);
+  });
+
+  it("rejects relative or traversing file paths", async () => {
+    const { sdk } = fakeSdk();
+    const files = [{ path: "/achl/../etc/x", data: "x", mode: 600 }];
+    await expect(makeClient(sdk).provisionAchl("sbx-1", { files, signal: new AbortController().signal })).rejects.toThrow(/normalized/);
+  });
+});

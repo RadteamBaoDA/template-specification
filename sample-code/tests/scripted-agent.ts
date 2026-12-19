@@ -265,6 +265,9 @@ export function scriptedSandbox(): ScriptedSandboxes {
       sandboxes.set(id, runId);
       return { id };
     },
+    async provisionAchl(): Promise<RunSandbox> {
+      throw new Error("not used by the scripted sandbox");
+    },
     async provision(id: string, opts: ProvisionOptions): Promise<RunSandbox> {
       if (!sandboxes.has(id)) throw new Error("unknown sandbox");
       proxies.set(id, { proxyBaseUrl: opts.proxyBaseUrl, bearer: opts.bearer, model: opts.model });

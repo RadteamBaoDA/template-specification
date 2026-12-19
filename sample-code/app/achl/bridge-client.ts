@@ -1,0 +1,282 @@
+import { createHash } from "node:crypto";
+import { isIP } from "node:net";
+import tls from "node:tls";
+import type { RunSandbox } from "../sandbox.js";
+
+export interface AchlMetrics {
+  turns: number;
+  toolCalls: number;
+  invalidCalls: number;
+  retries: number;
+  repairs: number;
+  usageKnown: boolean;
+}
+
+export type BridgeEvent =
+  | { kind: "agent_event"; promptId: string | null; event: { type: string; [k: string]: unknown } }
+  | { kind: "exit"; code: number | null };
+
+type Socket = tls.TLSSocket;
+export interface ConnectOpts {
+  socketFactory?: (sb: RunSandbox) => Socket;
+}
+
+interface Pending {
+  id: string | undefined;
+  type: string;
+  resolve: (data: unknown) => void;
+  reject: (e: Error) => void;
+}
+
+const MAX_LINE = 8 * 1024 * 1024;
+const RECONNECT_TRIES = 5;
+const RECONNECT_DELAY_MS = 200;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// Frames carry task content: this class never logs or embeds them in error messages.
+export class BridgeClient {
+  /** Resume watermark sent as resumeAfter on (re)connect. */
+  ackedSeq = 0;
+  private seen = 0;
+  private sb!: RunSandbox;
+  private opts: ConnectOpts = {};
+  private sock: Socket | null = null;
+  private closed = false;
+  private exited = false;
+  private inFlight: string | null = null;
+  private pending: Pending[] = [];
+  private snap: { chunks: Buffer[]; resolve: (v: { tar: Buffer; sha256: string }) => void; reject: (e: Error) => void } | null = null;
+  private queue: Array<BridgeEvent | Error> = [];
+  private wake: (() => void) | null = null;
+
+  async connect(sb: RunSandbox, opts: ConnectOpts = {}): Promise<void> {
+    this.sb = sb;
+    this.opts = opts;
+    await this.open();
+  }
+
+  private open(): Promise<void> {
+    const sb = this.sb;
+    return new Promise((resolve, reject) => {
+      const u = new URL(sb.wssUrl);
+      const sock =
+        this.opts.socketFactory?.(sb) ??
+        tls.connect({ host: u.hostname, port: Number(u.port), ca: sb.ca, servername: isIP(sb.servername) ? undefined : sb.servername });
+      let buf = "";
+      let up = false;
+      sock.setEncoding("utf8");
+      sock.once("secureConnect", () => {
+        up = true;
+        this.sock = sock;
+        sock.write(JSON.stringify({ op: "auth", token: sb.agentToken, resumeAfter: this.ackedSeq }) + "\n");
+        resolve();
+      });
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        if (buf.length > MAX_LINE) return sock.destroy();
+        let i: number;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          this.onLine(line);
+        }
+      });
+      sock.on("error", (e) => {
+        if (!up) reject(new Error("bridge TLS connect failed"));
+        void e;
+      });
+      sock.on("close", () => {
+        if (!up) return reject(new Error("bridge TLS connect failed"));
+        if (this.sock === sock) this.sock = null;
+        if (!this.closed && !this.exited) void this.reconnect();
+      });
+    });
+  }
+
+  private async reconnect(): Promise<void> {
+    this.failPending(new Error("bridge connection lost"));
+    for (let n = 0; n < RECONNECT_TRIES && !this.closed; n++) {
+      await sleep(RECONNECT_DELAY_MS);
+      try {
+        await this.open();
+        return;
+      } catch {
+        /* retry */
+      }
+    }
+    if (!this.closed) this.push(new Error("bridge reconnect failed"));
+  }
+
+  private failPending(e: Error) {
+    const p = this.pending;
+    this.pending = [];
+    p.forEach((x) => x.reject(e));
+    if (this.snap) {
+      this.snap.reject(e);
+      this.snap = null;
+    }
+  }
+
+  private push(x: BridgeEvent | Error) {
+    this.queue.push(x);
+    this.wake?.();
+  }
+
+  private onLine(line: string) {
+    let f: Record<string, unknown>;
+    try {
+      f = JSON.parse(line);
+    } catch {
+      return this.push(new Error("bridge frame malformed"));
+    }
+    switch (f.kind) {
+      case "stdout":
+      case "exit": {
+        const seq = f.seq as number;
+        if (typeof seq !== "number" || seq <= this.seen) return; // duplicate after reconnect
+        this.seen = seq;
+        this.ackedSeq = seq;
+        if (f.kind === "exit") {
+          this.exited = true;
+          return this.push({ kind: "exit", code: (f.code as number | null) ?? null });
+        }
+        return this.onChildLine(String(f.line));
+      }
+      case "refused": {
+        const i = this.pending.findIndex((p) => p.type === f.type);
+        if (i >= 0) return this.pending.splice(i, 1)[0].reject(new Error("bridge refused command"));
+        return this.push(new Error("bridge refused command"));
+      }
+      case "error": {
+        const e = new Error(`bridge error: ${String(f.code)}`);
+        if (this.snap) {
+          this.snap.reject(e);
+          this.snap = null;
+          return;
+        }
+        return this.push(e);
+      }
+      case "snapshot_chunk":
+        return void this.snap?.chunks.push(Buffer.from(String(f.data), "base64"));
+      case "snapshot_end": {
+        const s = this.snap;
+        if (!s) return;
+        this.snap = null;
+        const tar = Buffer.concat(s.chunks);
+        const sha256 = createHash("sha256").update(tar).digest("hex");
+        if (sha256 !== f.sha256 || tar.length !== f.bytes) return s.reject(new Error("snapshot integrity check failed"));
+        return s.resolve({ tar, sha256 });
+      }
+    }
+  }
+
+  private onChildLine(line: string) {
+    let m: Record<string, unknown>;
+    try {
+      m = JSON.parse(line);
+    } catch {
+      return; // non-JSON child output is not part of the protocol
+    }
+    if (m.type === "response") {
+      const i = this.pending.findIndex((p) => (m.id !== undefined ? p.id === m.id : p.type === m.command));
+      if (i < 0) return;
+      const p = this.pending.splice(i, 1)[0];
+      return m.success === true ? p.resolve(m.data) : p.reject(new Error("agent command failed"));
+    }
+    if (m.type === "event" && m.event && typeof m.event === "object") {
+      const event = m.event as { type: string };
+      const pid = typeof m.promptId === "string" ? m.promptId : this.inFlight;
+      if (typeof m.promptId === "string" && event.type === "agent_end" && this.inFlight === m.promptId) this.inFlight = null;
+      this.push({ kind: "agent_event", promptId: pid, event });
+    }
+  }
+
+  private write(o: object) {
+    if (!this.sock) throw new Error("bridge not connected");
+    this.sock.write(JSON.stringify(o) + "\n");
+  }
+
+  async launch(mode: "achl" | "editor", leaseExpiresAt: number): Promise<void> {
+    this.write({ op: "launch", mode, leaseExpiresAt });
+  }
+
+  /** Sends an allowed RPC command and resolves with the response data once the agent answers. */
+  rpc(command: { type: string; id?: string; [k: string]: unknown }): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      this.pending.push({ id: command.id, type: command.type, resolve, reject });
+      try {
+        this.write({ op: "rpc", command });
+      } catch (e) {
+        this.pending.pop();
+        reject(e);
+      }
+    });
+  }
+
+  async prompt(id: string, message: string): Promise<void> {
+    this.inFlight = id;
+    try {
+      await this.rpc({ type: "prompt", id, message });
+    } catch (e) {
+      this.inFlight = null;
+      throw e;
+    }
+  }
+
+  private n = 0;
+  async getState(): Promise<{ achlMetrics?: AchlMetrics; usage: { input: number; output: number } }> {
+    const d = (await this.rpc({ type: "get_state", id: `gs-${++this.n}` })) as {
+      achlMetrics?: AchlMetrics;
+      usage?: { input?: number; output?: number };
+    };
+    return { achlMetrics: d?.achlMetrics, usage: { input: d?.usage?.input ?? 0, output: d?.usage?.output ?? 0 } };
+  }
+
+  abort(): void {
+    try {
+      this.write({ op: "rpc", command: { type: "abort" } });
+    } catch {
+      /* not connected: nothing to abort */
+    }
+  }
+
+  kill(): void {
+    try {
+      this.write({ op: "kill" });
+    } catch {
+      /* not connected */
+    }
+  }
+
+  snapshot(dir: string): Promise<{ tar: Buffer; sha256: string }> {
+    if (this.snap) return Promise.reject(new Error("snapshot already in progress"));
+    return new Promise((resolve, reject) => {
+      this.snap = { chunks: [], resolve, reject };
+      try {
+        this.write({ op: "snapshot", dir });
+      } catch (e) {
+        this.snap = null;
+        reject(e);
+      }
+    });
+  }
+
+  async *events(): AsyncGenerator<BridgeEvent> {
+    for (;;) {
+      const x = this.queue.shift();
+      if (x === undefined) {
+        await new Promise<void>((r) => (this.wake = r));
+        this.wake = null;
+        continue;
+      }
+      if (x instanceof Error) throw x;
+      yield x;
+      if (x.kind === "exit") return;
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.sock?.destroy();
+  }
+}
