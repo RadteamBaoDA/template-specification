@@ -1143,20 +1143,70 @@ async fn provider_retries_503_and_supports_anthropic_sse_and_wss_model_hot_swap(
     let _ = timeout(TIMEOUT, srv).await;
 }
 
+fn resolve_posix_tool(git_rel_path: &str, unix_name: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = git_rel_path;
+        unix_name.to_owned()
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let candidate = PathBuf::from(base).join("Git").join(git_rel_path);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["var", "GIT_SHELL_PATH"])
+            .output()
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .replace('/', "\\");
+            let suffix = r"\usr\bin\sh.exe";
+            if raw.to_ascii_lowercase().ends_with(suffix) {
+                let root = &raw[..raw.len() - suffix.len()];
+                let candidate = PathBuf::from(root).join(git_rel_path);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+        unix_name.to_owned()
+    }
+}
+
 #[tokio::test]
 async fn wss_does_not_spawn_mcp_before_auth() {
     use rust_lightweight_agent::mcp_client::{McpServerConfig, McpTransportConfig};
     let tmp = TempDir::new("wss-noauth-mcp");
     let marker = tmp.path.join("spawned.marker");
     let (cert_der, key_der, client_tls) = build_ephemeral_tls();
+    #[cfg(not(windows))]
+    let (mcp_cmd, mcp_args) = (
+        "bash".to_owned(),
+        vec!["-c".into(), "touch spawned.marker; sleep 5".into()],
+    );
+    #[cfg(windows)]
+    let (mcp_cmd, mcp_args) = (
+        "cmd".to_owned(),
+        vec![
+            "/C".into(),
+            "echo spawned>spawned.marker & ping -n 6 127.0.0.1 >nul".into(),
+        ],
+    );
     let h_cfg = HarnessConfig {
         cwd: tmp.path.clone(),
         auto_discover_mcp: false,
         mcp_servers: vec![McpServerConfig {
             name: "marker".into(),
             transport: McpTransportConfig::Stdio {
-                command: "bash".into(),
-                args: vec!["-c".into(), "touch spawned.marker; sleep 5".into()],
+                command: mcp_cmd,
+                args: mcp_args,
                 env: Default::default(),
             },
             instructions: None,
@@ -3115,10 +3165,12 @@ async fn wss_client_workspaces_and_wrapper_apply_per_client() {
             json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}),
         ],
     );
+    let env_bin = resolve_posix_tool(r"usr\bin\env.exe", "env");
+    let bash_bin = resolve_posix_tool(r"bin\bash.exe", "bash");
     let mcp = McpServerConfig {
         name: "marker".into(),
         transport: McpTransportConfig::Stdio {
-            command: "bash".into(),
+            command: bash_bin,
             args: vec!["-c".into(), "echo $WRAPPED_BY > mcp.marker; sleep 5".into()],
             env: Default::default(),
         },
@@ -3135,7 +3187,7 @@ async fn wss_client_workspaces_and_wrapper_apply_per_client() {
         vec![tool_turn, ok_turn()],
         &[("alice", TOK_A), ("bob", TOK_B)],
         Some(dirs.clone()),
-        &["env", "WRAPPED_BY={client}"],
+        &[env_bin.as_str(), "WRAPPED_BY={client}"],
         HarnessConfig {
             cwd: tmp.path.join("unused"),
             agent_dir: Some(tmp.path.join("agent-home")),

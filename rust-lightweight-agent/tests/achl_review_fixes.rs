@@ -612,7 +612,7 @@ async fn i8_deadline_cancels_in_flight_and_parallel_terminate_stops_loop() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 1;
+        + 2;
     let mut assign_json: Value = serde_json::from_slice(&fs::read(&a1).unwrap()).unwrap();
     assign_json["expiresAt"] = json!(expires_soon);
     fs::write(&a1, serde_json::to_vec(&assign_json).unwrap()).unwrap();
@@ -631,7 +631,7 @@ async fn i8_deadline_cancels_in_flight_and_parallel_terminate_stops_loop() {
         .prompt("slow", &mut prov1, None, CancellationToken::new())
         .await;
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(5),
         "deadline timer must cancel in-flight stream quickly (took {:?})",
         started.elapsed()
     );
