@@ -61,14 +61,15 @@ CREATE TABLE IF NOT EXISTS achl_gap (
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS achl_bucket (
-  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, cohort INTEGER NOT NULL, origin TEXT NOT NULL,
+  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, cohort INTEGER NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('user', 'eval', 'sweep', 'synthetic_traffic')),
   day TEXT NOT NULL, code TEXT NOT NULL, outcome TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
   usage_known_runs INTEGER NOT NULL DEFAULT 0, sum_value REAL NOT NULL DEFAULT 0, histogram TEXT,
   revision INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scope, cell, release_digest, cohort, origin, day, code, outcome)
 );
 CREATE TABLE IF NOT EXISTS achl_study (
-  scope TEXT NOT NULL, id TEXT NOT NULL, cell TEXT NOT NULL, parent_digest TEXT, code TEXT NOT NULL,
+  scope TEXT NOT NULL, id TEXT NOT NULL, cell TEXT NOT NULL, parent_digest TEXT NOT NULL DEFAULT '', code TEXT NOT NULL,
   window_end TEXT NOT NULL, fixture_revision INTEGER NOT NULL, lease_owner TEXT, lease_expires_at INTEGER,
   status TEXT NOT NULL, seed INTEGER, split TEXT, spend_micro INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scope, id)
@@ -116,14 +117,23 @@ CREATE TABLE IF NOT EXISTS achl_file (
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS achl_feedback (
-  scope TEXT NOT NULL, run_id TEXT PRIMARY KEY, vote TEXT NOT NULL CHECK (vote IN ('up', 'down')), reason TEXT,
+  scope TEXT NOT NULL, run_id TEXT PRIMARY KEY, vote TEXT NOT NULL CHECK (vote IN ('up', 'down')),
+  reason TEXT CHECK (reason IS NULL OR reason IN ('wrong_result', 'missing_part', 'bad_format', 'other')),
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS achl_feedback_daily (
   scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, day TEXT NOT NULL,
-  vote TEXT NOT NULL, reason TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+  vote TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('wrong_result', 'missing_part', 'bad_format', 'other', 'none')), -- 'none' = no reason
+  n INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (scope, cell, release_digest, day, vote, reason)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS achl_study_natural ON achl_study(scope, cell, parent_digest, code, window_end, fixture_revision);
+-- live study statuses: 'leased' (claimed, running) and 'reproduced' (confirmed, awaiting evaluation); one live study per (scope, cell)
+CREATE UNIQUE INDEX IF NOT EXISTS achl_study_live ON achl_study(scope, cell) WHERE status IN ('leased', 'reproduced');
+CREATE UNIQUE INDEX IF NOT EXISTS achl_evaluation_natural ON achl_evaluation(scope, study_id, arm, fixture_id, seed, attempt);
+CREATE TRIGGER IF NOT EXISTS achl_audit_append_only BEFORE UPDATE ON achl_audit
+BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 CREATE TABLE IF NOT EXISTS achl_meta (
   key TEXT PRIMARY KEY, value TEXT NOT NULL
 );
@@ -132,7 +142,20 @@ CREATE TABLE IF NOT EXISTS achl_meta (
 // Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and records schema_version=1.
 export function openAchlDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+  // busy_timeout first: switching to WAL needs a lock that another connection may briefly hold.
+  db.exec("PRAGMA busy_timeout=5000");
+  // SQLite does not invoke the busy handler when switching journal mode, so retry "database is locked" ourselves.
+  let mode = "";
+  for (let i = 0; ; i++) {
+    try {
+      mode = (db.prepare("PRAGMA journal_mode=WAL").get() as { journal_mode: string }).journal_mode;
+      break;
+    } catch (err) {
+      if (i >= 50 || !/locked|busy/i.test(String(err))) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  if (mode !== "wal" && mode !== "memory") throw new Error("achl_wal_unavailable");
   db.exec(ACHL_SCHEMA);
   db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
   return db;

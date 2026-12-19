@@ -169,6 +169,7 @@ export class ProviderStore {
   ) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout=5000"); // the file is shared with the ACHL connection
     this.db.exec(SCHEMA);
     this.migrate();
   }
@@ -202,7 +203,8 @@ export class ProviderStore {
 
   // Marks an existing session as an ACHL run; the slot, events and SSE are reused as-is.
   setAchlRun(sessionId: string, achlRunId: string): void {
-    this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
+    const r = this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
+    if (r.changes === 0) throw new ApiError(404, "session_not_found");
   }
 
   listPublic(): PublicProvider[] {

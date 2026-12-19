@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,6 +80,93 @@ describe("sessions v4 migration", () => {
     db.close();
     store.setAchlRun("s2", "run-1");
     expect(store.getSession("s2")).toMatchObject({ profile: "achl", achlRunId: "run-1" });
+    store.close();
+  });
+});
+
+describe("shared-file locking", () => {
+  const key = Buffer.alloc(32, 7);
+  const allowlist = { allowedBaseUrls: [], trustedLocalUrls: [] };
+
+  // Another process holds a write transaction for ms; resolves once the lock is held. busy_timeout blocks the thread, so it must be out of process.
+  function holdLock(path: string, ms: number): Promise<ChildProcess> {
+    const code = `const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.argv[1]);d.exec("PRAGMA busy_timeout=5000");d.exec("BEGIN IMMEDIATE");console.log("ready");setTimeout(()=>{d.exec("COMMIT");d.close()},${ms});`;
+    const child = spawn(process.execPath, ["-e", code, path], { stdio: ["ignore", "pipe", "inherit"] });
+    return new Promise((resolve, reject) => {
+      child.stdout!.once("data", () => resolve(child));
+      child.once("error", reject);
+    });
+  }
+  const done = (c: ChildProcess) => new Promise((r) => c.once("exit", r));
+
+  it("ProviderStore write waits for a held ACHL-side transaction", async () => {
+    const path = join(tempDir(), "shared.sqlite");
+    const store = new ProviderStore(path, key, allowlist);
+    openAchlDb(path).close(); // file is now WAL
+    const child = await holdLock(path, 400);
+    expect(() => store.setAchlRun("ghost", "r")).toThrow("session_not_found"); // got the write lock after waiting
+    await done(child);
+    store.close();
+  });
+
+  it("openAchlDb succeeds while another connection holds a write transaction", async () => {
+    const path = join(tempDir(), "shared2.sqlite");
+    const store = new ProviderStore(path, key, allowlist);
+    const child = await holdLock(path, 400);
+    const db = openAchlDb(path);
+    expect(db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    await done(child);
+    db.close();
+    store.close();
+  });
+});
+
+describe("schema guards", () => {
+  const ins = (db: DatabaseSync, sql: string, ...a: (string | number)[]) => db.prepare(sql).run(...a);
+
+  it("study natural key is unique even with empty parent, and one live study per cell", () => {
+    const db = openAchlDb(":memory:");
+    const q = "INSERT INTO achl_study(scope,id,cell,code,window_end,fixture_revision,status) VALUES ('s',?,'c','E1','w',1,?)";
+    ins(db, q, "a", "done");
+    expect(() => ins(db, q, "b", "done")).toThrow(/UNIQUE/);
+    const q2 = "INSERT INTO achl_study(scope,id,cell,code,window_end,fixture_revision,status) VALUES ('s',?,'c',?,'w',1,?)";
+    ins(db, q2, "c", "E2", "leased");
+    expect(() => ins(db, q2, "d", "E3", "reproduced")).toThrow(/UNIQUE/);
+    ins(db, q2, "e", "E4", "done");
+    db.close();
+  });
+
+  it("evaluation natural key is unique", () => {
+    const db = openAchlDb(":memory:");
+    const q = "INSERT INTO achl_evaluation(scope,id,study_id,arm,fixture_id,seed,attempt,pinned_identities) VALUES ('s',?,'st','A','f',1,1,'{}')";
+    ins(db, q, "e1");
+    expect(() => ins(db, q, "e2")).toThrow(/UNIQUE/);
+    db.close();
+  });
+
+  it("enum guards on feedback reason and bucket origin", () => {
+    const db = openAchlDb(":memory:");
+    ins(db, "INSERT INTO achl_feedback(scope,run_id,vote,reason,created_at) VALUES ('s','r1','up',NULL,1)");
+    expect(() => ins(db, "INSERT INTO achl_feedback(scope,run_id,vote,reason,created_at) VALUES ('s','r2','down','free text',1)")).toThrow(/CHECK/);
+    ins(db, "INSERT INTO achl_feedback_daily(scope,cell,release_digest,day,vote,reason) VALUES ('s','c','d','D','up','none')");
+    expect(() => ins(db, "INSERT INTO achl_feedback_daily(scope,cell,release_digest,day,vote,reason) VALUES ('s','c','d','D','up','bogus')")).toThrow(/CHECK/);
+    expect(() => ins(db, "INSERT INTO achl_bucket(scope,cell,release_digest,cohort,origin,day,code,outcome) VALUES ('s','c','d',1,'bogus','D','c','o')")).toThrow(/CHECK/);
+    db.close();
+  });
+
+  it("achl_audit is append-only for UPDATE, DELETE allowed", () => {
+    const db = openAchlDb(":memory:");
+    ins(db, "INSERT INTO achl_audit(scope,actor,created_at) VALUES ('s','a',1)");
+    expect(() => ins(db, "UPDATE achl_audit SET actor='x'")).toThrow(/append-only/);
+    ins(db, "DELETE FROM achl_audit");
+    db.close();
+  });
+});
+
+describe("setAchlRun on a missing session", () => {
+  it("throws session_not_found", () => {
+    const store = new ProviderStore(join(tempDir(), "m.sqlite"), Buffer.alloc(32, 7), { allowedBaseUrls: [], trustedLocalUrls: [] });
+    expect(() => store.setAchlRun("ghost", "r")).toThrow("session_not_found");
     store.close();
   });
 });
