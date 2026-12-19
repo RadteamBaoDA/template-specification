@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { expireProjections } from "./receipt.js";
+import { revertDeployments } from "./rollout.js";
 
 // Plan retention: raw 7 d, aggregate 30 d, decision audit 90 d.
 export const RETENTION_DAYS = { raw: 7, aggregate: 30, decisionAudit: 90 } as const;
@@ -31,11 +32,17 @@ export function enforce(db: DatabaseSync, now: number): { rawProjections: number
       db.prepare("UPDATE achl_receipt SET projection = NULL WHERE created_at <= ? AND projection IS NOT NULL").run(rawCutoff).changes,
     );
     db.prepare("DELETE FROM achl_outbox WHERE processed_at IS NOT NULL AND created_at <= ?").run(rawCutoff);
+    // The rollout ledger reads only the current stage window: both arms of a cell with a live candidate keep their raw
+    // assignments from stage_started_at on. Everything else expires with the 7 d raw window.
     const rawAssignments = Number(
       db
         .prepare(
           `DELETE FROM achl_assignment WHERE assigned_at <= ? AND NOT EXISTS (
-             SELECT 1 FROM achl_outbox o WHERE o.scope = achl_assignment.scope AND o.receipt_run_id = achl_assignment.run_id AND o.processed_at IS NULL)`,
+             SELECT 1 FROM achl_outbox o WHERE o.scope = achl_assignment.scope AND o.receipt_run_id = achl_assignment.run_id AND o.processed_at IS NULL)
+           AND NOT EXISTS (
+             SELECT 1 FROM achl_deployment d WHERE d.scope = achl_assignment.scope AND d.cell = achl_assignment.cell
+              AND d.candidate_digest IS NOT NULL AND d.stage_started_at IS NOT NULL AND achl_assignment.assigned_at >= d.stage_started_at
+              AND (d.candidate_digest = achl_assignment.release_digest OR d.stable_digest = achl_assignment.release_digest))`,
         )
         .run(rawCutoff).changes,
     );
@@ -69,7 +76,14 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
     };
     let suspendedReleases = 0;
     for (const id of studyIds) {
-      for (const r of db.prepare("SELECT scope, digest FROM achl_release WHERE study_id = ? AND status <> 'suspended'").all(id) as { scope: string; digest: string }[]) {
+      // Releases whose study or whose evaluation evidence belongs to this study lose their evidence with it.
+      const dependents = db
+        .prepare(
+          `SELECT scope, digest FROM achl_release WHERE status <> 'suspended' AND (study_id = ?
+             OR evaluation_id IN (SELECT id FROM achl_evaluation WHERE study_id = ?))`,
+        )
+        .all(id, id) as { scope: string; digest: string }[];
+      for (const r of dependents) {
         suspendRelease(r.scope, r.digest, "ERASE_STUDY_RELEASE");
       }
       for (const i of db.prepare("SELECT scope, item_ref FROM achl_catalog_item WHERE origin_study = ? AND status <> 'suspended'").all(id) as { scope: string; item_ref: string }[]) {
@@ -103,6 +117,8 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
         }
       }
     }
+    // Suspended releases must not stay pointed at by a deployment (a stable or canary digest is never served once erased).
+    revertDeployments(db);
     if (isFixture) {
       for (const l of db.prepare("SELECT scope, item_ref, fixture_refs FROM achl_lesson WHERE fixture_refs IS NOT NULL").all() as { scope: string; item_ref: string; fixture_refs: string }[]) {
         let refs: unknown;

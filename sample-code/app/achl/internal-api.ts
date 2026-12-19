@@ -123,6 +123,14 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     next();
   });
   app.use(express.json({ limit: "8mb" }));
+  // Emergency switch: while ACHL is off no study is leased, triggered or charged (receipts stay in the user API).
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    if (!settings.achlEnabled) {
+      res.status(503).json({ error: "achl_disabled" });
+      return;
+    }
+    next();
+  });
 
   const route =
     (action: string, fn: (req: Request, ids: string[]) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown }) =>

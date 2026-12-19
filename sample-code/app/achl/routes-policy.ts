@@ -112,6 +112,7 @@ export function enforce(db: DatabaseSync, grant: Grant, body: unknown): PolicyRe
 }
 
 // Production proxy policy. ACHL grants are checked against the route table; legacy chat grants pass untouched.
-export function achlPolicy(db: DatabaseSync | null): (g: Grant, body: unknown) => PolicyResult {
-  return (g, body) => (!g.achl ? { ok: true } : db ? enforce(db, g, body) : { ok: false, status: 403, code: "achl_disabled" });
+// The emergency switch (settings.achlEnabled) is read on every call: a grant issued before it was thrown stops working at once.
+export function achlPolicy(db: DatabaseSync | null, settings?: { achlEnabled: boolean }): (g: Grant, body: unknown) => PolicyResult {
+  return (g, body) => (!g.achl ? { ok: true } : db && (settings?.achlEnabled ?? true) ? enforce(db, g, body) : { ok: false, status: 403, code: "achl_disabled" });
 }
