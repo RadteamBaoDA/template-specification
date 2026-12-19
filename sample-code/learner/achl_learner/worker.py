@@ -1,4 +1,5 @@
 """Learner worker: poll triggers, study one cell per cycle on unmodified Harness², submit results."""
+import contextlib
 import json
 import os
 import sys
@@ -9,7 +10,7 @@ from pathlib import Path
 from harness2.core.library import has_experience
 from harness2.core.schedule import Namespace, run_domain
 
-from . import convert, preflight, study_arms
+from . import preflight, study_arms
 from .adapter import AchlFixtureAdapter, slug
 from .beclient import BeClient, BeError
 from .proposer import BeProposer
@@ -59,17 +60,33 @@ def _adopted(adapter, mode, last_task):
 
 
 def _domain(adapter, prop, root, study, trigger, mode):
-    return run_domain(
-        study["family"],
-        study["devFixtureIds"],
-        1,
-        adapter=adapter,
-        prop=prop,
-        runs_root=adapter.spec.runs_root,
-        library_root=Path(root) / "library" / slug(trigger["cellRef"]),
-        modes=(mode,),
-        selector_prop=prop,
-    )
+    # AR-1: run_domain prints exception text, skill names and notes; discard its output.
+    with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), \
+            contextlib.redirect_stderr(sink):
+        return run_domain(
+            study["family"],
+            study["devFixtureIds"],
+            1,
+            adapter=adapter,
+            prop=prop,
+            runs_root=adapter.spec.runs_root,
+            library_root=Path(root) / "library" / slug(trigger["cellRef"]),
+            modes=(mode,),
+            selector_prop=prop,
+        )
+
+
+def _gates(study, rollout_parent, reproduced, diff, valid):
+    """Evidence inputs derived from what the study actually did (not literals)."""
+    return {
+        "parentDigest": rollout_parent,
+        # the lease reply's digest; the BE rechecks it against the live parent on submit
+        "liveParentDigest": study["parentRelease"]["digest"],
+        # a baseline rollout reproduced the failure code = the negative control exists
+        "negativeControlsPresent": bool(reproduced),
+        "L0": "FAIL" if any(d["kind"] in ("code", "unknown") for d in diff) else "PASS",
+        "L2": "PASS" if valid else "FAIL",
+    }
 
 
 def _bootstrap(adapter, study, per_task):
@@ -91,17 +108,25 @@ def _work(be, trigger, study, root):
 
     # 4. Reproduce the trigger code on baseline rollouts of the dev fixtures.
     baseline = [adapter.execute(fid, None, f"{study_id}/reproduce/{fid}") for fid in dev]
-    if not any(code in (adapter.outcome(rd) or {}).get("failedChecks", []) for rd in baseline):
+    reproduced = [fid for fid, rd in zip(dev, baseline)
+                  if code in (adapter.outcome(rd) or {}).get("failedChecks", [])]
+    if not reproduced:
         be.patch_study(study_id, "unreproduced")
         return "unreproduced"
     be.patch_study(study_id, "reproduced")
 
     # 5. Cheap arms, in study_arms.ARM_ORDER. Arm logic arrives with Task 15 as study_arms.run.
+    # Contract: study_arms.run(request) -> {"resolved": bool, "tree": Path, "lesson": ...} | None.
     arm_runner = getattr(study_arms, "run", None)
+    candidate, lesson = None, None
     for arm in study_arms.ARM_ORDER:
-        if arm_runner is not None:
-            arm_runner({"arm": arm, "studyId": study_id, "devFixtureIds": dev,
-                        "code": code, "adapter": adapter})
+        if arm_runner is None:
+            break
+        res = arm_runner({"arm": arm, "studyId": study_id, "devFixtureIds": dev,
+                          "code": code, "adapter": adapter}) or {}
+        if res.get("resolved") and res.get("tree"):
+            candidate, lesson = Path(res["tree"]), res.get("lesson")
+            break
 
     # 6. Full recursion on the dev fixtures, while the study budget covers it.
     def spent():
@@ -110,8 +135,7 @@ def _work(be, trigger, study, root):
     def remaining():
         return float(study["budgetUsd"]) - spent()
 
-    candidate, lesson = None, None
-    if remaining() > 0:
+    if candidate is None and remaining() > 0:
         before = spent()
         _domain(adapter, prop, root, study, trigger, "agg")
         candidate, lesson = _adopted(adapter, "agg", dev[-1])
@@ -122,8 +146,7 @@ def _work(be, trigger, study, root):
 
     # 7. An abstention or a tree with code or unknown components means no candidate.
     if candidate is not None:
-        draft = convert.tree_to_draft(candidate)
-        if any(d["kind"] in ("code", "unknown") for d in draft["diff"]):
+        if any(d["kind"] in ("code", "unknown") for d in adapter.draft(candidate)["diff"]):
             candidate = None
     if candidate is None:
         be.patch_study(study_id, "done")
@@ -139,9 +162,17 @@ def _work(be, trigger, study, root):
     # 9. Evidence decision with the official suites registered as UNSUPPORTED_DOMAIN.
     regression = any(b and not c for _, b, c in per_task)
     bootstrap = _bootstrap(adapter, study, per_task)
-    internal = {"L0": "PASS", "L1": "FAIL" if regression else "PASS", "L2": "PASS",
+    draft = adapter.draft(candidate)
+    try:
+        adapter.validate_tree({d["path"]: (candidate / d["path"]).read_text(
+            encoding="utf-8", errors="replace") for d in draft["diff"]})
+        valid = True
+    except ValueError:
+        valid = False
+    gates = _gates(study, adapter.rollout_parent, reproduced, draft["diff"], valid)
+    parent = gates["parentDigest"]
+    internal = {"L0": gates["L0"], "L1": "FAIL" if regression else "PASS", "L2": gates["L2"],
                 "L2Bootstrap": bootstrap}
-    parent = study["parentRelease"]["digest"]
     evidence = decide_evidence({
         "policy": POLICY,
         "devGroups": [adapter.group_of(f) for f in dev],
@@ -149,8 +180,8 @@ def _work(be, trigger, study, root):
         "externalHistory": [{"status": "UNSUPPORTED_DOMAIN"}],
         "activeCanary": False,
         "parentDigest": parent,
-        "liveParentDigest": parent,
-        "negativeControlsPresent": True,
+        "liveParentDigest": gates["liveParentDigest"],
+        "negativeControlsPresent": gates["negativeControlsPresent"],
         "internal": internal,
     })
 
@@ -164,7 +195,6 @@ def _work(be, trigger, study, root):
         "verdicts": [{"fixtureId": f, "baseline": b, "candidate": c} for f, b, c in per_task],
         "costs": {"usd": spent()},
     })
-    draft = convert.tree_to_draft(candidate)
     result = be.candidate({
         "studyId": study_id,
         "items": draft["items"],
@@ -173,7 +203,7 @@ def _work(be, trigger, study, root):
         "lesson": lesson,
         "evaluationId": evaluation_id,
         "evidence": evidence,
-        "suiteResults": {"L0": "PASS", "L1": internal["L1"], "L2": internal["L2"],
+        "suiteResults": {"L0": internal["L0"], "L1": internal["L1"], "L2": internal["L2"],
                          "L3": "UNSUPPORTED_DOMAIN"},
     })
 

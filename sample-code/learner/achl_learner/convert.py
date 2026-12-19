@@ -3,6 +3,7 @@
 Mapping follows design §6.2. Anything outside it is reported as kind "unknown" (held by the BE).
 Scripts, plugins and sub-agents are reported as kind "code" (R3, rejected by the BE).
 """
+import hashlib
 import re
 from pathlib import Path
 
@@ -12,14 +13,24 @@ _EXPERIENCE = re.compile(r"<experience>(.*?)</experience>", re.S)
 _FIELD = re.compile(r"^(cue|lesson|evidence|confidence):\s*(.+?)\s*$", re.M)
 
 
-def kind_of(rel):
+_EXEC_EXT = (".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".ps1",
+             ".bat", ".cmd", ".exe", ".dll", ".so", ".jar", ".wasm")
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def kind_of(rel, text=""):
     if rel == "systemprompt.md":
         return "prompt"
     if rel == "tool_descriptions/tool_guidance.md":
         return "tool_guidance"
     if _SKILL.fullmatch(rel):
         return "skill"
-    if rel.startswith(_CODE):
+    # Any executable is R3: code dirs, skill scripts, executable extensions, a shebang line.
+    if (rel.startswith(_CODE) or "/scripts/" in rel or rel.lower().endswith(_EXEC_EXT)
+            or text.startswith("#!")):
         return "code"
     return "unknown"
 
@@ -33,25 +44,39 @@ def _lists(guidance):
     return lists
 
 
-def tree_to_draft(tree_dir):
-    """{"items": [...], "manifest": {...}, "diff": [...]} for every file under tree_dir."""
+def _item_id(base, parent_entry, sha):
+    if parent_entry is None:
+        return base
+    if parent_entry["sha256"] == sha:
+        return parent_entry["id"]
+    return f"{base}-{sha[:8]}"  # changed content is a new item
+
+
+def tree_to_draft(tree_dir, parent=None):
+    """{"items": [...], "manifest": {...}, "diff": [...]} for every file under tree_dir.
+
+    `parent` maps path -> {"id", "sha256"} of the parent release; unchanged items keep the
+    parent's id so the BE does not see approved fragments as novel text.
+    """
     root = Path(tree_dir)
+    parent = parent or {}
     items, diff = [], []
-    manifest = {"active": [], "deferred": []}
+    manifest = {}  # absent tool_guidance.md: omit the lists so the BE inherits the parent's
     for p in sorted(root.rglob("*")):
         if not p.is_file() or "__pycache__" in p.parts:
             continue
         rel = p.relative_to(root).as_posix()
-        kind = kind_of(rel)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        kind = kind_of(rel, text)
         diff.append({"path": rel, "kind": kind})
-        if kind == "skill":
-            name = _SKILL.fullmatch(rel).group(1)
-            items.append({"id": name, "kind": "skill", "text": p.read_text(encoding="utf-8")})
-        elif kind == "prompt":
-            items.append({"id": "systemprompt", "kind": "prompt",
-                          "text": p.read_text(encoding="utf-8")})
+        if kind in ("skill", "prompt"):
+            sha = sha256_hex(text)
+            base = _SKILL.fullmatch(rel).group(1) if kind == "skill" else "systemprompt"
+            entry = parent.get(rel) if parent else None
+            items.append({"id": _item_id(base, entry, sha), "kind": kind, "text": text,
+                          "sha256": sha})
         elif kind == "tool_guidance":
-            manifest.update(_lists(p.read_text(encoding="utf-8")))
+            manifest.update(_lists(text))
     return {"items": items, "manifest": manifest, "diff": diff}
 
 

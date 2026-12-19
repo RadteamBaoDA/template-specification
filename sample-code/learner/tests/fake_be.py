@@ -21,7 +21,8 @@ def tar_b64(files):
 
 class FakeBE:
     def __init__(self, token="test-token", study=None, triggers=None, fixtures=None,
-                 fail_codes=None, tree_files=None):
+                 fail_codes=None, tree_files=None, errors=None):
+        self.errors = errors or {}
         self.token = token
         self.study = study
         self.triggers_list = triggers or []
@@ -59,6 +60,8 @@ class FakeBE:
                 fake.requests.append((method, url.path))
                 if self.headers.get("Authorization") != f"Bearer {fake.token}":
                     return self._send(401, {"error": "unauthorized"})
+                if url.path in fake.errors:
+                    return self._send(fake.errors[url.path], {"error": "scripted"})
                 if method == "GET" and url.path == "/internal/achl/triggers":
                     return self._send(200, fake.triggers_list)
                 if method == "POST" and url.path == "/internal/achl/studies":

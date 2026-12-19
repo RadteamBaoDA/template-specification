@@ -26,10 +26,18 @@ def _tar_b64(context_dir):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+MAX_MEMBERS = 2000
+MAX_BYTES = 8 * 1024 * 1024  # matches the BE JSON limit
+
+
 def _untar(b64, dest):
     shutil.rmtree(dest, ignore_errors=True)
     dest.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode="r:") as tar:
+        members = tar.getmembers()
+        if (len(members) > MAX_MEMBERS or sum(m.size for m in members) > MAX_BYTES
+                or any(m.issym() or m.islnk() for m in members)):
+            raise ProposerError("BE editor tree rejected (size cap or link member)", attempts=1)
         tar.extractall(dest, filter="data")
     return dest
 
@@ -49,6 +57,8 @@ class BeProposer(Proposer):
         except BeError as exc:
             raise ProposerError(f"[{label}] BE editor session refused ({exc.status})",
                                 attempts=1) from None
+        except (OSError, ValueError):  # URLError, timeouts, leak-glob hit (no path in message)
+            raise ProposerError(f"[{label}] BE editor session failed", attempts=1) from None
         cost = float(resp.get("chargeUsd") or 0.0)
         text = resp.get("text") or ""
         if label.startswith(("select.", "experience.")):
@@ -56,7 +66,10 @@ class BeProposer(Proposer):
         else:
             workspace = None
             if resp.get("treeTarB64"):
-                workspace = _untar(resp["treeTarB64"], Path(context_dir) / "harness")
+                try:
+                    workspace = _untar(resp["treeTarB64"], Path(context_dir) / "harness")
+                except tarfile.TarError:
+                    raise ProposerError(f"[{label}] BE editor tree unreadable", attempts=1) from None
             reply = Reply(label, text, ok=True, cost_usd=cost, attempts=1, channel="be/editor",
                           workspace=workspace)
         self._calls.append(reply)

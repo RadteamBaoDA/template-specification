@@ -8,9 +8,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=harness2 . /opt/harness2
+# autocrlf=true: a Windows checkout has CRLF files; only content changes count as dirty.
 RUN cd /opt/harness2 \
  && test "$(git -c safe.directory='*' rev-parse HEAD)" = "6868817518876de8fd170c6a8354daca273b6191" \
- || { echo "harness2 context is not at 6868817518876de8fd170c6a8354daca273b6191" >&2; exit 1; }
+ && test -z "$(git -c safe.directory='*' -c core.autocrlf=true status --porcelain --untracked-files=all)" \
+ || { echo "harness2 context is not a clean checkout of 6868817518876de8fd170c6a8354daca273b6191" >&2; exit 1; }
 
 FROM python:3.12-slim
 RUN groupadd -g 1001 learner && useradd -u 1001 -g 1001 -m learner
@@ -20,7 +22,7 @@ WORKDIR /app
 COPY achl_learner ./achl_learner
 # test_qualify.py needs the repo's rust-lightweight-agent fixtures, so it runs on the host only.
 COPY tests/fake_be.py tests/fixtures_study.py tests/test_adapter_proposer.py \
-     tests/test_convert.py tests/test_h2_demo.py tests/test_preflight.py ./tests/
+     tests/test_convert.py tests/test_h2_demo.py tests/test_preflight.py tests/test_worker.py ./tests/
 # Build-time check: no forbidden agent runtime may be installed or on PATH.
 RUN for b in opencode bun claude codex gcloud; do \
       if command -v "$b" >/dev/null 2>&1; then echo "forbidden runtime: $b" >&2; exit 1; fi; \

@@ -2,6 +2,8 @@ import pathlib
 import sys
 
 import pytest
+from harness2.core.context import GRADER_VERDICT_MARKERS as GRADER_MARKERS
+from harness2.core.proposer import ProposerError
 
 LEARNER = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LEARNER))
@@ -13,7 +15,6 @@ from achl_learner.proposer import BeProposer  # noqa: E402
 from fake_be import FakeBE  # noqa: E402
 from fixtures_study import FIXTURES, STUDY, TOKEN  # noqa: E402
 
-GRADER_MARKERS = ("pass_rate", "passed_count", "deterministic_eval_")
 
 
 @pytest.fixture
@@ -51,9 +52,12 @@ def test_no_grader_markers_in_evidence(tmp_path, be):
 def test_validate_tree_rejects_unknown_paths(tmp_path, be):
     _, client = be
     adapter = AchlFixtureAdapter(client, STUDY, tmp_path)
-    adapter.validate_tree({"systemprompt.md": "x", "scripts/a.py": "y"})
+    adapter.validate_tree({"systemprompt.md": "x", "skills/a/SKILL.md": "y"})
     with pytest.raises(ValueError, match="guardrails.md"):
         adapter.validate_tree({"guardrails.md": "no"})
+    for rel in ("scripts/a.py", "plugin/h.ts", "sub_agents/h/AGENT.md"):
+        with pytest.raises(ValueError, match="not packaged"):
+            adapter.validate_tree({rel: "y"})
 
 
 def test_beproposer_stage_returns_workspace(tmp_path, be):
@@ -61,7 +65,7 @@ def test_beproposer_stage_returns_workspace(tmp_path, be):
     proposer = BeProposer(AchlFixtureAdapter(client, STUDY, tmp_path).spec.channels["proposer"],
                           be=client, study_id="study-1")
     ctx = tmp_path / "ctx"
-    ctx.mkdir()
+    ctx.mkdir(parents=True)
     (ctx / "note.md").write_text("context", encoding="utf-8")
     reply = proposer.call("edit it", ctx, "inv1.a1")
     assert reply.ok and reply.workspace == ctx / "harness"
@@ -70,15 +74,102 @@ def test_beproposer_stage_returns_workspace(tmp_path, be):
     assert select.ok and select.workspace is None
 
 
-def test_beproposer_rejects_leak_globs_and_maps_refusal(tmp_path, be):
+def test_beproposer_maps_leak_glob_to_proposer_error(tmp_path, be):
     _, client = be
     proposer = BeProposer(AchlFixtureAdapter(client, STUDY, tmp_path).spec.channels["proposer"],
                           be=client, study_id="study-1")
     ctx = tmp_path / "ctx"
-    ctx.mkdir()
+    ctx.mkdir(parents=True)
     (ctx / "expected_answer.txt").write_text("secret", encoding="utf-8")
-    with pytest.raises(ValueError, match="leak-glob"):
+    with pytest.raises(ProposerError) as exc:
         proposer.call("edit", ctx, "inv1.a1")
+    assert "expected_answer" not in str(exc.value)
+
+
+@pytest.mark.parametrize("status", [402, 412])
+def test_beproposer_maps_refusal_statuses(tmp_path, status):
+    fake = FakeBE(token=TOKEN, study=STUDY, fixtures=FIXTURES,
+                  errors={"/internal/achl/editor-sessions": status})
+    client = BeClient(fake.start(), TOKEN)
+    try:
+        proposer = BeProposer(
+            AchlFixtureAdapter(client, STUDY, tmp_path).spec.channels["proposer"],
+            be=client, study_id="study-1")
+        ctx = tmp_path / "ctx"
+        ctx.mkdir()
+        with pytest.raises(ProposerError, match=str(status)):
+            proposer.call("edit", ctx, "inv1.a1")
+    finally:
+        fake.stop()
+
+
+def test_beproposer_maps_network_failure(tmp_path):
+    client = BeClient("http://127.0.0.1:9", TOKEN)
+    proposer = BeProposer(AchlFixtureAdapter(client, STUDY, tmp_path).spec.channels["proposer"],
+                          be=client, study_id="study-1")
+    ctx = tmp_path / "ctx"
+    ctx.mkdir(parents=True)
+    with pytest.raises(ProposerError):
+        proposer.call("edit", ctx, "inv1.a1")
+
+
+def _proposer_with_tree(tmp_path, files=None, tar_override=None):
+    import base64
+    fake = FakeBE(token=TOKEN, study=STUDY, fixtures=FIXTURES, tree_files=files)
+    url = fake.start()
+    client = BeClient(url, TOKEN)
+    if tar_override is not None:
+        client.editor_session = lambda *a, **k: {"treeTarB64": base64.b64encode(
+            tar_override).decode("ascii"), "text": "", "chargeUsd": 0}
+    proposer = BeProposer(AchlFixtureAdapter(client, STUDY, tmp_path).spec.channels["proposer"],
+                          be=client, study_id="study-1")
+    ctx = tmp_path / "ctx"
+    ctx.mkdir(parents=True)
+    return fake, proposer, ctx
+
+
+def test_untar_rejects_oversize_and_links(tmp_path):
+    import io
+    import tarfile
+    fake, proposer, ctx = _proposer_with_tree(tmp_path, {"big.md": "x" * (9 * 1024 * 1024)})
+    try:
+        with pytest.raises(ProposerError):
+            proposer.call("edit", ctx, "inv1.a1")
+    finally:
+        fake.stop()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        link = tarfile.TarInfo("l")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "systemprompt.md"
+        tar.addfile(link)
+    fake, proposer, ctx = _proposer_with_tree(tmp_path / "b", tar_override=buf.getvalue())
+    try:
+        with pytest.raises(ProposerError):
+            proposer.call("edit", ctx, "inv1.a1")
+    finally:
+        fake.stop()
+
+
+def test_untar_rejects_too_many_members(tmp_path):
+    fake, proposer, ctx = _proposer_with_tree(tmp_path, {f"f{i}.md": "" for i in range(2001)})
+    try:
+        with pytest.raises(ProposerError):
+            proposer.call("edit", ctx, "inv1.a1")
+    finally:
+        fake.stop()
+
+
+def test_base_tree_round_trips_ids_and_edit_gets_new_id(tmp_path, be):
+    _, client = be
+    adapter = AchlFixtureAdapter(client, STUDY, tmp_path)
+    base = adapter.base_harness()
+    ids = {i["kind"]: i["id"] for i in adapter.draft(base)["items"]}
+    assert ids == {"prompt": "office-base", "skill": "workbook-enumerate@1"}
+    assert all(i["sha256"] for i in adapter.draft(base)["items"])
+    (base / "skills/workbook-enumerate/SKILL.md").write_text("# changed\n", encoding="utf-8")
+    ids = {i["kind"]: i["id"] for i in adapter.draft(base)["items"]}
+    assert ids["prompt"] == "office-base" and ids["skill"] != "workbook-enumerate@1"
 
 
 def test_autotrigger_writes_into_systemprompt():

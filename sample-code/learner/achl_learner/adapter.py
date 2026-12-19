@@ -23,6 +23,23 @@ def _name(item_id):
     return re.split(r"@", item_id, maxsplit=1)[0]
 
 
+def _parent_map(items):
+    """path -> {id, sha256} for the parent items that the tree carries."""
+    return {rel: {"id": item["id"], "sha256": convert.sha256_hex(item["text"])}
+            for rel, item in _parent_items(items).items()}
+
+
+def _parent_items(items):
+    out = {}
+    for item in items:
+        kind = item.get("kind")
+        if kind == "skill":
+            out[f"skills/{_name(item['id'])}/SKILL.md"] = item
+        elif kind in PARENT_KINDS:
+            out[PARENT_KINDS[kind]] = item
+    return out
+
+
 def _parent_tree(items):
     tree = {}
     for item in items:
@@ -41,6 +58,8 @@ class AchlFixtureAdapter:
         self.root = Path(root)
         self.substrate = RustAgentSubstrate()
         self.spent_usd = 0.0
+        self.rollout_parent = None  # parent digest the baseline rollouts ran on
+        self.parent_map = _parent_map(study["parentRelease"]["items"])
         self._fixtures = None
         channel = ChannelSpec("opencode", CHANNEL_MODEL)
         self.spec = BenchSpec(
@@ -89,17 +108,19 @@ class AchlFixtureAdapter:
             harness_tree.write_tree(self.substrate.surface(), tree, directory, stubs=False)
         return directory
 
+    def draft(self, tree_dir):
+        return convert.tree_to_draft(tree_dir, self.parent_map)
+
     def execute(self, task_id, harness_dir, run_id, *, timeout=None):
         run_dir = self.root / "executions" / slug(run_id)
         if (run_dir / "done").is_file():
             return run_dir
         study_id = self.study["studyId"]
         if harness_dir is None:
-            result = self.be.rollout(
-                study_id, task_id, release_digest=self.study["parentRelease"]["digest"]
-            )
+            self.rollout_parent = self.study["parentRelease"]["digest"]
+            result = self.be.rollout(study_id, task_id, release_digest=self.rollout_parent)
         else:
-            draft = convert.tree_to_draft(harness_dir)
+            draft = self.draft(harness_dir)
             result = self.be.rollout(
                 study_id,
                 task_id,
@@ -144,17 +165,16 @@ class AchlFixtureAdapter:
 
     def validate_tree(self, tree):
         problems = []
-        for rel in tree:
+        for rel, text in tree.items():
             try:
                 normal = harness_tree.normalize_rel(rel)
             except ValueError as exc:
                 problems.append(str(exc))
                 continue
-            if convert.kind_of(normal) == "unknown":
+            if convert.kind_of(normal, text if isinstance(text, str) else "") in ("code", "unknown"):
                 problems.append(
-                    f"{rel}: not a convertible component; allowed are systemprompt.md, "
-                    "tool_descriptions/tool_guidance.md, skills/<name>/SKILL.md, scripts/, "
-                    "plugin/ and sub_agents/"
+                    f"{rel}: not packaged (R3, rejected); allowed are systemprompt.md, "
+                    "tool_descriptions/tool_guidance.md and skills/<name>/SKILL.md"
                 )
         if problems:
             raise ValueError("; ".join(problems))
