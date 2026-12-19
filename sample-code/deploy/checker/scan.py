@@ -136,6 +136,8 @@ def scan_dir(root):
     failed = {}
     with tempfile.TemporaryDirectory() as tmp:
         def scan_text(i, text, suffix='.txt'):
+            if not sys.flags.utf8_mode:  # fail closed: detect-secrets would skip non-locale text silently
+                raise Failed("DECODE_FAILED")
             t = Path(tmp) / f"t{i}{suffix}"
             t.write_text(text, encoding="utf-8")
             try:
@@ -183,6 +185,16 @@ def scan_dir(root):
     return {"status": top, "files": out, "versions": _versions()}
 
 
+def _ensure_utf8():
+    """detect-secrets opens files in the locale encoding and silently skips undecodable ones (false clean).
+    Re-run under -X utf8 (subprocess, not execv: execv does not replace the process on Windows)."""
+    if sys.flags.utf8_mode:
+        return
+    import subprocess
+    cmd = [sys.executable, "-X", "utf8"] + (["-I"] if sys.flags.isolated else []) + [str(Path(__file__).resolve())] + sys.argv[1:]
+    sys.exit(subprocess.call(cmd))
+
+
 def main(argv):
     if os.environ.get("FIRECRAWL_API_KEY") or os.environ.get("FIRECRAWL_API_URL"):
         res = {"status": "scan_failed", "code": "HOSTED_OCR_FORBIDDEN", "files": [], "versions": _versions()}
@@ -201,4 +213,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    _ensure_utf8()
     sys.exit(main(sys.argv))

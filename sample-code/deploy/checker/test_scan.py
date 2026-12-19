@@ -246,7 +246,10 @@ class Scan(unittest.TestCase):
 
     @needs_ds
     def test_secret_hard_negative_rates_pinned(self):
-        tp, n, fp = gc.secret_metrics()
+        # scan_dir fails closed outside UTF-8 mode, so compute the metrics in a -X utf8 child
+        code = "import json,sys;sys.path[:0]=[sys.argv[1],sys.argv[2]];import gen_corpus as g;print(json.dumps(g.secret_metrics()))"
+        out = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(HERE), str(HERE / "scan-corpus")], capture_output=True, text=True, timeout=300, check=True).stdout
+        tp, n, fp = json.loads(out)
         self.assertEqual(tp, n)
         self.assertEqual({c: a for c, (a, _) in fp.items() if c in ("uuid", "data_uri", "spreadsheet_id")}, {"uuid": 0, "data_uri": 0, "spreadsheet_id": 0})
         self.assertEqual({c: a == b for c, (a, b) in fp.items() if c in ("sha1", "sha256")}, {"sha1": True, "sha256": True})  # known, accepted: see tuned_on
@@ -305,6 +308,28 @@ class Scan(unittest.TestCase):
             write(d, "x.bin", bytes(range(256)))
             _, r = run_scan(d)
             self.assertEqual(r["files"][0]["status"], "scan_failed")
+
+    @needs_ds
+    def test_non_ascii_text_with_key_blocked_under_host_locale(self):
+        key = "AKIA" + "IOSFODNN7QRSTUVW"
+        for name, text in (("jp.txt", "\u65e5\u672c\u8a9e\u306e\u30e1\u30e2 key " + key + "\n"),
+                           ("vi.txt", "Kh\u00f3a b\u00ed m\u1eadt \u0111\u00e2y: " + key + "\n"),
+                           ("jp.py", "# \u65e5\u672c\u8a9e\nK = '" + key + "'\n")):
+            with tempfile.TemporaryDirectory() as d:
+                write(d, name, text)
+                _, r = run_scan(d)
+                self.assertEqual(r["status"], "secret_blocked", name)
+
+    @needs_ds
+    def test_forced_non_utf8_env_still_blocked(self):
+        key = "AKIA" + "IOSFODNN7QRSTUVW"
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "jp.txt", "\u65e5\u672c\u8a9e " + key + "\n")
+            env = {k: v for k, v in os.environ.items() if k not in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_URL")}
+            env.update({"PYTHONUTF8": "0", "LANG": "C", "LC_ALL": "C"})
+            env.pop("PYTHONIOENCODING", None)
+            p = subprocess.run([sys.executable, str(HERE / "scan.py"), d], capture_output=True, text=True, env=env, timeout=300)
+            self.assertEqual(json.loads(p.stdout)["status"], "secret_blocked", p.stdout)
 
 
 if __name__ == "__main__":
