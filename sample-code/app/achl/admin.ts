@@ -42,12 +42,11 @@ const RANK: Record<Role, number> = { viewer: 0, operator: 1, approver: 2 };
 
 export type Authz = { ok: true } | { ok: false; reason: "RBAC_DENIED" | "STALE_UI_CONFLICT"; conflict: boolean };
 
-// Role first, then the UI revision: a viewer gets RBAC_DENIED even when the revision is stale.
+// Role first, then the UI revision: a viewer gets RBAC_DENIED even when the revision is stale, and `conflict` still says so.
 export function authorize(role: Role, action: Action, expectedRevision: number | undefined, liveRevision: number | undefined): Authz {
-  if (!(ROLE_ACTIONS[action] as readonly string[]).includes(role)) return { ok: false, reason: "RBAC_DENIED", conflict: false };
-  if (expectedRevision !== undefined && liveRevision !== undefined && expectedRevision !== liveRevision) {
-    return { ok: false, reason: "STALE_UI_CONFLICT", conflict: true };
-  }
+  const conflict = expectedRevision !== undefined && liveRevision !== undefined && expectedRevision !== liveRevision;
+  if (!(ROLE_ACTIONS[action] as readonly string[]).includes(role)) return { ok: false, reason: "RBAC_DENIED", conflict };
+  if (conflict) return { ok: false, reason: "STALE_UI_CONFLICT", conflict: true };
   return { ok: true };
 }
 

@@ -498,10 +498,12 @@ export function finalDecision(risk: RiskClass, evidence: EvidenceDecision): Qual
   const { policyValid, decision: _decision, ...rest } = evidence;
   const base = { ...rest, riskClass: risk, allowAutoPackage: false, officialCoverageContributed: false };
   const withReason = (code: string) => ({ ...base, reasonCodes: [...base.reasonCodes, code] });
-  if (policyValid === false) return { ...base, decision: "hold" };
-  if (risk === "R3") return { ...withReason("R3_NO_ACHL_PACKAGE"), decision: "reject" };
-  if (risk === "UNKNOWN") return { ...withReason("UNKNOWN_DIFF_HOLD"), decision: "hold" };
-  if (evidence.decision !== "eligible") return { ...base, decision: evidence.decision };
+  // A rejected or held decision carries no evidence source, whatever the evidence module found (contract: evidenceSource "none").
+  const none = { evidenceSource: "none" as const };
+  if (policyValid === false) return { ...base, ...none, decision: "hold" };
+  if (risk === "R3") return { ...withReason("R3_NO_ACHL_PACKAGE"), ...none, decision: "reject" };
+  if (risk === "UNKNOWN") return { ...withReason("UNKNOWN_DIFF_HOLD"), ...none, decision: "hold" };
+  if (evidence.decision !== "eligible") return { ...base, ...none, decision: evidence.decision };
   if (risk === "R2") return { ...base, decision: "review" };
   return {
     ...base,

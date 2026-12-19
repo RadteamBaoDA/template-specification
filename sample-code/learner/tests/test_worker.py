@@ -34,7 +34,7 @@ def _cycle(tmp_path, monkeypatch, arm, calls):
     fake = FakeBE(token=TOKEN, study=STUDY, fixtures=FIXTURES, fail_codes={"d1": "BAD_BOUNDARY"},
                   triggers=[TRIGGER])
     client = BeClient(fake.start(), TOKEN)
-    monkeypatch.setattr(study_arms, "run", arm, raising=False)
+    monkeypatch.setattr(study_arms, "run_arm", arm, raising=False)
     monkeypatch.setattr(worker, "run_domain", lambda *a, **k: calls.append(1))
     try:
         return worker.run_cycle(client, tmp_path), fake

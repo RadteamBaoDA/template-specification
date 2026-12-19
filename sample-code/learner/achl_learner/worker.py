@@ -115,9 +115,10 @@ def _work(be, trigger, study, root):
         return "unreproduced"
     be.patch_study(study_id, "reproduced")
 
-    # 5. Cheap arms, in study_arms.ARM_ORDER. Arm logic arrives with Task 15 as study_arms.run.
-    # Contract: study_arms.run(request) -> {"resolved": bool, "tree": Path, "lesson": ...} | None.
-    arm_runner = getattr(study_arms, "run", None)
+    # 5. Cheap arms, in study_arms.ARM_ORDER. Live drafting arrives with Task 18 as study_arms.run_arm (absent until then;
+    # study_arms.run is the contract study decision logic, a different contract).
+    # Contract: study_arms.run_arm(request) -> {"resolved": bool, "tree": Path, "lesson": ...} | None.
+    arm_runner = getattr(study_arms, "run_arm", None)
     candidate, lesson = None, None
     for arm in study_arms.ARM_ORDER:
         if arm_runner is None:

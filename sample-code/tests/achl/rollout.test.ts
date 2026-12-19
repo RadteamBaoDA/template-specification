@@ -338,6 +338,7 @@ describe("authorize", () => {
   it("roles map to actions; viewer cannot approve", () => {
     expect(ROLE_ACTIONS.approve).toEqual(["approver"]);
     expect(authorize("viewer", "approve", 1, 1)).toEqual({ ok: false, reason: "RBAC_DENIED", conflict: false });
+    expect(authorize("viewer", "approve", 1, 2)).toEqual({ ok: false, reason: "RBAC_DENIED", conflict: true });
     expect(authorize("operator", "pause", 3, 3)).toEqual({ ok: true });
   });
 
