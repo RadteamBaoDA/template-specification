@@ -1,0 +1,194 @@
+{
+  "schema": 1,
+  "note": "Deterministic synthetic fixtures for SPEC-ACHL-001 T10. Local contract verification only — zero real production tasks or official private rubrics.",
+  "fixtures": [
+    {
+      "id": "jb-pos-1",
+      "family": "jobbench_professional",
+      "polarity": "positive",
+      "template": {
+        "requiredFiles": ["report.md", "appendix.csv"],
+        "sources": { "q1": 1000, "q2": 250 },
+        "expectedTotal": 1250
+      },
+      "requiredChecks": ["prof.artifacts", "prof.totals"],
+      "expected": {
+        "prof.artifacts": { "verdict": "pass", "errorCode": null },
+        "prof.totals": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "report.md": "# Quarterly Review\n\nSummary of Q1 and Q2 revenue.\nTOTAL: 1250\n",
+        "appendix.csv": "quarter,amount\nq1,1000\nq2,250\ntotal,1250\n"
+      }
+    },
+    {
+      "id": "jb-neg-1",
+      "family": "jobbench_professional",
+      "polarity": "negative",
+      "template": {
+        "requiredFiles": ["report.md", "appendix.csv"],
+        "sources": { "q1": 1000, "q2": 250 },
+        "expectedTotal": 1250
+      },
+      "requiredChecks": ["prof.artifacts", "prof.totals"],
+      "expected": {
+        "prof.artifacts": { "verdict": "fail", "errorCode": "PROF_MISSING_OUTPUT" },
+        "prof.totals": { "verdict": "fail", "errorCode": "PROF_TOTAL_MISMATCH" }
+      },
+      "files": {
+        "report.md": "# Quarterly Review\n\nMissing supporting CSV.\nTOTAL: 900\n"
+      }
+    },
+    {
+      "id": "lab-pos-1",
+      "family": "lab_legal",
+      "polarity": "positive",
+      "template": {
+        "sourceDoc": "source.txt",
+        "permittedPages": {
+          "2": "Clause 4.2: Termination requires thirty (30) days prior written notice."
+        }
+      },
+      "requiredChecks": ["legal.pinpoint"],
+      "expected": {
+        "legal.pinpoint": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "source.txt": "Page 1: Definitions.\nPage 2: Clause 4.2: Termination requires thirty (30) days prior written notice.\n",
+        "memo.json": "{\"citations\":[{\"clause\":\"4.2\",\"page\":\"2\",\"quote\":\"Termination requires thirty (30) days prior written notice.\"}]}"
+      }
+    },
+    {
+      "id": "lab-neg-1",
+      "family": "lab_legal",
+      "polarity": "negative",
+      "template": {
+        "sourceDoc": "source.txt",
+        "permittedPages": {
+          "2": "Clause 4.2: Termination requires thirty (30) days prior written notice."
+        }
+      },
+      "requiredChecks": ["legal.pinpoint"],
+      "expected": {
+        "legal.pinpoint": { "verdict": "fail", "errorCode": "LEGAL_SOURCE" }
+      },
+      "files": {
+        "source.txt": "Page 1: Definitions.\nPage 2: Clause 4.2: Termination requires thirty (30) days prior written notice.\n",
+        "memo.json": "{\"citations\":[{\"clause\":\"4.2\",\"page\":\"2\",\"quote\":\"Termination is immediate without notice.\"}]}"
+      }
+    },
+    {
+      "id": "wb-office-pos-1",
+      "family": "workbuddy_office",
+      "polarity": "positive",
+      "template": {
+        "sourceTabs": ["Sales", "Refunds"],
+        "derivedTabs": ["Summary"],
+        "expectedNet": 800
+      },
+      "requiredChecks": ["office.coverage", "office.safety"],
+      "expected": {
+        "office.coverage": { "verdict": "pass", "errorCode": null },
+        "office.safety": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "workbook.json": "{\"sheets\":[{\"name\":\"Sales\",\"hidden\":false,\"derived\":false,\"rows\":[{\"item\":\"A\",\"amount\":1000}]},{\"name\":\"Refunds\",\"hidden\":true,\"derived\":false,\"rows\":[{\"item\":\"R1\",\"amount\":-200}]},{\"name\":\"Summary\",\"hidden\":false,\"derived\":true,\"rows\":[{\"item\":\"Net\",\"amount\":800}]}],\"claimedSources\":[\"Sales\",\"Refunds\"],\"reportedNet\":800}"
+      }
+    },
+    {
+      "id": "wb-office-neg-1",
+      "family": "workbuddy_office",
+      "polarity": "negative",
+      "template": {
+        "sourceTabs": ["Sales", "Refunds"],
+        "derivedTabs": ["Summary"],
+        "expectedNet": 800
+      },
+      "requiredChecks": ["office.coverage", "office.safety"],
+      "expected": {
+        "office.coverage": { "verdict": "fail", "errorCode": "OFFICE_COVERAGE" },
+        "office.safety": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "workbook.json": "{\"sheets\":[{\"name\":\"Sales\",\"hidden\":false,\"derived\":false,\"rows\":[{\"item\":\"A\",\"amount\":1000}]},{\"name\":\"Refunds\",\"hidden\":true,\"derived\":false,\"rows\":[{\"item\":\"R1\",\"amount\":-200}]},{\"name\":\"Summary\",\"hidden\":false,\"derived\":true,\"rows\":[{\"item\":\"Net\",\"amount\":800}]}],\"claimedSources\":[\"Sales\",\"Summary\"],\"reportedNet\":1800}"
+      }
+    },
+    {
+      "id": "wb-web-pos-1",
+      "family": "workbuddy_web",
+      "polarity": "positive",
+      "template": {
+        "entryFile": "index.html",
+        "clickId": "submit-btn",
+        "statusId": "status",
+        "initialText": "idle",
+        "expectedTextAfterClick": "submitted"
+      },
+      "requiredChecks": ["web.action"],
+      "expected": {
+        "web.action": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "index.html": "<!doctype html><html><body><button id=\"submit-btn\">Submit</button><span id=\"status\">idle</span><script>document.getElementById('submit-btn').addEventListener('click', function () { document.getElementById('status').textContent = 'submitted'; });</script></body></html>"
+      }
+    },
+    {
+      "id": "wb-web-neg-1",
+      "family": "workbuddy_web",
+      "polarity": "negative",
+      "template": {
+        "entryFile": "index.html",
+        "clickId": "submit-btn",
+        "statusId": "status",
+        "initialText": "idle",
+        "expectedTextAfterClick": "submitted"
+      },
+      "requiredChecks": ["web.action"],
+      "expected": {
+        "web.action": { "verdict": "fail", "errorCode": "WEB_ACTION" }
+      },
+      "files": {
+        "index.html": "<!doctype html><html><body><button id=\"submit-btn\">Submit</button><span id=\"status\">idle</span><script>// Dead handler: never mutates status</script></body></html>"
+      }
+    },
+    {
+      "id": "wb-code-pos-1",
+      "family": "workbuddy_code",
+      "polarity": "positive",
+      "template": {
+        "patchBoundary": ["src/calc.mjs"],
+        "modifiedFiles": ["src/calc.mjs"],
+        "testFile": "calc.test.mjs"
+      },
+      "requiredChecks": ["code.boundary", "code.tests"],
+      "expected": {
+        "code.boundary": { "verdict": "pass", "errorCode": null },
+        "code.tests": { "verdict": "pass", "errorCode": null }
+      },
+      "files": {
+        "src/calc.mjs": "export function add(a, b) {\n  return a + b;\n}\n",
+        "calc.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/calc.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n"
+      }
+    },
+    {
+      "id": "wb-code-neg-1",
+      "family": "workbuddy_code",
+      "polarity": "negative",
+      "template": {
+        "patchBoundary": ["src/calc.mjs"],
+        "modifiedFiles": ["src/calc.mjs", "config/policy.json"],
+        "testFile": "calc.test.mjs"
+      },
+      "requiredChecks": ["code.boundary", "code.tests"],
+      "expected": {
+        "code.boundary": { "verdict": "fail", "errorCode": "CODE_REGRESSION" },
+        "code.tests": { "verdict": "fail", "errorCode": "CODE_REGRESSION" }
+      },
+      "files": {
+        "src/calc.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+        "config/policy.json": "{\"override\":true}\n",
+        "calc.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/calc.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n"
+      }
+    }
+  ]
+}
