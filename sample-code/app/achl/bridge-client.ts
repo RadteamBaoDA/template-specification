@@ -29,8 +29,12 @@ interface Pending {
 }
 
 const MAX_LINE = 8 * 1024 * 1024;
-const RECONNECT_TRIES = 5;
+const RECONNECT_TRIES = 5; // consecutive failed attempts per outage
+const RECONNECT_TOTAL = 10; // lifetime reconnect budget per client; never reset
 const RECONNECT_DELAY_MS = 200;
+const AUTH_TIMEOUT_MS = 10_000;
+const SNAPSHOT_CAP = 50 * 1024 * 1024 + 256 * 1024; // 50 MiB + one chunk
+const MAX_QUEUE = 10_000;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 // Frames carry task content: this class never logs or embeds them in error messages.
@@ -43,9 +47,10 @@ export class BridgeClient {
   private sock: Socket | null = null;
   private closed = false;
   private exited = false;
+  private reconnectsLeft = RECONNECT_TOTAL;
   private inFlight: string | null = null;
   private pending: Pending[] = [];
-  private snap: { chunks: Buffer[]; resolve: (v: { tar: Buffer; sha256: string }) => void; reject: (e: Error) => void } | null = null;
+  private snap: { chunks: Buffer[]; bytes: number; resolve: (v: { tar: Buffer; sha256: string }) => void; reject: (e: Error) => void } | null = null;
   private queue: Array<BridgeEvent | Error> = [];
   private wake: (() => void) | null = null;
 
@@ -55,6 +60,7 @@ export class BridgeClient {
     await this.open();
   }
 
+  /** Resolves only once the bridge has accepted the token (auth_ok frame); TLS connect alone is not "up". */
   private open(): Promise<void> {
     const sb = this.sb;
     return new Promise((resolve, reject) => {
@@ -64,12 +70,18 @@ export class BridgeClient {
         tls.connect({ host: u.hostname, port: Number(u.port), ca: sb.ca, servername: isIP(sb.servername) ? undefined : sb.servername });
       let buf = "";
       let up = false;
+      const fail = () => {
+        clearTimeout(timer);
+        reject(new Error("bridge connect failed"));
+      };
+      const timer = setTimeout(() => {
+        sock.destroy();
+        fail();
+      }, AUTH_TIMEOUT_MS);
       sock.setEncoding("utf8");
       sock.once("secureConnect", () => {
-        up = true;
         this.sock = sock;
         sock.write(JSON.stringify({ op: "auth", token: sb.agentToken, resumeAfter: this.ackedSeq }) + "\n");
-        resolve();
       });
       sock.on("data", (chunk: string) => {
         buf += chunk;
@@ -78,16 +90,28 @@ export class BridgeClient {
         while ((i = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          this.onLine(line);
+          if (!up) {
+            if (line === '{"kind":"auth_ok"}') {
+              up = true;
+              clearTimeout(timer);
+              resolve();
+              continue;
+            }
+            return sock.destroy(); // anything before auth_ok is not the protocol
+          }
+          try {
+            this.onLine(line);
+          } catch {
+            this.fatal(new Error("bridge frame invalid"));
+          }
         }
       });
-      sock.on("error", (e) => {
-        if (!up) reject(new Error("bridge TLS connect failed"));
-        void e;
+      sock.on("error", () => {
+        /* surfaced by close */
       });
       sock.on("close", () => {
-        if (!up) return reject(new Error("bridge TLS connect failed"));
         if (this.sock === sock) this.sock = null;
+        if (!up) return fail();
         if (!this.closed && !this.exited) void this.reconnect();
       });
     });
@@ -95,8 +119,10 @@ export class BridgeClient {
 
   private async reconnect(): Promise<void> {
     this.failPending(new Error("bridge connection lost"));
-    for (let n = 0; n < RECONNECT_TRIES && !this.closed; n++) {
+    for (let n = 0; n < RECONNECT_TRIES && this.reconnectsLeft > 0 && !this.closed; n++) {
+      this.reconnectsLeft--;
       await sleep(RECONNECT_DELAY_MS);
+      if (this.closed) return;
       try {
         await this.open();
         return;
@@ -104,7 +130,17 @@ export class BridgeClient {
         /* retry */
       }
     }
-    if (!this.closed) this.push(new Error("bridge reconnect failed"));
+    if (!this.closed) this.fatal(new Error("bridge reconnect failed"));
+  }
+
+  /** Terminal: reject everything in flight, emit one error to the event stream, stop reconnecting. */
+  private fatal(e: Error) {
+    if (this.closed) return;
+    this.closed = true;
+    this.failPending(e);
+    this.queue = [e];
+    this.wake?.();
+    this.sock?.destroy();
   }
 
   private failPending(e: Error) {
@@ -118,6 +154,7 @@ export class BridgeClient {
   }
 
   private push(x: BridgeEvent | Error) {
+    if (this.queue.length >= MAX_QUEUE) return this.fatal(new Error("bridge event queue overflow"));
     this.queue.push(x);
     this.wake?.();
   }
@@ -129,11 +166,12 @@ export class BridgeClient {
     } catch {
       return this.push(new Error("bridge frame malformed"));
     }
+    if (!f || typeof f !== "object" || Array.isArray(f)) return this.push(new Error("bridge frame malformed"));
     switch (f.kind) {
       case "stdout":
       case "exit": {
         const seq = f.seq as number;
-        if (typeof seq !== "number" || seq <= this.seen) return; // duplicate after reconnect
+        if (!Number.isSafeInteger(seq) || seq <= this.seen) return; // duplicate after reconnect
         this.seen = seq;
         this.ackedSeq = seq;
         if (f.kind === "exit") {
@@ -149,6 +187,8 @@ export class BridgeClient {
       }
       case "error": {
         const e = new Error(`bridge error: ${String(f.code)}`);
+        if (f.code === "replay_gap") return this.fatal(e); // the stream cannot be made contiguous again
+        if (f.code === "not_running" && this.pending.length > 0) return this.pending.shift()!.reject(e);
         if (this.snap) {
           this.snap.reject(e);
           this.snap = null;
@@ -156,8 +196,20 @@ export class BridgeClient {
         }
         return this.push(e);
       }
-      case "snapshot_chunk":
-        return void this.snap?.chunks.push(Buffer.from(String(f.data), "base64"));
+      case "snapshot_chunk": {
+        const s = this.snap;
+        if (!s) return;
+        const bad = (m: string) => {
+          this.snap = null;
+          s.reject(new Error(m));
+        };
+        if (f.index !== s.chunks.length || typeof f.data !== "string") return bad("snapshot chunk out of order");
+        const b = Buffer.from(f.data, "base64");
+        if (s.bytes + b.length > SNAPSHOT_CAP) return bad("snapshot too large");
+        s.bytes += b.length;
+        s.chunks.push(b);
+        return;
+      }
       case "snapshot_end": {
         const s = this.snap;
         if (!s) return;
@@ -177,6 +229,7 @@ export class BridgeClient {
     } catch {
       return; // non-JSON child output is not part of the protocol
     }
+    if (!m || typeof m !== "object") return;
     if (m.type === "response") {
       const i = this.pending.findIndex((p) => (m.id !== undefined ? p.id === m.id : p.type === m.command));
       if (i < 0) return;
@@ -251,7 +304,7 @@ export class BridgeClient {
   snapshot(dir: string): Promise<{ tar: Buffer; sha256: string }> {
     if (this.snap) return Promise.reject(new Error("snapshot already in progress"));
     return new Promise((resolve, reject) => {
-      this.snap = { chunks: [], resolve, reject };
+      this.snap = { chunks: [], bytes: 0, resolve, reject };
       try {
         this.write({ op: "snapshot", dir });
       } catch (e) {

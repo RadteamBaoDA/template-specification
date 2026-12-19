@@ -1,4 +1,4 @@
-import base64, hashlib, io, json, os, shutil, socket, ssl, subprocess, sys, tarfile, tempfile, time, unittest
+import base64, hashlib, importlib.util, io, json, os, shutil, socket, ssl, subprocess, sys, tarfile, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CERTS = os.path.join(HERE, "..", "tests", "fixtures", "certs")
@@ -36,15 +36,17 @@ class BridgeTest(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.achl = os.path.join(self.d, "achl")
         self.ws = os.path.join(self.d, "workspace")
+        self.secret = os.path.join(self.d, "secret")
         os.makedirs(self.achl)
+        os.makedirs(self.secret)
         os.makedirs(os.path.join(self.ws, "out"))
         with open(os.path.join(self.d, "token"), "w") as f:
             f.write(TOKEN)
-        env = dict(os.environ, ACHL_BRIDGE_AGENT_CMD=f'"{sys.executable}" "{FAKE}"')
+        env = dict(os.environ, ACHL_BRIDGE_TEST="1", ACHL_BRIDGE_AGENT_CMD=f'"{sys.executable}" "{FAKE}"')
         self.p = subprocess.Popen(
             [sys.executable, BRIDGE, "--listen", "127.0.0.1:0", "--tls-cert", os.path.join(CERTS, "server.pem"),
              "--tls-key", os.path.join(CERTS, "server.key"), "--token-file", os.path.join(self.d, "token"),
-             "--achl-dir", self.achl, "--workspace", self.ws],
+             "--achl-dir", self.achl, "--workspace", self.ws, "--secret-dir", self.secret],
             stdout=subprocess.PIPE, env=env)
         self.port = int(self.p.stdout.readline().split()[1])
 
@@ -55,7 +57,7 @@ class BridgeTest(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def env_file(self):
-        path = os.path.join(self.achl, "env.json")
+        path = os.path.join(self.secret, "env.json")
         with open(path, "w") as f:
             json.dump({"ACHL_GRANT": "g-secret", "OTHER": "no"}, f)
         return path
@@ -66,6 +68,9 @@ class BridgeTest(unittest.TestCase):
     def test_wrong_token_closed(self):
         c = Client(self.port, token="bad")
         self.assertIsNone(c.recv())
+
+    def test_auth_ok_first_frame(self):
+        self.assertEqual(Client(self.port).recv(), {"kind": "auth_ok"})
 
     def test_shutdown_refused(self):
         self.env_file()
@@ -102,6 +107,7 @@ class BridgeTest(unittest.TestCase):
         with open(os.path.join(self.ws, "out", "a.txt"), "w") as f:
             f.write("hello")
         c = Client(self.port)
+        self.assertEqual(c.recv(), {"kind": "auth_ok"})
         c.send({"op": "snapshot", "dir": os.path.join(self.ws, "out")})
         chunks = []
         while True:
@@ -131,8 +137,49 @@ class BridgeTest(unittest.TestCase):
         m = c.until(lambda m: m.get("kind") == "exit")
         self.assertIsNotNone(m)
 
+    def test_bad_lease_refused_before_env_read(self):
+        path = self.env_file()
+        for bad in (time.time() - 5, "x", None, float("inf"), True):
+            c = Client(self.port)
+            c.recv()  # auth_ok
+            c.send({"op": "launch", "mode": "achl", "leaseExpiresAt": bad})
+            self.assertEqual(c.recv(), {"kind": "error", "code": "bad_lease"})
+            c.s.close()
+        self.assertTrue(os.path.exists(path))  # env.json untouched, no child
+
     def test_self_test(self):
         self.assertEqual(subprocess.run([sys.executable, BRIDGE, "--self-test"]).returncode, 0)
+
+
+def load_bridge():
+    spec = importlib.util.spec_from_file_location("achl_bridge", BRIDGE)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class CommandLineTest(unittest.TestCase):
+    def test_editor_flags(self):
+        b = load_bridge()
+        cmd = b.Bridge("t", "/achl", "/workspace", None).command("editor")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "auto-edit")
+        self.assertNotIn("ask", cmd)
+        self.assertNotIn("--project-trust", cmd)
+        self.assertIn("--untrusted", cmd)
+        self.assertIn("--no-mcp", cmd)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "read,write,edit,ls,find,grep")
+
+    def test_achl_flags_no_mcp(self):
+        b = load_bridge()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "package"))
+            open(os.path.join(d, "assignment.json"), "w").close()
+            self.assertIn("--no-mcp", b.Bridge("t", d, "/workspace", None).command("achl"))
+
+    def test_agent_cmd_hook_needs_test_flag(self):
+        b = load_bridge()
+        self.assertIsNone(b.agent_cmd_override({"ACHL_BRIDGE_AGENT_CMD": "evil"}))
+        self.assertEqual(b.agent_cmd_override({"ACHL_BRIDGE_AGENT_CMD": "a b", "ACHL_BRIDGE_TEST": "1"}), ["a", "b"])
 
 
 if __name__ == "__main__":

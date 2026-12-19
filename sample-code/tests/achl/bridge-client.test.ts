@@ -26,14 +26,15 @@ describe.skipIf(!havePython)("BridgeClient against a real bridge", () => {
     const achl = join(dir, "achl");
     mkdirSync(achl);
     mkdirSync(join(dir, "workspace"));
+    mkdirSync(join(dir, "secret"));
     writeFileSync(join(dir, "token"), TOKEN);
-    writeFileSync(join(achl, "env.json"), JSON.stringify({ ACHL_GRANT: "g" }));
+    writeFileSync(join(dir, "secret", "env.json"), JSON.stringify({ ACHL_GRANT: "g" }));
     const fake = join(root, "deploy/testdata/fake_agent.py");
     const args = [join(root, "deploy/achl-bridge.py"), "--listen", "127.0.0.1:0",
       "--tls-cert", join(certs, "server.pem"), "--tls-key", join(certs, "server.key"),
-      "--token-file", join(dir, "token"), "--achl-dir", achl, "--workspace", join(dir, "workspace")];
+      "--token-file", join(dir, "token"), "--achl-dir", achl, "--workspace", join(dir, "workspace"), "--secret-dir", join(dir, "secret")];
     const fakeCmd = `"${pyExe}" "${fake}"`;
-    proc = spawn(pyExe, args, { env: { ...process.env, ACHL_BRIDGE_AGENT_CMD: fakeCmd }, stdio: ["ignore", "pipe", "ignore"] });
+    proc = spawn(pyExe, args, { env: { ...process.env, ACHL_BRIDGE_TEST: "1", ACHL_BRIDGE_AGENT_CMD: fakeCmd }, stdio: ["ignore", "pipe", "ignore"] });
     const port = await new Promise<number>((res) => proc.stdout!.once("data", (d) => res(Number(String(d).split(" ")[1]))));
     sb = { id: "s", wssUrl: `wss://127.0.0.1:${port}/stream`, ca: readFileSync(join(certs, "ca1.pem"), "utf8"), servername: "localhost", agentToken: TOKEN };
     client = new BridgeClient();

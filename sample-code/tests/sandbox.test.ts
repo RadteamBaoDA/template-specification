@@ -423,27 +423,32 @@ describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
 });
 
 describe("SandboxClient.provisionAchl", () => {
-  it("writes package files root-owned 444, starts the bridge as uid 1000 and keeps wss-serve out", async () => {
+  const sig = () => new AbortController().signal;
+  it("makes /achl root-owned read-only, keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
     const { sdk, log } = fakeSdk();
     const files = [
       { path: "/achl/assignment.json", data: "{}", mode: 600 },
       { path: "/achl/package/a/x.md", data: Buffer.from("x"), mode: 600 },
+      { path: "/home/agent/.achl-secret/env.json", data: "{}", mode: 600 },
+      { path: "/workspace/in/a.txt", data: "a", mode: 644 },
     ];
-    const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: new AbortController().signal });
+    const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: sig() });
     expect(sb.servername).toBe("203.0.113.7");
-    const pkg = log.files.find((f) => f.path === "/achl/package/a/x.md")!;
-    expect(pkg).toMatchObject({ mode: 444, owner: "root" });
-    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 600, owner: "agent" });
-    expect(log.dirs.find((d) => d.path === "/achl/package/a")).toMatchObject({ owner: "root" });
+    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "root" });
+    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "root" });
+    expect(log.files.find((f) => f.path === "/home/agent/.achl-secret/env.json")).toMatchObject({ mode: 600, owner: "agent" });
+    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "root", mode: 755 });
+    expect(log.dirs.find((x) => x.path === "/home/agent/.achl-secret")).toMatchObject({ owner: "agent", mode: 700 });
     const start = log.runs.find((r) => r.cmd[0] === "python3")!;
     expect(start.cmd[1]).toBe("/opt/achl/achl-bridge.py");
     expect(start.opts).toMatchObject({ background: true, uid: 1000 });
     expect(log.runs.some((r) => r.cmd[0] === "rust-lightweight-agent")).toBe(false);
   });
 
-  it("rejects relative or traversing file paths", async () => {
+  it("rejects relative, traversing or out-of-prefix file paths", async () => {
     const { sdk } = fakeSdk();
-    const files = [{ path: "/achl/../etc/x", data: "x", mode: 600 }];
-    await expect(makeClient(sdk).provisionAchl("sbx-1", { files, signal: new AbortController().signal })).rejects.toThrow(/normalized/);
+    const run = (path: string) => makeClient(sdk).provisionAchl("sbx-1", { files: [{ path, data: "x", mode: 600 }], signal: sig() });
+    await expect(run("/achl/../etc/x")).rejects.toThrow(/normalized/);
+    for (const p of ["/etc/cron.d/x", "/opt/achl/achl-bridge.py", "/achlx/a", "/home/agent/.bashrc", "/tmp/x"]) await expect(run(p)).rejects.toThrow(/not allowed/);
   });
 });

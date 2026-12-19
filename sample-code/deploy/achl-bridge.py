@@ -3,7 +3,7 @@
 
 Stdlib only. Never logs frame contents, tokens or grants. One connection at a time.
 """
-import argparse, base64, collections, hashlib, hmac, io, json, os, shlex, socket, ssl
+import argparse, base64, collections, hashlib, hmac, io, json, math, os, shlex, socket, ssl
 import stat, subprocess, sys, tarfile, tempfile, threading, time
 
 RPC_ALLOWED = {"prompt", "get_state", "get_context_breakdown", "abort"}
@@ -11,8 +11,11 @@ SNAPSHOT_CAP = 50 * 1024 * 1024
 CHUNK_RAW = 192 * 1024  # base64 -> 256 KiB
 FRAME_LIMIT = 1024 * 1024
 BUFFER_CAP = 64 * 1024 * 1024  # ponytail: replay buffer in memory; oldest lines dropped past cap -> replay_gap
+# Editor: file tools only (spec D-6). auto-edit allows write/edit without an interactive prompt (bridge refuses
+# interaction_response); --untrusted/--no-mcp stop the uploaded workspace from loading .mcp.json, agents or skills.
 EDITOR_FLAGS = ["run", "--rpc", "--tools", "read,write,edit,ls,find,grep", "--cwd", "/workspace",
-                "--permission-mode", "ask", "--project-trust", "always"]
+                "--permission-mode", "auto-edit", "--untrusted", "--no-mcp"]
+SECRET_DIR = "/home/agent/.achl-secret"  # agent-owned 0700, outside the root-owned /achl; holds the one-shot env.json
 ENV_KEYS = {"achl": ("ACHL_GRANT",), "editor": ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL")}
 
 
@@ -59,9 +62,10 @@ def build_snapshot(directory, workspace):
 
 
 class Bridge:
-    def __init__(self, token, achl_dir, workspace, agent_cmd):
+    def __init__(self, token, achl_dir, workspace, agent_cmd, secret_dir=SECRET_DIR):
         self.token = token
         self.achl_dir = achl_dir
+        self.secret_dir = secret_dir
         self.workspace = workspace
         self.agent_cmd = agent_cmd  # list or None (production)
         self.lock = threading.Lock()
@@ -133,12 +137,25 @@ class Bridge:
                 return
             time.sleep(0.1)
 
+    def command(self, mode):
+        if self.agent_cmd:
+            return list(self.agent_cmd)
+        if mode == "achl":
+            asg, pkg = os.path.join(self.achl_dir, "assignment.json"), os.path.join(self.achl_dir, "package")
+            if not (os.path.isfile(asg) and os.path.isdir(pkg)):
+                raise Refused("assignment_missing")
+            return ["rust-lightweight-agent", "run", "--rpc", "--achl-assignment", asg, "--achl-package", pkg,
+                    "--cwd", "/workspace", "--no-mcp"]
+        return ["rust-lightweight-agent"] + EDITOR_FLAGS
+
     def launch(self, mode, expires):
         if mode not in ENV_KEYS:
             raise Refused("bad_mode")
         if self.child is not None:
             raise Refused("already_launched")
-        env_path = os.path.join(self.achl_dir, "env.json")
+        if isinstance(expires, bool) or not isinstance(expires, (int, float)) or not math.isfinite(expires) or expires <= time.time():
+            raise Refused("bad_lease")
+        env_path = os.path.join(self.secret_dir, "env.json")
         try:
             with open(env_path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -153,15 +170,7 @@ class Bridge:
         for k in ENV_KEYS[mode]:
             if isinstance(raw.get(k), str):
                 env[k] = raw[k]
-        if self.agent_cmd:
-            cmd = list(self.agent_cmd)
-        elif mode == "achl":
-            asg, pkg = os.path.join(self.achl_dir, "assignment.json"), os.path.join(self.achl_dir, "package")
-            if not (os.path.isfile(asg) and os.path.isdir(pkg)):
-                raise Refused("assignment_missing")
-            cmd = ["rust-lightweight-agent", "run", "--rpc", "--achl-assignment", asg, "--achl-package", pkg, "--cwd", "/workspace"]
-        else:
-            cmd = ["rust-lightweight-agent"] + EDITOR_FLAGS
+        cmd = self.command(mode)
         self.child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       env=env, cwd=self.workspace if os.path.isdir(self.workspace) else None)
         self.lease = expires
@@ -210,6 +219,7 @@ class Bridge:
         resume = resume if isinstance(resume, int) else 0
         with self.lock:
             self._drop_conn()  # one connection at a time: newest wins
+            self._send(f, {"kind": "auth_ok"})  # client counts the session as up only after this frame
             if resume + 1 < self.first_seq:
                 self._send(f, {"kind": "error", "code": "replay_gap"})
                 sock.close()
@@ -253,6 +263,12 @@ class Bridge:
             self._kill_child()
 
 
+def agent_cmd_override(environ):
+    """Test hook: honoured only when ACHL_BRIDGE_TEST=1 (the image never sets it)."""
+    cmd = environ.get("ACHL_BRIDGE_AGENT_CMD")
+    return shlex.split(cmd) if cmd and environ.get("ACHL_BRIDGE_TEST") == "1" else None
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "out"))
@@ -273,13 +289,13 @@ def main():
     ap.add_argument("--token-file")
     ap.add_argument("--achl-dir", default="/achl")
     ap.add_argument("--workspace", default="/workspace")
+    ap.add_argument("--secret-dir", default=SECRET_DIR)
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     with open(a.token_file) as fh:
         token = fh.read().strip()
-    cmd = os.environ.get("ACHL_BRIDGE_AGENT_CMD")  # tests only
-    br = Bridge(token, a.achl_dir, a.workspace, shlex.split(cmd) if cmd else None)
+    br = Bridge(token, a.achl_dir, a.workspace, agent_cmd_override(os.environ), a.secret_dir)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(a.tls_cert, a.tls_key)
