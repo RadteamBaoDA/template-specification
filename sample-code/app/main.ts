@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
 import { loadSettings, type Settings } from "./config.js";
+import type { Server } from "node:http";
+import { createProxy, GrantStore } from "./proxy.js";
 import { errorHandler, providerRouter } from "./providers.js";
 import { ProviderStore } from "./store.js";
 
@@ -49,8 +51,7 @@ function hostAndOriginGuard(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
-export function createApp(settings: Settings): Express {
-  const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+export function createApp(settings: Settings, store = new ProviderStore(settings.dbPath, settings.masterKey, settings)): Express {
   const sessions = new Set<string>();
   const app = express();
   app.disable("x-powered-by");
@@ -93,10 +94,33 @@ export function createApp(settings: Settings): Express {
   return app;
 }
 
-// Direct run: loopback-only management listener.
+// One lifecycle for both listeners: management on loopback, model proxy on its own port.
+export function startServers(
+  settings: Settings,
+  grants = new GrantStore(),
+  isLive: (runId: string) => boolean = () => false,
+): { close: () => Promise<void>; servers: Server[] } {
+  const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+  const mgmt = createApp(settings, store).listen(Number(process.env.AGENT_MGMT_PORT ?? 3000), "127.0.0.1");
+  const proxy = createProxy({ store, grants, isLive, fetch }).listen(settings.proxyPort, settings.proxyHost);
+  const servers = [mgmt, proxy];
+  const close = async () => {
+    await Promise.all(
+      servers.map((s) => new Promise<void>((resolve) => {
+        s.closeAllConnections();
+        s.close(() => resolve());
+      })),
+    );
+    store.close();
+  };
+  return { close, servers };
+}
+
+// Direct run: both listeners in one process; close them together on shutdown.
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const port = Number(process.env.AGENT_MGMT_PORT ?? 3000);
-  createApp(loadSettings()).listen(port, "127.0.0.1", () => {
-    console.log(`management listening on 127.0.0.1:${port}`);
-  });
+  const running = startServers(loadSettings());
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => void running.close().then(() => process.exit(0)));
+  }
+  console.log("management and proxy listening");
 }

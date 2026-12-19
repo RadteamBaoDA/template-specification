@@ -29,6 +29,8 @@ export function makeFixture(): Fixture {
     dbPath: join(dir, "test.sqlite"),
     allowedBaseUrls: [ALLOWED_URL, OTHER_ALLOWED_URL],
     trustedLocalUrls: [LOCAL_URL],
+    proxyHost: "127.0.0.1",
+    proxyPort: 0,
   };
   const app = createApp(settings);
   const store = app.locals.store as ProviderStore;

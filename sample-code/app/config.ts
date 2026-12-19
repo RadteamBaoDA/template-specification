@@ -4,6 +4,8 @@ export interface Settings {
   dbPath: string;
   allowedBaseUrls: string[];
   trustedLocalUrls: string[];
+  proxyHost: string;
+  proxyPort: number;
 }
 
 // Single source of truth for "may this exact URL be used as a provider endpoint".
@@ -35,5 +37,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     dbPath: env.AGENT_DB_PATH ?? "./data/agent.sqlite",
     allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
     trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
+    proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
+    proxyPort: Number(env.AGENT_PROXY_PORT ?? 8788),
   };
 }
