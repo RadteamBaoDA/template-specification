@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { CHECK_CODES, FAMILIES, SEED_CATALOG, type Family, type FixtureTask, type Template } from "./templates.js";
 
-const SEED_SCOPE = "local";
+export const SEED_SCOPE = "local";
 export const SEED_FIXTURE_COUNT = 12;
 
 export interface Wrong {
