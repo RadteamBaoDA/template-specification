@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS learning_slot (
   id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, acquired_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS achl_file (
-  scope TEXT NOT NULL, id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT,
+  scope TEXT NOT NULL, id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT, conversation_id TEXT,
   role TEXT NOT NULL CHECK (role IN ('input', 'output')), run_id TEXT, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
   content_type TEXT, scan_status TEXT NOT NULL, scan_findings TEXT, scanner_versions TEXT, released_by TEXT,
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
@@ -173,6 +173,9 @@ export function openAchlDb(path: string): DatabaseSync {
   }
   if (mode !== "wal" && mode !== "memory") throw new Error("achl_wal_unavailable");
   db.exec(ACHL_SCHEMA);
+  // Task 10 (additive): a database created before achl_file.name existed gets the column.
+  const cols = db.prepare("PRAGMA table_info(achl_file)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "name")) db.exec("ALTER TABLE achl_file ADD COLUMN name TEXT");
   db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
   return db;
 }

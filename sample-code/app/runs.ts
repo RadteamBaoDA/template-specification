@@ -11,9 +11,9 @@ const DEFAULT_INTERACTION_DEADLINE_MS = 15 * 60_000;
 const DEADLINE_MARGIN_MS = 1000;
 
 // FR-RUN-02 / FR-RUN-03 / Q-1 constants.
-const STARTUP_MS = 90_000;
-const TOTAL_MS = 15 * 60_000;
-const CLEANUP_RETRY_MS = 30_000;
+export const STARTUP_MS = 90_000;
+export const TOTAL_MS = 15 * 60_000;
+export const CLEANUP_RETRY_MS = 30_000;
 export const AMBIGUOUS_CREATE = "sandbox_create_ambiguous";
 
 // Deny for permission/trust, cancel for question/confirm.
