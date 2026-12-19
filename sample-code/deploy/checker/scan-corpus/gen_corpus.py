@@ -263,6 +263,26 @@ def entropy_negatives(n=300, seed=SEED):
     return out
 
 
+def secret_hard_negatives(n=20, seed=SEED):
+    """[(class, filename, text)]: non-secret high-entropy-looking strings in code. Quoted, as in real source."""
+    import base64
+    import uuid
+    r = random.Random(f"{seed}-shneg")
+    out = []
+    for i in range(n):
+        png = base64.b64encode(bytes(r.randrange(256) for _ in range(150))).decode()
+        rows = {
+            "uuid": f'request_id = "{uuid.UUID(int=r.getrandbits(128), version=4)}"',
+            "sha1": f'commit = "{_r(r, "0123456789abcdef", 40)}"',
+            "sha256": f'digest = "{_r(r, "0123456789abcdef", 64)}"',
+            "data_uri": f'icon = "data:image/png;base64,{png}"',
+            "spreadsheet_id": f'SHEET_ID = "{_r(r, ALNUM + "_-", 44)}"',
+        }
+        for cls, line in rows.items():
+            out.append((cls, f"{cls}_{i}.py", line + "\n"))
+    return out
+
+
 # --- report ------------------------------------------------------------------
 def pii_metrics():
     import pii_rules
@@ -287,6 +307,28 @@ def pii_metrics():
     return rows, prec, fp, clean / len(neg), len(neg)
 
 
+def secret_metrics():
+    import tempfile
+    import scan
+    planted = secrets()
+    hn = secret_hard_negatives()
+
+    def run(files):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files:
+                Path(d, name).write_text(text, encoding="utf-8")
+            return {f["path"]: f["status"] for f in scan.scan_dir(Path(d).resolve())["files"]}
+    st = run([(n, t) for _, n, t, _ in planted])
+    tp = sum(st[n] == "secret_blocked" for _, n, _, _ in planted)
+    st = run([(n, t) for _, n, t in hn])
+    fp = {}
+    for c, n, _ in hn:
+        a = fp.setdefault(c, [0, 0])
+        a[0] += st[n] == "secret_blocked"
+        a[1] += 1
+    return tp, len(planted), fp
+
+
 if __name__ == "__main__":
     if "--report" in sys.argv:
         rows, prec, fp, negrate, nneg = pii_metrics()
@@ -297,3 +339,7 @@ if __name__ == "__main__":
         for t in RULES:
             print(f"{t},{prec[t]:.4f},{fp[t]}")
         print(f"hard-negative clean rate: {negrate:.4f} over {nneg}")
+        tp, n, fp = secret_metrics()
+        print(f"secret recall: {tp}/{n}")
+        for c, (a, b) in fp.items():
+            print(f"secret false-positive {c}: {a}/{b}")

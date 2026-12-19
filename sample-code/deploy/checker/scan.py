@@ -58,7 +58,8 @@ def _plugins(entropy):
 
 
 def _secret_findings(path, text):
-    """-> [(type, start, end, lang)]. `path` is a real file holding `text`."""
+    """-> [(type, start, end, lang)]. `path` is a temp file under a neutral name holding `text`, so detect-secrets'
+    name-based filters (svg, lock files, ...) never skip it."""
     from detect_secrets import SecretsCollection
     sc = SecretsCollection()
     sc.scan_file(str(path))
@@ -75,7 +76,13 @@ def _secret_findings(path, text):
             a = starts[i] + (k if k >= 0 else 0)
             b = a + (len(s.secret_value) if k >= 0 else len(line))
             out.append((_slug(s.type), a, b, pii_rules.lang_of(line)))
-    return out
+    return pii_rules.dedupe(out)
+
+
+def _is_code(p):
+    """Raw code/config (entropy plugins run): known suffix, dotfile configs (.env*, .npmrc, ...) and extensionless files."""
+    sfx = p.suffix.lower()
+    return sfx in CODE_EXT or (sfx not in DOC_EXT and (sfx == "" or p.name.startswith(".")))
 
 
 def _read(path):
@@ -89,6 +96,8 @@ def _read(path):
 
 def _extract(path):
     import anydoc
+    if path.stat().st_size > MAX_TEXT:
+        raise Failed("TOO_LARGE")
     try:
         text = anydoc.to_markdown(path)  # local mode only, never ocr="hosted"
     except anydoc.NeedsOcrError:
@@ -121,34 +130,54 @@ def scan_dir(root):
             results[p] = {"path": rel, "status": "scan_failed", "code": e.code, "findings": []}
         except Exception:
             results[p] = {"path": rel, "status": "scan_failed", "code": "READ_FAILED", "findings": []}
+    rels = {p: p.relative_to(root).as_posix() for p in files}
     secret = {p: [] for p in texts}
+    name_sec = {}
     failed = {}
     with tempfile.TemporaryDirectory() as tmp:
+        def scan_text(i, text, suffix='.txt'):
+            t = Path(tmp) / f"t{i}{suffix}"
+            t.write_text(text, encoding="utf-8")
+            try:
+                return _secret_findings(t, text)
+            finally:
+                t.unlink()
         for entropy in (False, True):
             with transient_settings(_plugins(entropy)):
-                for p, text in texts.items():
-                    raw_code = p.suffix.lower() in CODE_EXT
-                    if raw_code != entropy:
+                for i, p in enumerate(files):
+                    if not entropy:  # file names are never code: pattern plugins only
+                        try:
+                            name_sec[p] = scan_text(f"n{i}", rels[p])
+                        except Exception:
+                            name_sec[p] = [("name_scan_failed", 0, len(rels[p]), "en")]
+                    if p not in texts or _is_code(p) != entropy:
                         continue
-                    target, tpath = p, None
-                    if p.suffix.lower() in DOC_EXT:
-                        tpath = Path(tmp) / f"doc{list(texts).index(p)}.txt"
-                        tpath.write_text(text, encoding="utf-8")
-                        target = tpath
                     try:
-                        secret[p] = _secret_findings(target, text)
+                        secret[p] = scan_text(i, texts[p], p.suffix.lower() if p.suffix.lower() in CODE_EXT else '.txt')
                     except Exception:
                         failed[p] = "SECRET_SCAN_FAILED"
-                    if tpath:
-                        tpath.unlink()
-    for p, text in texts.items():
-        rel = p.relative_to(root).as_posix()
+    redacted = 0
+    for p in files:
+        rel = rels[p]
+        nsec, npii = name_sec[p], pii_rules.find_pii(rel)
+        base = results.get(p)
         if p in failed:
-            results[p] = {"path": rel, "status": "scan_failed", "code": failed[p], "findings": []}
-            continue
-        sec, pii = secret[p], pii_rules.find_pii(text)
-        status = "secret_blocked" if sec else "pii_warn" if pii else "clean"
-        results[p] = {"path": rel, "status": status, "findings": _group(sec) + _group(pii)}
+            base = {"status": "scan_failed", "code": failed[p], "findings": []}
+        elif p in texts:
+            sec, pii = secret[p], pii_rules.find_pii(texts[p])
+            base = {"status": "secret_blocked" if sec else "pii_warn" if pii else "clean", "findings": _group(sec) + _group(pii)}
+        else:
+            base = {k: v for k, v in base.items() if k != "path"}
+        if nsec or npii:  # never echo a name that holds a secret or PII
+            rel = f"<redacted-name-{redacted}>"
+            redacted += 1
+            base["findings"] = base["findings"] + _group(nsec) + _group(npii)
+            if nsec:
+                base["status"] = "secret_blocked"
+                base.pop("code", None)
+            elif RANK["pii_warn"] > RANK[base["status"]]:
+                base["status"] = "pii_warn"
+        results[p] = {"path": rel, **base}
     out = [results[p] for p in files]
     top = max((f["status"] for f in out), key=RANK.get, default="clean")
     return {"status": top, "files": out, "versions": _versions()}
@@ -159,7 +188,12 @@ def main(argv):
         res = {"status": "scan_failed", "code": "HOSTED_OCR_FORBIDDEN", "files": [], "versions": _versions()}
     else:
         try:
-            res = scan_dir(Path(argv[1]).resolve())
+            root = Path(argv[1]).resolve()
+            if not root.is_dir():
+                raise Failed("NO_OUTPUT_DIR")
+            res = scan_dir(root)
+        except Failed as e:
+            res = {"status": "scan_failed", "code": e.code, "files": [], "versions": _versions()}
         except Exception:
             res = {"status": "scan_failed", "code": "SCAN_ERROR", "files": [], "versions": _versions()}
     sys.stdout.write(json.dumps(res, ensure_ascii=True))

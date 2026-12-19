@@ -71,6 +71,17 @@ _BARE = [
 _POSTAL_BARE = re.compile(r"(?<![\d-])\d{3}-\d{4}(?![\d-])")
 
 
+def dedupe(findings):
+    """Drop findings whose range overlaps an earlier (by start) finding of the same type."""
+    out, last = [], {}
+    for f in sorted(findings, key=lambda f: (f[1], f[0])):
+        if last.get(f[0], -1) > f[1]:
+            continue
+        last[f[0]] = f[2]
+        out.append(f)
+    return out
+
+
 def _paragraphs(text):
     pos = 0
     for part in re.split(r"(\n\s*\n)", text):
@@ -112,7 +123,8 @@ def find_pii(text):
                     continue
                 if t == "vn_cccd" and not _cccd(s):
                     continue
+                if t in ("credit_card", "jp_my_number", "vn_cccd") and len(set(re.sub(r"\D", "", s))) == 1:
+                    continue  # 0000000000000 passes Luhn; all-same-digit is never a real number
                 if check is not None and check(s) or has_context(base + m.start()):
                     add(t, m)
-    out.sort(key=lambda f: (f[1], f[0]))
-    return out
+    return dedupe(out)

@@ -6,7 +6,7 @@ from detect_secrets.plugins.base import RegexBasedDetector
 
 class OpenAIKey(RegexBasedDetector):
     secret_type = "OpenAI API Key"
-    denylist = (re.compile(r"sk-[A-Za-z0-9_-]{20,}"),)
+    denylist = (re.compile(r"sk-(?!ant-)[A-Za-z0-9_-]{20,}"),)
 
 
 class AnthropicKey(RegexBasedDetector):

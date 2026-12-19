@@ -104,6 +104,14 @@ class PiiRules(unittest.TestCase):
         clean = sum(not pii_rules.find_pii(s) for s in neg)
         self.assertGreaterEqual(clean / len(neg), 0.95, f"clean {clean}/{len(neg)}")
 
+    def test_dedupe_and_same_digit(self):
+        import pii_rules
+        n = lambda s, t: sum(f[0] == t for f in pii_rules.find_pii(s))  # noqa: E731
+        self.assertEqual(n("〒123-4567", "jp_postal"), 1)
+        self.assertEqual(n("0000000000000", "credit_card"), 0)
+        self.assertEqual(n("CCCD 000000000000", "vn_cccd") + n("CCCD 000000000000", "jp_my_number"), 0)
+        self.assertEqual(n("4111 1111 1111 1111", "credit_card"), 1)
+
     def test_lang_of(self):
         import pii_rules
         self.assertEqual(pii_rules.lang_of("hello"), "en")
@@ -202,6 +210,86 @@ class Scan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             write(d, "key.docx", make_docx(["config AKIA" + "IOSFODNN7QRSTUVW"]))
             _, r = run_scan(d)
+            self.assertEqual(r["status"], "secret_blocked")
+
+    @needs_anydoc
+    @needs_ds
+    def test_docx_entropy_gating_non_vacuous(self):
+        r = random.Random(3)
+        b64 = "".join(r.choice(gc.B64) for _ in range(44))
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "q.docx", make_docx(["blob = \"%s\"" % b64]))
+            write(d, "q.py", f'blob = "{b64}"\n')
+            _, r = run_scan(d)
+            st = {f["path"]: f["status"] for f in r["files"]}
+            self.assertEqual(st["q.py"], "secret_blocked")  # the token is entropy-detectable...
+            self.assertNotEqual(st["q.docx"], "secret_blocked")  # ...but not in an extracted document
+
+    @needs_ds
+    def test_name_based_filters_do_not_skip(self):
+        key = "AKIA" + "IOSFODNN7QRSTUVW"
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.svg", "poetry.lock", "package-lock.json", "x.pyc", "y.png.txt"):
+                write(d, name, f"k = {key}\n")
+            _, r = run_scan(d)
+            self.assertEqual({f["path"]: f["status"] for f in r["files"]}, {n: "secret_blocked" for n in ("a.svg", "poetry.lock", "package-lock.json", "x.pyc", "y.png.txt")})
+
+    @needs_ds
+    def test_env_and_extensionless_entropy(self):
+        r = random.Random(5)
+        hx = "".join(r.choice("0123456789abcdef") for _ in range(40))
+        with tempfile.TemporaryDirectory() as d:
+            for name in (".env", ".env.local", ".npmrc", "Dockerfile", "config"):
+                write(d, name, f'BLOB="{hx}"\n')
+            _, r = run_scan(d)
+            self.assertEqual({f["status"] for f in r["files"]}, {"secret_blocked"}, r)
+
+    @needs_ds
+    def test_secret_hard_negative_rates_pinned(self):
+        tp, n, fp = gc.secret_metrics()
+        self.assertEqual(tp, n)
+        self.assertEqual({c: a for c, (a, _) in fp.items() if c in ("uuid", "data_uri", "spreadsheet_id")}, {"uuid": 0, "data_uri": 0, "spreadsheet_id": 0})
+        self.assertEqual({c: a == b for c, (a, b) in fp.items() if c in ("sha1", "sha256")}, {"sha1": True, "sha256": True})  # known, accepted: see tuned_on
+
+    @needs_ds
+    def test_missing_root_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            for target in (Path(d) / "nope", ):
+                _, r = run_scan(target)
+                self.assertEqual((r["status"], r["code"]), ("scan_failed", "NO_OUTPUT_DIR"))
+            write(d, "f.txt", "hi\n")
+            _, r = run_scan(Path(d) / "f.txt")
+            self.assertEqual((r["status"], r["code"]), ("scan_failed", "NO_OUTPUT_DIR"))
+
+    @needs_ds
+    def test_dedupe_anthropic_single_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "a.txt", "k sk-ant-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3\n")
+            _, r = run_scan(d)
+            self.assertEqual([f["type"] for f in r["files"][0]["findings"]], ["anthropic_api_key"])
+
+    @needs_anydoc
+    def test_oversize_document_too_large(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(Path(d) / "big.pdf", "wb") as f:
+                f.truncate(50 * 1024 * 1024 + 1)
+            _, r = run_scan(d)
+            self.assertEqual((r["files"][0]["status"], r["files"][0]["code"]), ("scan_failed", "TOO_LARGE"))
+
+    @needs_ds
+    def test_secret_and_pii_in_file_name(self):
+        key = "AKIA" + "IOSFODNN7QRSTUVW"
+        with tempfile.TemporaryDirectory() as d:
+            write(d, f"{key}.txt", "hello\n")
+            write(d, "jane.doe@example.com.txt", "hello\n")
+            write(d, "ok.txt", "hello\n")
+            out, r = run_scan(d)
+            for v in (key, "jane.doe", "example.com"):
+                self.assertNotIn(v, out)
+            f = {x["path"]: x for x in r["files"]}
+            self.assertEqual(set(f), {"<redacted-name-0>", "<redacted-name-1>", "ok.txt"})
+            self.assertEqual(f["<redacted-name-0>"]["status"], "secret_blocked")
+            self.assertEqual(f["<redacted-name-1>"]["status"], "pii_warn")
             self.assertEqual(r["status"], "secret_blocked")
 
     @needs_ds
