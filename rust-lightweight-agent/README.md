@@ -218,6 +218,46 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 - **`--client-wrapper "TEMPLATE"`**: the template is split on whitespace into an argv (no shell parsing, no quoting; put anything complex in a script) and `{client}` is replaced in every element. Every shell command (foreground and background), hook command and stdio MCP server of that client is then started as `<wrapper argv> <program> <args>`; for shells `<program>` is the host path of the resolved shell. Example: `--client-wrapper "docker exec -i sbx-{client}"`. Process-group / Job Object cleanup applies to the wrapper process, so the wrapper must forward termination: `docker exec` does not kill the in-container process when the client side dies (use `--init` containers, a `timeout` wrapper inside, or `docker kill`-style cleanup).
 - **What is isolated**: processes only, via the wrapper. File tools (`read`, `edit`, `write`, `grep`, `ls`, `find`), session files and the agent itself run in the server process on the host, jailed to the client's workspace. Combine the wrapper with `--client-workspaces` and keep the sessions dir outside the workspaces. With a wrapper the "shell tools are enabled" start-up warning is not printed; with several clients and no `--client-workspaces` a "share one workspace" warning is. A single shared token with a shell still warns as before.
 
+## ACHL Opt-in Disposable Execution Profile
+
+ACHL (`SPEC-ACHL-001`) is an opt-in disposable execution mode activated **only** on JSONL-RPC runs:
+
+```bash
+rust-lightweight-agent run --rpc \
+  --achl-assignment /path/to/assignment.json \
+  --achl-package /path/to/package-dir
+```
+
+- **Non-ACHL defaults preserved (emergency baseline fallback):** Omitting `--achl-assignment` and `--achl-package` runs the unmodified baseline CLI/RPC behavior with zero ACHL overhead. Removing these flags immediately restores the approved baseline profile without waiting for cache expiry or queue drain.
+- **Strict CLI & provider boundaries:** ACHL flags are rejected outside `run --rpc`, reject conflicting CLI/environment overrides, and forbid direct vendor API keys or non-Chat-Completions direct provider protocols (all model routes go through the approved Chat Completions proxy bound in the assignment).
+- **Runtime isolation controls:**
+  - Immutable in-memory package validation (rejects symlinks/NTFS reparse points, path traversal, duplicate normalized paths, undeclared files, executable/shebang scripts, oversized files, and invalid UTF-8).
+  - Pre-enqueue private RPC command allowlist (rejects disallowed commands, duplicate `promptId`, and prompts while required MCP servers fail or remain unattached).
+  - `AchlToolPolicy` capability ceiling + `canonical_mcp_tool_sha256` drift detection across registration, `tool_search`, argument validation, and pre-dispatch (fail-closed on MCP refresh or schema drift).
+  - Conservative multibyte token reservation with progressive trimming and pre-flight `capacity_exceeded` refusal (`auto_compaction` and `Stop` hooks are disabled in ACHL mode).
+  - Shared immutable `AchlRunBudget` across primary and repair prompts, atomic credit reservation, deadline cancellation, and volatile repeated-failure circuit breaking.
+  - Numeric-only `AchlRunMetrics` projection (no raw prompt, file, or tool payloads).
+- **Local contract verification:**
+
+```bash
+# Baseline RPC tool-visibility and tool_search telemetry (scripted mock SSE)
+cargo test --locked --test achl_baseline baseline_visibility -- --nocapture
+
+# Milestone B–C deterministic & raw-input contract suites (requires ACHL_CONTRACT_DRIVER)
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  node --test benchmarks/achl/checks.test.mjs \
+              benchmarks/achl/routes.test.mjs \
+              benchmarks/achl/study.test.mjs \
+              benchmarks/achl/qualification.test.mjs \
+              benchmarks/achl/rollout.test.mjs
+
+# Rust lifecycle / fencing / receipt contract suite
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  cargo test --locked --test achl_lifecycle
+```
+
+Set `ACHL_REQUIRE_REAL_DRIVER=1` and `ACHL_EXPECTED_DRIVER_REVISION=<rev>` when running against a real product backend driver; local `mock-contract-driver.mjs` runs are strictly `NOT_FOR_RELEASE` and never produce official benchmark scores or production readiness.
+
 ## Architecture
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map (`src/agent/*`, `src/tools/*`, `src/harness.rs`, `src/mcp_client.rs`, `src/plan.rs`, `src/wss_stream.rs`, etc.), component boundaries, and third-party notices in `third_party/earendil/`.

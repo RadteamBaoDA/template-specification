@@ -165,21 +165,45 @@ Caveats:
 
 ---
 
-## 7. ACHL Milestone B Evaluation Adapters (Local Contract Evidence)
+## 7. ACHL Milestone B–C Evaluation & Contract Suites (Local Evidence)
 
-Synthetic, deterministic contract verification for `SPEC-ACHL-001` T10, T11, and T11a. None of the commands below produce official benchmark scores or live provider qualification.
+Synthetic, deterministic, and raw-input contract verification for `SPEC-ACHL-001` T10, T11, T11a, and T12–T15. None of the local commands below produce official benchmark scores, live provider qualification, or production release readiness.
 
 ```bash
 # T10: 5 families x positive/negative pairs (no macros, no external traffic)
 node --test benchmarks/achl/checks.test.mjs
 
-# T11a: Route qualification contract (32 cases: 25 cells + 7 negatives)
-# Must fail closed when ACHL_CONTRACT_DRIVER is unset:
-node --test benchmarks/achl/routes.test.mjs
-# Local mock driver (NOT_FOR_RELEASE; emits status="mocked", never "live-qualified"):
-ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" node --test benchmarks/achl/routes.test.mjs
+# T11a + T12–T15: Must fail closed when ACHL_CONTRACT_DRIVER is unset:
+node --test benchmarks/achl/routes.test.mjs benchmarks/achl/study.test.mjs \
+  benchmarks/achl/qualification.test.mjs benchmarks/achl/rollout.test.mjs
+cargo test --locked --test achl_lifecycle
+
+# Local mock driver (NOT_FOR_RELEASE; computes decisions from raw domain inputs,
+# emits status="mocked", never "live-qualified"):
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  node --test benchmarks/achl/checks.test.mjs \
+              benchmarks/achl/routes.test.mjs \
+              benchmarks/achl/study.test.mjs \
+              benchmarks/achl/qualification.test.mjs \
+              benchmarks/achl/rollout.test.mjs
+
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" \
+  cargo test --locked --test achl_lifecycle
+
+# Release-gate mode (fails closed on any mock-* revision or missing expected revision):
+ACHL_CONTRACT_DRIVER="/abs/path/to/product-driver" \
+ACHL_EXPECTED_DRIVER_REVISION="<pinned-product-rev>" \
+ACHL_REQUIRE_REAL_DRIVER=1 \
+  node --test benchmarks/achl/checks.test.mjs \
+              benchmarks/achl/routes.test.mjs \
+              benchmarks/achl/study.test.mjs \
+              benchmarks/achl/qualification.test.mjs \
+              benchmarks/achl/rollout.test.mjs
 ```
 
-- **T11 Writable Experiment Fork:** `.worktrees/harness2-achl-fork` (branch `feat/achl-rust-agent`, based on pinned Harness² `6868817518876de8fd170c6a8354daca273b6191`, commit `e9b19f2`). Read-only `harness2/` remains untouched. Run `python -m unittest discover -s tests -p test_rust_agent.py -v` inside the fork.
-- **Open External Gates:** Linux Python 3.12 `harness2-demo --k 2` (2 tasks / 28 executions) & Docker WorkBuddy runner image; live BE proxy adapter/policy mapping and billed-spend reconciliation for all 25 solver × workload cells (AC-24..28).
+- **T11 Writable Experiment Fork:** `.worktrees/harness2-achl-fork` (branch `feat/achl-rust-agent`, based on pinned Harness² `6868817518876de8fd170c6a8354daca273b6191`, commit `6a489e4`). Read-only `harness2/` remains untouched. Run `python -m unittest discover -s tests -p test_rust_agent.py -v` inside the fork (`9/9` passing locally, including a live compiled `rust-lightweight-agent.exe` RPC round-trip).
+- **Open External Gates:**
+  1. **Supported Linux Python 3.12 & Docker WorkBuddy:** Run `harness2-demo --output runs/achl-smoke --k 2` with a fresh output root, `python -m unittest discover -s tests` (resolving Windows-only proposer failures on Linux), and Docker WorkBuddy runner image execution in `.worktrees/harness2-achl-fork`.
+  2. **Live BE Proxy & Official Per-Family Benchmarks:** Live Chat Completions proxy adapter/policy mapping and billed-spend reconciliation for all 25 solver × workload cells (AC-24..28), plus official per-family metrics (JobBench, LAB, WorkBuddy office/web/code: assigned, attempted, delivered, graded, ungraded, paired delta, CI, token usage, p95 latency, peak memory, regression count).
+  3. **Disposable Staging Rehearsal & NFR Proof:** End-to-end `baseline → scoped canary → rollback` rehearsal in a disposable staging environment with real RBAC, monitoring, feature-disable sign-off, and single-region p95 < 100 ms cached resolution / policy validation measurement (NFR-01..04).
 
