@@ -9,7 +9,9 @@ import { mountStatic } from "./static.js";
 import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
+import { wireGrantUsage } from "./achl/budget.js";
 import { openAchlDb } from "./achl/db.js";
+import { createInternalApi } from "./achl/internal-api.js";
 import { seedAchl } from "./achl/fixtures.js";
 import { OneShot, type Bridge, type UserRunInput } from "./achl/oneshot.js";
 import { seedBaselineReleases } from "./achl/releases.js";
@@ -183,6 +185,9 @@ export function startServers(
   if (achlDb) {
     seedAchl(achlDb, SEED_ROOT);
     seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage });
+    // The cell follows the configured profile (the seed row starts as `production`); the deployment revision is untouched.
+    achlDb.prepare("UPDATE achl_deployment SET threshold_profile = ? WHERE threshold_profile <> ?").run(settings.thresholdProfile, settings.thresholdProfile);
+    wireGrantUsage(achlDb, grants); // proxy usage of study grants becomes study spend
     let realChecker: CheckerSandbox | null = null;
     const base = sandboxClientConfig(settings);
     // The checker must not reach the management plane, the proxy or the gateway; built on first use.
@@ -198,12 +203,16 @@ export function startServers(
     };
     oneshot = new OneShot({
       db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
-      clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
+      clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
     });
   }
   const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
   const proxy = createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb) }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
+  // The learner's API: loopback only, and only when ACHL is on and a learner token is configured.
+  if (achlDb && oneshot && settings.learnerToken) {
+    servers.push(createInternalApi({ db: achlDb, settings, oneshot, clock: deps.clock }).listen(settings.learnerPort, "127.0.0.1"));
+  }
   const close = async () => {
     lifecycle.dispose();
     await Promise.all(
