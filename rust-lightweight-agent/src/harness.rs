@@ -600,28 +600,50 @@ impl Harness {
         // `git status` can run repo-configured programs (clean filters), so it needs an
         // explicit trust decision, not the default that trusts every workspace.
         let env_extra = collect_env_extra(workspace.root(), project_trust.explicitly_trusted());
-        let prompt_opts = BuildSystemPromptOptions {
-            custom_prompt: config.custom_prompt.clone(),
-            force_system_prompt: None,
-            selected_tools: registry.selected_names(),
-            hidden_tools: Vec::new(),
-            tool_snippets: registry.snippets(),
-            tool_guidelines: registry.guidelines(),
-            prompt_guidelines: Vec::new(),
-            append_system_prompt: config.append_system_prompt.clone(),
-            sections: Vec::new(),
-            model: Some(config.model.clone()),
-            cwd: workspace.root().to_path_buf(),
-            context_files: context_files.clone(),
-            skills: skill_res.skills.clone(),
-            custom_agents: custom_agents.clone(),
-            mcp_instructions: Vec::new(),
-            env_extra: env_extra.clone(),
+        let (prompt_state, system_prompt, system_sections) = if let Some(ref launch) = config.achl {
+            let named = crate::achl::trusted_named_sections(launch)
+                .map_err(|e| e.code().to_owned())?;
+            let wrapped: Vec<(String, String)> = named
+                .into_iter()
+                .map(|(k, v)| {
+                    let tag = format!("<{k}>\n{v}\n</{k}>");
+                    (k, tag)
+                })
+                .collect();
+            let joined = wrapped
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let state = crate::agent::prompt::SystemPromptState {
+                content: joined.clone(),
+                sections: Some(wrapped.clone()),
+            };
+            (state, joined, wrapped)
+        } else {
+            let prompt_opts = BuildSystemPromptOptions {
+                custom_prompt: config.custom_prompt.clone(),
+                force_system_prompt: None,
+                selected_tools: registry.selected_names(),
+                hidden_tools: Vec::new(),
+                tool_snippets: registry.snippets(),
+                tool_guidelines: registry.guidelines(),
+                prompt_guidelines: Vec::new(),
+                append_system_prompt: config.append_system_prompt.clone(),
+                sections: Vec::new(),
+                model: Some(config.model.clone()),
+                cwd: workspace.root().to_path_buf(),
+                context_files: context_files.clone(),
+                skills: skill_res.skills.clone(),
+                custom_agents: custom_agents.clone(),
+                mcp_instructions: Vec::new(),
+                env_extra: env_extra.clone(),
+            };
+            let state = build_system_prompt_state(&prompt_opts)?;
+            let prompt = build_system_prompt(&prompt_opts)?;
+            let sections = state.sections.clone().unwrap_or_default();
+            (state, prompt, sections)
         };
-
-        let prompt_state = build_system_prompt_state(&prompt_opts)?;
-        let system_prompt = build_system_prompt(&prompt_opts)?;
-        let system_sections = prompt_state.sections.clone().unwrap_or_default();
 
         let mut sys_meta = Fields::new();
         if let Some(ref sections) = prompt_state.sections {
@@ -1147,6 +1169,39 @@ impl Harness {
     }
 
     fn rebuild_system_message(&mut self) -> Result<(), String> {
+        if let Some(ref launch) = self.config.achl {
+            let named = crate::achl::trusted_named_sections(launch)
+                .map_err(|e| e.code().to_owned())?;
+            let wrapped: Vec<(String, String)> = named
+                .into_iter()
+                .map(|(k, v)| {
+                    let tag = format!("<{k}>\n{v}\n</{k}>");
+                    (k, tag)
+                })
+                .collect();
+            let joined = wrapped
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut sys_meta = Fields::new();
+            let ordered: Vec<Value> = wrapped.iter().map(|(k, v)| json!([k, v])).collect();
+            sys_meta.insert("sections".into(), Value::Array(ordered));
+            sys_meta.insert("timestamp".into(), now_unix_ms().into());
+            let sys_msg = Message::System {
+                content: UserContent::Text(joined.clone()),
+                metadata: sys_meta,
+            };
+            self.system_prompt = joined;
+            self.system_sections = wrapped;
+            self.baseline_system = sys_msg.clone();
+            if let Some(first) = self.messages.first_mut()
+                && matches!(first, Message::System { .. })
+            {
+                *first = sys_msg;
+            }
+            return Ok(());
+        }
         let prompt_opts = BuildSystemPromptOptions {
             custom_prompt: self.config.custom_prompt.clone(),
             force_system_prompt: None,
