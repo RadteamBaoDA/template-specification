@@ -162,3 +162,24 @@ Caveats:
 - opencode was configured with the `@ai-sdk/openai-compatible` provider and worked; whether it fetched anything at runtime is unknown (its GitHub connections above may be that). opencode makes a third (tool-less) request for session title.
 - Ours finishes in about 40 ms, so its peak-memory figure rests on only 3 samples.
 - Workspaces and per-CLI config/state/home dirs live under `D:/xbench-<timestamp>` (outside the user profile), so ancestor-directory skill/instruction discovery cannot pick up the operator's personal files. Every request was checked for `<available_skills>`, `SKILL.md` and `C:/Users/doana`: rust-lightweight-agent, Claude Code and pi are clean. Codex CLI (`SKILL.md`, `C:/Users/doana`) and opencode (`<available_skills>`) still sent matching text in their messages, so their System B and overhead figures are not profile-free and not directly comparable. Cause not yet traced (likely the CLIs resolving the profile without `USERPROFILE`; unverified).
+
+---
+
+## 7. ACHL Milestone B Evaluation Adapters (Local Contract Evidence)
+
+Synthetic, deterministic contract verification for `SPEC-ACHL-001` T10, T11, and T11a. None of the commands below produce official benchmark scores or live provider qualification.
+
+```bash
+# T10: 5 families x positive/negative pairs (no macros, no external traffic)
+node --test benchmarks/achl/checks.test.mjs
+
+# T11a: Route qualification contract (32 cases: 25 cells + 7 negatives)
+# Must fail closed when ACHL_CONTRACT_DRIVER is unset:
+node --test benchmarks/achl/routes.test.mjs
+# Local mock driver (NOT_FOR_RELEASE; emits status="mocked", never "live-qualified"):
+ACHL_CONTRACT_DRIVER="$(pwd)/benchmarks/achl/mock-contract-driver.mjs" node --test benchmarks/achl/routes.test.mjs
+```
+
+- **T11 Writable Experiment Fork:** `.worktrees/harness2-achl-fork` (branch `feat/achl-rust-agent`, based on pinned Harness² `6868817518876de8fd170c6a8354daca273b6191`, commit `e9b19f2`). Read-only `harness2/` remains untouched. Run `python -m unittest discover -s tests -p test_rust_agent.py -v` inside the fork.
+- **Open External Gates:** Linux Python 3.12 `harness2-demo --k 2` (2 tasks / 28 executions) & Docker WorkBuddy runner image; live BE proxy adapter/policy mapping and billed-spend reconciliation for all 25 solver × workload cells (AC-24..28).
+
