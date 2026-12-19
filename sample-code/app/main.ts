@@ -101,7 +101,7 @@ export function startServers(
   isLive: (runId: string) => boolean = () => false,
 ): { close: () => Promise<void>; servers: Server[] } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
-  const mgmt = createApp(settings, store).listen(Number(process.env.AGENT_MGMT_PORT ?? 3000), "127.0.0.1");
+  const mgmt = createApp(settings, store).listen(settings.mgmtPort, "127.0.0.1");
   const proxy = createProxy({ store, grants, isLive, fetch }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
   const close = async () => {

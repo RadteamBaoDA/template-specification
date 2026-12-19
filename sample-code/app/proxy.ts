@@ -13,6 +13,8 @@ export interface Grant {
   model: string;
   expiresAt: number;
   revoked: boolean;
+  digest: string;
+  timer: NodeJS.Timeout;
   controllers: Set<AbortController>;
 }
 
@@ -26,8 +28,12 @@ export class GrantStore {
   issue(runId: string, sandboxId: string, providerId: string, model: string, expiresAt: number): string {
     this.revoke(runId);
     const bearer = randomBytes(32).toString("base64url");
-    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, controllers: new Set() };
-    this.byDigest.set(digest(bearer), grant);
+    const key = digest(bearer);
+    // Expiry revokes: aborts in-flight upstream calls and evicts the grant.
+    const timer = setTimeout(() => this.revoke(runId), Math.max(0, expiresAt - Date.now()));
+    timer.unref();
+    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, digest: key, timer, controllers: new Set() };
+    this.byDigest.set(key, grant);
     this.byRun.set(runId, grant);
     return bearer;
   }
@@ -37,10 +43,11 @@ export class GrantStore {
     const grant = this.byRun.get(runId);
     if (!grant) return;
     grant.revoked = true;
+    clearTimeout(grant.timer);
     for (const controller of grant.controllers) controller.abort();
     grant.controllers.clear();
     this.byRun.delete(runId);
-    for (const [key, value] of this.byDigest) if (value === grant) this.byDigest.delete(key);
+    this.byDigest.delete(grant.digest);
   }
 
   lookup(bearer: string): Grant | undefined {
@@ -84,15 +91,17 @@ export function createProxy(deps: ProxyDeps): Express {
       next();
     },
     parseJson,
-    (req, res) => void forward(deps, res.locals.grant, req, res),
+    (req, res) => forward(deps, res.locals.grant, req, res),
   );
 
   app.use((_req, res) => {
     res.status(404).json({ error: "not_found" });
   });
-  app.use((_err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
     if (res.headersSent) return next();
-    res.status(400).json({ error: "invalid_json" });
+    const status = (err as { status?: unknown })?.status;
+    const client = typeof status === "number" && status >= 400 && status < 500;
+    res.status(client ? status : 500).json({ error: client ? "invalid_json" : "internal_error" });
   });
   return app;
 }
@@ -122,7 +131,8 @@ async function forward(deps: ProxyDeps, grant: Grant, req: Request, res: Respons
   if (provider.apiKey !== null) headers.authorization = "Bearer " + provider.apiKey;
 
   // Synchronous from here to fetch(): a revoke cannot slip in between tracking and dispatch.
-  if (grant.revoked) {
+  if (res.closed || req.socket.destroyed) return;
+  if (grant.revoked || Date.now() >= grant.expiresAt || !deps.isLive(grant.runId)) {
     res.status(401).json({ error: "unauthorized" });
     return;
   }

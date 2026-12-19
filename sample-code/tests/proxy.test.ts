@@ -1,4 +1,7 @@
 import { once } from "node:events";
+import http from "node:http";
+import express from "express";
+import { startServers } from "../app/main.js";
 import type { AddressInfo } from "node:net";
 import type { Express } from "express";
 import request from "supertest";
@@ -245,12 +248,15 @@ describe("scoped model proxy", () => {
   it("aborts an in-flight stream when the grant is revoked and sends no later chunk", async () => {
     const token = issue();
     let signal: AbortSignal | undefined;
+    let handle: ReturnType<typeof controlledStream> | undefined;
     up.respond = (c) => {
       signal = c.init.signal ?? undefined;
       const s = controlledStream(signal);
       s.push("data: before\n\n");
+      handle = s;
       return new Response(s.stream, { status: 200, headers: { "content-type": "text/event-stream" } });
     };
+    const grant = grants.lookup(token)!;
     const srv = await listen(proxy);
     try {
       const res = await fetch(srv.url + CHAT, {
@@ -263,8 +269,15 @@ describe("scoped model proxy", () => {
       expect(new TextDecoder().decode(first.value)).toContain("before");
       grants.revoke(RUN);
       await vi.waitFor(() => expect(signal?.aborted).toBe(true));
-      const next = await reader.read().catch(() => ({ done: true, value: undefined }));
-      expect(next.value ? new TextDecoder().decode(next.value) : "").not.toContain("after");
+      expect(() => handle!.push("data: after\n\n")).toThrow();
+      let received = "";
+      try {
+        for (let r = await reader.read(); !r.done; r = await reader.read()) received += new TextDecoder().decode(r.value);
+      } catch {
+        // stream destroyed mid-flight is the expected outcome
+      }
+      expect(received).not.toContain("after");
+      expect(grant.controllers.size).toBe(0);
     } finally {
       await srv.close();
     }
@@ -280,5 +293,205 @@ describe("scoped model proxy", () => {
       expect(res.headers["set-cookie"]).toBeUndefined();
       expect(res.text).not.toContain(SYNTHETIC_KEY);
     }
+  });
+
+  // --- review-fix tests ---
+  function postMidBody(url: string, token: string, mutate: () => void | Promise<void>): Promise<number> {
+    const u = new URL(url);
+    const json = JSON.stringify(BODY);
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: u.hostname, port: u.port, path: CHAT, method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" } },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on("error", reject);
+      req.write(json.slice(0, 10));
+      setTimeout(() => {
+        void Promise.resolve(mutate()).then(() => req.end(json.slice(10)), reject);
+      }, 50);
+    });
+  }
+
+  it("401s without upstream call when the grant is revoked while the body is parsed", async () => {
+    const token = issue();
+    const srv = await listen(proxy);
+    try {
+      expect(await postMidBody(srv.url, token, () => grants.revoke(RUN))).toBe(401);
+      expect(up.calls).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("401s without upstream call when the run stops being live while the body is parsed", async () => {
+    const token = issue();
+    const srv = await listen(proxy);
+    try {
+      expect(await postMidBody(srv.url, token, () => void live.delete(RUN))).toBe(401);
+      expect(up.calls).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("401s without upstream call when the grant expires while the body is parsed", async () => {
+    const token = issue(Date.now() + 150);
+    const srv = await listen(proxy);
+    try {
+      expect(await postMidBody(srv.url, token, () => new Promise((r) => setTimeout(r, 300)))).toBe(401);
+      expect(up.calls).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("ends an in-flight stream and evicts the grant when it expires", async () => {
+    const token = issue(Date.now() + 300);
+    let signal: AbortSignal | undefined;
+    up.respond = (c) => {
+      signal = c.init.signal ?? undefined;
+      const s = controlledStream(signal);
+      s.push("data: before\n\n");
+      return new Response(s.stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const srv = await listen(proxy);
+    try {
+      const res = await fetch(srv.url + CHAT, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify(BODY),
+      });
+      const reader = res.body!.getReader();
+      await reader.read();
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true), { timeout: 2000 });
+      await reader.read().catch(() => undefined);
+      expect(grants.lookup(token)).toBeUndefined();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("502s and aborts upstream when revoked before upstream headers arrive", async () => {
+    const token = issue();
+    let signal: AbortSignal | undefined;
+    up.respond = (c) =>
+      new Promise<Response>((_, reject) => {
+        signal = c.init.signal ?? undefined;
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    const pending = chat(token).then((r) => r);
+    await vi.waitFor(() => expect(up.calls).toHaveLength(1));
+    grants.revoke(RUN);
+    const res = await pending;
+    expect(res.status).toBe(502);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("leaves no tracked controllers after a completed request", async () => {
+    const token = issue();
+    const grant = grants.lookup(token)!;
+    expect((await chat(token)).status).toBe(200);
+    expect(grant.controllers.size).toBe(0);
+  });
+
+  it("leaves no tracked controllers after the client aborts", async () => {
+    const token = issue();
+    const grant = grants.lookup(token)!;
+    up.respond = (c) => {
+      const s = controlledStream(c.init.signal ?? undefined);
+      s.push("data: one\n\n");
+      return new Response(s.stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const srv = await listen(proxy);
+    try {
+      const res = await fetch(srv.url + CHAT, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify(BODY),
+      });
+      const reader = res.body!.getReader();
+      await reader.read();
+      expect(grant.controllers.size).toBe(1);
+      await reader.cancel();
+      await vi.waitFor(() => expect(grant.controllers.size).toBe(0));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("answers 500 JSON instead of crashing when the handler throws", async () => {
+    const token = issue();
+    vi.spyOn(fx.store, "resolve").mockReturnValue(undefined as never);
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const res = await chat(token);
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: "internal_error" });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("does not call upstream when the client disconnected before dispatch", async () => {
+    const token = issue();
+    let captured: express.Request | undefined;
+    const outer = express();
+    outer.use((req, _res, next) => {
+      captured = req;
+      next();
+    });
+    outer.use(proxy);
+    vi.spyOn(fx.store, "resolve").mockImplementation(() => {
+      captured!.socket.destroy();
+      return { id: providerId, baseUrl: ALLOWED_URL, apiKey: null } as never;
+    });
+    const srv = await listen(outer);
+    try {
+      await fetch(srv.url + CHAT, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify(BODY),
+      }).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(up.calls).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("startServers wires both listeners with separate surfaces", async () => {
+    const running = startServers({ ...fx.settings, mgmtPort: 0, proxyPort: 0 });
+    try {
+      await Promise.all(running.servers.map((s) => once(s, "listening")));
+      const [mgmt, prox] = running.servers.map((s) => `http://127.0.0.1:${(s.address() as AddressInfo).port}`);
+      const onProxy = await fetch(prox + "/api/providers");
+      expect(onProxy.status).toBe(404);
+      expect(await onProxy.json()).toEqual({ error: "not_found" });
+      expect((await fetch(mgmt + "/api/providers")).status).toBe(401);
+      expect((await fetch(mgmt + CHAT, { method: "POST" })).status).toBe(404);
+    } finally {
+      await running.close();
+    }
+    expect(running.servers.every((s) => !s.listening)).toBe(true);
+  });
+});
+
+describe("loadSettings ports", () => {
+  const base = {
+    AGENT_OPERATOR_TOKEN: "x".repeat(32),
+    AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
+  };
+  it("defaults the management port to 8787 and rejects invalid ports", async () => {
+    const { loadSettings } = await import("../app/config.js");
+    expect(loadSettings(base).mgmtPort).toBe(8787);
+    expect(() => loadSettings({ ...base, AGENT_MGMT_PORT: "abc" })).toThrow(/AGENT_MGMT_PORT/);
+    expect(() => loadSettings({ ...base, AGENT_PROXY_PORT: "70000" })).toThrow(/AGENT_PROXY_PORT/);
+    expect(() => loadSettings({ ...base, AGENT_PROXY_PORT: "1.5" })).toThrow(/AGENT_PROXY_PORT/);
   });
 });

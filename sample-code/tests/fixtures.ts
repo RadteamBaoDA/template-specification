@@ -31,6 +31,7 @@ export function makeFixture(): Fixture {
     trustedLocalUrls: [LOCAL_URL],
     proxyHost: "127.0.0.1",
     proxyPort: 0,
+    mgmtPort: 0,
   };
   const app = createApp(settings);
   const store = app.locals.store as ProviderStore;

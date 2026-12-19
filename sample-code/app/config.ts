@@ -6,6 +6,7 @@ export interface Settings {
   trustedLocalUrls: string[];
   proxyHost: string;
   proxyPort: number;
+  mgmtPort: number;
 }
 
 // Single source of truth for "may this exact URL be used as a provider endpoint".
@@ -31,6 +32,12 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   const masterKey = Buffer.from(env.AGENT_MASTER_KEY_B64 ?? "", "base64");
   if (masterKey.length !== 32) throw new Error("AGENT_MASTER_KEY_B64 must decode to 32 bytes");
 
+  const port = (name: string, fallback: number): number => {
+    const value = Number(env[name] ?? fallback);
+    if (!Number.isInteger(value) || value < 0 || value > 65535) throw new Error(`${name} must be an integer from 0 to 65535`);
+    return value;
+  };
+
   return {
     operatorToken,
     masterKey,
@@ -38,6 +45,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
     trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
-    proxyPort: Number(env.AGENT_PROXY_PORT ?? 8788),
+    proxyPort: port("AGENT_PROXY_PORT", 8788),
+    mgmtPort: port("AGENT_MGMT_PORT", 8787),
   };
 }
