@@ -130,6 +130,8 @@ export interface SessionRecord {
   createRequestedAt: number | null;
   createdAt: number;
   finishedAt: number | null;
+  profile: "chat" | "achl";
+  achlRunId: string | null;
 }
 
 export interface StoredEvent {
@@ -153,6 +155,8 @@ interface SessionRow {
   create_requested_at: number | null;
   created_at: number;
   finished_at: number | null;
+  profile: "chat" | "achl" | null;
+  achl_run_id: string | null;
 }
 
 export class ProviderStore {
@@ -172,12 +176,19 @@ export class ProviderStore {
   // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
   private migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version >= 3) return;
-    this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
-    this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
-    this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
-    this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
-    this.db.exec("PRAGMA user_version = 3");
+    if (version < 3) {
+      this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
+      this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
+      this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
+      this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
+      this.db.exec("PRAGMA user_version = 3");
+    }
+    // v4: existing rows get the DEFAULT 'chat' when the column is added; ACHL run link stays NULL.
+    if (version < 4) {
+      this.addColumnIfMissing("sessions", "profile", "TEXT DEFAULT 'chat'");
+      this.addColumnIfMissing("sessions", "achl_run_id", "TEXT");
+      this.db.exec("PRAGMA user_version = 4");
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -187,6 +198,11 @@ export class ProviderStore {
 
   close(): void {
     this.db.close();
+  }
+
+  // Marks an existing session as an ACHL run; the slot, events and SSE are reused as-is.
+  setAchlRun(sessionId: string, achlRunId: string): void {
+    this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
   }
 
   listPublic(): PublicProvider[] {
@@ -511,6 +527,8 @@ function toSession(row: SessionRow): SessionRecord {
     createRequestedAt: row.create_requested_at,
     createdAt: row.created_at,
     finishedAt: row.finished_at,
+    profile: row.profile ?? "chat",
+    achlRunId: row.achl_run_id ?? null,
   };
 }
 

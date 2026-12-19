@@ -152,6 +152,13 @@ async function main(): Promise<number> {
           openSandboxDomain: "127.0.0.1:1",
           openSandboxProtocol: "http",
           sandboxImage: DEFAULT_SANDBOX_IMAGE,
+          achlEnabled: false,
+          learnerPort: 0,
+          learnerToken: null,
+          thresholdProfile: "local",
+          achlImage: "agent-sample-achl:local",
+          checkerImage: "agent-sample-checker:local",
+          dataDir,
         };
     const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
     summary.runtime = runtimeLabel;
