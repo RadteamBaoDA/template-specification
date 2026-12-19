@@ -123,6 +123,12 @@ node benchmarks/run-benchmark.mjs --skip-write \
   --baseline-args '["--mode","rpc","--agent-dir","{agentDir}"]'
 ```
 
+Freeze the RPC tool-visibility and `tool_search` discovery baseline (scripted mock SSE, no live model accuracy claims):
+
+```bash
+cargo test --locked --test achl_baseline baseline_visibility -- --nocapture
+```
+
 ---
 
 ## 6. Cross-agent overhead (mock LLM)

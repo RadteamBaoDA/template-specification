@@ -27,6 +27,7 @@ The compiled binary is written to `target/release/rust-lightweight-agent` (or `t
 ```bash
 cargo test --locked
 cargo test --release --locked --test trace_manifest -- --nocapture
+cargo test --locked --test achl_baseline baseline_visibility -- --nocapture
 ```
 
 ### Inspect workspace configuration
