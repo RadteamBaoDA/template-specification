@@ -34,7 +34,8 @@ function fakeSdk(o: FakeOpts = {}) {
     created: [] as Parameters<SdkFacade["create"]>[0][],
     files: [] as SdkWriteEntry[],
     dirs: [] as { path: string; mode: number; owner: string; group: string }[],
-    runs: [] as { cmd: string[]; opts: SdkRunOpts }[],
+    runs: [] as { cmd: string[]; opts: SdkRunOpts; signal?: AbortSignal }[],
+    connects: [] as { id: string; opts: Parameters<SdkFacade["connect"]>[1] }[],
     killed: [] as string[],
     listCalls: [] as Record<string, string>[],
     closedHandles: 0,
@@ -49,8 +50,8 @@ function fakeSdk(o: FakeOpts = {}) {
     writeFiles: async (e) => {
       log.files.push(...e);
     },
-    run: async (cmd, opts) => {
-      log.runs.push({ cmd, opts });
+    run: async (cmd, opts, signal) => {
+      log.runs.push({ cmd, opts, signal });
       if (cmd[0] === "bash") {
         return o.probe ?? { exitCode: 0, stdout: "proxy_probe=ok\nmanagement_probe=blocked\ntoken_mode=ok\n" };
       }
@@ -66,7 +67,10 @@ function fakeSdk(o: FakeOpts = {}) {
       if (o.createError) throw o.createError;
       return handle("sbx-1");
     },
-    connect: async (id) => handle(id),
+    connect: async (id, opts) => {
+      log.connects.push({ id, opts });
+      return handle(id);
+    },
     getState: async (id) => (states.has(id) ? (states.get(id) as string) : null),
     list: async (md) => {
       log.listCalls.push(md);
@@ -119,7 +123,8 @@ describe("SandboxClient.create", () => {
       metadata: { agentSampleRun: "run-1" },
       timeoutSeconds: 1200,
     });
-    expect(log.created[0].readyTimeoutSeconds).toBeLessThanOrEqual(60);
+    // I1: only the POST window is abortable; readiness is waited for in provision.
+    expect(log.created[0].skipHealthCheck).toBe(true);
     expect(log.created[0].signal).toBe(ac.signal);
     expect(log.closedHandles).toBe(1);
   });
@@ -138,6 +143,18 @@ describe("SandboxClient.create", () => {
     await expect(makeClient(sdk).create("run-1", new AbortController().signal)).rejects.toBeInstanceOf(
       AmbiguousCreateError,
     );
+  });
+
+  it.each([408, 404, 409, 429])("maps a %i response to AmbiguousCreateError (not a definite rejection)", async (statusCode) => {
+    const { sdk } = fakeSdk({ createError: new SandboxApiException({ message: "odd", statusCode }) });
+    await expect(makeClient(sdk).create("run-1", new AbortController().signal)).rejects.toBeInstanceOf(AmbiguousCreateError);
+  });
+
+  it.each([400, 401, 403, 422])("maps a %i response to a definite rejection", async (statusCode) => {
+    const { sdk } = fakeSdk({ createError: new SandboxApiException({ message: "no", statusCode }) });
+    const err = await makeClient(sdk).create("run-1", new AbortController().signal).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(AmbiguousCreateError);
   });
 
   it("maps a 4xx validation rejection to a plain Error", async () => {
@@ -171,7 +188,9 @@ describe("SandboxClient.provision", () => {
         expect.stringMatching(/token$/),
       ]),
     );
-    expect(log.files.every((f) => f.mode === 0o600 && f.owner === "agent")).toBe(true);
+    // SDK mode is the decimal digits of an octal mode (default 755), so 600 / 700 rather than 0o600 / 0o700.
+    expect(log.files.every((f) => f.mode === 600 && f.owner === "agent")).toBe(true);
+    expect(log.dirs).toEqual([expect.objectContaining({ mode: 700, owner: "agent" })]);
     const tokenFile = log.files.find((f) => f.path.endsWith("/token"));
     expect(tokenFile?.data).toBe(ret.agentToken);
     expect(ret).toEqual({
@@ -182,6 +201,23 @@ describe("SandboxClient.provision", () => {
       agentToken: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(log.closedHandles).toBe(1);
+  });
+
+  it("I1: waits for readiness in provision via connect with a 60 s budget and the run signal", async () => {
+    const { sdk, log } = fakeSdk();
+    const ac = new AbortController();
+    await makeClient(sdk).provision("sbx-1", provisionOpts(ac.signal));
+    expect(log.connects).toHaveLength(1);
+    expect(log.connects[0].id).toBe("sbx-1");
+    expect(log.connects[0].opts).toEqual({ readyTimeoutSeconds: 60, signal: ac.signal });
+  });
+
+  it("I4: passes the run signal to sandbox commands", async () => {
+    const { sdk, log } = fakeSdk();
+    const ac = new AbortController();
+    await makeClient(sdk).provision("sbx-1", provisionOpts(ac.signal));
+    const serve = log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent");
+    expect(serve?.signal).toBe(ac.signal);
   });
 
   it("starts wss-serve as uid 1000 with the bearer only in envs, never in the command", async () => {

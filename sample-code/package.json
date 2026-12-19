@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "tsx app/main.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "preflight": "tsx scripts/preflight.ts"
   },
   "dependencies": {
     "@alibaba-group/opensandbox": "1.3.1",

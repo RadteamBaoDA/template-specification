@@ -112,6 +112,8 @@ export interface InteractionRecord {
 
 export type RunStatus = "starting" | "running" | "waiting" | "cleaning" | "completed" | "failed" | "cancelled";
 export type Cleanup = "pending" | "done";
+// Sanitized, secret-free reason a cleanup is still pending (shown to the operator).
+export type CleanupReason = "opensandbox_unreachable" | "destroy_unconfirmed" | "ambiguous_create_wait";
 
 export interface SessionRecord {
   id: string;
@@ -121,6 +123,7 @@ export interface SessionRecord {
   status: RunStatus;
   outcome: string | null;
   cleanup: Cleanup | null;
+  cleanupReason: CleanupReason | null;
   errorCode: string | null;
   sandboxId: string | null;
   deadline: number | null;
@@ -143,6 +146,7 @@ interface SessionRow {
   status: RunStatus;
   outcome: string | null;
   cleanup: Cleanup | null;
+  cleanup_reason: CleanupReason | null;
   error_code: string | null;
   sandbox_id: string | null;
   deadline: number | null;
@@ -168,11 +172,12 @@ export class ProviderStore {
   // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
   private migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version >= 2) return;
+    if (version >= 3) return;
     this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
     this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
-    this.db.exec("PRAGMA user_version = 2");
+    this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
+    this.db.exec("PRAGMA user_version = 3");
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -299,8 +304,13 @@ export class ProviderStore {
   }
 
   // Written before create is called: the label's creation time bounds the ambiguous-create wait.
-  setCreateRequestedAt(sessionId: string, at: number): void {
+  // Cleared (null) when the server definitely did not create anything. "create requested and no sandbox id" is the persisted ambiguity fact.
+  setCreateRequestedAt(sessionId: string, at: number | null): void {
     this.db.prepare("UPDATE sessions SET create_requested_at = ? WHERE id = ?").run(at, sessionId);
+  }
+
+  setCleanupReason(sessionId: string, reason: CleanupReason | null): void {
+    this.db.prepare("UPDATE sessions SET cleanup_reason = ? WHERE id = ?").run(reason, sessionId);
   }
 
   listUnfinished(): SessionRecord[] {
@@ -316,15 +326,15 @@ export class ProviderStore {
   }
 
   // Terminal state, run.finished and (only when cleanup is done) slot release: one transaction.
-  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null }): number {
+  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null; cleanupReason?: CleanupReason | null }): number {
     return this.tx(() => {
       const session = this.sessionRow(sessionId);
       if (session.finished_at !== null) throw new ApiError(409, "already_finished");
       const now = Date.now();
       const status = input.outcome === "completed" ? "completed" : input.outcome === "cancelled" ? "cancelled" : "failed";
       this.db
-        .prepare("UPDATE sessions SET status = ?, outcome = ?, cleanup = ?, error_code = ?, finished_at = ? WHERE id = ?")
-        .run(status, input.outcome, input.cleanup, input.errorCode, now, sessionId);
+        .prepare("UPDATE sessions SET status = ?, outcome = ?, cleanup = ?, cleanup_reason = ?, error_code = ?, finished_at = ? WHERE id = ?")
+        .run(status, input.outcome, input.cleanup, input.cleanup === "pending" ? (input.cleanupReason ?? null) : null, input.errorCode, now, sessionId);
       const seq = this.insertEvent(sessionId, "run.finished", {
         outcome: input.outcome,
         cleanup: input.cleanup,
@@ -340,7 +350,7 @@ export class ProviderStore {
     this.tx(() => {
       const session = this.sessionRow(sessionId);
       if (session.finished_at === null) throw new ApiError(409, "not_finished");
-      this.db.prepare("UPDATE sessions SET cleanup = 'done' WHERE id = ?").run(sessionId);
+      this.db.prepare("UPDATE sessions SET cleanup = 'done', cleanup_reason = NULL WHERE id = ?").run(sessionId);
       this.db.prepare("DELETE FROM active_slot WHERE sessionId = ?").run(sessionId);
     });
   }
@@ -488,6 +498,7 @@ function toSession(row: SessionRow): SessionRecord {
     status: row.status,
     outcome: row.outcome,
     cleanup: row.cleanup,
+    cleanupReason: row.cleanup_reason ?? null,
     errorCode: row.error_code,
     sandboxId: row.sandbox_id,
     deadline: row.deadline,

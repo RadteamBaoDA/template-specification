@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { DEFAULT_SANDBOX_IMAGE, resolveOpenSandbox } from "../app/config.js";
 import { createRealSdk } from "../app/sandbox.js";
 
 const run = promisify(execFile);
@@ -19,12 +20,10 @@ export interface PreflightResult {
 }
 
 export function defaultDeps(env: NodeJS.ProcessEnv): PreflightDeps {
-  const sdk = () =>
-    createRealSdk({
-      domain: env.OPEN_SANDBOX_DOMAIN ?? "localhost:8080",
-      apiKey: env.OPEN_SANDBOX_API_KEY,
-      protocol: env.OPEN_SANDBOX_PROTOCOL === "https" ? "https" : "http",
-    });
+  const sdk = () => {
+    const { domain, apiKey, protocol } = resolveOpenSandbox(env);
+    return createRealSdk({ domain, apiKey, protocol });
+  };
   return {
     listSandboxes: () => sdk().ping(),
     dockerInfo: async () => void (await run("docker", ["info"], { timeout: 30_000 })),
@@ -44,7 +43,7 @@ function checkEnv(env: NodeJS.ProcessEnv): string | null {
 
 // Runs checks in order and stops at the first failure. Never starts services as a fallback.
 export async function runPreflight(env: NodeJS.ProcessEnv, deps: PreflightDeps = defaultDeps(env)): Promise<PreflightResult> {
-  const image = env.AGENT_SANDBOX_IMAGE ?? "agent-sample-rust:local";
+  const image = env.AGENT_SANDBOX_IMAGE || DEFAULT_SANDBOX_IMAGE;
   const checks: [string, () => Promise<unknown>][] = [
     ["opensandbox", () => deps.listSandboxes()],
     ["docker", () => deps.dockerInfo()],

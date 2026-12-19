@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
-import { loadSettings, type Settings } from "./config.js";
+import { loadSettings, sandboxClientConfig, type Settings } from "./config.js";
 import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
@@ -132,7 +132,6 @@ export function startServers(
   deps: StartDeps = {},
 ): { close: () => Promise<void>; servers: Server[] } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
-  const proxyPublicUrl = settings.proxyPublicUrl ?? `http://host.docker.internal:${settings.proxyPort}/v1`;
   let lifecycle!: RunLifecycle;
   const app = createApp(settings, store, {
     startRun: (id) => lifecycle.startRun(id),
@@ -144,15 +143,8 @@ export function startServers(
     grants,
     sandbox:
       deps.sandbox ??
-      createSandboxClient({
-        domain: settings.openSandboxDomain ?? "127.0.0.1:8080",
-        apiKey: settings.openSandboxApiKey,
-        protocol: "http",
-        image: settings.sandboxImage ?? "agent-sample-rust:local",
-        managementHostPort: `127.0.0.1:${settings.mgmtPort}`,
-        proxyProbeHostPort: new URL(proxyPublicUrl).host,
-      }),
-    proxyBaseUrl: proxyPublicUrl,
+      createSandboxClient(sandboxClientConfig(settings)),
+    proxyBaseUrl: settings.proxyPublicUrl,
     socketFactory: deps.socketFactory,
     clock: deps.clock,
     retryMs: deps.retryMs,

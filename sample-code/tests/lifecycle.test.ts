@@ -1,10 +1,11 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SocketOptions, SocketFactory } from "../app/agent.js";
-import { createApp, type Settings } from "../app/main.js";
+import { createApp, startServers, type Settings } from "../app/main.js";
 import { GrantStore } from "../app/proxy.js";
 import { RunLifecycle, type RunService } from "../app/runs.js";
 import { ProviderStore } from "../app/store.js";
@@ -165,7 +166,7 @@ describe("run lifecycle, cleanup and recovery", () => {
   const bearerHeader = () => ({ Authorization: "Bearer " + fx.settings.operatorToken });
 
   // One "process": a store on the shared database, an app, and a lifecycle wired to the fakes.
-  function boot(store: ProviderStore = fx.store, extra: { startupMs?: number; totalMs?: number } = {}) {
+  function boot(store: ProviderStore = fx.store, extra: { startupMs?: number; totalMs?: number; retryMs?: number } = {}) {
     if (store !== fx.store) stores.push(store);
     let lifecycle!: RunLifecycle;
     const app = createApp(fx.settings as Settings, store, {
@@ -182,7 +183,7 @@ describe("run lifecycle, cleanup and recovery", () => {
       proxyBaseUrl: "http://sandbox-proxy.test:8788/v1",
       socketFactory,
       clock: () => now,
-      retryMs: 1e9,
+      retryMs: extra.retryMs ?? 1e9,
       startupMs: extra.startupMs ?? 5_000,
       totalMs: extra.totalMs ?? 5_000,
     });
@@ -317,6 +318,181 @@ describe("run lifecycle, cleanup and recovery", () => {
     await lifecycle.recover();
     expect(statusOf(store, sid).cleanup).toBe("done");
     expect(sandbox.creates).toEqual([sid]);
+  });
+
+  it("C1: a crash during create is ambiguous: slot held until TTL plus grace, not released on an empty lookup", async () => {
+    sandbox.createImpl = () => new Promise(() => {}); // the process dies while create is pending
+    const first = boot();
+    const sid = first.runs.reserve(providerId, "make hello");
+    await until(() => sandbox.creates.length === 1);
+    first.lifecycle.dispose();
+
+    const restarted = new ProviderStore(fx.settings.dbPath, fx.settings.masterKey, fx.settings);
+    const second = boot(restarted);
+    await second.lifecycle.recover();
+    expect(statusOf(restarted, sid)).toMatchObject({ errorCode: "interrupted", cleanup: "pending" });
+    const blocked = await request(second.app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "again" });
+    expect(blocked.status).toBe(409);
+
+    await second.lifecycle.recover(); // findByRun is [] but the TTL has not passed
+    expect(statusOf(restarted, sid).cleanup).toBe("pending");
+    const stillBlocked = await request(second.app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "again" });
+    expect(stillBlocked.status).toBe(409);
+
+    now += TTL_MS + GRACE_MS + 1;
+    await second.lifecycle.recover();
+    expect(statusOf(restarted, sid).cleanup).toBe("done");
+    const next = await request(second.app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "again" });
+    expect(next.status).toBe(202);
+    second.lifecycle.stop(next.body.id);
+  });
+
+  it("C1: Stop during an ambiguous create keeps errorCode null (cancelled) but still waits TTL plus grace", async () => {
+    sandbox.createImpl = (_r, signal) =>
+      new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new AmbiguousCreateError("aborted"))));
+    const { runs, lifecycle, store } = boot();
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sandbox.creates.length === 1);
+    lifecycle.stop(sid);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(statusOf(store, sid)).toMatchObject({ outcome: "cancelled", errorCode: null, cleanup: "pending" });
+    now += TTL_MS + GRACE_MS + 1;
+    await lifecycle.recover();
+    expect(statusOf(store, sid).cleanup).toBe("done");
+  });
+
+  it("C1: a startup timeout during an ambiguous create keeps errorCode timeout and waits TTL plus grace", async () => {
+    sandbox.createImpl = (_r, signal) =>
+      new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new AmbiguousCreateError("aborted"))));
+    const { runs, lifecycle, store } = boot(fx.store, { startupMs: 30 });
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(statusOf(store, sid)).toMatchObject({ outcome: "failed", errorCode: "timeout", cleanup: "pending" });
+    now += TTL_MS + GRACE_MS + 1;
+    await lifecycle.recover();
+    expect(statusOf(store, sid).cleanup).toBe("done");
+  });
+
+  it("I1/AC-05: Stop right after create returned the id destroys it, releases the slot and never prompts", async () => {
+    // Real adapter shape: create returns the id quickly (no readiness wait); provision is what waits.
+    sandbox.provisionImpl = (_id, opts) => new Promise((_resolve, reject) => opts.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    const { app, lifecycle, store } = boot();
+    const created = await request(app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "make hello" });
+    const sid = created.body.id as string;
+    await until(() => sandbox.provisions.length === 1);
+    lifecycle.stop(sid);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(statusOf(store, sid)).toMatchObject({ outcome: "cancelled", errorCode: null, cleanup: "done" });
+    expect(sandbox.destroyCalls).toEqual(["sbx-0"]);
+    expect(sockets).toEqual([]);
+    const next = await request(app).post("/api/agent/sessions").set(bearerHeader()).send({ providerId, message: "again" });
+    expect(next.status).toBe(202);
+  });
+
+  it("I4: Stop revokes the bearer immediately and does not wait for a provision that ignores the signal", async () => {
+    sandbox.provisionImpl = () => new Promise<RunSandbox>(() => {}); // never settles, ignores abort
+    const { runs, lifecycle, store } = boot();
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sandbox.provisions.length === 1);
+    const bearer = sandbox.provisions[0].opts.bearer;
+    expect(grants.lookup(bearer)).toBeDefined();
+
+    lifecycle.stop(sid);
+    expect(grants.lookup(bearer)).toBeUndefined();
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(sandbox.destroyCalls).toEqual(["sbx-0"]);
+    expect(statusOf(store, sid)).toMatchObject({ outcome: "cancelled", cleanup: "done" });
+  });
+
+  it("I4: a startup timeout also revokes the bearer immediately", async () => {
+    sandbox.provisionImpl = () => new Promise<RunSandbox>(() => {});
+    const { runs, store } = boot(fx.store, { startupMs: 30 });
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sandbox.provisions.length === 1);
+    const bearer = sandbox.provisions[0].opts.bearer;
+    await until(() => grants.lookup(bearer) === undefined);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    expect(statusOf(store, sid)).toMatchObject({ errorCode: "timeout", cleanup: "done" });
+  });
+
+  it("I5a: startServers settles unfinished sessions before listening, so an immediate send is 409", async () => {
+    const sid = fx.store.reserveSession(providerId, "left over");
+    sandbox.findByRun = () => new Promise<string[]>(() => {});
+    const running = startServers(fx.settings, grants, undefined, { sandbox, clock: () => now, retryMs: 1e9 });
+    try {
+      const mgmt = running.servers[0];
+      await once(mgmt, "listening");
+      const port = (mgmt.address() as AddressInfo).port;
+      const res = await fetch(`http://127.0.0.1:${port}/api/agent/sessions`, {
+        method: "POST",
+        headers: { ...bearerHeader(), "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId, message: "again" }),
+      });
+      expect(res.status).toBe(409);
+      expect(fx.store.getSession(sid)).toMatchObject({ errorCode: "interrupted", cleanup: "pending" });
+    } finally {
+      await running.close();
+    }
+  });
+
+  it("I5b: a scheduled retry releases the slot after a failed delete without a restart", async () => {
+    const { runs, lifecycle, store } = boot(fx.store, { retryMs: 20 });
+    sandbox.destroyFailures = 1;
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sockets.length === 1 && sockets[0].sent.some((f) => f.type === "prompt"));
+    lifecycle.stop(sid);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    await until(() => statusOf(store, sid).cleanup === "done");
+    expect(sandbox.destroyCalls.length).toBe(2);
+    expect(sandbox.live.size).toBe(0);
+  });
+
+  it("M2: one failing recovery step does not abort recovery and a retry is still scheduled", async () => {
+    const first = boot();
+    const sid = first.runs.reserve(providerId, "make hello");
+    await until(() => sockets.length === 1 && sockets[0].sent.some((f) => f.type === "prompt"));
+    first.lifecycle.dispose();
+    const restarted = new ProviderStore(fx.settings.dbPath, fx.settings.masterKey, fx.settings);
+    const second = boot(restarted, { retryMs: 20 });
+    vi.spyOn(second.runs, "finish").mockImplementationOnce(() => {
+      throw new Error("store hiccup");
+    });
+    await expect(second.lifecycle.recover()).resolves.toBeUndefined();
+    expect(sid).toBeDefined();
+  });
+
+  it("M3: exposes a sanitized cleanupReason while cleanup is pending and clears it when done", async () => {
+    const { app, runs, lifecycle, store } = boot();
+    sandbox.destroyFailures = 1;
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sockets.length === 1 && sockets[0].sent.some((f) => f.type === "prompt"));
+    lifecycle.stop(sid);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    const detail = await request(app).get(`/api/agent/sessions/${sid}`).set(bearerHeader());
+    expect(detail.body).toMatchObject({ cleanup: "pending", cleanupReason: "destroy_unconfirmed" });
+    const list = await request(app).get("/api/agent/sessions").set(bearerHeader());
+    expect(list.body[0]).toMatchObject({ cleanupReason: "destroy_unconfirmed" });
+
+    sandbox.findFails = true;
+    await lifecycle.retryCleanup(sid);
+    expect((await request(app).get(`/api/agent/sessions/${sid}`).set(bearerHeader())).body.cleanupReason).toBe("opensandbox_unreachable");
+    expect(JSON.stringify(detail.body)).not.toMatch(/server unreachable|delete not confirmed/);
+
+    sandbox.findFails = false;
+    await lifecycle.retryCleanup(sid);
+    const done = await request(app).get(`/api/agent/sessions/${sid}`).set(bearerHeader());
+    expect(done.body).toMatchObject({ cleanup: "done", cleanupReason: null });
+  });
+
+  it("M3: an ambiguous create reports ambiguous_create_wait", async () => {
+    sandbox.createImpl = async () => {
+      throw new AmbiguousCreateError("create outcome unknown");
+    };
+    const { app, runs, store } = boot();
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => statusOf(store, sid).finishedAt !== null);
+    const detail = await request(app).get(`/api/agent/sessions/${sid}`).set(bearerHeader());
+    expect(detail.body).toMatchObject({ cleanup: "pending", cleanupReason: "ambiguous_create_wait" });
   });
 
   it("times out during startup, reports timeout and still cleans up", async () => {

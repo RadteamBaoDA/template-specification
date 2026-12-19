@@ -12,8 +12,6 @@ const execFileAsync = promisify(execFile);
 
 // Create outcome unknown (timeout/network after the request was sent) and no sandbox id known.
 export class AmbiguousCreateError extends Error {}
-// Not used by the lifecycle itself; kept for instanceof checks by callers.
-export class SandboxGoneError extends Error {}
 
 export interface RunSandbox {
   id: string;
@@ -65,7 +63,7 @@ export interface SdkHandle {
   getEndpoint(port: number): Promise<{ endpoint: string }>;
   createDirectories(entries: { path: string; mode: number; owner: string; group: string }[]): Promise<void>;
   writeFiles(entries: SdkWriteEntry[]): Promise<void>;
-  run(command: string[], opts: SdkRunOpts): Promise<SdkRunResult>;
+  run(command: string[], opts: SdkRunOpts, signal?: AbortSignal): Promise<SdkRunResult>;
   close(): Promise<void>;
 }
 
@@ -76,9 +74,11 @@ export interface SdkFacade {
     metadata: Record<string, string>;
     timeoutSeconds: number;
     signal: AbortSignal;
-    readyTimeoutSeconds: number;
+    /** Always true: only the create POST is abortable, so the id is returned; readiness is waited for in connect. */
+    skipHealthCheck: true;
   }): Promise<SdkHandle>;
-  connect(id: string): Promise<SdkHandle>;
+  /** Waits for readiness (health check) within readyTimeoutSeconds. */
+  connect(id: string, opts: { readyTimeoutSeconds: number; signal: AbortSignal }): Promise<SdkHandle>;
   /** Returns the state, or null when the server answers 404. */
   getState(id: string): Promise<string | null>;
   list(metadata: Record<string, string>): Promise<{ id: string; state: string }[]>;
@@ -88,8 +88,9 @@ export interface SdkFacade {
 }
 
 const isNotFound = (e: unknown) => e instanceof SandboxApiException && e.statusCode === 404;
-const isClientRejection = (e: unknown) =>
-  e instanceof SandboxApiException && typeof e.statusCode === "number" && e.statusCode >= 400 && e.statusCode < 500;
+// Only these mean the server definitely did not create anything; any other failure leaves the outcome unknown.
+const DEFINITE_REJECTIONS = new Set([400, 401, 403, 422]);
+const isClientRejection = (e: unknown) => e instanceof SandboxApiException && DEFINITE_REJECTIONS.has(e.statusCode as number);
 
 export interface SdkConfig {
   domain: string;
@@ -113,15 +114,16 @@ export function createRealSdk(cfg: SdkConfig): SdkFacade {
     getEndpoint: (port) => s.getEndpoint(port),
     createDirectories: (e) => s.files.createDirectories(e),
     writeFiles: (e) => s.files.writeFiles(e),
-    run: async (command, opts) => {
-      const x = await s.commands.run(command, opts);
+    run: async (command, opts, signal) => {
+      const x = await s.commands.run(command, opts, undefined, signal);
       return { exitCode: x.exitCode ?? null, stdout: x.logs.stdout.map((m) => m.text).join("") };
     },
     close: () => s.close(),
   });
   return {
     create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o })),
-    connect: async (id) => wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: true })),
+    connect: async (id, o) =>
+      wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: false, readyTimeoutSeconds: o.readyTimeoutSeconds, signal: o.signal })),
     getState: (id) =>
       withManager(async (m) => {
         try {
@@ -253,6 +255,7 @@ const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
+// The SDK/server read mode as the decimal digits of an octal mode (default 755), not a numeric 0o value.
 
 export interface SandboxClientConfig {
   domain: string;
@@ -287,7 +290,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
           metadata: { agentSampleRun: runId },
           timeoutSeconds: TTL_SECONDS,
           signal,
-          readyTimeoutSeconds: READY_TIMEOUT_SECONDS,
+          skipHealthCheck: true,
         });
       } catch (e) {
         if (isClientRejection(e)) throw new Error(`sandbox create rejected: ${(e as Error).message}`);
@@ -301,7 +304,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
     },
 
     async provision(id, opts) {
-      const handle = await sdk.connect(id);
+      const handle = await sdk.connect(id, { readyTimeoutSeconds: READY_TIMEOUT_SECONDS, signal: opts.signal });
       try {
         const endpoint = await handle.getEndpoint(WSS_PORT);
         const { host, port } = splitHostPort(endpoint.endpoint);
@@ -311,11 +314,11 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
         const proxy = splitHostPort(cfg.proxyProbeHostPort);
         const mgmt = splitHostPort(cfg.managementHostPort);
         try {
-          await handle.createDirectories([{ path: TLS_DIR, mode: 0o700, ...owner }]);
+          await handle.createDirectories([{ path: TLS_DIR, mode: 700, ...owner }]);
           await handle.writeFiles([
-            { path: paths.cert, data: tlsMaterial.cert, mode: 0o600, ...owner },
-            { path: paths.key, data: tlsMaterial.key, mode: 0o600, ...owner },
-            { path: paths.token, data: agentToken, mode: 0o600, ...owner },
+            { path: paths.cert, data: tlsMaterial.cert, mode: 600, ...owner },
+            { path: paths.key, data: tlsMaterial.key, mode: 600, ...owner },
+            { path: paths.token, data: agentToken, mode: 600, ...owner },
           ]);
           await handle.run(
             [
@@ -336,11 +339,13 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
               workingDirectory: WORKSPACE,
               envs: { OPENAI_BASE_URL: opts.proxyBaseUrl, OPENAI_API_KEY: opts.bearer, AGENT_MODEL: opts.model },
             },
+            opts.signal,
           );
           await waitForTls(host, port, tlsMaterial.ca, host, opts.signal);
           const probe = await handle.run(
             ["bash", "-c", PROBE_SCRIPT, "probe", proxy.host, String(proxy.port), mgmt.host, String(mgmt.port), paths.token],
             { uid: AGENT_UID, gid: AGENT_UID },
+            opts.signal,
           );
           if (probe.exitCode !== 0) throw new Error(`sandbox probe failed: ${probe.stdout.trim()}`);
         } catch (err) {

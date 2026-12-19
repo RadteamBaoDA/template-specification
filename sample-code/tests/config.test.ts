@@ -1,0 +1,63 @@
+import { describe, expect, it } from "vitest";
+import { loadSettings, resolveOpenSandbox, sandboxClientConfig } from "../app/config.js";
+
+const base = {
+  AGENT_OPERATOR_TOKEN: "x".repeat(32),
+  AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
+};
+
+describe("loadSettings OpenSandbox defaults (M1)", () => {
+  it("defaults domain, protocol, image and proxy public URL in one place", () => {
+    const s = loadSettings(base);
+    expect(s).toMatchObject({
+      openSandboxDomain: "127.0.0.1:8080",
+      openSandboxProtocol: "http",
+      sandboxImage: "agent-sample-rust:local",
+      proxyPublicUrl: "http://host.docker.internal:8788/v1",
+    });
+    expect(s.openSandboxApiKey).toBeUndefined();
+  });
+
+  it("defaults to https for a non-loopback domain and honours OPEN_SANDBOX_PROTOCOL", () => {
+    expect(loadSettings({ ...base, OPEN_SANDBOX_DOMAIN: "sandbox.example.com" }).openSandboxProtocol).toBe("https");
+    expect(loadSettings({ ...base, OPEN_SANDBOX_DOMAIN: "localhost:8080" }).openSandboxProtocol).toBe("http");
+    expect(loadSettings({ ...base, OPEN_SANDBOX_DOMAIN: "[::1]:8080" }).openSandboxProtocol).toBe("http");
+    expect(loadSettings({ ...base, OPEN_SANDBOX_DOMAIN: "sandbox.example.com", OPEN_SANDBOX_PROTOCOL: "http" }).openSandboxProtocol).toBe("http");
+    expect(() => loadSettings({ ...base, OPEN_SANDBOX_PROTOCOL: "ftp" })).toThrow(/OPEN_SANDBOX_PROTOCOL/);
+  });
+
+  it("refuses an API key over http to a non-loopback host, without echoing the key", () => {
+    const env = { ...base, OPEN_SANDBOX_DOMAIN: "sandbox.example.com:8080", OPEN_SANDBOX_PROTOCOL: "http", OPEN_SANDBOX_API_KEY: "key-secret-value" };
+    expect(() => loadSettings(env)).toThrow(/OPEN_SANDBOX_API_KEY.*https/s);
+    try {
+      loadSettings(env);
+    } catch (e) {
+      expect((e as Error).message).not.toContain("key-secret-value");
+    }
+    expect(loadSettings({ ...env, OPEN_SANDBOX_DOMAIN: "127.0.0.1:8080" }).openSandboxApiKey).toBe("key-secret-value");
+    expect(loadSettings({ ...env, OPEN_SANDBOX_PROTOCOL: "https" }).openSandboxProtocol).toBe("https");
+  });
+
+  it("is shared with preflight through resolveOpenSandbox", () => {
+    expect(resolveOpenSandbox({})).toMatchObject({ domain: "127.0.0.1:8080", protocol: "http", image: "agent-sample-rust:local" });
+  });
+});
+
+describe("sandboxClientConfig probe targets (I2)", () => {
+  const settings = (proxyPublicUrl: string, mgmtPort = 8787) => ({ ...loadSettings(base), proxyPublicUrl, mgmtPort });
+
+  it("probes management on the host address the sandbox uses to reach the proxy, not 127.0.0.1", () => {
+    const c = sandboxClientConfig(settings("http://10.1.2.3:8788/v1"));
+    expect(c.managementHostPort).toBe("10.1.2.3:8787");
+    expect(c.proxyProbeHostPort).toBe("10.1.2.3:8788");
+  });
+
+  it("uses the scheme default port when the URL has none", () => {
+    expect(sandboxClientConfig(settings("http://proxy.test/v1")).proxyProbeHostPort).toBe("proxy.test:80");
+    expect(sandboxClientConfig(settings("https://proxy.test/v1")).proxyProbeHostPort).toBe("proxy.test:443");
+  });
+
+  it("rejects an IPv6 proxy URL with a clear error", () => {
+    expect(() => sandboxClientConfig(settings("http://[::1]:8788/v1"))).toThrow(/IPv6/);
+  });
+});

@@ -3,7 +3,7 @@ import { AgentConnection, NotSent, type Outcome, type Output, type SocketFactory
 import { EventHub, streamEvents } from "./events.js";
 import type { GrantStore } from "./proxy.js";
 import { AmbiguousCreateError, type RunSandbox, type SandboxClient } from "./sandbox.js";
-import { ApiError, type Cleanup, type ProviderStore, type RunStatus } from "./store.js";
+import { ApiError, type Cleanup, type CleanupReason, type ProviderStore, type RunStatus, type SessionRecord } from "./store.js";
 
 const LIVE_STATUSES: ReadonlySet<RunStatus> = new Set(["starting", "running", "waiting"]);
 const DEFAULT_INTERACTION_DEADLINE_MS = 15 * 60_000;
@@ -204,7 +204,7 @@ export class RunService {
     this.hub.notify(sessionId);
   }
 
-  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null }): number {
+  finish(sessionId: string, input: { outcome: "completed" | "failed" | "cancelled"; cleanup: Cleanup; errorCode: string | null; cleanupReason?: CleanupReason | null }): number {
     const seq = this.store.finish(sessionId, input);
     this.clearExpiry(sessionId);
     this.hub.notify(sessionId);
@@ -258,6 +258,7 @@ export function sessionRouter(runs: RunService, store: ProviderStore, hub: Event
         modelLabel: s.modelLabel,
         outcome: s.outcome,
         cleanup: s.cleanup,
+        cleanupReason: s.cleanupReason,
         createdAt: s.createdAt,
       })),
     );
@@ -274,6 +275,7 @@ export function sessionRouter(runs: RunService, store: ProviderStore, hub: Event
       providerId: s.providerId,
       outcome: s.outcome,
       cleanup: s.cleanup,
+      cleanupReason: s.cleanupReason,
       errorCode: s.errorCode,
       createdAt: s.createdAt,
       finishedAt: s.finishedAt,
@@ -322,7 +324,8 @@ interface RunCtx {
   controller: AbortController;
   halt: Halt | null;
   sandboxId: string | null;
-  ambiguous: boolean;
+  // Rejects when the run is halted; lets slow SDK calls that cannot be aborted be raced.
+  aborted: Promise<never>;
   conn: AgentConnection | null;
   startupTimer: NodeJS.Timeout | null;
   totalTimer: NodeJS.Timeout | null;
@@ -347,13 +350,16 @@ export class RunLifecycle {
 
   // Runs one session to a terminal state. Never rejects: every exit reaches finalize.
   async startRun(sessionId: string): Promise<void> {
-    const ctx: RunCtx = { controller: new AbortController(), halt: null, sandboxId: null, ambiguous: false, conn: null, startupTimer: null, totalTimer: null };
+    const controller = new AbortController();
+    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    aborted.catch(() => undefined);
+    const ctx: RunCtx = { controller, halt: null, sandboxId: null, aborted, conn: null, startupTimer: null, totalTimer: null };
     this.active.set(sessionId, ctx);
-    if (this.stopBeforeStart.delete(sessionId)) this.halt(ctx, "cancelled", null);
+    if (this.stopBeforeStart.delete(sessionId)) this.halt(sessionId, ctx, "cancelled", null);
     const deadline = Date.now() + this.totalMs;
     this.deps.store.setDeadline(sessionId, deadline);
-    ctx.startupTimer = this.timer(() => this.halt(ctx, "failed", "timeout"), this.startupMs);
-    ctx.totalTimer = this.timer(() => this.halt(ctx, "failed", "timeout"), this.totalMs);
+    ctx.startupTimer = this.timer(() => this.halt(sessionId, ctx, "failed", "timeout"), this.startupMs);
+    ctx.totalTimer = this.timer(() => this.halt(sessionId, ctx, "failed", "timeout"), this.totalMs);
     let result: Halt;
     try {
       result = await this.execute(sessionId, ctx, deadline);
@@ -375,7 +381,7 @@ export class RunLifecycle {
     } catch {
       // already finished
     }
-    this.halt(ctx, "cancelled", null);
+    this.halt(sessionId, ctx, "cancelled", null);
   }
 
   // Startup: runs without a terminal state died with the old process. Settle them as interrupted, then reconcile every pending cleanup.
@@ -384,7 +390,11 @@ export class RunLifecycle {
     const { store, runs } = this.deps;
     for (const s of store.listUnfinished()) {
       if (this.active.has(s.id)) continue;
-      runs.finish(s.id, { outcome: "failed", cleanup: "pending", errorCode: "interrupted" });
+      try {
+        runs.finish(s.id, { outcome: "failed", cleanup: "pending", errorCode: "interrupted" });
+      } catch {
+        // one session failing must not stop recovery of the rest
+      }
     }
     for (const s of store.listCleanupPending()) await this.retryCleanup(s.id).catch(() => false);
   }
@@ -394,15 +404,18 @@ export class RunLifecycle {
     const session = this.deps.store.getSession(sessionId);
     if (!session || session.finishedAt === null) return false;
     if (session.cleanup === "done") return true;
-    let settled = false;
-    try {
-      settled = await this.attempt(sessionId, session.errorCode === AMBIGUOUS_CREATE);
-    } catch {
-      settled = false;
+    const reason = await this.attempt(sessionId);
+    if (reason === null) {
+      this.deps.runs.confirmCleanup(sessionId);
+      return true;
     }
-    if (settled) this.deps.runs.confirmCleanup(sessionId);
-    else this.scheduleRetry(sessionId);
-    return settled;
+    try {
+      this.deps.store.setCleanupReason(sessionId, reason);
+    } catch {
+      // reason is informational only
+    }
+    this.scheduleRetry(sessionId);
+    return false;
   }
 
   // Cancels scheduled retries and run timers. Does not touch the store.
@@ -426,15 +439,16 @@ export class RunLifecycle {
     }
     if (ctx.halt) return ctx.halt;
 
-    // Persisted before create: the label's age bounds the ambiguous-create wait.
+    // Persisted before create: with no sandbox id it marks the create as ambiguous, and its age bounds the wait.
     store.setCreateRequestedAt(sessionId, this.clock());
     let created: { id: string };
     try {
       created = await sandbox.create(sessionId, ctx.controller.signal);
     } catch (err) {
-      // Never repeated: the outcome is unknown, so the slot waits for reconciliation.
-      if (err instanceof AmbiguousCreateError) ctx.ambiguous = true;
-      return ctx.halt ?? { outcome: "failed", errorCode: ctx.ambiguous ? AMBIGUOUS_CREATE : "sandbox_create_failed" };
+      // Never repeated: when the outcome is unknown the persisted fact keeps the slot waiting for reconciliation.
+      if (err instanceof AmbiguousCreateError) return ctx.halt ?? { outcome: "failed", errorCode: AMBIGUOUS_CREATE };
+      store.setCreateRequestedAt(sessionId, null); // definitely not created
+      return ctx.halt ?? { outcome: "failed", errorCode: "sandbox_create_failed" };
     }
     ctx.sandboxId = created.id;
     store.setSandboxId(sessionId, created.id);
@@ -444,7 +458,10 @@ export class RunLifecycle {
     const bearer = grants.issue(sessionId, created.id, provider.id, provider.model, deadline);
     let material: RunSandbox;
     try {
-      material = await sandbox.provision(created.id, { proxyBaseUrl, bearer, model: provider.model, signal: ctx.controller.signal });
+      // Raced against the halt: SDK readiness calls cannot always be aborted, and Stop must not wait for them.
+      const provisioning = sandbox.provision(created.id, { proxyBaseUrl, bearer, model: provider.model, signal: ctx.controller.signal });
+      provisioning.catch(() => undefined);
+      material = await Promise.race([provisioning, ctx.aborted]);
     } catch {
       return ctx.halt ?? { outcome: "failed", errorCode: "sandbox_provision_failed" };
     }
@@ -452,11 +469,10 @@ export class RunLifecycle {
 
     const conn = new AgentConnection();
     ctx.conn = conn;
-    const aborted = new Promise<never>((_, reject) => ctx.controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
     try {
       await Promise.race([
         conn.connect(material.wssUrl, { ca: material.ca, servername: material.servername }, material.agentToken, { socketFactory: this.deps.socketFactory }),
-        aborted,
+        ctx.aborted,
       ]);
     } catch {
       return ctx.halt ?? { outcome: "failed", errorCode: "agent_connect_failed" };
@@ -487,41 +503,59 @@ export class RunLifecycle {
     } catch {
       // already finished
     }
-    let settled = false;
-    try {
-      settled = await this.attempt(sessionId, ctx.ambiguous);
-    } catch {
-      settled = false;
-    }
+    const reason = await this.attempt(sessionId);
     try {
       runs.finish(sessionId, {
         outcome: result.outcome,
-        cleanup: settled ? "done" : "pending",
-        errorCode: ctx.ambiguous ? AMBIGUOUS_CREATE : result.errorCode,
+        cleanup: reason === null ? "done" : "pending",
+        errorCode: result.errorCode,
+        cleanupReason: reason,
       });
     } catch {
       // already finished
     }
-    if (!settled) this.scheduleRetry(sessionId);
+    if (reason !== null) this.scheduleRetry(sessionId);
     this.active.delete(sessionId);
   }
 
-  // True only when every sandbox carrying the run label is confirmed gone. An ambiguous create also needs the TTL plus grace to have passed with no label match.
-  private async attempt(sessionId: string, ambiguous: boolean): Promise<boolean> {
-    const { store, sandbox } = this.deps;
-    const session = store.getSession(sessionId);
-    if (!session) return true;
-    const found = await sandbox.findByRun(sessionId);
-    const targets = new Set<string>([...(session.sandboxId ? [session.sandboxId] : []), ...found]);
-    for (const id of targets) await sandbox.destroy(id);
-    if (!ambiguous) return true;
-    const left = await sandbox.findByRun(sessionId);
-    return left.length === 0 && this.clock() > (session.createRequestedAt ?? 0) + SANDBOX_TTL_MS + AMBIGUOUS_GRACE_MS;
+  // The create was sent but no sandbox id was ever stored: the server may still have made one.
+  private isAmbiguous(session: SessionRecord): boolean {
+    return session.createRequestedAt !== null && session.sandboxId === null;
   }
 
-  private halt(ctx: RunCtx, outcome: Outcome, errorCode: string | null): void {
+  // null when every sandbox carrying the run label is confirmed gone; otherwise the sanitized reason it is not.
+  // An ambiguous create also needs the TTL plus grace to have passed with no label match.
+  private async attempt(sessionId: string): Promise<CleanupReason | null> {
+    const { store, sandbox } = this.deps;
+    const session = store.getSession(sessionId);
+    if (!session) return null;
+    let found: string[];
+    try {
+      found = await sandbox.findByRun(sessionId);
+    } catch {
+      return "opensandbox_unreachable";
+    }
+    const targets = new Set<string>([...(session.sandboxId ? [session.sandboxId] : []), ...found]);
+    try {
+      for (const id of targets) await sandbox.destroy(id);
+    } catch {
+      return "destroy_unconfirmed";
+    }
+    if (!this.isAmbiguous(session)) return null;
+    let left: string[];
+    try {
+      left = await sandbox.findByRun(sessionId);
+    } catch {
+      return "opensandbox_unreachable";
+    }
+    return left.length === 0 && this.clock() > (session.createRequestedAt ?? 0) + SANDBOX_TTL_MS + AMBIGUOUS_GRACE_MS ? null : "ambiguous_create_wait";
+  }
+
+  private halt(sessionId: string, ctx: RunCtx, outcome: Outcome, errorCode: string | null): void {
     if (ctx.halt) return;
     ctx.halt = { outcome, errorCode };
+    // Access ends now, not after provision or cleanup have caught up.
+    this.deps.grants.revoke(sessionId);
     ctx.controller.abort();
     if (ctx.conn) {
       try {

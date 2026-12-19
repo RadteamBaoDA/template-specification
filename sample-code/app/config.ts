@@ -7,11 +7,57 @@ export interface Settings {
   proxyHost: string;
   proxyPort: number;
   mgmtPort: number;
-  // Optional so existing fixtures stay valid; main.ts applies the defaults.
-  openSandboxDomain?: string;
+  openSandboxDomain: string;
   openSandboxApiKey?: string;
-  sandboxImage?: string;
-  proxyPublicUrl?: string;
+  openSandboxProtocol: "http" | "https";
+  sandboxImage: string;
+  // URL the sandbox uses to reach the model proxy on the host.
+  proxyPublicUrl: string;
+}
+
+export const DEFAULT_SANDBOX_IMAGE = "agent-sample-rust:local";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export interface OpenSandboxSettings {
+  domain: string;
+  apiKey?: string;
+  protocol: "http" | "https";
+  image: string;
+}
+
+// Single place for the OpenSandbox defaults; shared by loadSettings and scripts/preflight.ts.
+export function resolveOpenSandbox(env: NodeJS.ProcessEnv): OpenSandboxSettings {
+  const domain = env.OPEN_SANDBOX_DOMAIN || "127.0.0.1:8080";
+  let hostname: string;
+  try {
+    hostname = new URL(`http://${domain}`).hostname;
+  } catch {
+    throw new Error("OPEN_SANDBOX_DOMAIN must be host[:port]");
+  }
+  const loopback = LOOPBACK_HOSTS.has(hostname);
+  const raw = env.OPEN_SANDBOX_PROTOCOL;
+  if (raw !== undefined && raw !== "" && raw !== "http" && raw !== "https") throw new Error("OPEN_SANDBOX_PROTOCOL must be http or https");
+  const protocol = raw === "http" || raw === "https" ? raw : loopback ? "http" : "https";
+  const apiKey = env.OPEN_SANDBOX_API_KEY || undefined;
+  if (apiKey && protocol === "http" && !loopback) {
+    throw new Error("OPEN_SANDBOX_API_KEY must not be sent over http to a non-loopback host; set OPEN_SANDBOX_PROTOCOL=https");
+  }
+  return { domain, apiKey, protocol, image: env.AGENT_SANDBOX_IMAGE || DEFAULT_SANDBOX_IMAGE };
+}
+
+// Addresses as the sandbox sees them: the proxy must be reachable there and the management port must not be.
+export function sandboxClientConfig(s: Settings) {
+  const url = new URL(s.proxyPublicUrl);
+  if (url.hostname.startsWith("[")) throw new Error("AGENT_PROXY_PUBLIC_URL: IPv6 hosts are not supported by the sandbox probes");
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return {
+    domain: s.openSandboxDomain,
+    apiKey: s.openSandboxApiKey,
+    protocol: s.openSandboxProtocol,
+    image: s.sandboxImage,
+    managementHostPort: `${url.hostname}:${s.mgmtPort}`,
+    proxyProbeHostPort: `${url.hostname}:${port}`,
+  };
 }
 
 // Single source of truth for "may this exact URL be used as a provider endpoint".
@@ -43,6 +89,9 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     return value;
   };
 
+  const sandbox = resolveOpenSandbox(env);
+  const proxyPort = port("AGENT_PROXY_PORT", 8788);
+
   return {
     operatorToken,
     masterKey,
@@ -50,11 +99,12 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
     trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
-    proxyPort: port("AGENT_PROXY_PORT", 8788),
+    proxyPort,
     mgmtPort: port("AGENT_MGMT_PORT", 8787),
-    openSandboxDomain: env.OPEN_SANDBOX_DOMAIN || undefined,
-    openSandboxApiKey: env.OPEN_SANDBOX_API_KEY || undefined,
-    sandboxImage: env.AGENT_SANDBOX_IMAGE || undefined,
-    proxyPublicUrl: env.AGENT_PROXY_PUBLIC_URL || undefined,
+    openSandboxDomain: sandbox.domain,
+    openSandboxApiKey: sandbox.apiKey,
+    openSandboxProtocol: sandbox.protocol,
+    sandboxImage: sandbox.image,
+    proxyPublicUrl: env.AGENT_PROXY_PUBLIC_URL || `http://host.docker.internal:${proxyPort}/v1`,
   };
 }
