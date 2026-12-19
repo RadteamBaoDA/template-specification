@@ -18,7 +18,10 @@ import {
   diffReleases,
   finalDecision,
   getRelease,
+  registerCell,
   revokeItem,
+  ACHL_POLICY,
+  ACHL_PROFILE,
   seedBaselineReleases,
   seedCellIdentity,
   setReleaseStatus,
@@ -29,8 +32,10 @@ import {
   type RiskClass,
 } from "../../app/achl/releases.js";
 import { FAMILIES, SEED_CATALOG, type Template } from "../../app/achl/templates.js";
+import { loadSettings } from "../../app/config.js";
 import { resolveRelease } from "../../app/achl/resolve.js";
 import type { DatabaseSync } from "node:sqlite";
+import { OFFICE, OFFICE_CELL, addItem, create, digestOf, itemsOf, mkDraft, registerOffice, sha } from "./release-helpers.js";
 
 const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
 const ACCEPTED_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "update_plan"];
@@ -46,21 +51,19 @@ function tmp(): string {
   dirs.push(dir);
   return dir;
 }
+let DATA = "";
 function openDb(): DatabaseSync {
   const db = openAchlDb(join(tmp(), "achl.db"));
   dbs.push(db);
+  DATA = tmp();
   return db;
-}
-function addItem(db: DatabaseSync, id: string, kind: string, status = "approved"): void {
-  db.prepare(
-    "INSERT OR REPLACE INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, language, triggers, status, origin_study) VALUES (?, ?, ?, 'x', 1, 'any', 'en', '[]', ?, NULL)",
-  ).run(RELEASE_SCOPE, id, kind, status);
 }
 function catalogDb(): DatabaseSync {
   const db = openDb();
   addItem(db, "base@1", "prompt");
   addItem(db, "s1@1", "skill");
   addItem(db, "s2@1", "skill");
+  registerOffice(db);
   return db;
 }
 
@@ -81,27 +84,29 @@ function manifest(over: Partial<PackageManifest> = {}): PackageManifest {
     ...over,
   };
 }
-function draft(digest: string, over: Partial<ReleaseDraft> = {}): ReleaseDraft {
-  return {
-    digest,
-    parent: null,
-    cell: "cell-a",
-    manifest: manifest(),
-    itemIds: ["base@1", "s1@1"],
-    items: [
-      { id: "base@1", kind: "prompt" },
-      { id: "s1@1", kind: "skill" },
-    ],
-    riskClass: "R1",
-    ...over,
-  };
-}
-// Child draft with a consistent items/itemIds pair.
-function child(ids: Array<[string, string]>, m: Partial<PackageManifest> = {}): ReleaseDraft {
-  return draft("child", { manifest: manifest(m), itemIds: ids.map(([id]) => id), items: ids.map(([id, kind]) => ({ id, kind })) });
-}
 const SAME: Array<[string, string]> = [["base@1", "prompt"], ["s1@1", "skill"]];
+// Root release draft with a real manifest digest (the digest is the manifest hash).
+function draft(name: string, m: Partial<PackageManifest> = {}, ids: Array<[string, string]> = SAME, cell = OFFICE_CELL, parent: string | null = null): ReleaseDraft {
+  return mkDraft(manifest({ release: name, ...m }), ids, cell, parent);
+}
+let curParent = "";
+// Child draft for diffReleases: parent defaults to the stable parent set up by withParent.
+function child(ids: Array<[string, string]>, m: Partial<PackageManifest> = {}, cell = OFFICE_CELL, parent = curParent): ReleaseDraft {
+  return { ...mkDraft(manifest({ release: "child", ...m }), ids, cell, parent), digest: "child" };
+}
 const kinds = (d: DiffEntry[]): string[] => d.map((e) => e.kind);
+
+// Parent release in OFFICE_CELL, promoted to the cell's stable release.
+function withParent(m: Partial<PackageManifest> = {}): DatabaseSync {
+  const db = catalogDb();
+  const d = draft("parent", m);
+  create(db, DATA, d);
+  setReleaseStatus(db, d.digest, "stable", "test", []);
+  casDeployment(db, OFFICE_CELL, 0, { stableDigest: d.digest });
+  curParent = d.digest;
+  return db;
+}
+const P = (db: DatabaseSync) => getRelease(db, curParent)!;
 
 describe("classifyRisk", () => {
   const rows: Array<[string, DiffEntry[], RiskClass]> = [
@@ -129,16 +134,11 @@ describe("classifyRisk", () => {
 });
 
 describe("diffReleases", () => {
-  const risk = (db: DatabaseSync, c: ReleaseDraft): RiskClass => classifyRisk(diffReleases(db, getRelease(db, "parent")!, c));
-  function withParent(): DatabaseSync {
-    const db = catalogDb();
-    createRelease(db, draft("parent"));
-    return db;
-  }
+  const risk = (db: DatabaseSync, c: ReleaseDraft): RiskClass => classifyRisk(diffReleases(db, P(db), c));
 
   it("maps a narrowed tool list plus an approved skill switch to R1 and a tool addition to UNKNOWN", () => {
     const db = withParent();
-    const d = diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1", active: ["read"] }));
+    const d = diffReleases(db, P(db), child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1", active: ["read"] }));
     expect(classifyRisk(d)).toBe("R1");
     expect(kinds(d)).toEqual(expect.arrayContaining(["visibility_reduction", "workflow_choice", "approved_fragment"]));
     expect(risk(db, child(SAME, { active: ["read", "write", "edit", "bash"] }))).toBe("UNKNOWN");
@@ -146,30 +146,27 @@ describe("diffReleases", () => {
 
   it("reviewer probe 1: bash added to deferred, checks emptied, skill switched is never R0/R1", () => {
     const db = withParent();
-    const d = diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1", deferred: ["bash"], checks: [] }));
+    const d = diffReleases(db, P(db), child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1", deferred: ["bash"], checks: [] }));
     expect(kinds(d)).toEqual(expect.arrayContaining(["tool_expansion", "checks_removed"]));
     expect(["UNKNOWN", "R3"]).toContain(classifyRisk(d));
   });
 
   it("reviewer probe 2: skill switched to an id outside the item set is UNKNOWN, and items/itemIds mismatch is rejected", () => {
     const db = withParent();
-    const d = diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"]], { skill: "evil@1", active: ["read"] }));
+    const d = diffReleases(db, P(db), child([["base@1", "prompt"]], { skill: "evil@1", active: ["read"] }));
     expect(kinds(d)).toContain("unresolved_item_ref");
     expect(classifyRisk(d)).toBe("UNKNOWN");
-    const mismatched = draft("child", { manifest: manifest({ skill: "s2@1" }), itemIds: ["base@1", "s2@1"], items: [] });
-    expect(() => diffReleases(db, getRelease(db, "parent")!, mismatched)).toThrow(/items and itemIds differ/);
-    expect(() => createRelease(db, mismatched)).toThrow(/items and itemIds differ/);
+    const mismatched = { ...child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1" }), items: [] };
+    expect(() => diffReleases(db, P(db), mismatched)).toThrow(/items and itemIds differ/);
+    expect(() => createRelease(db, mismatched, DATA)).toThrow(/items and itemIds differ/);
   });
 
   it.each([
     ["new deferred tool", { deferred: ["grep", "bash"] }],
     ["tool moved deferred -> active", { active: ["read", "write", "edit", "grep"], deferred: [] }],
   ])("%s is tool_expansion", (_n, m) => {
-    const db = openDb();
-    addItem(db, "base@1", "prompt");
-    addItem(db, "s1@1", "skill");
-    createRelease(db, draft("parent", { manifest: manifest({ deferred: ["grep"] }) }));
-    const d = diffReleases(db, getRelease(db, "parent")!, child(SAME, m));
+    const db = withParent({ deferred: ["grep"] });
+    const d = diffReleases(db, P(db), child(SAME, m));
     expect(kinds(d)).toContain("tool_expansion");
     expect(classifyRisk(d)).toBe("UNKNOWN");
   });
@@ -190,7 +187,7 @@ describe("diffReleases", () => {
     ["turns down, repairs up", { turns: 9, repairs: 2, delegates: 0, toolCalls: 50 }, "limits_expansion", "UNKNOWN"],
   ])("limits %s", (_n, limits, kind, expected) => {
     const db = withParent();
-    const d = diffReleases(db, getRelease(db, "parent")!, child(SAME, { limits }));
+    const d = diffReleases(db, P(db), child(SAME, { limits }));
     expect(kinds(d)).toContain(kind);
     expect(classifyRisk(d)).toBe(expected);
   });
@@ -217,18 +214,18 @@ describe("diffReleases", () => {
 
   it("an identical child yields an empty diff (UNKNOWN: nothing to qualify)", () => {
     const db = withParent();
-    expect(diffReleases(db, getRelease(db, "parent")!, child(SAME))).toEqual([]);
+    expect(diffReleases(db, P(db), child(SAME))).toEqual([]);
   });
 
   it("approval comes from the DB, not the caller: unapproved or unknown items are novel text (R2)", () => {
     const db = withParent();
     addItem(db, "pending-skill@1", "skill", "pending");
-    const pending = diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"], ["pending-skill@1", "skill"]], { skill: "pending-skill@1" }));
+    const pending = diffReleases(db, P(db), child([["base@1", "prompt"], ["pending-skill@1", "skill"]], { skill: "pending-skill@1" }));
     expect(kinds(pending)).toContain("novel_text");
     expect(classifyRisk(pending)).toBe("R2");
-    const unknown = diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"], ["ghost@1", "skill"]], { skill: "ghost@1" }));
+    const unknown = diffReleases(db, P(db), child([["base@1", "prompt"], ["ghost@1", "skill"]], { skill: "ghost@1" }));
     expect(classifyRisk(unknown)).toBe("R2");
-    const newPrompt = diffReleases(db, getRelease(db, "parent")!, child([["fresh@1", "prompt"], ["s1@1", "skill"]], { prompt: "fresh@1" }));
+    const newPrompt = diffReleases(db, P(db), child([["fresh@1", "prompt"], ["s1@1", "skill"]], { prompt: "fresh@1" }));
     expect(kinds(newPrompt)).toContain("new_prompt");
     expect(classifyRisk(newPrompt)).toBe("R2");
   });
@@ -236,29 +233,108 @@ describe("diffReleases", () => {
   it("code and plugin items are R3, from the DB kind or the draft kind", () => {
     const db = withParent();
     addItem(db, "tool@1", "code");
-    const fromDb = diffReleases(db, getRelease(db, "parent")!, child([...SAME, ["tool@1", "code"]]));
+    const fromDb = diffReleases(db, P(db), child([...SAME, ["tool@1", "code"]]));
     expect(classifyRisk(fromDb)).toBe("R3");
-    const fromDraft = diffReleases(db, getRelease(db, "parent")!, child([...SAME, ["ext@1", "plugin"]]));
+    const fromDraft = diffReleases(db, P(db), child([...SAME, ["ext@1", "plugin"]]));
     expect(classifyRisk(fromDraft)).toBe("R3");
-    const odd = diffReleases(db, getRelease(db, "parent")!, child([...SAME, ["x@1", "binary"]]));
+    const odd = diffReleases(db, P(db), child([...SAME, ["x@1", "binary"]]));
     expect(classifyRisk(odd)).toBe("UNKNOWN");
-    expect(() => diffReleases(db, getRelease(db, "parent")!, child([...SAME, ["tool@1", "reference"]]))).toThrow(/kind/);
+    expect(() => diffReleases(db, P(db), child([...SAME, ["tool@1", "reference"]]))).toThrow(/kind/);
   });
 
   it("a revoked item is rejected", () => {
     const db = withParent();
     addItem(db, "s2@1", "skill", "revoked");
-    expect(() => diffReleases(db, getRelease(db, "parent")!, child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1" }))).toThrow(/revoked/);
-    expect(() => createRelease(db, draft("x", { itemIds: ["s2@1"], items: [{ id: "s2@1", kind: "skill" }] }))).toThrow(/revoked/);
+    expect(() => diffReleases(db, P(db), child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1" }))).toThrow(/revoked/);
+    expect(() => createRelease(db, draft("x", {}, [["s2@1", "skill"]]), DATA)).toThrow(/revoked/);
   });
 
   it("a dropped item is a bounds reduction; a changed approved lesson is a workflow choice", () => {
     const db = withParent();
     addItem(db, "les@1", "lesson");
-    expect(kinds(diffReleases(db, getRelease(db, "parent")!, child([["s1@1", "skill"]])))).toContain("context_bounds");
-    const withLesson = diffReleases(db, getRelease(db, "parent")!, child([...SAME, ["les@1", "lesson"]], { lesson: "les@1" }));
+    expect(kinds(diffReleases(db, P(db), child([["s1@1", "skill"]])))).toContain("context_bounds");
+    const withLesson = diffReleases(db, P(db), child([...SAME, ["les@1", "lesson"]], { lesson: "les@1" }));
     expect(kinds(withLesson)).toEqual(expect.arrayContaining(["approved_fragment", "workflow_choice"]));
     expect(classifyRisk(withLesson)).toBe("R1");
+  });
+
+  // ---- round 2: the gate is bound to the draft's own cell and the DB-held parent -------------------
+  it("G-1 probe C: moving the draft to another cell with a skill switch is never R0/R1", () => {
+    const db = withParent();
+    const moved = child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1" }, "OTHER-CELL");
+    expect(["R3", "UNKNOWN"]).toContain(risk(db, moved));
+    const id2 = { ...OFFICE, templateRevision: 2 };
+    registerCell(db, cellKey(id2), id2);
+    const registered = child([["base@1", "prompt"], ["s2@1", "skill"]], { skill: "s2@1" }, cellKey(id2));
+    expect(risk(db, registered)).toBe("R3");
+  });
+
+  it("G-1: a draft in an unregistered cell, or whose manifest mismatches its cell identity, is held", () => {
+    const db = withParent();
+    expect(risk(db, child(SAME, { active: ["read"] }, "UNREGISTERED"))).not.toMatch(/^R[01]$/);
+    const idX = { ...OFFICE, language: "fr" };
+    registerCell(db, cellKey(idX), idX);
+    expect(risk(db, child(SAME, { active: ["read"] }, cellKey(idX)))).toBe("R3"); // cell change
+  });
+
+  it("G-1: a child classified against a held/rejected wider parent, or a parent that is not the DB parent, is UNKNOWN", () => {
+    const db = withParent();
+    const wide = draft("wide", { active: ["read", "write", "edit", "grep", "find"] });
+    create(db, DATA, wide);
+    setReleaseStatus(db, wide.digest, "held", "test", []);
+    const narrow = child(SAME, { active: ["read"] }, OFFICE_CELL, wide.digest);
+    expect(classifyRisk(diffReleases(db, getRelease(db, wide.digest)!, narrow))).toBe("UNKNOWN");
+    // Caller passes the genuine stable parent but the draft names a different parent.
+    expect(risk(db, narrow)).toBe("UNKNOWN");
+    // Draft names the stable parent but the caller passes the wide one.
+    expect(classifyRisk(diffReleases(db, getRelease(db, wide.digest)!, child(SAME, { active: ["read"] })))).toBe("UNKNOWN");
+    expect(risk(db, child(SAME, { active: ["read"] }, OFFICE_CELL, "no-such-parent"))).toBe("UNKNOWN");
+  });
+
+  it("G-1: createRelease computes the risk class itself against the DB parent and rejects a manifest that mismatches its cell", () => {
+    const db = withParent();
+    const wide = draft("wide2", { active: ["read", "write", "edit", "grep"] }, SAME, OFFICE_CELL, curParent);
+    expect(create(db, DATA, wide).riskClass).toBe("UNKNOWN"); // caller said R1
+    const bad = draft("badimg", { image: "other" });
+    expect(() => create(db, DATA, bad)).toThrow(/cell/);
+    expect(() => create(db, DATA, draft("nocell", {}, SAME, "UNREGISTERED"))).toThrow(/cell/);
+  });
+
+  it("G-2: the classified manifest must be the launching package; item hashes must match the catalog", () => {
+    const db = withParent();
+    // digest that is not the hash of the manifest
+    const forged = { ...draft("forged"), digest: "f".repeat(64) };
+    expect(() => create(db, DATA, forged)).toThrow(/digest|manifest/);
+    // package on disk differs from the draft's manifest
+    const ok = draft("ondisk");
+    create(db, DATA, ok);
+    const other = { ...draft("ondisk-2"), digest: ok.digest };
+    expect(() => createRelease(db, other, DATA)).toThrow(/manifest/);
+    // item hash differs from the catalog row
+    const d = draft("badsha");
+    const badItems = { ...d, items: d.items.map((i) => ({ ...i, sha256: sha("evil") })) };
+    expect(() => create(db, DATA, badItems)).toThrow(/sha256/);
+    // item file missing from the package
+    const missing = draft("missing", { release: "missing2" });
+    expect(() => createRelease(db, missing, DATA)).toThrow(/package|manifest/);
+  });
+
+  it("m-1: a manifest role field must name an item of the same kind", () => {
+    const db = withParent();
+    const swapped = child([["base@1", "prompt"], ["s1@1", "skill"]], { skill: "base@1" });
+    expect(kinds(diffReleases(db, P(db), swapped))).toContain("role_kind_mismatch");
+    expect(risk(db, swapped)).toBe("UNKNOWN");
+    const swapped2 = child(SAME, { prompt: "s1@1" });
+    expect(risk(db, swapped2)).toBe("UNKNOWN");
+  });
+
+  it("m-4: an own __proto__ key in the manifest is unclassified", () => {
+    const db = withParent();
+    const m = JSON.parse(JSON.stringify(manifest({ release: "child" })).replace(/^\{/, '{"__proto__":{},')) as PackageManifest;
+    const c = { ...child(SAME), manifest: m };
+    expect(Object.hasOwn(m, "__proto__")).toBe(true);
+    expect(kinds(diffReleases(db, P(db), c))).toContain("unclassified_manifest_field");
+    expect(risk(db, c)).toBe("UNKNOWN");
   });
 });
 
@@ -279,8 +355,9 @@ describe("releases", () => {
   it("uses the shared scope local for releases, deployments and the catalog", () => {
     expect(RELEASE_SCOPE).toBe("local");
     const db = catalogDb();
-    createRelease(db, draft("rel-a"));
-    casDeployment(db, "cell-a", 0, { stableDigest: "rel-a" });
+    const d = draft("rel-a");
+    create(db, DATA, d);
+    casDeployment(db, OFFICE_CELL, 0, { stableDigest: d.digest });
     const scopes = (t: string) => (db.prepare(`SELECT DISTINCT scope FROM ${t}`).all() as { scope: string }[]).map((r) => r.scope);
     expect(scopes("achl_release")).toEqual(["local"]);
     expect(scopes("achl_deployment")).toEqual(["local"]);
@@ -290,29 +367,32 @@ describe("releases", () => {
   it("revoking suspends live releases that reference the item, leaves held/rejected/others alone, and revokes the catalog row", () => {
     const db = catalogDb();
     addItem(db, "other@1", "skill");
-    const specs: Array<[string, string[]]> = [
-      ["rel-a", ["base@1", "s1@1"]],
-      ["rel-held", ["s1@1"]],
-      ["rel-rej", ["s1@1"]],
-      ["rel-b", ["other@1"]],
-      ["rel-cand", ["s1@1"]],
+    const specs: Array<[string, Array<[string, string]>, Partial<PackageManifest>]> = [
+      ["rel-a", [["base@1", "prompt"], ["s1@1", "skill"]], {}],
+      ["rel-held", [["s1@1", "skill"]], {}],
+      ["rel-rej", [["s1@1", "skill"]], {}],
+      ["rel-b", [["other@1", "skill"]], { skill: "other@1" }],
+      ["rel-cand", [["s1@1", "skill"]], {}],
     ];
-    for (const [d, ids] of specs) {
-      createRelease(db, draft(d, { itemIds: ids, items: ids.map((id) => ({ id, kind: id.startsWith("base") ? "prompt" : "skill" })) }));
+    const dg: Record<string, string> = {};
+    for (const [n, ids, m] of specs) {
+      const d = draft(n, m, ids);
+      create(db, DATA, d);
+      dg[n] = d.digest;
     }
-    setReleaseStatus(db, "rel-a", "stable", "test", []);
-    setReleaseStatus(db, "rel-b", "stable", "test", []);
-    setReleaseStatus(db, "rel-held", "held", "test", []);
-    setReleaseStatus(db, "rel-rej", "rejected", "test", []);
+    setReleaseStatus(db, dg["rel-a"], "stable", "test", []);
+    setReleaseStatus(db, dg["rel-b"], "stable", "test", []);
+    setReleaseStatus(db, dg["rel-held"], "held", "test", []);
+    setReleaseStatus(db, dg["rel-rej"], "rejected", "test", []);
 
     revokeItem(db, "s1@1");
 
     expect(status(db, "s1@1")).toBe("revoked");
-    expect(getRelease(db, "rel-a")?.status).toBe("suspended");
-    expect(getRelease(db, "rel-cand")?.status).toBe("suspended");
-    expect(getRelease(db, "rel-held")?.status).toBe("held");
-    expect(getRelease(db, "rel-rej")?.status).toBe("rejected");
-    expect(getRelease(db, "rel-b")?.status).toBe("stable");
+    expect(getRelease(db, dg["rel-a"])?.status).toBe("suspended");
+    expect(getRelease(db, dg["rel-cand"])?.status).toBe("suspended");
+    expect(getRelease(db, dg["rel-held"])?.status).toBe("held");
+    expect(getRelease(db, dg["rel-rej"])?.status).toBe("rejected");
+    expect(getRelease(db, dg["rel-b"])?.status).toBe("stable");
   });
 
   it("concurrent promote: two casDeployment calls with the same expectedRevision leave exactly one ok", () => {
@@ -391,6 +471,7 @@ describe("storeFragment", () => {
 });
 
 describe("seed baseline releases", () => {
+  const ENV = { image: loadSettings({ AGENT_OPERATOR_TOKEN: "t".repeat(32), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64") } as NodeJS.ProcessEnv).achlImage };
   const templates = (JSON.parse(readFileSync(join(SEED_ROOT, "templates.json"), "utf8")) as { templates: Template[] }).templates;
 
   it("seed tool lists and limits: narrowed within the template ceiling, only Rust-accepted tools", () => {
@@ -411,11 +492,11 @@ describe("seed baseline releases", () => {
     const db = openDb();
     const dataDir = tmp();
     seedAchl(db, SEED_ROOT);
-    seedBaselineReleases(db, dataDir, SEED_ROOT);
-    seedBaselineReleases(db, dataDir, SEED_ROOT);
+    seedBaselineReleases(db, dataDir, ENV, SEED_ROOT);
+    seedBaselineReleases(db, dataDir, ENV, SEED_ROOT);
     expect(templates).toHaveLength(FAMILIES.length);
     for (const t of templates) {
-      const cell = cellKey(seedCellIdentity(t));
+      const cell = cellKey(seedCellIdentity(t, ENV));
       const res = resolveRelease(db, cell, "run-1");
       expect(res).toMatchObject({ arm: "stable", revision: 1 });
       const digest = (res as { digest: string }).digest;
@@ -429,16 +510,31 @@ describe("seed baseline releases", () => {
     for (const b of blobs) expect(createHash("sha256").update(readFileSync(join(dataDir, "catalog", b))).digest("hex")).toBe(b);
   });
 
+  it("N-1: a cell key built from Settings.achlImage + the shared profile/policy resolves on a fresh DB", () => {
+    const db = openDb();
+    seedAchl(db, SEED_ROOT);
+    seedBaselineReleases(db, tmp(), ENV, SEED_ROOT);
+    expect(ENV.image).toBe("agent-sample-achl:local");
+    for (const t of templates) {
+      const key = cellKey({ scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: ACHL_PROFILE, image: ENV.image, policy: ACHL_POLICY });
+      expect(resolveRelease(db, key, "run-1")).toMatchObject({ arm: "stable" });
+      const rel = getRelease(db, (resolveRelease(db, key, "run-1") as { digest: string }).digest)!;
+      expect(rel.manifest).toMatchObject({ image: ENV.image, profile: ACHL_PROFILE, policy: ACHL_POLICY });
+    }
+    const other = { image: "achl-image:1" };
+    expect(cellKey(seedCellIdentity(templates[0], other))).not.toBe(cellKey(seedCellIdentity(templates[0], ENV)));
+  });
+
   it("an approved alternative-skill / narrowed-tools arm built from the seed diffs as R0/R1", () => {
     const db = openDb();
     seedAchl(db, SEED_ROOT);
-    seedBaselineReleases(db, tmp(), SEED_ROOT);
+    seedBaselineReleases(db, tmp(), ENV, SEED_ROOT);
     const t = templates.find((x) => x.family === "workbuddy_office")!;
-    const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE cell = ?").get(cellKey(seedCellIdentity(t))) as { stable_digest: string };
+    const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE cell = ?").get(cellKey(seedCellIdentity(t, ENV))) as { stable_digest: string };
     const parent = getRelease(db, dep.stable_digest)!;
     const alt = SEED_CATALOG.find((e) => e.family === t.family && e.kind === "skill" && e.ref !== parent.manifest.skill)!;
     const ids: Array<[string, string]> = [[parent.manifest.prompt, "prompt"], [alt.ref, "skill"]];
-    const d = diffReleases(db, parent, child(ids, { ...parent.manifest, skill: alt.ref, active: SEED_TOOLS[t.family].narrowed }));
+    const d = diffReleases(db, parent, child(ids, { ...parent.manifest, skill: alt.ref, active: SEED_TOOLS[t.family].narrowed }, cellKey(seedCellIdentity(t, ENV)), parent.digest));
     expect(["R0", "R1"]).toContain(classifyRisk(d));
   });
 
@@ -446,6 +542,6 @@ describe("seed baseline releases", () => {
     const db = openDb();
     seedAchl(db, SEED_ROOT);
     db.prepare("UPDATE achl_catalog_item SET sha256 = 'bad' WHERE item_ref = ?").run(SEED_CATALOG[0].ref);
-    expect(() => seedBaselineReleases(db, tmp(), SEED_ROOT)).toThrow(/sha256/);
+    expect(() => seedBaselineReleases(db, tmp(), ENV, SEED_ROOT)).toThrow(/sha256/);
   });
 });

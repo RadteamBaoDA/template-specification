@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs } from "./db.js";
-import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getRelease, manifestMismatch } from "./releases.js";
+import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getRelease, liveRelease, manifestMismatch } from "./releases.js";
 
 export { GENERAL_CELL };
 
@@ -17,13 +17,6 @@ export function cohortBucket(salt: string, runId: string): number {
 export type Arm = "candidate" | "stable" | "general" | "baseline";
 export type Resolution = { digest: string; arm: Arm; revision: number } | { refused: "NO_AUTHORIZED_RELEASE" };
 
-function isLive(db: DatabaseSync, digest: string, status: "canary" | "stable"): boolean {
-  const row = db.prepare("SELECT status FROM achl_release WHERE scope = ? AND digest = ?").get(RELEASE_SCOPE, digest) as
-    | { status: string }
-    | undefined;
-  return row?.status === status;
-}
-
 // Precedence: cell canary (bucket below percent) → cell stable → authorized general release → image baseline.
 // Anything suspended, retired or otherwise not live is skipped.
 export function resolveRelease(db: DatabaseSync, cell: string, runId: string): Resolution {
@@ -38,11 +31,11 @@ export function resolveRelease(db: DatabaseSync, cell: string, runId: string): R
     dep?.candidate_digest &&
     dep.percent > 0 &&
     cohortBucket(dep.cohort_salt, runId) < dep.percent &&
-    isLive(db, dep.candidate_digest, "canary")
+    liveRelease(db, cell, dep.candidate_digest, "canary")
   ) {
     return { digest: dep.candidate_digest, arm: "candidate", revision };
   }
-  if (dep?.stable_digest && isLive(db, dep.stable_digest, "stable")) {
+  if (dep?.stable_digest && liveRelease(db, cell, dep.stable_digest, "stable")) {
     return { digest: dep.stable_digest, arm: "stable", revision };
   }
   // General arm: only an admin-authorized release (achl_meta general:<cell>) that still matches the cell identity.
@@ -55,7 +48,7 @@ export function resolveRelease(db: DatabaseSync, cell: string, runId: string): R
   const baseline = db
     .prepare("SELECT value FROM achl_meta WHERE key = ?")
     .get(`baseline:${cell}`) as { value: string } | undefined;
-  if (baseline && isLive(db, baseline.value, "stable")) return { digest: baseline.value, arm: "baseline", revision };
+  if (baseline && liveRelease(db, cell, baseline.value, "stable")) return { digest: baseline.value, arm: "baseline", revision };
   return { refused: "NO_AUTHORIZED_RELEASE" };
 }
 

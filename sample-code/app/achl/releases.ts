@@ -79,6 +79,8 @@ const RELEASE_STATUSES: readonly string[] = ["candidate", "evaluating", "held", 
 export interface DraftItem {
   id: string;
   kind: string;
+  /** sha256 of the item text inside the package; must equal the catalog row's sha256. */
+  sha256: string;
   // Approval, revocation and the authoritative kind come from achl_catalog_item, never from the caller.
 }
 
@@ -142,6 +144,17 @@ const HANDLED_MANIFEST_KEYS = new Set(["release", "family", "profile", "image", 
 export function diffReleases(db: DatabaseSync, parent: ReleaseRow, child: ReleaseDraft): DiffEntry[] {
   const out: DiffEntry[] = [];
   const items = resolveItems(db, child);
+  // Gate bound to the draft's own cell and the DB-held parent, never to a caller-chosen baseline.
+  const dbParent = child.parent === null ? undefined : getRelease(db, child.parent);
+  if (!dbParent || dbParent.digest !== parent.digest) out.push({ kind: "parent_mismatch" });
+  if (child.cell !== parent.cell) out.push({ kind: "cell_change", authorityExpansion: true });
+  const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, child.cell) as
+    | { stable_digest: string | null }
+    | undefined;
+  if (dep?.stable_digest !== parent.digest) out.push({ kind: "parent_not_stable" });
+  const ident = getCellIdentity(db, child.cell);
+  if (!ident) out.push({ kind: "unregistered_cell" });
+  else if (manifestMismatch(child.manifest, ident) !== null) out.push({ kind: "identity_change", authorityExpansion: true });
   const inParent = new Set(parent.itemIds);
   const pm = parent.manifest;
   const cm = child.manifest;
@@ -163,6 +176,7 @@ export function diffReleases(db: DatabaseSync, parent: ReleaseRow, child: Releas
     }
     const it = items.get(cv);
     if (!it) out.push({ kind: "unresolved_item_ref" });
+    else if (it.kind !== f) out.push({ kind: "role_kind_mismatch" });
     else if (cv !== pm[f]) {
       if (it.approved && ITEM_KINDS.includes(it.kind)) out.push({ kind: "workflow_choice" });
       else if (!inParent.has(cv)) continue; // already reported by the item loop
@@ -199,8 +213,10 @@ export function diffReleases(db: DatabaseSync, parent: ReleaseRow, child: Releas
 
   const pr = pm as unknown as Record<string, unknown>;
   const cr = cm as unknown as Record<string, unknown>;
+  // Own keys only: an own "__proto__" key is never silently equal to the inherited one.
+  const own = (o: Record<string, unknown>, k: string): string | undefined => (Object.hasOwn(o, k) ? JSON.stringify(o[k]) ?? "undefined" : undefined);
   for (const k of new Set([...Object.keys(pr), ...Object.keys(cr)])) {
-    if (!HANDLED_MANIFEST_KEYS.has(k) && JSON.stringify(pr[k]) !== JSON.stringify(cr[k])) out.push({ kind: "unclassified_manifest_field" });
+    if (!HANDLED_MANIFEST_KEYS.has(k) && (k === "__proto__" || own(pr, k) !== own(cr, k))) out.push({ kind: "unclassified_manifest_field" });
   }
   return out;
 }
@@ -226,8 +242,48 @@ export function getRelease(db: DatabaseSync, digest: string): ReleaseRow | undef
   return row === undefined ? undefined : rowToRelease(row);
 }
 
-export function createRelease(db: DatabaseSync, draft: ReleaseDraft): ReleaseRow {
+// Binds the classified draft to the package that will launch: manifest bytes hash to the digest and equal the
+// draft's manifest, and each item's sha256 equals the catalog row and an items/<sha>.md file in the package.
+function verifyPackage(db: DatabaseSync, dataDir: string, draft: ReleaseDraft): void {
+  const dir = join(dataDir, "packages", draft.digest);
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(join(dir, "manifest.json"));
+  } catch {
+    throw new Error("package manifest missing");
+  }
+  if (sha256Hex(bytes) !== draft.digest) throw new Error("package manifest does not match digest");
+  if (JSON.stringify(JSON.parse(bytes.toString("utf8"))) !== JSON.stringify(draft.manifest)) throw new Error("draft manifest differs from package manifest");
+  const get = db.prepare("SELECT sha256 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?");
+  for (const i of draft.items) {
+    const row = get.get(RELEASE_SCOPE, i.id) as { sha256: string } | undefined;
+    if (row && row.sha256 !== i.sha256) throw new Error(`item sha256 differs from catalog: ${i.id}`);
+    let text: Buffer;
+    try {
+      text = readFileSync(join(dir, "items", `${i.sha256}.md`));
+    } catch {
+      throw new Error(`package item missing: ${i.id}`);
+    }
+    if (sha256Hex(text) !== i.sha256) throw new Error(`package item sha256 mismatch: ${i.id}`);
+  }
+}
+
+// The risk class is computed here against the DB-held parent; a draft's own riskClass only counts for a root.
+export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: string): ReleaseRow {
   resolveItems(db, draft); // rejects items/itemIds mismatch, kind mismatch and revoked items
+  verifyPackage(db, dataDir, draft);
+  if (draft.cell !== GENERAL_CELL) {
+    const ident = getCellIdentity(db, draft.cell);
+    if (!ident) throw new Error("unregistered cell");
+    const bad = manifestMismatch(draft.manifest, ident);
+    if (bad) throw new Error(`manifest does not match cell: ${bad}`);
+  }
+  let riskClass = draft.riskClass;
+  if (draft.parent !== null) {
+    const parent = getRelease(db, draft.parent);
+    if (!parent) throw new Error("unknown parent release");
+    riskClass = classifyRisk(diffReleases(db, parent, draft));
+  }
   const createdAt = nowMs();
   const studyId = draft.studyId ?? null;
   const evaluationId = draft.evaluationId ?? null;
@@ -240,7 +296,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft): ReleaseRow
     draft.cell,
     JSON.stringify(draft.manifest),
     JSON.stringify(draft.itemIds),
-    draft.riskClass,
+    riskClass,
     studyId,
     evaluationId,
     createdAt,
@@ -251,7 +307,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft): ReleaseRow
     cell: draft.cell,
     manifest: draft.manifest,
     itemIds: draft.itemIds,
-    riskClass: draft.riskClass,
+    riskClass,
     status: "candidate",
     studyId,
     evaluationId,
@@ -402,6 +458,7 @@ export const GENERAL_CELL = "general";
 
 // Records the identity behind a cell key so resolution can check release compatibility (admin/seed only).
 export function registerCell(db: DatabaseSync, cell: string, identity: CellIdentity): void {
+  if (cellKey(identity) !== cell) throw new Error("cell key does not match identity");
   db.prepare("INSERT OR REPLACE INTO achl_meta(key, value) VALUES (?, ?)").run(`cell:${cell}`, JSON.stringify(identity));
 }
 
@@ -416,6 +473,14 @@ export function manifestMismatch(manifest: PackageManifest, cell: CellIdentity):
   return null;
 }
 
+// A release is servable for a cell only if it belongs to that cell, has the wanted status and its manifest matches the cell identity.
+export function liveRelease(db: DatabaseSync, cell: string, digest: string, status: "canary" | "stable"): ReleaseRow | undefined {
+  const r = getRelease(db, digest);
+  if (!r || r.status !== status || r.cell !== cell) return undefined;
+  const ident = getCellIdentity(db, cell);
+  return ident && manifestMismatch(r.manifest, ident) === null ? r : undefined;
+}
+
 // Admin/seed only: lets the cell fall back to a release published under the general cell.
 // resolve.ts serves nothing from the general arm without this row.
 export function authorizeGeneral(db: DatabaseSync, cell: string, releaseId: string): void {
@@ -426,7 +491,10 @@ export function authorizeGeneral(db: DatabaseSync, cell: string, releaseId: stri
   if (rel.cell !== GENERAL_CELL) throw new Error("not a general release");
   const bad = manifestMismatch(rel.manifest, ident);
   if (bad) throw new Error(`general release does not match cell: ${bad}`);
-  const tpl = db.prepare("SELECT 1 FROM achl_template WHERE scope = ? AND id = ? AND revision = ?").get(RELEASE_SCOPE, ident.family, ident.templateRevision);
+  const tpl = (db.prepare("SELECT body FROM achl_template WHERE scope = ? AND revision = ?").all(RELEASE_SCOPE, ident.templateRevision) as { body: string }[]).some((r) => {
+    const b = JSON.parse(r.body) as { family?: string; language?: string };
+    return b.family === ident.family && b.language === ident.language;
+  });
   if (!tpl) throw new Error("unknown template revision for cell");
   tx(db, () => {
     db.prepare("INSERT OR REPLACE INTO achl_meta(key, value) VALUES (?, ?)").run(`general:${cell}`, releaseId);
@@ -482,20 +550,27 @@ export const SEED_LIMITS: Record<Family, { turns: number; repairs: 0 | 1; delega
   workbuddy_code: { turns: 30, repairs: 1, delegates: 0, toolCalls: 100 },
 };
 
-// Author's call: seed cells share one profile, image and policy until real ones are deployed.
-const SEED_PROFILE = "production";
-const SEED_IMAGE = "achl-image:1";
-const SEED_POLICY = "default-policy";
+// Author's call: solver profile id and policy rev. No runtime source exists yet (the RouteBinding is built at launch,
+// Rust checks route.profileId == manifest.profile and route.policy == manifest.policy), so these two constants are the
+// single pair the seed and the launch-time route binding must both use. The image always comes from Settings.achlImage.
+export const ACHL_PROFILE = "production";
+export const ACHL_POLICY = "default-policy";
 
-export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">): CellIdentity {
-  return { scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: SEED_PROFILE, image: SEED_IMAGE, policy: SEED_POLICY };
+export interface SeedEnv {
+  image: string; // Settings.achlImage
+  profile?: string;
+  policy?: string;
+}
+
+export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">, env: SeedEnv): CellIdentity {
+  return { scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: env.profile ?? ACHL_PROFILE, image: env.image, policy: env.policy ?? ACHL_POLICY };
 }
 
 const DEFAULT_SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
 
 // Per seed cell: first stable release built from the seed catalog, the baseline:<cell> meta row and deployment
 // revision 1. Run after seedAchl. Idempotent; never resurrects a suspended release.
-export function seedBaselineReleases(db: DatabaseSync, dataDir: string, rootDir: string = DEFAULT_SEED_ROOT): void {
+export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: SeedEnv, rootDir: string = DEFAULT_SEED_ROOT): void {
   const doc = JSON.parse(readFileSync(join(rootDir, "templates.json"), "utf8")) as { templates: Template[] };
   const row = db.prepare("SELECT sha256 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?");
   const texts = new Map<string, string>();
@@ -508,7 +583,7 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, rootDir:
     texts.set(e.ref, buf.toString("utf8"));
   }
   for (const t of doc.templates) {
-    const ident = seedCellIdentity(t);
+    const ident = seedCellIdentity(t, env);
     const cell = cellKey(ident);
     registerCell(db, cell, ident);
     const prompt = SEED_CATALOG.find((e) => e.family === t.family && e.kind === "prompt")!;
@@ -538,9 +613,9 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, rootDir:
         cell,
         manifest: JSON.parse(readFileSync(join(built.dir, "manifest.json"), "utf8")) as PackageManifest,
         itemIds: [prompt.ref, skill.ref],
-        items: [{ id: prompt.ref, kind: "prompt" }, { id: skill.ref, kind: "skill" }],
+        items: built.entries.map((e) => ({ id: e.id, kind: e.kind, sha256: e.sha256 })),
         riskClass: "R1",
-      });
+      }, dataDir);
     }
     if (rel.status === "candidate") setReleaseStatus(db, built.digest, "stable", "system", ["BASELINE_SEED"]);
     db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES (?, ?)").run(`baseline:${cell}`, built.digest);
