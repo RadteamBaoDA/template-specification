@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import type { ReadableStream as NodeWebStream } from "node:stream/web";
 import { pipeline } from "node:stream/promises";
 import express, { type Express, type Request, type Response } from "express";
@@ -16,6 +16,83 @@ export interface Grant {
   digest: string;
   timer: NodeJS.Timeout;
   controllers: Set<AbortController>;
+  purpose: GrantPurpose;
+  studyId?: string;
+  achl?: { routeRevision: string };
+}
+
+export type GrantPurpose = "run" | "eval" | "editor";
+export interface Usage {
+  input: number;
+  output: number;
+  known: boolean;
+}
+export interface IssueOpts {
+  purpose?: GrantPurpose;
+  studyId?: string;
+  achl?: { routeRevision: string };
+}
+export type PolicyResult = { ok: true } | { ok: false; status: number; code: string };
+
+const MAX_LINE = 1 << 20;
+
+// Side-channel usage scanner: forwards every byte untouched, never throws, never counts a missing usage as zero.
+function usageMeter(sse: boolean, done: (u: Usage) => void): Transform {
+  let rest = "";
+  let overflow = false;
+  let found: { input: number; output: number } | undefined;
+  let finished = false;
+  const scan = (line: string) => {
+    let text = line.trim();
+    if (sse) {
+      if (!text.startsWith("data:")) return;
+      text = text.slice(5).trim();
+    }
+    if (!text.includes('"usage"')) return;
+    try {
+      const u = (JSON.parse(text) as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null }).usage;
+      const i = u?.prompt_tokens;
+      const o = u?.completion_tokens;
+      if (typeof i === "number" && typeof o === "number" && Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) found = { input: i, output: o };
+    } catch {
+      // malformed usage stays unknown
+    }
+  };
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (!overflow && rest !== "") scan(rest);
+    done(found ? { ...found, known: true } : { input: 0, output: 0, known: false });
+  };
+  const t = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      cb(null, chunk);
+      try {
+        rest += chunk.toString("utf8");
+        // JSON bodies may be one long line; SSE lines are split on \n.
+        if (sse) {
+          let nl: number;
+          while ((nl = rest.indexOf("\n")) >= 0) {
+            if (!overflow) scan(rest.slice(0, nl));
+            rest = rest.slice(nl + 1);
+            overflow = false;
+          }
+        }
+        if (rest.length > MAX_LINE) {
+          rest = "";
+          overflow = true;
+        }
+      } catch {
+        // never disturb the stream
+      }
+    },
+    flush(cb) {
+      cb();
+      finish();
+    },
+  });
+  t.on("close", finish);
+  return t;
 }
 
 const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -23,16 +100,40 @@ const digest = (value: string): string => createHash("sha256").update(value, "ut
 export class GrantStore {
   private readonly byDigest = new Map<string, Grant>();
   private readonly byRun = new Map<string, Grant>();
+  private readonly totals = new Map<string, Usage & { calls: number }>();
+  onUsage?: (g: Grant, u: Usage) => void;
+
+  usage(runId: string): Usage {
+    const t = this.totals.get(runId);
+    return t ? { input: t.input, output: t.output, known: t.known } : { input: 0, output: 0, known: false };
+  }
+
+  record(g: Grant, u: Usage): void {
+    const t = this.totals.get(g.runId) ?? { input: 0, output: 0, known: true, calls: 0 };
+    t.calls++;
+    t.input += u.input;
+    t.output += u.output;
+    t.known = t.known && u.known;
+    this.totals.set(g.runId, t);
+    try {
+      this.onUsage?.(g, u);
+    } catch {
+      // a hook failure must not break the stream
+    }
+  }
 
   // Returns the bearer once; it is never stored or retrievable afterwards.
-  issue(runId: string, sandboxId: string, providerId: string, model: string, expiresAt: number): string {
+  issue(runId: string, sandboxId: string, providerId: string, model: string, expiresAt: number, opts: IssueOpts = {}): string {
+    const purpose = opts.purpose ?? "run";
+    if (purpose !== "run" && !opts.achl) throw new Error("achl_binding_required");
     this.revoke(runId);
+    this.totals.delete(runId);
     const bearer = randomBytes(32).toString("base64url");
     const key = digest(bearer);
     // Expiry revokes: aborts in-flight upstream calls and evicts the grant.
     const timer = setTimeout(() => this.revoke(runId), Math.max(0, expiresAt - Date.now()));
     timer.unref();
-    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, digest: key, timer, controllers: new Set() };
+    const grant: Grant = { runId, sandboxId, providerId, model, expiresAt, revoked: false, digest: key, timer, controllers: new Set(), purpose, studyId: opts.studyId, achl: opts.achl };
     this.byDigest.set(key, grant);
     this.byRun.set(runId, grant);
     return bearer;
@@ -62,6 +163,7 @@ export interface ProxyDeps {
   grants: GrantStore;
   isLive: (runId: string) => boolean;
   fetch: typeof fetch;
+  policy?: (grant: Grant, body: unknown) => PolicyResult;
 }
 
 const SAFE_ACCEPT = /text\/event-stream|application\/json/;
@@ -117,6 +219,19 @@ async function forward(deps: ProxyDeps, grant: Grant, req: Request, res: Respons
     return;
   }
 
+  if (deps.policy) {
+    const verdict = deps.policy(grant, body);
+    if (!verdict.ok) {
+      res.status(verdict.status).json({ error: verdict.code });
+      return;
+    }
+  }
+  const reqBody = body as Record<string, unknown>;
+  if (reqBody.stream === true) {
+    const so = typeof reqBody.stream_options === "object" && reqBody.stream_options !== null ? reqBody.stream_options : {};
+    reqBody.stream_options = { ...so, include_usage: true };
+  }
+
   let provider;
   try {
     provider = deps.store.resolve(grant.providerId);
@@ -153,12 +268,14 @@ async function forward(deps: ProxyDeps, grant: Grant, req: Request, res: Respons
     });
   } catch {
     grant.controllers.delete(controller);
+    deps.grants.record(grant, { input: 0, output: 0, known: false });
     fail(502, "provider_failed");
     return;
   }
 
   if (!upstream.ok || upstream.body === null) {
     grant.controllers.delete(controller);
+    deps.grants.record(grant, { input: 0, output: 0, known: false });
     await upstream.body?.cancel().catch(() => undefined);
     fail(502, "provider_failed");
     return;
@@ -169,8 +286,9 @@ async function forward(deps: ProxyDeps, grant: Grant, req: Request, res: Respons
   const contentType = upstream.headers.get("content-type");
   if (contentType !== null) res.setHeader("content-type", contentType);
   res.flushHeaders();
+  const meter = usageMeter(/text\/event-stream/.test(contentType ?? ""), (u) => deps.grants.record(grant, u));
   try {
-    await pipeline(Readable.fromWeb(upstream.body as unknown as NodeWebStream), res);
+    await pipeline(Readable.fromWeb(upstream.body as unknown as NodeWebStream), meter, res);
   } catch {
     if (!res.destroyed) res.destroy();
   } finally {
