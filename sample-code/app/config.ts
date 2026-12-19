@@ -7,6 +7,11 @@ export interface Settings {
   proxyHost: string;
   proxyPort: number;
   mgmtPort: number;
+  // Optional so existing fixtures stay valid; main.ts applies the defaults.
+  openSandboxDomain?: string;
+  openSandboxApiKey?: string;
+  sandboxImage?: string;
+  proxyPublicUrl?: string;
 }
 
 // Single source of truth for "may this exact URL be used as a provider endpoint".
@@ -47,5 +52,9 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
     proxyPort: port("AGENT_PROXY_PORT", 8788),
     mgmtPort: port("AGENT_MGMT_PORT", 8787),
+    openSandboxDomain: env.OPEN_SANDBOX_DOMAIN || undefined,
+    openSandboxApiKey: env.OPEN_SANDBOX_API_KEY || undefined,
+    sandboxImage: env.AGENT_SANDBOX_IMAGE || undefined,
+    proxyPublicUrl: env.AGENT_PROXY_PUBLIC_URL || undefined,
   };
 }

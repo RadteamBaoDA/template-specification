@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   sandbox_id TEXT,
   created_at INTEGER NOT NULL,
   deadline INTEGER,
+  create_requested_at INTEGER,
   finished_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -121,6 +122,9 @@ export interface SessionRecord {
   outcome: string | null;
   cleanup: Cleanup | null;
   errorCode: string | null;
+  sandboxId: string | null;
+  deadline: number | null;
+  createRequestedAt: number | null;
   createdAt: number;
   finishedAt: number | null;
 }
@@ -140,6 +144,9 @@ interface SessionRow {
   outcome: string | null;
   cleanup: Cleanup | null;
   error_code: string | null;
+  sandbox_id: string | null;
+  deadline: number | null;
+  create_requested_at: number | null;
   created_at: number;
   finished_at: number | null;
 }
@@ -155,6 +162,22 @@ export class ProviderStore {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
+  private migrate(): void {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (version >= 2) return;
+    this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
+    this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
+    this.db.exec("PRAGMA user_version = 2");
+  }
+
+  private addColumnIfMissing(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   close(): void {
@@ -265,6 +288,31 @@ export class ProviderStore {
       this.db.prepare("UPDATE sessions SET status = ? WHERE id = ?").run(status, sessionId);
       return this.insertEvent(sessionId, "run.status", { status, cleanup: session.cleanup });
     });
+  }
+
+  setSandboxId(sessionId: string, sandboxId: string): void {
+    this.db.prepare("UPDATE sessions SET sandbox_id = ? WHERE id = ?").run(sandboxId, sessionId);
+  }
+
+  setDeadline(sessionId: string, deadline: number): void {
+    this.db.prepare("UPDATE sessions SET deadline = ? WHERE id = ?").run(deadline, sessionId);
+  }
+
+  // Written before create is called: the label's creation time bounds the ambiguous-create wait.
+  setCreateRequestedAt(sessionId: string, at: number): void {
+    this.db.prepare("UPDATE sessions SET create_requested_at = ? WHERE id = ?").run(at, sessionId);
+  }
+
+  listUnfinished(): SessionRecord[] {
+    const rows = this.db.prepare("SELECT * FROM sessions WHERE finished_at IS NULL ORDER BY created_at, rowid").all() as unknown as SessionRow[];
+    return rows.map(toSession);
+  }
+
+  listCleanupPending(): SessionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM sessions WHERE finished_at IS NOT NULL AND cleanup = 'pending' ORDER BY created_at, rowid")
+      .all() as unknown as SessionRow[];
+    return rows.map(toSession);
   }
 
   // Terminal state, run.finished and (only when cleanup is done) slot release: one transaction.
@@ -441,6 +489,9 @@ function toSession(row: SessionRow): SessionRecord {
     outcome: row.outcome,
     cleanup: row.cleanup,
     errorCode: row.error_code,
+    sandboxId: row.sandbox_id,
+    deadline: row.deadline,
+    createRequestedAt: row.create_requested_at,
     createdAt: row.created_at,
     finishedAt: row.finished_at,
   };

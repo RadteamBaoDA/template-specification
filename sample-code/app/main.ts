@@ -7,13 +7,16 @@ import type { Server } from "node:http";
 import { EventHub } from "./events.js";
 import { createProxy, GrantStore } from "./proxy.js";
 import { errorHandler, providerRouter } from "./providers.js";
-import { isLiveRun, RunService, sessionRouter } from "./runs.js";
+import { createSandboxClient, type SandboxClient } from "./sandbox.js";
+import type { SocketFactory } from "./agent.js";
+import { isLiveRun, RunLifecycle, RunService, sessionRouter } from "./runs.js";
 import { ProviderStore } from "./store.js";
 
 export type { Settings } from "./config.js";
 
 export interface AppOptions {
   startRun?: (sessionId: string) => unknown;
+  stopRun?: (sessionId: string) => void;
   heartbeatMs?: number;
   interactionDeadlineMs?: number;
 }
@@ -66,7 +69,7 @@ export function createApp(
 ): Express {
   const sessions = new Set<string>();
   const hub = new EventHub(store, options.heartbeatMs);
-  const runs = new RunService(store, hub, options.startRun ?? (() => undefined), options.interactionDeadlineMs);
+  const runs = new RunService(store, hub, options.startRun ?? (() => undefined), options.interactionDeadlineMs, options.stopRun);
   const app = express();
   app.disable("x-powered-by");
   app.use(hostAndOriginGuard);
@@ -111,18 +114,59 @@ export function createApp(
   return app;
 }
 
+export interface StartDeps {
+  // Tests inject a fake; production builds the OpenSandbox client from settings.
+  sandbox?: SandboxClient;
+  socketFactory?: SocketFactory;
+  clock?: () => number;
+  retryMs?: number;
+  startupMs?: number;
+  totalMs?: number;
+}
+
 // One lifecycle for both listeners: management on loopback, model proxy on its own port.
 export function startServers(
   settings: Settings,
   grants = new GrantStore(),
   isLive?: (runId: string) => boolean,
+  deps: StartDeps = {},
 ): { close: () => Promise<void>; servers: Server[] } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
-  const mgmt = createApp(settings, store).listen(settings.mgmtPort, "127.0.0.1");
+  const proxyPublicUrl = settings.proxyPublicUrl ?? `http://host.docker.internal:${settings.proxyPort}/v1`;
+  let lifecycle!: RunLifecycle;
+  const app = createApp(settings, store, {
+    startRun: (id) => lifecycle.startRun(id),
+    stopRun: (id) => lifecycle.stop(id),
+  });
+  lifecycle = new RunLifecycle({
+    store,
+    runs: app.locals.runs as RunService,
+    grants,
+    sandbox:
+      deps.sandbox ??
+      createSandboxClient({
+        domain: settings.openSandboxDomain ?? "127.0.0.1:8080",
+        apiKey: settings.openSandboxApiKey,
+        protocol: "http",
+        image: settings.sandboxImage ?? "agent-sample-rust:local",
+        managementHostPort: `127.0.0.1:${settings.mgmtPort}`,
+        proxyProbeHostPort: new URL(proxyPublicUrl).host,
+      }),
+    proxyBaseUrl: proxyPublicUrl,
+    socketFactory: deps.socketFactory,
+    clock: deps.clock,
+    retryMs: deps.retryMs,
+    startupMs: deps.startupMs,
+    totalMs: deps.totalMs,
+  });
+  // Interrupted runs are settled and admission stays closed for their slots before anything listens.
+  void lifecycle.recover().catch(() => undefined);
+  const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
   const live = isLive ?? ((runId: string) => isLiveRun(store, runId));
   const proxy = createProxy({ store, grants, isLive: live, fetch }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];
   const close = async () => {
+    lifecycle.dispose();
     await Promise.all(
       servers.map((s) => new Promise<void>((resolve) => {
         s.closeAllConnections();
