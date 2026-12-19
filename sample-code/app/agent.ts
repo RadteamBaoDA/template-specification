@@ -13,8 +13,16 @@ export interface Trust {
 
 // The subset of ws.WebSocket this module uses. Tests inject a scripted fake.
 export interface AgentSocket extends EventEmitter {
-  send(data: string): void;
+  send(data: string, cb?: (err?: Error) => void): void;
   close(): void;
+  terminate(): void;
+}
+
+// The socket is not open, so the frame was certainly not written. Safe for the caller to retry later.
+export class NotSent extends Error {
+  constructor() {
+    super("agent socket not open");
+  }
 }
 
 export interface SocketOptions {
@@ -31,22 +39,32 @@ type Frame = Record<string, any>;
 
 const MAX_RECONNECTS = 3;
 const SUMMARY_MAX = 200;
-const defaultFactory: SocketFactory = (url, options) => new WebSocket(url, options) as unknown as AgentSocket;
+const INTERACTION_SUMMARY_MAX = 500;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const LIVENESS_MS = 75_000;
+const BACKOFF_MS = 500;
+const defaultFactory: SocketFactory = (url, options) =>
+  new WebSocket(url, { ...options, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }) as unknown as AgentSocket;
 
-function clean(text: string): string {
+function clean(text: string, max = SUMMARY_MAX): string {
   const flat = text.replace(/[\x00-\x1f\x7f]/g, " ");
-  return flat.length > SUMMARY_MAX ? flat.slice(0, SUMMARY_MAX - 1) + "…" : flat;
+  return flat.length > max ? flat.slice(0, max - 1) + "…" : flat;
 }
 
-// Tool name plus a truncated argument preview. Results never enter a summary.
+// Tool name plus one allowlisted argument. Raw args and results never enter a summary.
+const SUMMARY_ARG: Record<string, string> = {
+  bash: "command",
+  powershell: "command",
+  read: "path",
+  write: "path",
+  edit: "path",
+  delegate_agent: "agent",
+};
+
 function preview(name: string, args: unknown): string {
-  let json = "";
-  try {
-    json = JSON.stringify(args ?? {}) ?? "";
-  } catch {
-    json = "";
-  }
-  return clean(`${name}: ${json}`);
+  const key = SUMMARY_ARG[name];
+  const value = key !== undefined && args !== null && typeof args === "object" ? (args as Frame)[key] : undefined;
+  return clean(typeof value === "string" && value !== "" ? `${name}: ${value}` : name);
 }
 
 const event = (type: string, data: Record<string, unknown>): Output => ({ kind: "event", type, data });
@@ -63,6 +81,7 @@ class Mapper {
   private output: number | null = null;
   private readonly previews = new Map<string, string>();
   private readonly kinds = new Map<string, string>();
+  private readonly updated = new Set<string>();
 
   mapEvent(ev: Frame): Output[] {
     switch (ev.type) {
@@ -84,6 +103,9 @@ class Mapper {
         return out;
       }
       case "tool_execution_update": {
+        // One tool.updated per call: further updates carry nothing new.
+        if (this.updated.has(ev.toolCallId)) return [];
+        this.updated.add(ev.toolCallId);
         const summary = this.previews.get(ev.toolCallId) ?? preview(ev.toolName, ev.args);
         return [tool("tool.updated", ev.toolCallId, ev.toolName, summary)];
       }
@@ -114,8 +136,10 @@ class Mapper {
     const data: Record<string, unknown> = {
       requestId: String(r.requestId),
       kind: String(r.kind),
-      summary: clean(String(r.title ?? r.kind)),
+      summary: clean(r.description ? `${r.title ?? r.kind}: ${r.description}` : String(r.title ?? r.kind), INTERACTION_SUMMARY_MAX),
       decisions,
+      multiSelect: r.multiSelect === true,
+      allowFreeText: r.allowFreeText === true,
     };
     if (r.kind === "question" || r.kind === "confirm") {
       data.choices = options.map((o) => ({ id: String(o.id), label: clean(String(o.label ?? o.id)) }));
@@ -181,11 +205,21 @@ export class AgentConnection {
   private resumeToken: string | null = null;
   private lastAgentSeq = 0;
   private promptSent = false;
+  private aborted = false;
+  private livenessMs = LIVENESS_MS;
+  private backoffMs = BACKOFF_MS;
+  private liveness: NodeJS.Timeout | null = null;
+  // Commands written but not yet answered; suspect = those open when a socket dropped.
+  private readonly unacked = new Set<string>();
+  private readonly suspect = new Set<string>();
+  private replayTarget: number | null = null;
   private readonly mapper = new Mapper();
   private readonly queue: Output[] = [];
   private wake: (() => void) | null = null;
 
-  async connect(endpoint: string, trust: Trust, token: string, opts: { socketFactory?: SocketFactory } = {}): Promise<void> {
+  async connect(endpoint: string, trust: Trust, token: string, opts: { socketFactory?: SocketFactory; livenessMs?: number; backoffMs?: number } = {}): Promise<void> {
+    this.livenessMs = opts.livenessMs ?? LIVENESS_MS;
+    this.backoffMs = opts.backoffMs ?? BACKOFF_MS;
     this.endpoint = endpoint;
     this.trust = trust;
     this.token = token;
@@ -198,22 +232,26 @@ export class AgentConnection {
   prompt(message: string): void {
     if (this.promptSent) throw new Error("prompt already sent");
     this.promptSent = true;
-    this.write({ type: "prompt", id: "prompt", message });
+    this.write({ type: "prompt", id: "prompt", message }, true);
   }
 
   respond(requestId: string, decision: string, text?: string, selected?: string[]): void {
-    this.write({
-      type: "interaction_response",
-      id: `resp-${requestId}`,
-      requestId,
-      decision,
-      selected: selected ?? [],
-      text: text ?? null,
-      remember: false,
-    });
+    this.write(
+      {
+        type: "interaction_response",
+        id: `resp-${requestId}`,
+        requestId,
+        decision,
+        selected: selected ?? [],
+        text: text ?? null,
+        remember: false,
+      },
+      true,
+    );
   }
 
   abort(): void {
+    this.aborted = true;
     this.write({ type: "abort", id: "abort" });
   }
 
@@ -231,9 +269,22 @@ export class AgentConnection {
     }
   }
 
-  private write(frame: object): void {
-    if (this.socket === null || !this.open) throw new Error("agent socket not open");
-    this.socket.send(JSON.stringify(frame));
+  // tracked commands are expected to be answered by a `response` frame with the same id.
+  private write(frame: object, tracked = false): void {
+    if (this.socket === null || !this.open) throw new NotSent();
+    const id = (frame as { id?: string }).id;
+    if (tracked && id !== undefined) this.unacked.add(id);
+    // A failed send callback means the frame may or may not have left: fail, never resend.
+    this.socket.send(JSON.stringify(frame), (err) => {
+      if (err) this.end("failed", "agent_error");
+    });
+  }
+
+  private touch(): void {
+    if (this.liveness) clearTimeout(this.liveness);
+    const socket = this.socket;
+    this.liveness = setTimeout(() => socket?.terminate(), this.livenessMs);
+    this.liveness.unref();
   }
 
   private dial(): Promise<AgentSocket> {
@@ -254,21 +305,30 @@ export class AgentConnection {
     this.socket = socket;
     this.open = true;
     socket.on("error", () => undefined);
-    socket.on("message", (data: unknown) => this.onRaw(String(data)));
+    socket.on("message", (data: unknown) => {
+      this.touch();
+      this.onRaw(String(data));
+    });
+    socket.on("ping", () => this.touch());
     socket.on("close", () => this.onClose(socket));
+    this.touch();
   }
 
   private onClose(socket: AgentSocket): void {
     if (socket !== this.socket) return;
     this.socket = null;
     this.open = false;
+    if (this.liveness) clearTimeout(this.liveness);
+    for (const id of this.unacked) this.suspect.add(id);
     if (!this.finished) void this.reconnect();
   }
 
   // Resume is the first frame on the new socket; afterSeq is the last agent seq applied.
   private async reconnect(): Promise<void> {
-    if (this.resumeToken === null) return this.end("failed", "agent_replay_gap");
+    if (this.resumeToken === null) return this.end("failed", "agent_disconnected");
     for (let attempt = 0; attempt < MAX_RECONNECTS && !this.finished; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, this.backoffMs * 2 ** attempt));
+      if (this.finished) return;
       let socket: AgentSocket;
       try {
         socket = await this.dial();
@@ -302,6 +362,7 @@ export class AgentConnection {
       if (frame.type === "response") this.onResponse(frame);
       else if (frame.type === "event") this.onEvent(frame.event as Frame);
       else if (frame.type === "interaction_request" || frame.type === "interaction_resolved") this.emitAll(this.mapper.mapInteraction(frame));
+      this.checkCaughtUp();
     } catch {
       this.end("failed", "agent_error");
     }
@@ -311,7 +372,15 @@ export class AgentConnection {
     if (frame.command === "resume") {
       if (frame.success !== true) return this.end("failed", "agent_replay_gap");
       this.write({ type: "set_event_mode", id: "mode", mode: "delta" });
+      this.replayTarget = typeof frame.data?.seq === "number" ? frame.data.seq : this.lastAgentSeq;
+      this.checkCaughtUp();
       return;
+    }
+    if (typeof frame.id === "string") this.unacked.delete(frame.id);
+    if (frame.command === "interaction_response" && frame.success !== true && typeof frame.id === "string" && frame.id.startsWith("resp-")) {
+      // The agent never saw this answer: release the request instead of waiting forever.
+      const requestId = frame.id.slice("resp-".length);
+      return this.emitAll(this.mapper.mapInteraction({ type: "interaction_resolved", requestId, status: "failed" }));
     }
     if (frame.command === "prompt" && frame.success !== true) return this.end("failed", "prompt_rejected");
     if (frame.command === "parse") return this.end("failed", "agent_error");
@@ -325,10 +394,19 @@ export class AgentConnection {
     this.emitAll(this.mapper.mapEvent(ev));
   }
 
+  // Once replay has reached the resume reply's seq, a command still unanswered was never processed.
+  private checkCaughtUp(): void {
+    if (this.replayTarget === null || this.lastAgentSeq < this.replayTarget) return;
+    this.replayTarget = null;
+    const lost = [...this.suspect].some((id) => this.unacked.has(id));
+    this.suspect.clear();
+    if (lost) this.end("failed", "agent_error");
+  }
+
   private emitAll(outs: Output[]): void {
     for (const o of outs) {
       if (this.finished) return;
-      if (o.kind === "terminal") this.end(o.outcome, o.errorCode);
+      if (o.kind === "terminal") this.end(o.outcome === "completed" && this.aborted ? "cancelled" : o.outcome, o.errorCode);
       else this.push(o);
     }
   }
@@ -336,6 +414,7 @@ export class AgentConnection {
   private end(outcome: Outcome, errorCode: string | null): void {
     if (this.finished) return;
     this.finished = true;
+    if (this.liveness) clearTimeout(this.liveness);
     this.push(terminal(outcome, errorCode));
     this.socket?.close();
   }

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { type AgentConnection, type Outcome, type Output } from "./agent.js";
+import { NotSent, type AgentConnection, type Outcome, type Output } from "./agent.js";
 import { EventHub, streamEvents } from "./events.js";
 import { ApiError, type Cleanup, type ProviderStore, type RunStatus } from "./store.js";
 
@@ -60,14 +60,21 @@ export class RunService {
     if (!row || row.status !== "pending") throw new ApiError(409, "stale_request");
     if (typeof body.decision !== "string" || !row.decisions.includes(body.decision)) throw new ApiError(422, "invalid_decision");
     if (body.text !== undefined && body.text !== null && typeof body.text !== "string") throw new ApiError(422, "invalid_text");
+    if (typeof body.text === "string" && body.text !== "" && !row.allowFreeText && row.kind !== "question") throw new ApiError(422, "invalid_text");
     const selected = body.selected ?? [];
     if (!Array.isArray(selected) || !selected.every((s): s is string => typeof s === "string")) throw new ApiError(422, "invalid_selected");
     if (!selected.every((s) => row.choices.some((c) => c.id === s))) throw new ApiError(422, "invalid_selected");
+    if (selected.length > 1 && !row.multiSelect) throw new ApiError(422, "invalid_selected");
 
     if (!this.store.moveInteraction(sessionId, requestId, "pending", "claimed")) throw new ApiError(409, "duplicate_reply");
     try {
       conn.respond(requestId, body.decision, typeof body.text === "string" ? body.text : undefined, selected);
-    } catch {
+    } catch (err) {
+      if (err instanceof NotSent) {
+        // Certainly not written (socket reconnecting): release the claim so the client can retry.
+        this.store.moveInteraction(sessionId, requestId, "claimed", "pending");
+        throw new ApiError(409, "agent_reconnecting");
+      }
       // Delivery is uncertain: never retry the decision. The run fails and enters cleanup.
       conn.fail("agent_error");
       throw new ApiError(502, "delivery_uncertain");
@@ -77,7 +84,7 @@ export class RunService {
   private apply(sessionId: string, out: Extract<Output, { kind: "event" }>): void {
     if (out.type === "interaction.requested") {
       const d = out.data;
-      this.store.insertInteraction(sessionId, String(d.requestId), String(d.kind), d.decisions as string[], (d.choices as unknown[]) ?? []);
+      this.store.insertInteraction(sessionId, String(d.requestId), String(d.kind), d.decisions as string[], (d.choices as unknown[]) ?? [], d.multiSelect === true, d.allowFreeText === true);
       this.hub.append(sessionId, out.type, out.data);
       this.scheduleExpiry(sessionId, String(d.requestId));
       this.refreshStatus(sessionId);
@@ -93,8 +100,8 @@ export class RunService {
     this.hub.append(sessionId, out.type, out.data);
   }
 
-  private scheduleExpiry(sessionId: string, requestId: string): void {
-    const timer = setTimeout(() => this.expire(sessionId, requestId), this.interactionDeadlineMs);
+  private scheduleExpiry(sessionId: string, requestId: string, delayMs = this.interactionDeadlineMs): void {
+    const timer = setTimeout(() => this.expire(sessionId, requestId), delayMs);
     timer.unref();
   }
 
@@ -108,7 +115,13 @@ export class RunService {
     try {
       if (!conn) throw new Error("no live connection");
       conn.respond(requestId, decision);
-    } catch {
+    } catch (err) {
+      if (err instanceof NotSent) {
+        // Reconnecting: put the request back and try the deadline again shortly.
+        this.store.moveInteraction(sessionId, requestId, "expired", "pending");
+        this.scheduleExpiry(sessionId, requestId, Math.min(this.interactionDeadlineMs, 1000));
+        return;
+      }
       conn?.fail("agent_error");
       return;
     }

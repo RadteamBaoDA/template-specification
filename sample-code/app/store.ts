@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS pending_interactions (
   kind TEXT NOT NULL,
   decisions TEXT NOT NULL,
   choices TEXT NOT NULL,
+  multi_select INTEGER NOT NULL DEFAULT 0,
+  allow_free_text INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (session_id, request_id)
@@ -103,6 +105,8 @@ export interface InteractionRecord {
   status: string;
   decisions: string[];
   choices: { id: string; label: string }[];
+  multiSelect: boolean;
+  allowFreeText: boolean;
 }
 
 export type RunStatus = "starting" | "running" | "waiting" | "cleaning" | "completed" | "failed" | "cancelled";
@@ -293,17 +297,17 @@ export class ProviderStore {
     });
   }
 
-  insertInteraction(sessionId: string, requestId: string, kind: string, decisions: string[], choices: unknown[]): void {
+  insertInteraction(sessionId: string, requestId: string, kind: string, decisions: string[], choices: unknown[], multiSelect = false, allowFreeText = false): void {
     this.db
-      .prepare("INSERT INTO pending_interactions (session_id, request_id, kind, decisions, choices, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)")
-      .run(sessionId, requestId, kind, JSON.stringify(decisions), JSON.stringify(choices), Date.now());
+      .prepare("INSERT INTO pending_interactions (session_id, request_id, kind, decisions, choices, multi_select, allow_free_text, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)")
+      .run(sessionId, requestId, kind, JSON.stringify(decisions), JSON.stringify(choices), multiSelect ? 1 : 0, allowFreeText ? 1 : 0, Date.now());
   }
 
   getInteraction(sessionId: string, requestId: string): InteractionRecord | undefined {
     const row = this.db
-      .prepare("SELECT request_id, kind, status, decisions, choices FROM pending_interactions WHERE session_id = ? AND request_id = ?")
+      .prepare("SELECT request_id, kind, status, decisions, choices, multi_select, allow_free_text FROM pending_interactions WHERE session_id = ? AND request_id = ?")
       .get(sessionId, requestId) as
-      | { request_id: string; kind: string; status: string; decisions: string; choices: string }
+      | { request_id: string; kind: string; status: string; decisions: string; choices: string; multi_select: number; allow_free_text: number }
       | undefined;
     if (row === undefined) return undefined;
     return {
@@ -312,6 +316,8 @@ export class ProviderStore {
       status: row.status,
       decisions: JSON.parse(row.decisions) as string[],
       choices: JSON.parse(row.choices) as { id: string; label: string }[],
+      multiSelect: row.multi_select === 1,
+      allowFreeText: row.allow_free_text === 1,
     };
   }
 
