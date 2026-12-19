@@ -262,7 +262,8 @@ export class OneShot {
       grantRevoked: grants.lookup(bearer) === undefined,
       capacityReservedUntilAbsence: slotHeld,
       stateArchived: archived,
-      // ponytail: stateArchived / userCompletionBlocked are structural: no archive writer exists on this path, and cleanup runs
+      // ponytail: capacityReservedUntilAbsence / stateArchived / userCompletionBlocked are structural: serial() holds the slot and releases it in finally
+      // whatever the cleanup result, no archive writer exists on this path, and cleanup runs
       // after delivery in solve(), so a failed teardown never gates the user's completion.
       userCompletionBlocked: false,
       deleted: cleaned.ok,

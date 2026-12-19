@@ -49,7 +49,10 @@ export function lifecycle(db: DatabaseSync, caseId: string, input: Json): Staged
       const sandbox = fakeSandbox(l.deletionConfirmed === false);
       await sandbox.create(lease.runId, new AbortController().signal);
       const oneshot = new OneShot({ db, grants: new GrantStore(), sandbox, store: {} as never, hub: {} as never, checker: {} as never, settings: {} as never, retryMs: 1 });
-      const teardown = await oneshot.finalizeForContract(lease);
+      // confirmCleanup waits on an unref'd timer; without a ref'd handle a failed teardown drains the loop (exit 13, no reply).
+      const keep = setInterval(() => undefined, 1_000);
+      let teardown;
+      try { teardown = await oneshot.finalizeForContract(lease); } finally { clearInterval(keep); }
 
       const ledgerOf = (): EventLedger => {
         const ledger = new EventLedger(lease);

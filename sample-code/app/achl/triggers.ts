@@ -155,12 +155,12 @@ function spentMicro(db: DatabaseSync, scope: string): number {
   return (db.prepare("SELECT COALESCE(SUM(amount_micro), 0) AS s FROM achl_charge WHERE scope = ?").get(scope) as { s: number }).s;
 }
 
-// Admits one study for a trigger, or says why not. `profile` sets the floor the trigger must still meet (production by default).
 // A cell with a candidate in canary: the one predicate behind admitStudy's `inCanary` (production and the contract driver).
 export function cellInCanary(db: DatabaseSync, scope: string, cell: string): boolean {
   return db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ? AND candidate_digest IS NOT NULL").get(scope, cell) !== undefined;
 }
 
+// Admits one study for a trigger, or says why not. `profile` sets the floor the trigger must still meet (production by default).
 export function admitStudy(
   db: DatabaseSync,
   t: Trigger,

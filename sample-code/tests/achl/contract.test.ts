@@ -74,6 +74,14 @@ describe("achl contract driver", () => {
     expect(r.driverRevision).toBe("achlsvc-0.3.0");
   }, 30_000);
 
+  it("replies deletionReconciled:false (exit 0) when the sandbox teardown is unconfirmed", async () => {
+    const c = load("tests/fixtures/achl/lifecycle.json").cases[0];
+    const input = { ...c.input, lease: { ...c.input.lease, runId: "r-undeleted", deletionConfirmed: false } };
+    const replies = lines(await runDriver([{ schema: 1, caseId: "lc-undeleted", operation: "lifecycle_case", input }]));
+    expect(replies).toHaveLength(1);
+    expect(replies[0].deletionReconciled).toBe(false);
+  }, 30_000);
+
   it("fails closed on learner evidence that the BE's parseEvidence rejects", () => {
     const bogus = { decision: "eligible", policyValid: true, evidenceSource: "internal_only", reasonCodes: ["NOT_A_LEARNER_REASON"] };
     expect(() => parseEvidence(bogus)).toThrow();
