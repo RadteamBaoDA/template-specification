@@ -9,3 +9,6 @@ data/
 reports/
 generated/
 keys/
+.venv/
+__pycache__/
+*.pyc
