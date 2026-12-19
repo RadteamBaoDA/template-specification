@@ -68,7 +68,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     init.headers = { "content-type": "application/json" };
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(path, init);
+  return unwrap<T>(await fetch(path, init), path);
+}
+
+async function unwrap<T>(res: Response, path: string): Promise<T> {
   if (res.status === 401 && path !== "/api/login") {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
@@ -130,3 +133,117 @@ export function openEvents(
   source.onerror = () => onError(source);
   return source;
 }
+
+// ---- verified-run mode (ACHL user API, /api/achl) -------------------------------------------------------------------
+
+export interface TemplateSummary {
+  id: string;
+  revision: number;
+  family: string;
+  language: string;
+  permittedSources: string[];
+  outputContract: string;
+}
+
+export type ScanStatus = "pending" | "clean" | "pii_warn" | "secret_blocked" | "scan_failed";
+
+export const listTemplates = () => request<TemplateSummary[]>("GET", "/api/achl/templates");
+
+export const suggestTemplate = (message: string, fileTypes: string[]) =>
+  request<{ templateId?: string }>("POST", "/api/achl/suggest", { message, fileTypes });
+
+/** Raw upload bound to one conversation. The name is percent-encoded because header values are latin-1 only. */
+export async function uploadFile(file: File, conversationId: string): Promise<{ id: string; scanStatus: ScanStatus }> {
+  const res = await fetch("/api/achl/files", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-file-name": encodeURIComponent(file.name),
+      "x-conversation-id": conversationId,
+    },
+    body: file,
+  });
+  return unwrap(res, "/api/achl/files");
+}
+
+/** Downloads one output. Sends the conversation header, so it is a fetch and a blob, not a bare link. */
+export async function downloadFile(id: string, conversationId: string, confirmPii: boolean): Promise<Blob> {
+  const path = `/api/achl/files/${encodeURIComponent(id)}${confirmPii ? "?confirmPii=1" : ""}`;
+  const res = await fetch(path, { credentials: "same-origin", headers: { "x-conversation-id": conversationId } });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => undefined)) as { error?: unknown } | undefined;
+    throw new ApiError(res.status, typeof data?.error === "string" ? data.error : `Request failed (${res.status})`);
+  }
+  return res.blob();
+}
+
+export interface VerifiedRunInput {
+  conversationId: string;
+  templateId: string;
+  providerId: string;
+  params: Record<string, string>;
+  fileIds: string[];
+}
+export const startVerifiedRun = (input: VerifiedRunInput) => request<{ id: string }>("POST", "/api/achl/runs", input);
+
+export type Vote = "up" | "down";
+export type FeedbackReason = "wrong_result" | "missing_part" | "bad_format" | "other";
+export const sendFeedback = (runId: string, vote: Vote, reason?: FeedbackReason) =>
+  request<void>("POST", `/api/achl/runs/${encodeURIComponent(runId)}/feedback`, { vote, reason });
+
+// ---- ACHL admin (operator token; /api/achl/admin) -------------------------------------------------------------------
+
+const admin = <T>(method: string, path: string, body?: unknown) => request<T>(method, `/api/achl/admin${path}`, body);
+
+export interface AdminCell {
+  cell: string;
+  deployment: { revision: number; stable: string | null; candidate: string | null; percent: number; stageStartedAt: number | null; profile: string };
+  rates: { candidate: number | null; stable: number | null };
+  flags: { needs_fixture: boolean; feedback_down_high: boolean };
+}
+export interface AdminRelease {
+  digest: string;
+  parent: string | null;
+  cell: string;
+  status: string;
+  riskClass: string;
+  itemIds: string[];
+  studyId: string | null;
+  evaluationId: string | null;
+  createdAt: number;
+}
+export interface AdminFixture {
+  id: string;
+  revision: number;
+  family: string;
+  codes: string[];
+  split: string;
+  status: string;
+  origin: string;
+}
+export interface AdminAuditRow {
+  id: number;
+  actor: string;
+  policy: string | null;
+  reasons: string[] | null;
+  digests: string[] | null;
+  revision: number | null;
+  created_at: number;
+}
+
+export const adminCells = () => admin<AdminCell[]>("GET", "/cells");
+export const adminRelease = (digest: string) => admin<AdminRelease>("GET", `/releases/${encodeURIComponent(digest)}`);
+export const adminApprove = (digest: string, expectedRevision: number) =>
+  admin<{ digest: string; status: string }>("POST", `/releases/${encodeURIComponent(digest)}/approve`, { expectedRevision });
+export const adminPause = (cell: string, expectedRevision: number) =>
+  admin<{ cell: string; revision: number; percent: number }>("POST", `/cells/${encodeURIComponent(cell)}/pause`, { expectedRevision });
+export const adminRollback = (cell: string, expectedRevision: number) =>
+  admin<{ cell: string; outcome: string }>("POST", `/cells/${encodeURIComponent(cell)}/rollback`, { expectedRevision });
+export const adminFixtures = () => admin<AdminFixture[]>("GET", "/fixtures");
+export const adminFixtureApprove = (id: string) => admin<{ id: string; status: string }>("POST", `/fixtures/${encodeURIComponent(id)}/approve`);
+export const adminFixtureRevoke = (id: string) => admin<{ id: string; status: string }>("POST", `/fixtures/${encodeURIComponent(id)}/revoke`);
+export const adminSetRole = (role: "editor" | "selector", providerId: string) => admin<void>("PUT", `/roles/${role}`, { providerId });
+export const adminSetBudget = (limitUsd: number) => admin<void>("PUT", "/budget", { limitUsd });
+export const adminReleaseFile = (id: string) => admin<{ id: string; released: boolean }>("POST", `/files/${encodeURIComponent(id)}/release`);
+export const adminAudit = (limit = 100) => admin<AdminAuditRow[]>("GET", `/audit?limit=${limit}`);

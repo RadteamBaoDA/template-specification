@@ -9,18 +9,24 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SANDBOX_IMAGE, loadSettings, proxyPortFor, sandboxClientConfig, type Settings } from "../app/config.js";
 import { startServers } from "../app/main.js";
-import { createSandboxClient, type SandboxClient } from "../app/sandbox.js";
+import { createSandboxClient, type CheckerSandbox, type SandboxClient } from "../app/sandbox.js";
+import { openAchlDb } from "../app/achl/db.js";
 import { ProviderStore } from "../app/store.js";
 import { existsSync } from "node:fs";
 import { verifyEvidence, type SessionEvidence } from "./evidence.js";
 import { runPreflight } from "./preflight.js";
 import { scriptedSandbox, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
 import { startScriptedProvider, type ScriptedProvider } from "../tests/scripted-provider.js";
+import { END, ScriptedBridge, checkerOut, cleanScan, fakeSandbox } from "../tests/achl/scripted-bridge.js";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // Non-routable fixture endpoint: allowlisted for the URL-change check, never contacted.
 const EXTERNAL_FIXTURE_URL = "https://allowed.example.test/v1";
 const LIVE_LABEL = "live OpenSandbox + Rust agent + scripted local provider";
+// E2E_ACHL_SCRIPTED=1 (test double only): verified runs use a scripted bridge and checker, and the seeded provider is qualified for the learning route.
+const VERIFIED_OUTPUT = { "report.md": "TOTAL: 1\n", "appendix.csv": "quarter,amount\nq1,1\ntotal,1\n" };
+const VERIFIED_FILES = ["report.md", "appendix.csv"];
+const VERIFIED_EXTRA_SCENARIO: [string, string] = ["Verified text: <b>x</b>", "completed"];
 
 function freePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -95,6 +101,8 @@ async function verifyNoSandboxes(
 
 async function main(): Promise<number> {
   const live = process.argv.slice(2).includes("--live-sandbox");
+  const achlScripted = process.env.E2E_ACHL_SCRIPTED === "1";
+  if (live && achlScripted) throw new Error("E2E_ACHL_SCRIPTED is a test double and cannot be combined with --live-sandbox");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runDir = join(ROOT, "reports", `e2e-${stamp}`);
   // Checked before anything starts. AGENT_E2E_WEB_DIST only moves this check (the backend serves web/dist); it exists so the guard is testable.
@@ -152,7 +160,7 @@ async function main(): Promise<number> {
           openSandboxDomain: "127.0.0.1:1",
           openSandboxProtocol: "http",
           sandboxImage: DEFAULT_SANDBOX_IMAGE,
-          achlEnabled: false,
+          achlEnabled: achlScripted,
           learnerPort: 0,
           learnerToken: null,
           thresholdProfile: "local",
@@ -169,7 +177,16 @@ async function main(): Promise<number> {
     const scripted = scriptedSandbox();
     const verifier = live ? createSandboxClient(sandboxClientConfig(settings)) : scripted;
     // The built UI is served by the management listener, same origin as the API (createApp mounts web/dist).
-    running = startServers(settings, undefined, undefined, live ? {} : { sandbox: scripted, socketFactory: scripted.socketFactory });
+    const achlFake = fakeSandbox();
+    const verifiedDeps = achlScripted
+      ? {
+          // Verified runs provision through the fake; create, destroy and labels stay with the scripted sandbox so the launcher still proves cleanup.
+          sandbox: { ...scripted, provisionAchl: achlFake.provisionAchl },
+          checker: { run: async (input) => checkerOut(Object.fromEntries(input.requiredChecks.map((c) => [c, "pass" as const])), { scan: cleanScan(VERIFIED_FILES) }) } satisfies CheckerSandbox,
+          bridgeFactory: () => new ScriptedBridge([{ lines: [END], files: VERIFIED_OUTPUT }]),
+        }
+      : {};
+    running = startServers(settings, undefined, undefined, live ? {} : { sandbox: scripted, socketFactory: scripted.socketFactory, ...verifiedDeps });
     reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
     const baseUrl = `http://127.0.0.1:${mgmtPort}`;
 
@@ -180,6 +197,16 @@ async function main(): Promise<number> {
       body: JSON.stringify({ name: "Scripted local provider", baseUrl: provider.baseUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
     });
     if (seed.status !== 201) throw new Error(`provider seed failed: ${seed.status}`);
+    if (achlScripted) {
+      // Test double: the seeded provider is the qualified solver for the learning route (what a live qualification would record).
+      const providerId = ((await seed.json()) as { id: string }).id;
+      const achlDb = openAchlDb(settings.dbPath);
+      try {
+        achlDb.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+      } finally {
+        achlDb.close();
+      }
+    }
 
     const reportJson = join(runDir, "playwright.json");
     code = await runPlaywright({
@@ -202,7 +229,24 @@ async function main(): Promise<number> {
     const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
     summary.remainingSandboxes = leftover;
     summary.cleanupVerified = live ? "OpenSandbox findByRun per session label" : "test-double label map";
-    const failures = verifyEvidence(sessions, provider.requests());
+    // Verified runs have their own evidence (cleanup above, feedback below); the chat scenarios cover the rest.
+    const achlIds = new Set(sessions.filter((s) => reader?.getSession(s.id)?.profile === "achl").map((s) => s.id));
+    const failures = verifyEvidence(
+      sessions.filter((s) => !achlIds.has(s.id)),
+      provider.requests(),
+      achlScripted ? [VERIFIED_EXTRA_SCENARIO] : [],
+    );
+    if (achlScripted) {
+      // Thumbs-down with missing_part must reach the daily feedback counter and nothing else (the card and receipts are unchanged).
+      const achlDb = openAchlDb(settings.dbPath);
+      try {
+        const rows = achlDb.prepare("SELECT vote, reason, SUM(n) AS n FROM achl_feedback_daily WHERE scope = 'local' GROUP BY vote, reason").all() as { vote: string; reason: string; n: number }[];
+        summary.achlFeedback = rows;
+        if (!rows.some((r) => r.vote === "down" && r.reason === "missing_part" && Number(r.n) === 1)) failures.push("feedback counter missing for down/missing_part");
+      } finally {
+        achlDb.close();
+      }
+    }
     summary.failures = failures;
     if (failures.length) {
       console.error("E2E evidence failed", failures);

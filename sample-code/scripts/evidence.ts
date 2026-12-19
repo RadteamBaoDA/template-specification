@@ -21,8 +21,9 @@ const scenarios = [
   ["Truncated reply", "failed"],
 ];
 
-export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number): string[] {
-  const expected = scenarios.slice();
+export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number, extra: [string, string][] = []): string[] {
+  const expected = [...scenarios, ...extra];
+  const required = expected.length; // expected is consumed below; the provider-call floor needs the total
   const errors: string[] = [];
   const ids = new Set<string>();
   const sandboxes = new Set<string>();
@@ -37,6 +38,6 @@ export function verifyEvidence(sessions: SessionEvidence[], providerRequests: nu
   }
   if (expected.length) errors.push("Missing scenarios: " + expected.length);
   // One call per prompt, plus the second model call after each successful tool call.
-  if (providerRequests < scenarios.length + 3) errors.push("Missing scripted provider calls");
+  if (providerRequests < required + 3) errors.push("Missing scripted provider calls");
   return errors;
 }

@@ -11,11 +11,24 @@ import {
   respondInteraction,
   startSession,
   stopSession,
+  listTemplates,
+  startVerifiedRun,
+  suggestTemplate,
+  uploadFile,
   type InteractionReply,
   type Provider,
+  type ScanStatus,
   type SessionSummary,
+  type TemplateSummary,
 } from "./api";
 import { applyEvent, initialState, type InteractionView, type UiEvent, type UiState } from "./events";
+import { StageList, VerifiedResultCard } from "./VerifiedRun";
+
+interface Attachment {
+  id: string;
+  name: string;
+  scanStatus: ScanStatus;
+}
 
 interface Props {
   providers: Provider[];
@@ -40,7 +53,16 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   // Interaction IDs we have answered or that the server rejected: controls stay disabled.
   const [locked, setLocked] = useState<string[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  // Verified-run mode: one conversation id binds uploads and runs; a selected template makes sends verified runs.
+  const [conversationId] = useState(() => crypto.randomUUID());
+  const [templates, setTemplates] = useState<TemplateSummary[]>([]);
+  const [templateId, setTemplateId] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [suggestion, setSuggestion] = useState<string | null>(null);
+  // The message text the user dismissed the suggestion for; a new text brings the suggestion back.
+  const [dismissed, setDismissed] = useState<string | null>(null);
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -58,7 +80,27 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
 
   useEffect(() => {
     void refreshSessions(true);
+    listTemplates().then(setTemplates).catch(() => setTemplates([])); // ACHL off answers 503: no picker
   }, []);
+
+  // Free text with attachments: ask the deterministic matcher (no model call) for a template, after a short pause.
+  useEffect(() => {
+    const text = prompt.trim();
+    if (!text || attachments.length === 0 || templateId !== "") {
+      setSuggestion(null);
+      return;
+    }
+    let stale = false;
+    const timer = setTimeout(() => {
+      suggestTemplate(text, attachments.map((a) => a.name.split(".").pop() ?? ""))
+        .then((r) => { if (!stale) setSuggestion(r.templateId ?? null); })
+        .catch(() => { if (!stale) setSuggestion(null); });
+    }, 300);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [prompt, attachments, templateId]);
 
   // After run.finished, cleanup may still be pending: poll the session until it is done.
   const [polledCleanup, setPolledCleanup] = useState<string | null>(null);
@@ -158,9 +200,53 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
   const running = sending || cleanupPending || (activeId !== null && !run.finished && (activeSession === undefined || ACTIVE.has(activeSession.status)));
   const hasProvider = providers.length > 0 && selectedProviderId !== null;
 
+  async function attach(files: File[]) {
+    setActionError(null);
+    for (const file of files) {
+      try {
+        const { id, scanStatus } = await uploadFile(file, conversationId);
+        setAttachments((list) => [...list, { id, name: file.name, scanStatus }]);
+      } catch (err) {
+        setActionError(`Upload refused: ${err instanceof ApiError ? err.message : "request failed"}.`);
+      }
+    }
+  }
+
+  async function startVerified(tid: string, text: string) {
+    if (!text || !selectedProviderId || running) return;
+    setSending(true);
+    setActionError(null);
+    try {
+      const { id } = await startVerifiedRun({
+        conversationId,
+        templateId: tid,
+        providerId: selectedProviderId,
+        params: { task: text },
+        fileIds: attachments.map((a) => a.id),
+      });
+      setPrompt("");
+      setAttachments([]);
+      setSuggestion(null);
+      setDismissed(null);
+      setTemplateId(tid);
+      setActiveId(id);
+      void refreshSessions();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const list = await listSessions().catch(() => [] as SessionSummary[]);
+        setActionError(slotBusyMessage(list));
+      } else {
+        setActionError(`Verified run not started: ${err instanceof ApiError ? err.message : "request failed"}.`);
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function send() {
     const text = prompt.trim();
     if (!text || !selectedProviderId || running) return;
+    if (templateId !== "") return startVerified(templateId, text);
     setSending(true);
     setActionError(null);
     try {
@@ -295,6 +381,8 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
           >
             {activeSession && <p className="prompt"><strong>You:</strong> {activeSession.prompt}</p>}
             {run.text && <div className="answer">{run.text}</div>}
+            {run.achlStages.length > 0 && <StageList stages={run.achlStages} />}
+            {run.achlResult && activeId && <VerifiedResultCard runId={activeId} conversationId={conversationId} result={run.achlResult} />}
             {Object.values(run.interactions)
               .filter((i) => i.resolution === "expired")
               .map((i) => (
@@ -323,6 +411,18 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
             </div>
           )}
 
+          {suggestion && dismissed !== prompt.trim() && !running && (
+            <div className="suggestion" role="note">
+              <p>ⓘ This matches the <strong>{suggestion}</strong> template.</p>
+              <button type="button" onClick={() => void startVerified(suggestion, prompt.trim())}>
+                Run verified
+              </button>
+              <button type="button" onClick={() => setDismissed(prompt.trim())}>
+                Normal chat
+              </button>
+            </div>
+          )}
+
           <form
             className="composer"
             onSubmit={(e) => {
@@ -330,6 +430,48 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
               void send();
             }}
           >
+            <div className="attachments">
+              <button type="button" disabled={running} onClick={() => fileRef.current?.click()}>
+                📎 Attach
+              </button>
+              <input
+                ref={fileRef}
+                type="file"
+                hidden
+                multiple
+                aria-label="Attach file"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = ""; // allow the same file to be attached again
+                  void attach(files);
+                }}
+              />
+              {templates.length > 0 && (
+                <label>
+                  Template
+                  <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                    <option value="">Normal chat (no template)</option>
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {attachments.length > 0 && (
+                <ul aria-label="Attachments">
+                  {attachments.map((a) => (
+                    <li key={a.id}>
+                      {a.name} · {a.scanStatus}{" "}
+                      <button type="button" onClick={() => setAttachments((list) => list.filter((x) => x.id !== a.id))}>
+                        Remove {a.name}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <label>
               Message
               <textarea
