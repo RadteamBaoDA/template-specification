@@ -2,27 +2,32 @@
 # Runs as the user-namespace "root" (host uid 1000 or 1001) inside a fresh user+network namespace (setpriv --reuid=N unshare -Urn):
 #   1. bring loopback up (the checks and the host probe's own positive control need it),
 #   2. install a seccomp filter (no_new_privs + SECCOMP_MODE_FILTER, stdlib ctypes only) that forbids creating any further user namespace
-#      or touching the mount surface: unshare/setns/mount/pivot_root/umount2/open_tree/move_mount/fsopen/fsmount -> EPERM, clone with
-#      CLONE_NEWUSER -> EPERM, clone3 -> ENOSYS (glibc falls back to clone, so threads still work). Needed because the container is
-#      seccomp-unconfined (bootstrap.execd.isolation) and untrusted code could otherwise `unshare -U` again, gain full caps in a nested
-#      userns and reach nf_tables/mount. A sysctl write (max_user_namespaces) is not used: Docker mounts /proc/sys read-only and that
-#      mount is locked inside a child userns. The filter is inherited across the exec below and by every check. Unknown arch -> exit 1.
-#   3. drop every capability and exec the command.
+#      or touching the mount surface: unshare/setns/mount/pivot_root/umount2/open_tree/move_mount/fsopen/fsconfig/fsmount/fspick/
+#      mount_setattr/open_tree_attr -> EPERM, clone with CLONE_NEWUSER -> EPERM, clone3 -> ENOSYS (glibc falls back to clone, so threads
+#      still work). On x86_64 any syscall nr with the x32 bit (0x40000000) set -> EPERM, so the x32 ABI cannot bypass the compares.
+#      Needed because the container is seccomp-unconfined (bootstrap.execd.isolation) and untrusted code could otherwise `unshare -U`
+#      again, gain full caps in a nested userns and reach nf_tables/mount. A sysctl write (max_user_namespaces) is not used: Docker
+#      mounts /proc/sys read-only and that mount is locked inside a child userns. Unknown arch -> exit 1.
+#      The filter is installed by the python process that then exec()s setpriv itself (python is NOT a child): the filter is inherited
+#      by setpriv, the check command and everything it spawns. A self-check (unshare(CLONE_NEWUSER) must fail) gates the exec.
+#   3. setpriv drops every capability and execs the command. The python program is passed with -c (not on stdin) so the check keeps its stdin.
 # No other interface exists in this namespace, so execd (127.0.0.1:44772 in the sandbox's own namespace) and the network are unreachable.
 # Every step fails closed (exit 1). Absolute paths, cwd / and python -I -S: the caller's cwd holds the untrusted snapshot, so a planted
 # socket.py/struct.py must never be importable here (this code still has every capability of the namespace).
 cd / || exit 1
-/usr/bin/python3 -I -S - <<'PY' || exit 1
-import os, socket, fcntl, struct, ctypes
+PY=$(cat <<'PY'
+import os, sys, socket, fcntl, struct, ctypes
+if not sys.argv[1:]:
+    raise SystemExit(1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 f = struct.unpack("16sH14x", fcntl.ioctl(s, 0x8913, struct.pack("16sH14x", b"lo", 0)))[1]
 fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", f | 1))
 if os.uname().machine not in ("x86_64", "aarch64"):
     raise SystemExit(1)
-# (AUDIT_ARCH, unshare, setns, mount, pivot_root, umount2, clone); clone3/open_tree/move_mount/fsopen/fsmount are arch-independent.
+# (AUDIT_ARCH, unshare, setns, mount, pivot_root, umount2, clone); the rest are arch-independent.
 ARCHS = ((0xC000003E, 272, 308, 165, 155, 166, 56), (0xC00000B7, 97, 268, 40, 41, 39, 220))
-GENERIC = (428, 429, 430, 432)
-LD, JEQ, JSET, RET = 0x20, 0x15, 0x45, 0x06
+GENERIC = (428, 429, 430, 431, 432, 433, 442, 467)
+LD, JEQ, JGE, JSET, RET = 0x20, 0x15, 0x35, 0x45, 0x06
 prog, labels = [], {}
 def ins(c, k, jt=0, jf=0):
     prog.append([c, jt, jf, k])
@@ -31,6 +36,8 @@ for n, (arch, *nrs) in enumerate(ARCHS):
     ins(LD, 4)
     ins(JEQ, arch, 0, "a%d" % (n + 1) if n + 1 < len(ARCHS) else "kill")
     ins(LD, 0)
+    if arch == 0xC000003E:
+        ins(JGE, 0x40000000, "eperm", 0)
     for nr in nrs[:-1] + list(GENERIC):
         ins(JEQ, nr, "eperm", 0)
     ins(JEQ, 435, "enosys", 0)
@@ -48,10 +55,16 @@ for i, (c, jt, jf, k) in enumerate(prog):
 buf = ctypes.create_string_buffer(raw)
 class Fprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+fprog = Fprog(len(prog), ctypes.addressof(buf))
 libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 if libc.prctl(38, 1, 0, 0, 0) != 0:
     raise SystemExit(1)
-if libc.prctl(22, 2, ctypes.byref(Fprog(len(prog), ctypes.addressof(buf))), 0, 0) != 0:
+if libc.prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:
     raise SystemExit(1)
+if libc.unshare(0x10000000) != -1:
+    raise SystemExit(1)
+os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", *sys.argv[1:]])
 PY
-exec /usr/bin/setpriv --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
+) || exit 1
+exec /usr/bin/python3 -I -S -c "$PY" "$@"

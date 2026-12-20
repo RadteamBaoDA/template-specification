@@ -430,9 +430,9 @@ describe("round 2 hardening", () => {
     const sh = readFileSync(fileURLToPath(new URL("../../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
     const lines = sh.split("\n").filter((l) => !l.startsWith("#"));
     const iCd = lines.findIndex((l) => l === "cd / || exit 1");
-    const iPy = lines.findIndex((l) => l.startsWith("/usr/bin/python3 -I -S - <<"));
+    const iPy = lines.findIndex((l) => l.startsWith("PY=$(cat <<'PY'"));
     const iUserns = lines.findIndex((l) => l.includes("libc.prctl(22, 2,")); // PR_SET_SECCOMP, SECCOMP_MODE_FILTER
-    const iExec = lines.findIndex((l) => l.startsWith("exec /usr/bin/setpriv "));
+    const iExec = lines.findIndex((l) => l.startsWith("exec /usr/bin/python3 -I -S -c "));
     expect(iCd).toBeGreaterThanOrEqual(0);
     expect([iCd, iPy, iUserns, iExec].every((x, i, a) => x >= 0 && (i === 0 || x > a[i - 1]))).toBe(true); // cd, python, userns limit, then the cap drop
     expect(sh).not.toMatch(/^python3 /m);
@@ -443,6 +443,11 @@ describe("round 2 hardening", () => {
     expect(sh).toContain("0x10000000"); // CLONE_NEWUSER
     expect(sh).toMatch(/"enosys"/); // clone3 -> ENOSYS
     expect(sh).toContain("0x80000000"); // unknown arch is killed, not allowed
+    expect(sh).toContain('exec /usr/bin/python3 -I -S -c "$PY" "$@"'); // python itself execs onward: filter inherited, stdin untouched
+    expect(sh).not.toMatch(/python3[^\n]* - <</); // program is never fed on stdin
+    expect(sh).toContain("libc.unshare(0x10000000) != -1"); // self-check gates the exec
+    expect(sh).toContain('os.execv("/usr/bin/setpriv"');
+    expect(sh).toMatch(/JGE, 0x40000000, "eperm"/); // x32 ABI guard
     expect(sh).toMatch(/not in \("x86_64", "aarch64"\):\s*raise SystemExit\(1\)/); // fail closed on an unsupported arch
     const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
     expect(m.netnsPrefix(1000)).toEqual(NETNS_PREFIX);
