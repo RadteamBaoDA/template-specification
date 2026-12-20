@@ -197,7 +197,8 @@ function mapSession(s: Pick<Solved, "outcome" | "code">): { outcome: "completed"
 }
 
 // Fixed line appended to every user-run message that has input files (seed catalog fragments stay untouched, so digests do not change).
-const RUN_CONTRACT = "Files under /workspace/in/ are read-only originals. Write every output under /workspace/ outside in/; a changed input goes to /workspace/<same name relative to in/> (this counts as editing that file). Unchanged inputs need not be copied.";
+const RUN_CONTRACT = "Files under /workspace/in/ are read-only originals. Write every output under /workspace/ outside in/; a changed input goes to /workspace/<same name relative to in/> (this counts as editing that file).";
+const UNCHANGED_NOTE = " Unchanged inputs need not be copied."; // only where the check lays inputs in (code.tests_workspace)
 
 export class OneShot {
   private readonly active = new Map<string, Ctx>();
@@ -359,7 +360,7 @@ export class OneShot {
       }
       const message = [
         ...Object.entries(input.params).map(([k, v]) => `${k}: ${v}`),
-        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`), RUN_CONTRACT] : []),
+        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`), RUN_CONTRACT + (requiredChecks.includes("code.tests_workspace") ? UNCHANGED_NOTE : "")] : []),
       ].join("\n");
       const rev = res.revision;
       const plan: Plan = {

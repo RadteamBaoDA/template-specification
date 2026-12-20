@@ -76,7 +76,7 @@ function webShim(list, wide) {
       defProp(el, "dataset", { value: {} });
       defProp(el, "children", { value: freeze([]) });
       defProp(el, "parentNode", { value: null });
-      defProp(el, "parentElement", { value: null });
+      defProp(el, "parentElement", { get: () => inert() });
       for (const k of ["setAttribute", "removeAttribute", "removeEventListener", "click", "focus", "blur", "remove", "append", "prepend", "replaceChildren", "scrollIntoView"]) defProp(el, k, { value: noop });
       for (const k of ["appendChild", "removeChild"]) defProp(el, k, { value: (c) => c });
       defProp(el, "insertBefore", { value: (c) => c });
@@ -1065,8 +1065,11 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       } catch {}
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
       passed = 0;
-      for (const m of xml.matchAll(/<testcase\b[^>]*?\sfile="([^"]*)"[^>]*\/>/g)) {
-        const file = m[1].replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&apos;", "'");
+      // Attributes parsed as name="value" pairs: node's reporter leaves ">" unescaped inside values (e.g. 'a => b').
+      for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/?>/g)) {
+        const raw = /\sfile="([^"]*)"/.exec(m[1]);
+        if (!raw) continue;
+        const file = raw[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&apos;", "'").replaceAll("&amp;", "&");
         if (mine.has(file.toLowerCase())) passed++;
       }
     }

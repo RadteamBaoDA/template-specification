@@ -341,6 +341,7 @@ describe("OneShot user run", () => {
     expect(sent.has("in")).toBe(false);
     expect(sent.get("in/ledger.csv")!.toString()).toBe("quarter,amount\nq1,1\n");
     expect(bridge.prompts[0]!.message).toContain("read-only originals");
+    expect(bridge.prompts[0]!.message).not.toContain("need not be copied"); // lab_legal's check does not lay inputs in
   });
 
   it("a code run whose inputs hold no test file ends incomplete with CODE_NO_TESTS, not a quality failure", async () => {
@@ -352,6 +353,7 @@ describe("OneShot user run", () => {
     await o.startUserRun({ sessionId: id, templateId: "workbuddy_code", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
     expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).toBe("incomplete");
     expect(receipt(id)).toMatchObject({ code: "CODE_NO_TESTS" });
+    expect(bridge.prompts[0]!.message).toContain("Unchanged inputs need not be copied."); // tests_workspace lays inputs in
   });
 
   it("a file the scanner did not list is scan_failed, a pii_warn file stays pii_warn", async () => {

@@ -763,3 +763,20 @@ test("web.load: more honest-page APIs are inert; local src with query/unquoted i
     assert.ok(Date.now() - t0 < 2000);
   });
 });
+
+test("web.load: parentElement is an inert element, not null", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<!doctype html><html><body><div id="a"></div><script>document.getElementById("a").parentElement.classList.add("x");</script></body></html>');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("code.tests_workspace: test names containing > and => still count", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/calc.mjs';\ntest('add(1,1) => 2', () => assert.equal(add(1, 1), 2));\ntest('a > b', () => assert.equal(add(2, 3), 5));\n");
+    put(dir, "src/calc.mjs", GOOD);
+    const r = await one(dir, "code.tests_workspace", { minTests: 2 });
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
