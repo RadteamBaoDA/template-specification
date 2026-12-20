@@ -205,7 +205,7 @@ export function runUntrusted(outDir, execPath = process.execPath, netns = false)
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
       cwd: outDir,
-      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs") },
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs"), PLAYWRIGHT_BROWSERS_PATH: path.join(CHECKER_DIR, "browsers") },
     });
     const chunks = [];
     let size = 0;
@@ -285,7 +285,9 @@ async function main() {
     results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
     limitations: ["checks runner did not produce a trusted result"],
   };
-  const checksVersion = crypto.createHash("sha256").update(checksBytes).digest("hex");
+  // The engine that decides web.load (playwright-core + Chromium revision, recorded in VERSION at image build) is part of the provenance.
+  const versionPath = path.join(CHECKER_DIR, "VERSION");
+  const checksVersion = crypto.createHash("sha256").update(checksBytes).update(fs.existsSync(versionPath) ? fs.readFileSync(versionPath) : "").digest("hex");
   process.stdout.write(`${JSON.stringify({ schema: 1, checksVersion, results, limitations, scan })}\n`);
 }
 

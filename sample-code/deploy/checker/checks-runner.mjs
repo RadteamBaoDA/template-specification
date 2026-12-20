@@ -12,4 +12,5 @@ const { results, limitations } = await checks.runPublicChecks({
   requiredCheckIds: input.requiredChecks,
   env: input.env ?? {},
 });
-process.stdout.write(`${JSON.stringify({ results, limitations })}\n`);
+// Exit explicitly once the line is flushed: a browser or timer left over by a check must not keep the runner open.
+process.stdout.write(`${JSON.stringify({ results, limitations })}\n`, () => process.exit(0));
