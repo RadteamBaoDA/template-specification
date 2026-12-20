@@ -1,5 +1,5 @@
 // E2E launcher. Default mode uses explicit test doubles for the sandbox and the agent transport.
-// --live-sandbox runs preflight first and never falls back to a double. Local model calls require explicit opt-in.
+// --live-sandbox runs preflight first and never falls back to a double. A real model needs --model <name> / --all-models (env models).
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -60,6 +60,12 @@ async function waitReady(baseUrl: string, token: string): Promise<void> {
   }
 }
 
+// Checked before anything starts. AGENT_E2E_WEB_DIST only moves this check (the backend serves web/dist); it exists so the guard is testable.
+function assertWebDist(): void {
+  const webDist = process.env.AGENT_E2E_WEB_DIST ?? join(ROOT, "web", "dist");
+  if (!existsSync(join(webDist, "index.html"))) throw new Error(`web/dist is missing (${webDist}); run npm --prefix web run build`);
+}
+
 function runPlaywright(env: NodeJS.ProcessEnv): Promise<number> {
   return new Promise((resolveCode, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "web/node_modules/@playwright/test/cli.js"), "test", "--config", "playwright.config.ts"], {
@@ -71,6 +77,14 @@ function runPlaywright(env: NodeJS.ProcessEnv): Promise<number> {
     child.once("error", reject);
     child.once("close", (code) => resolveCode(code ?? 1));
   });
+}
+
+/** Provider requests as counted by the Rust agent's adaptive.metrics events (one per session). */
+function adaptiveRequests(store: ProviderStore, sessions: SessionEvidence[]): number {
+  return sessions.reduce((total, session) => {
+    const metric = store.readEvents(session.id, 0, 1000).find((e) => e.type === "adaptive.metrics");
+    return total + ((metric?.data as { requests?: number } | undefined)?.requests ?? 0);
+  }, 0);
 }
 
 /** Verified runs: exactly two (first run + follow-up), each completed, cleanup done, no sandbox left; the scripted sandbox (which owns create/destroy) holds none live. */
@@ -120,10 +134,12 @@ async function verifyNoSandboxes(
 
 /**
  * One env model against the live sandbox: an isolated instance whose database is seeded from env (this model only, so no other key is
- * loaded), one real chat run on its provider row, then the cleanup check. The scripted Playwright scenarios are not run: they assert
- * scripted-provider output, which a real model cannot reproduce. Returns an error text on failure (never a key or URL).
+ * loaded). First a smoke run (one API chat run, cleanup check, proof the proxy recorded token usage), then the five model cases through
+ * the UI (Playwright model.spec.ts, output under outDir) against the same provider, then evidence (cleanup, no sandboxes, expected
+ * outcomes, request count from adaptive.metrics). The scripted Playwright scenarios are not run: they assert scripted-provider output,
+ * which a real model cannot reproduce. Returns an error text on failure (never a key or URL).
  */
-async function runModelSmoke(m: EnvModel): Promise<string | null> {
+async function runModelSmoke(m: EnvModel, outDir: string): Promise<string | null> {
   const dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-model-"));
   let running: ReturnType<typeof startServers> | null = null;
   let reader: ProviderStore | null = null;
@@ -152,12 +168,29 @@ async function runModelSmoke(m: EnvModel): Promise<string | null> {
     const started = await api("POST", "/api/agent/sessions", { providerId, message: "Create hello.txt" });
     if (started.status !== 202) return `run refused (${started.status})`;
     const status = await waitSession(api, started.json.id as string, 10 * 60_000);
-    const [ev] = await verifyNoSandboxes(reader, createSandboxClient(sandboxClientConfig(settings)), baseUrl, token);
+    const smokeId = started.json.id as string;
+    const sandbox = createSandboxClient(sandboxClientConfig(settings));
+    const [ev] = await verifyNoSandboxes(reader, sandbox, baseUrl, token);
     if (status !== "completed") return `run ${status}`;
     if (!ev || ev.cleanup !== "done" || ev.remainingSandboxes.length) return "cleanup unconfirmed";
     // Proof the model was reached: the proxy recorded token usage for this run's grant (a completed run alone proves nothing).
-    const used = grants.usage(started.json.id as string);
+    const used = grants.usage(smokeId);
     if (!(used.input + used.output > 0)) return "no model call recorded by the proxy";
+
+    // The owner's model suite through the UI, in this same instance. E2E_PROVIDER_URL / E2E_ALLOWED_URL are not needed in model mode.
+    mkdirSync(outDir, { recursive: true });
+    const code = await runPlaywright({
+      ...playwrightEnv(process.env),
+      BASE_URL: baseUrl,
+      E2E_OPERATOR_TOKEN: token,
+      E2E_RUN_MODE: "model",
+      E2E_JSON_REPORT: join(outDir, "playwright.json"),
+      PLAYWRIGHT_HTML_REPORT: join(outDir, "playwright-html"),
+    });
+    const sessions = (await verifyNoSandboxes(reader, sandbox, baseUrl, token)).filter((x) => x.id !== smokeId);
+    const failures = verifyEvidence(sessions, adaptiveRequests(reader, sessions), true, true);
+    if (code !== 0) return `model suite failed (playwright exit ${code})`;
+    if (failures.length) return `evidence: ${failures.join("; ")}`;
     return null;
   } catch (e) {
     return e instanceof Error ? e.message : "error";
@@ -170,19 +203,21 @@ async function runModelSmoke(m: EnvModel): Promise<string | null> {
 
 /** --live-sandbox --model <name> | --all-models. Prints PASS/FAIL per model and a summary; non-zero when any model fails. */
 async function runModels(models: EnvModel[]): Promise<number> {
+  assertWebDist();
   const pre = await runPreflight(process.env);
   for (const line of pre.lines) (pre.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
   if (pre.exitCode !== 0) return 1;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const dir = join(ROOT, "reports", `e2e-models-${stamp}`);
   const failed: string[] = [];
   const results: { name: string; kind: string; status: "PASS" | "FAIL"; error: string | null }[] = [];
   for (const m of models) {
-    const err = await runModelSmoke(m);
+    const err = await runModelSmoke(m, join(dir, "playwright", m.name));
     results.push({ name: m.name, kind: m.kind, status: err === null ? "PASS" : "FAIL", error: err });
     console.log(`${err === null ? "PASS" : "FAIL"} ${m.name} (${m.kind})${err === null ? "" : `: ${err}`}`);
     if (err !== null) failed.push(m.name);
   }
   // Evidence file: name, kind, status and the error text only (never a URL or key).
-  const dir = join(ROOT, "reports", `e2e-models-${new Date().toISOString().replace(/[:.]/g, "-")}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "models.json"), JSON.stringify(results, null, 2));
   console.log(`summary: ${models.length - failed.length}/${models.length} passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}; evidence ${dir}`);
@@ -199,15 +234,11 @@ async function main(): Promise<number> {
     return runModels(selectModels(cfg, modelArgs));
   }
   const live = process.argv.slice(2).includes("--live-sandbox");
-  const localModel = process.env.AGENT_E2E_LOCAL_MODEL;
-  if (localModel && !live) throw new Error("Local model tests require --live-sandbox");
   const achlScripted = process.env.E2E_ACHL_SCRIPTED === "1";
   if (live && achlScripted) throw new Error("E2E_ACHL_SCRIPTED is a test double and cannot be combined with --live-sandbox");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runDir = join(ROOT, "reports", `e2e-${stamp}`);
-  // Checked before anything starts. AGENT_E2E_WEB_DIST only moves this check (the backend serves web/dist); it exists so the guard is testable.
-  const webDist = process.env.AGENT_E2E_WEB_DIST ?? join(ROOT, "web", "dist");
-  if (!existsSync(join(webDist, "index.html"))) throw new Error(`web/dist is missing (${webDist}); run npm --prefix web run build`);
+  assertWebDist();
 
   if (live) {
     // Preflight first: any failure stops here. Nothing below runs against a double in live mode.
@@ -218,15 +249,15 @@ async function main(): Promise<number> {
 
   mkdirSync(runDir, { recursive: true });
   let dataDir: string | null = null;
-  let provider: ScriptedProvider | null = null;
+  let provider!: ScriptedProvider;
   let running: ReturnType<typeof startServers> | null = null;
   let reader: ProviderStore | null = null;
   let code = 1;
   const summary: Record<string, unknown> = { mode: live ? "live-sandbox" : "default", startedAt: new Date().toISOString() };
   try {
     dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-"));
-    if (!localModel) provider = await startScriptedProvider();
-    const providerUrl = provider?.baseUrl ?? "http://host.docker.internal:1234/v1";
+    provider = await startScriptedProvider();
+    const providerUrl = provider.baseUrl;
     // The backend is always an isolated, per-run instance: its credentials are fresh and never the operator's real ones,
     // so Playwright traces and reports cannot contain them.
     const operatorToken = randomBytes(32).toString("hex");
@@ -273,11 +304,10 @@ async function main(): Promise<number> {
           checkerImage: "agent-sample-checker:local",
           dataDir,
         };
-    const runtimeLabel = localModel ? "live OpenSandbox + Rust agent + LM Studio" : live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
-    if (localModel) summary.model = localModel;
+    const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
     summary.runtime = runtimeLabel;
     console.log(`runtime: ${runtimeLabel}`);
-    console.log(localModel ? "provider: LM Studio" : "provider: scripted local OpenAI-compatible server (no external model)");
+    console.log("provider: scripted local OpenAI-compatible server (no external model)");
     console.log(`evidence: ${runDir}`);
 
     const scripted = scriptedSandbox();
@@ -301,9 +331,7 @@ async function main(): Promise<number> {
     const seed = await fetch(`${baseUrl}/api/providers`, {
       method: "POST",
       headers: { authorization: `Bearer ${settings.operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify(localModel
-        ? { name: "LM Studio", baseUrl: providerUrl, model: localModel, apiKey: null }
-        : { name: "Scripted local provider", baseUrl: providerUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
+      body: JSON.stringify({ name: "Scripted local provider", baseUrl: providerUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
     });
     if (seed.status !== 201) throw new Error(`provider seed failed: ${seed.status}`);
     if (achlScripted) {
@@ -325,7 +353,7 @@ async function main(): Promise<number> {
       E2E_OPERATOR_TOKEN: settings.operatorToken,
       E2E_ALLOWED_URL: EXTERNAL_FIXTURE_URL,
       E2E_PROVIDER_URL: providerUrl,
-      E2E_RUN_MODE: localModel ? "model" : live ? "live" : "test-double",
+      E2E_RUN_MODE: live ? "live" : "test-double",
       E2E_JSON_REPORT: reportJson,
       PLAYWRIGHT_HTML_REPORT: join(runDir, "playwright-html"),
     });
@@ -333,13 +361,9 @@ async function main(): Promise<number> {
     summary.playwrightJson = reportJson;
     summary.playwrightHtml = join(runDir, "playwright-html");
     const sessions = await verifyNoSandboxes(reader, verifier, baseUrl, settings.operatorToken);
-    const requests = provider?.requests() ?? sessions.reduce((total, session) => {
-      const metric = reader!.readEvents(session.id, 0, 1000).find(e => e.type === "adaptive.metrics");
-      const count = (metric?.data as {requests?: number} | undefined)?.requests;
-      return total + (count ?? 0);
-    }, 0);
+    const requests = provider.requests();
     summary.providerRequests = requests;
-    summary.requestSource = provider ? "scripted server" : "Rust adaptive metrics";
+    summary.requestSource = "scripted server";
     summary.sessions = sessions;
     const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
     summary.remainingSandboxes = leftover;
@@ -350,7 +374,7 @@ async function main(): Promise<number> {
       sessions.filter((s) => !achlIds.has(s.id)),
       requests,
       live,
-      !!localModel,
+      false,
       achlScripted ? [VERIFIED_EXTRA_SCENARIO] : [],
     );
     if (achlScripted) {

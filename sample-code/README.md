@@ -142,13 +142,17 @@ The chat sidebar shows routing, progress, tool visibility and final counters. â€
 
 The live suite runs [five synthetic tasks](tests/adaptive-cases.ts) through Chromium, Express, OpenSandbox, Rust and the scoped model proxy. Each verifies a workflow-specific instruction, two actual tool results or calls, the final response, counters and cleanup. The provider is scripted. The web task reads a static HTML snapshot. The code task uses signed arithmetic. The default double suite keeps nine browser tests. See the [separate model evaluation](../rust-lightweight-agent/docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md) for measured answer quality.
 
-For a real local model, serve Qwen in LM Studio at `http://host.docker.internal:1234/v1` as seen from Docker Desktop. From `sample-code/deploy` with the same images and server key as above, run
+For a real local model, serve Qwen in LM Studio at `http://host.docker.internal:1234/v1` as seen from Docker Desktop (`host.docker.internal` passes the local-URL rule of `AGENT_MODELS`, so no IP form is needed). Real models are configured only through the env models of section 12. From `sample-code/deploy` with the same images and server key as above, run
 
 ```sh
-docker compose --profile e2e run --rm -e AGENT_E2E_LOCAL_MODEL=qwen3-4b-instruct-2507 e2e
+docker compose --profile e2e run --rm \
+  -e AGENT_MODELS=lmstudio -e AGENT_MODEL_LMSTUDIO_KIND=local \
+  -e AGENT_MODEL_LMSTUDIO_BASE_URL=http://host.docker.internal:1234/v1 \
+  -e AGENT_MODEL_LMSTUDIO_MODEL=qwen3-4b-instruct-2507 \
+  e2e npm run e2e -- --live-sandbox --model lmstudio
 ```
 
-This selects [five live-model tasks](tests/model-cases.ts). Chromium checks the workflow, exact signed answer, response validation and cleanup. It only approves individual calculator requests. Provider request counts in this mode come from Rust metrics. The last run passed 5/5 with nine model requests, five cleanups and zero sandboxes left. These small inline tasks exercise streaming and integration. The scripted suite separately tests file tools and failure handling.
+(`--all-models` runs every model in `AGENT_MODELS`.) Each model gets an isolated instance seeded from env and must pass two stages: a smoke run (`Create hello.txt`, cleanup, the proxy recorded token usage) and then [five live-model tasks](tests/model-cases.ts) through Chromium. Chromium checks the workflow, exact signed answer, response validation and cleanup, and only approves individual calculator requests. Request counts in the suite stage come from Rust metrics. Playwright output goes to `reports/e2e-models-<timestamp>/playwright/<name>/`. **Cost:** the five cases add roughly nine model requests per model on top of the smoke run, so a frontier model is billed for them. The last local run passed 5/5 with nine model requests, five cleanups and zero sandboxes left. These small inline tasks exercise streaming and integration. The scripted suite separately tests file tools and failure handling.
 
 Run only one default stack per Docker daemon, including across worktrees. The fixed bridge, firewall chains and host ports are shared. Check `docker ps` and `docker network inspect agent-sample-sandbox` before startup or firewall removal. On Windows check `netsh interface ipv4 show excludedportrange protocol=tcp`. The server uses loopback ports 40000â€“48999 to avoid the dynamic range starting at 49152 on the tested machine. Adjust the range if your host reserves other ports.
 
@@ -360,7 +364,7 @@ Each per-model e2e passes only when the run completed, sandbox cleanup is confir
 
 Per-model runs (the owner runs them; nothing here starts a model call by itself):
 
-- `npm run e2e -- --live-sandbox --model <name>`: an isolated instance seeded with that one model, one real chat run on its provider row, then the sandbox cleanup check. The scripted Playwright scenarios are not run (they assert scripted-provider output).
+- `npm run e2e -- --live-sandbox --model <name>`: an isolated instance seeded with that one model, a smoke run on its provider row (cleanup check, proxy token usage), then the five model cases through the UI (`web/e2e/model.spec.ts`, evidence incl. cleanup and no leftover sandboxes). PASS needs both. The scripted Playwright scenarios are not run (they assert scripted-provider output). Frontier models are billed for the five cases.
 - `npm run e2e -- --live-sandbox --all-models`: the same for every model in `AGENT_MODELS` order; prints `PASS|FAIL <name> (<kind>)` per model and a summary; exit 1 if any fails.
 - `npm run achl:live -- --model <name>`: the live loop with that model's priced route as the solver and `ACHL_EDITOR_MODEL` as editor; run it in the environment of the running app (same `AGENT_MODELS`). A missing precondition is `BLOCKED on Q-1: ...`, exit 2.
 - `npm run e2e` without flags is unchanged (test doubles).
