@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const CHECK_DIR = process.env.CHECK_DIR || "/check";
 const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
@@ -22,6 +22,7 @@ const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNE
 const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
 const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
 export const UNPRIVILEGED = 1000;
+const NETNS_EXEC = path.join(CHECKER_DIR, "netns-exec.sh");
 // The scan reads untrusted files, so it runs as its own uid: it cannot signal or ptrace the root run-checks or the
 // uid-1000 runner, and cannot write the root-owned /check.
 export const SCAN_UID = 1001;
@@ -167,10 +168,18 @@ function killUntrusted(pid) {
 // error, oversize, not exactly one non-empty line). The result is read on stdout `close` so nothing a pipe holder
 // wrote can be missed; on `exit` the untrusted uid is swept (which closes any inherited pipe), with a short fallback
 // so an escapee we cannot kill (no root) cannot hang the run.
-export function runUntrusted(outDir, execPath = process.execPath) {
+// netns=true (root only, --netns): the runner starts as uid 1000 in its own user + network namespace (`unshare -Urn`; the host
+// requests a seccomp/apparmor-unconfined sandbox at creation so that is allowed), so the in-sandbox execd on 127.0.0.1 is
+// unreachable. netns-exec.sh brings lo up and drops all capabilities; if that fails the runner never runs and every check is
+// unavailable (fail closed).
+export function runUntrusted(outDir, execPath = process.execPath, netns = false) {
   return new Promise((resolve) => {
-    const drop = isRoot ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
-    const child = spawn(execPath, ["--disable-sigusr1", RUNNER_PATH], {
+    const useNetns = netns && isRoot;
+    const drop = isRoot && !useNetns ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
+    // Node 22 cannot resolve a main script inside the user namespace (MODULE_NOT_FOUND), but import() of the same file works.
+    const argv = useNetns ? ["--disable-sigusr1", "-e", `import(${JSON.stringify(pathToFileURL(RUNNER_PATH).href)})`] : ["--disable-sigusr1", RUNNER_PATH];
+    const [cmd, args] = useNetns ? ["setpriv", ["--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", NETNS_EXEC, execPath, ...argv]] : [execPath, argv];
+    const child = spawn(cmd, args, {
       ...drop,
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
@@ -245,7 +254,7 @@ async function main() {
   if (isRoot) chownTree(outDir);
 
   const checksBytes = fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs"));
-  const line = await runUntrusted(outDir);
+  const line = await runUntrusted(outDir, process.execPath, process.argv.includes("--netns"));
   const ok = line === null ? null : validRunnerResult(line);
   const { results, limitations } = ok ?? {
     results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
