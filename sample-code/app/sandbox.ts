@@ -282,9 +282,12 @@ const WORKSPACE = "/workspace";
 // netns-exec.sh (same file as the checker's) fails closed: if the namespace or the seccomp filter cannot be set up the command never runs.
 // Split on whitespace by wss-serve, so no argument may contain a space.
 // --keep-cwd: the command runs in the cwd wss-serve gave it (/workspace or the bash workdir), not in /.
-const TOOL_NETNS_WRAPPER = "/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd";
+// -pf --mount-proc: its own PID namespace with a fresh /proc, so wss-serve and execd (same uid) are invisible: no kill/pidfd/ptrace
+// target. --kill-child: unshare's death (timeout kill) takes the whole tree down; the command is PID 1 there.
+const TOOL_NETNS_WRAPPER = "/usr/bin/unshare -Urnpf --kill-child --mount-proc -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd";
 // Run once as uid 1000 from /workspace BEFORE wss-serve starts ($@ = the wrapper argv): the wrapper must start and keep the cwd, execd
-// (127.0.0.1:44772) must be reachable unwrapped (positive control) and refused through the wrapper, and nested unshare must fail.
+// (127.0.0.1:44772) must be reachable unwrapped (positive control) and refused through the wrapper, nested unshare must fail, the
+// command must be PID 1 of its own PID namespace that cannot see or signal this script, and ptrace must be denied by the filter.
 export const WRAPPER_PROBE_SCRIPT = String.raw`
 set -u
 wrapper="$*" # no argument contains a space
@@ -294,6 +297,9 @@ dial() { timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; }
 dial || { echo "execd_positive_control=unreachable"; exit 6; }
 if w timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; then echo "execd_through_wrapper=reachable"; exit 6; fi
 if w unshare -U true 2>/dev/null; then echo "nested_userns=allowed"; exit 6; fi
+[ "$(w sh -c 'echo $$' 2>/dev/null)" = 1 ] || { echo "pidns=not_isolated"; exit 6; }
+if OUT=$$ w sh -c '[ -e /proc/$OUT ] || kill -0 $OUT' 2>/dev/null; then echo "pidns=outer_process_visible"; exit 6; fi
+w python3 -c 'import ctypes as c; l = c.CDLL(None, use_errno=True); raise SystemExit(0 if l.ptrace(0, 0, 0, 0) == -1 and c.get_errno() == 1 else 1)' 2>/dev/null || { echo "ptrace=allowed"; exit 6; }
 echo "wrapper_probe=ok"
 `;
 const ACHL_DIR = "/achl";
