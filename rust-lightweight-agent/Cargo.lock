@@ -1567,6 +1567,7 @@ dependencies = [
  "base64",
  "calamine",
  "csv",
+ "flate2",
  "futures-util",
  "ignore",
  "jsonschema",

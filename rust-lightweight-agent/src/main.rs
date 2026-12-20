@@ -6,6 +6,10 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "documents")]
+    if args.first().map(String::as_str) == Some("__pdf-extract-child") {
+        return rust_lightweight_agent::tools::pdf_child_main();
+    }
     let cmd = match parse_args(&args) {
         Ok(cmd) => cmd,
         Err(err) => {
