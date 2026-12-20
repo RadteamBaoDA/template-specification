@@ -1,0 +1,65 @@
+diff --git a/sample-code/app/achl/bridge-client.ts b/sample-code/app/achl/bridge-client.ts
+index e580c2c..7139a7f 100644
+--- a/sample-code/app/achl/bridge-client.ts
++++ b/sample-code/app/achl/bridge-client.ts
+@@ -149,11 +149,11 @@ export class BridgeClient {
+     this.sock?.destroy();
+   }
+ 
+-  private failPending(e: Error) {
++  private failPending(e: Error, snapToo = true) {
+     const p = this.pending;
+     this.pending = [];
+     p.forEach((x) => x.reject(e));
+-    if (this.snap) {
++    if (snapToo && this.snap) {
+       this.snap.reject(e);
+       this.snap = null;
+     }
+@@ -182,7 +182,7 @@ export class BridgeClient {
+         this.ackedSeq = seq;
+         if (f.kind === "exit") {
+           this.exited = true;
+-          this.failPending(new Error("agent exited"));
++          this.failPending(new Error("agent exited"), false); // a workspace snapshot does not depend on the child
+           return this.push({ kind: "exit", code: (f.code as number | null) ?? null });
+         }
+         return this.onChildLine(String(f.line));
+diff --git a/sample-code/app/achl/files.ts b/sample-code/app/achl/files.ts
+index f056a7b..e24711a 100644
+--- a/sample-code/app/achl/files.ts
++++ b/sample-code/app/achl/files.ts
+@@ -97,6 +97,7 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
+     uncompressed += b.readUInt32LE(off + 24);
+     if (off + 46 + nameLen > b.length) throw new Error("bad central directory");
+     const name = b.subarray(off + 46, off + 46 + nameLen).toString("utf8");
++    if (at.has(name)) throw new Error("duplicate entry");
+     names.push(name);
+     at.set(name, { local: b.readUInt32LE(off + 42), method: b.readUInt16LE(off + 10), csize: b.readUInt32LE(off + 20), size: b.readUInt32LE(off + 24) });
+     off += 46 + nameLen + extraLen + commentLen;
+@@ -111,9 +112,12 @@ const MACRO_TYPES = /macroEnabled|vbaProject|activeX/i;
+ // UTF-16 (BOM) and numeric character references would otherwise hide a macro type from MACRO_TYPES.
+ function decodeXml(b: Buffer): string {
+   let t: string;
++  // UTF-32 BOMs (FF FE 00 00 / 00 00 FE FF): not decodable here, fail closed
++  if ((b[0] === 0xff && b[1] === 0xfe && b[2] === 0 && b[3] === 0) || (b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff)) throw new Error("utf32");
+   if (b[0] === 0xff && b[1] === 0xfe) t = b.subarray(2).toString("utf16le");
+   else if (b[0] === 0xfe && b[1] === 0xff) t = Buffer.from(b.subarray(2)).swap16().toString("utf16le");
+   else t = b.toString("utf8");
++  if (t.includes("\0")) throw new Error("bom-less utf16/utf32"); // NULs between letters would hide MACRO_TYPES
+   const ch = (n: number) => (n <= 0x10ffff ? String.fromCodePoint(n) : "");
+   return t.replace(/&#x([0-9a-f]+);/gi, (_, h) => ch(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => ch(Number(d)));
+ }
+diff --git a/sample-code/app/achl/routes-policy.ts b/sample-code/app/achl/routes-policy.ts
+index 6616752..7aabc4b 100644
+--- a/sample-code/app/achl/routes-policy.ts
++++ b/sample-code/app/achl/routes-policy.ts
+@@ -53,7 +53,7 @@ const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFi
+ export function judgeRoute(input: { profile: RouteProfile; fault?: RouteFault; billedCostUsd?: number | null; [k: string]: unknown }): RouteReply {
+   const modelUsed = input.profile.profileId;
+   if (!input.fault) {
+-    const cost = typeof input.billedCostUsd === "number" && Number.isFinite(input.billedCostUsd) ? input.billedCostUsd : null;
++    const cost = nonNeg(input.billedCostUsd) ? input.billedCostUsd : null;
+     if (cost === null) return { status: "blocked", disposition: "held", reasonCodes: ["MISSING_OR_OVERLAPPING_USAGE"], modelUsed, observedCounters: { billedCostUsd: null } };
+     return { status: "ok", disposition: "eligible", reasonCodes: ["ROUTE_OK"], modelUsed, observedCounters: { billedCostUsd: cost } };
+   }

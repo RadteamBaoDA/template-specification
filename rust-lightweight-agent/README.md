@@ -237,6 +237,29 @@ The common flags also work in chat and on a standalone WSS server. WSS flags are
 * `--adaptive-json` requires one JSON object with unique keys. Answer correction allows one tool-free retry. Declared artifacts must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). Add [checks](src/verification.rs) for business constraints. By default a failed artifact check stops the run. Standalone `"repair":true` requires a declared artifact and required write tool. One replacement of an unchanged agent-written draft can be checked in memory before writing and checked again on disk. Missing outputs and changed sources fail closed. Connected repair remains host-controlled.
 * Consume the whole JSONL stream, including `adaptive_selection`, `adaptive_progress` and `adaptive_metrics`, and check the process exit status. Earlier text deltas may be drafts. Local checks do not establish independent worker verification.
 
+#### Response checks and learning signals
+
+Set the optional workflow field `"response":"integer_answer"` to require exactly one signed integer field, for example `{"answer":-26}`. Extra keys, duplicate keys, strings, floats and empty objects fail. Use `"response":"json_object"` for arbitrary objects. An explicit catalog contract takes precedence. Without one, `--adaptive-json` recognizes the requested shape `{"answer": N}` and otherwise accepts a JSON object.
+
+For a single recognized Python call with a named relative input, a successful complete read must match both the requested path and the returned path. The client binds the call ID to a digest of the delivered text. A different complete snapshot invalidates the evidence. This checks the observation without reopening a file. Unsupported expressions stay unverified. The evaluator only handles a small set of one-parameter integer expressions and never runs source code.
+
+| Field in `adaptive_metrics` | Meaning |
+|---|---|
+| `outcome` | Runtime completion or termination reason |
+| `formatPassed` | Last response matched the requested format |
+| `evidenceVerified` | Result of an applicable local arithmetic or artifact check |
+| `milestonesCompleted` | Number of successful ordered steps, including multiple calls in one turn |
+
+Absent verification fields mean no verdict. A well-formed wrong number can have `formatPassed=true` and `evidenceVerified=false`. Only an independent grader can assign a business pass. Tool batches containing milestones execute sequentially. Other batches retain the configured execution mode.
+
+For multi-document citation checks, declare `memo.json` in `artifacts` and include this entry in `checks`.
+
+```json
+{"kind":"legal_sources","file":"memo.json","documents":{"agreement.txt":["1"],"amendment.txt":["2"]}}
+```
+
+Each source uses lines such as `Page 1: Clause A: Payment is due within thirty days.`. The output's `citations` array must cover every listed source. Each entry needs `source`, `page`, `clause` and an exact `quote` of at least 12 characters. The check verifies attribution. Legal conclusions still require review.
+
 Minimal standalone catalog for a task that must produce a file
 
 ```json
@@ -255,6 +278,8 @@ Minimal standalone catalog for a task that must produce a file
 Run offline regression tests with `cargo test --locked --test harness_e2e adaptive_` and `cargo test --locked --test achl_prompt`. The CLI test uses a loopback scripted provider and a real workspace write.
 
 For a synthetic smoke test, build the release binary above and run `python -B benchmarks/adaptive/run.py --business --output smoke.json` with Python 3.12+. Add `--study --k 2 --mode parallel` or `--study --k 2 --mode sequential` for offline recursion with an adjacent `../harness2` checkout and its Python dependencies. Supply both `--api-url` and `--model` to replace the scripted solver. A failed grade returns 1 after writing results. See the [comparison and live runs](docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md).
+
+For seed S, the offline selector uses S+1 for proposals and S+2 through S+4 for paired validation. It requires all three candidate answers to pass and a gain in accuracy or lower total tokens at equal accuracy. A verified nominee therefore costs six extra solver runs per family. Only the final evaluation uses S for the selected workflow. The synthetic trajectory exposes up to 32 allowlisted tool names, success flags and a terminal outcome. Separate local grading reports still contain answers. Keep those reports out of learning exports.
 
 ## ACHL Opt-in Disposable Execution Profile
 

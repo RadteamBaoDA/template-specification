@@ -159,7 +159,7 @@
       "mã nguồn",
       "lập trình"
     ],
-    "workflow": "Reproduce the issue. For code evaluation, substitute each parameter with the supplied argument, keeping the operator order. When calculator is available, call it for the first subexpression after reading the source. Then use its result with the next literal and correct operator. Stop at the return value. For modifications inspect source, make a minimal change, run targeted tests and review the diff. Report unrun checks explicitly.",
+    "workflow": "Reproduce the issue. For code evaluation, substitute each parameter with the supplied argument, keeping the operator order. For modifications inspect source, make a minimal change, run targeted tests and review the diff. Report unrun checks explicitly.",
     "tools": [
       "read",
       "grep",

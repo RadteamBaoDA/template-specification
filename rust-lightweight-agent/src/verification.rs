@@ -1,4 +1,6 @@
 //! Pure local artifact checks. Never execute generated code or include artifact text in errors.
+mod facts;
+pub(crate) mod semantic;
 use crate::achl::{read_regular_bounded, validate_relative_path};
 
 use serde::Deserialize;
@@ -27,6 +29,10 @@ pub enum Check {
         file: String,
         source: String,
         pages: Vec<String>,
+    },
+    LegalSources {
+        file: String,
+        documents: BTreeMap<String, Vec<String>>,
     },
     OfficeCoverage {
         file: String,
@@ -69,6 +75,7 @@ impl Check {
             Self::ProfessionalTotals { source, .. }
             | Self::LegalPinpoint { source, .. }
             | Self::OfficeCoverage { source, .. } => vec![source],
+            Self::LegalSources { documents, .. } => documents.keys().map(String::as_str).collect(),
             Self::CodeBoundary { baseline, .. } => baseline.values().map(String::as_str).collect(),
             _ => vec![],
         }
@@ -81,6 +88,17 @@ impl Check {
                 output(report) && output(csv) && !report.eq_ignore_ascii_case(csv)
             }
             Self::LegalPinpoint { file, pages, .. } => output(file) && list_ok(pages),
+            Self::LegalSources { file, documents } => {
+                output(file)
+                    && (1..=8).contains(&documents.len())
+                    && documents.values().all(|pages| list_ok(pages))
+                    && documents
+                        .keys()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        == documents.len()
+            }
             Self::OfficeCoverage { file, .. } => output(file),
             Self::HtmlContent {
                 file,
@@ -134,6 +152,29 @@ impl Check {
                 pages,
                 ..
             } => pinpoint(&json(text(file)?)?, &source_text(root, source)?, pages)?,
+            Self::LegalSources { file, documents } => {
+                let memo = json(text(file)?)?;
+                let citations = memo["citations"]
+                    .as_array()
+                    .filter(|items| (1..=64).contains(&items.len()))
+                    .ok_or("legal_missing_or_excess_citations")?;
+                let mut grouped: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+                for cite in citations {
+                    let name = cite["source"]
+                        .as_str()
+                        .filter(|name| documents.contains_key(*name))
+                        .ok_or("legal_unknown_source")?;
+                    grouped.entry(name).or_default().push(cite);
+                }
+                for (name, pages) in documents {
+                    let entries = grouped.get(name.as_str()).ok_or("legal_missing_source")?;
+                    pinpoint(
+                        &serde_json::json!({"citations":entries}),
+                        &source_text(root, name)?,
+                        pages,
+                    )?;
+                }
+            }
             Self::OfficeCoverage { file, source } => {
                 office(text(file)?, &source_text(root, source)?)?
             }
@@ -497,6 +538,43 @@ mod tests {
         assert!(totals("TOTAL: 0.31", &csv, input).is_err());
     }
 
+    #[test]
+    fn multi_document_citations_require_all_sources_and_correct_attribution() {
+        let check: Check =
+            serde_json::from_value(json!({"kind":"legal_sources","file":"memo.json",
+            "documents":{"first.txt":["1"],"second.txt":["1"]}}))
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("multi-cite-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for (name, quote) in [
+            ("first.txt", "The minimum is 30 percent."),
+            ("second.txt", "The actual share is 27.3 percent."),
+        ] {
+            std::fs::write(root.join(name), format!("Page 1: Clause A: {quote}")).unwrap();
+        }
+        let first = json!({"source":"first.txt","page":"1","clause":"A","quote":"The minimum is 30 percent."});
+        let second = json!({"source":"second.txt","page":"1","clause":"A","quote":"The actual share is 27.3 percent."});
+        let verify = |citations: Value| {
+            check.verify(
+                &root,
+                &Files::from([(
+                    "memo.json".into(),
+                    json!({"citations":citations}).to_string().into_bytes(),
+                )]),
+            )
+        };
+        assert!(verify(json!([first, second])).is_ok());
+        assert!(verify(json!([first])).is_err());
+        let mut wrong = second.clone();
+        wrong["quote"] = first["quote"].clone();
+        assert!(verify(json!([first, wrong])).is_err());
+        wrong["source"] = json!("../other.txt");
+        assert!(verify(json!([first, second, wrong])).is_err());
+        for name in ["first.txt", "second.txt"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn legal_requires_quote_from_exact_permitted_clause() {
         let files = fixture("lab-pos-1");

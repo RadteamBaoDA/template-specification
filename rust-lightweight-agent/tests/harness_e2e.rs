@@ -3360,6 +3360,70 @@ fn adaptive_write(id: &str, path: &str, content: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn adaptive_milestones_follow_each_success_in_one_tool_batch() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-batch");
+    let catalog = tmp.path.join("catalog.json");
+    fs::write(
+        &catalog,
+        json!({"professional":{
+            "signals":["report"], "workflow":"Inspect both sources.", "lessons":[],
+            "tools":["read","ls"], "required":["read","ls"], "milestones":["read","ls","read"]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(tmp.path.join("a.txt"), "A").unwrap();
+    fs::write(tmp.path.join("b.txt"), "B").unwrap();
+    let calls: Vec<_> = [("read", "a.txt"), ("ls", "."), ("read", "b.txt")]
+        .iter()
+        .enumerate()
+        .map(|(index, (name, path))| {
+            json!({"index":index,"id":format!("c{index}"),"type":"function",
+            "function":{"name":name,"arguments":json!({"path":path}).to_string()}})
+        })
+        .collect();
+    let (url, rx) = start_mock_openai_server(vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":calls}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        done_turn(),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(Adaptive::from_file("auto", &catalog).unwrap()),
+        tool_execution_mode: ToolExecutionMode::Parallel,
+        selected_tools: vec!["read".into(), "ls".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    h.prompt("report", &mut provider, Some(tx), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 2);
+    let mut milestones = Vec::new();
+    let mut total = None;
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::AdaptiveProgress { stage, .. } if stage.starts_with("milestone_") => {
+                milestones.push(stage)
+            }
+            AgentEvent::AdaptiveMetrics {
+                milestones_completed,
+                ..
+            } => total = Some(milestones_completed),
+            _ => {}
+        }
+    }
+    assert_eq!(milestones, ["milestone_1", "milestone_2", "milestone_3"]);
+    assert_eq!(total, Some(3));
+}
+
+#[tokio::test]
 async fn adaptive_check_before_write_then_recheck_or_preserve_draft() {
     use rust_lightweight_agent::adaptive::Adaptive;
     for (file, correction, ok) in [
@@ -3461,3 +3525,226 @@ async fn adaptive_repeated_failed_calls_stop_and_request_a_new_strategy() {
             .contains("Change the arguments")
     );
 }
+
+fn semantic_config(flags: &str) -> HarnessConfig {
+    use rust_lightweight_agent::cli::{Command, parse_args};
+    let command = format!(
+        "run --api-url http://127.0.0.1:1234/v1 --model mock --adaptive auto --tools read,calculator {flags} task"
+    );
+    let Command::Run { harness, .. } = parse_args(
+        &command
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    harness
+}
+fn semantic_turn(text: &str) -> Vec<Value> {
+    vec![json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})]
+}
+#[tokio::test]
+async fn adaptive_semantic_pipeline_rechecks_a_targeted_repair() {
+    let tmp = TempDir::new("semantic-review");
+    let mut cfg = semantic_config(
+        "--task-analysis hybrid --semantic-verification required --max-analysis-calls 1 --max-verification-calls 2 --max-repair-attempts 1",
+    );
+    cfg.cwd = tmp.path.clone();
+    let proposal = json!({"primaryDomain":"legal","secondaryDomains":["office"],"intent":"verify","complexity":"high","inputs":["xlsx"],"deliverables":[],"requiredCapabilities":["calculator"],"verification":["numeric","coverage"]});
+    let verdict = json!({"claims":[{"id":0,"status":"supported","source":0,"quote":"27.3% < 30%"}],"covered":[0]});
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn(&proposal.to_string()),
+        semantic_turn("27.3% > 30%"),
+        semantic_turn("27.3% < 30%"),
+        semantic_turn(&verdict.to_string()),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    h.prompt(
+        "Check this record: 27.3% < 30%",
+        &mut provider,
+        Some(tx),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 4);
+    for i in [0, 2, 3] {
+        assert!(requests[i]["tools"].as_array().is_none_or(Vec::is_empty));
+    }
+    assert!(requests[1].to_string().contains("family=legal"));
+    assert!(requests[2].to_string().contains("NUMERIC_CONTRADICTION"));
+    let mut metrics = None;
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, AgentEvent::AdaptiveMetrics { .. }) {
+            metrics = Some(serde_json::to_value(ev).unwrap());
+        }
+    }
+    let m = metrics.unwrap();
+    assert_eq!(m["semantic"]["analysisCalls"], 1);
+    assert_eq!(m["semantic"]["verificationCalls"], 1);
+    assert_eq!(m["semantic"]["semanticVerified"], true);
+    assert_eq!(m["semantic"]["supported"], 1);
+    assert_eq!(m["requests"], 4);
+    assert_eq!(m["repairs"], 1);
+    assert!(!m.to_string().contains("27.3"));
+    assert!(m["semantic"]["businessPassed"].is_null());
+}
+#[tokio::test]
+async fn adaptive_semantic_required_rejects_unresolved_claims() {
+    let tmp = TempDir::new("semantic-reject");
+    let mut cfg = semantic_config("--semantic-verification required --max-repair-attempts 0");
+    cfg.cwd = tmp.path.clone();
+    let (url, _rx) = start_mock_openai_server(vec![
+        done_turn(),
+        semantic_turn(r#"{"claims":[{"id":0,"status":"unsupported"}],"covered":[0]}"#),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt(
+            "Check sources",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("UNSUPPORTED_CLAIM"), "{err}");
+}
+
+#[tokio::test]
+async fn adaptive_semantic_invalid_proposal_falls_back_without_grant() {
+    let tmp=TempDir::new("semantic-fallback");
+    let mut cfg=semantic_config("--task-analysis hybrid --semantic-verification off");
+    cfg.cwd=tmp.path.clone();
+    let proposal=json!({"primaryDomain":"code","secondaryDomains":[],"intent":"modify","complexity":"high","inputs":[],"deliverables":[],"requiredCapabilities":["bash"],"verification":[]});
+    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&proposal.to_string()),done_turn()]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    let (tx,mut events)=mpsc::unbounded_channel();
+    h.prompt("Please help me with this decision",&mut provider,Some(tx),CancellationToken::new()).await.unwrap();
+    let requests=rx.await.unwrap();
+    assert!(requests[1].to_string().contains("family=general"));
+    assert!(!requests[1]["tools"].to_string().contains("bash"));
+    let mut rejected=false;
+    while let Some(ev)=events.recv().await{
+        if let AgentEvent::AdaptiveMetrics{semantic:Some(stats),..}=ev{
+            rejected=stats.failure_codes.contains(&"INVALID_TASK_SPEC".into());
+            assert_eq!(stats.semantic_verified,None);
+        }
+    }
+    assert!(rejected);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_auto_keeps_simple_tasks_on_fast_path() {
+    let tmp=TempDir::new("semantic-fast");
+    let mut cfg=semantic_config("--task-analysis hybrid --semantic-verification auto");
+    cfg.cwd=tmp.path.clone();
+    let (url,rx)=start_mock_openai_server(vec![done_turn()]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    h.prompt("Hello",&mut provider,None,CancellationToken::new()).await.unwrap();
+    assert_eq!(rx.await.unwrap().len(),1);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_missing_budget_does_not_accept_unchecked_output() {
+    let tmp=TempDir::new("semantic-budget");
+    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 0");
+    cfg.cwd=tmp.path.clone();
+    let (url,rx)=start_mock_openai_server(vec![done_turn()]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    let err=h.prompt("Verify the report",&mut provider,None,CancellationToken::new()).await.unwrap_err();
+    assert!(err.contains("VERIFICATION_BUDGET"));
+    assert_eq!(rx.await.unwrap().len(),1);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_reads_two_sources_and_refuses_conflicting_claim() {
+    let tmp=TempDir::new("semantic-evidence");
+    let mut cfg=semantic_config("--semantic-verification required --max-repair-attempts 0");
+    cfg.cwd=tmp.path.clone();
+    fs::write(tmp.path.join("first.txt"),"notice: 30 days").unwrap();
+    fs::write(tmp.path.join("second.txt"),"notice: 60 days").unwrap();
+    let read=|path:&str| vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":path,"type":"function","function":{"name":"read","arguments":json!({"path":path}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    ];
+    let (url,rx)=start_mock_openai_server(vec![read("first.txt"),read("second.txt"),semantic_turn("notice: 30 days")]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    let err=h.prompt("Read first.txt and second.txt. Review contract notice.",&mut provider,None,CancellationToken::new()).await.unwrap_err();
+    assert!(err.contains("SOURCE_CONFLICT"),"{err}");
+    assert_eq!(rx.await.unwrap().len(),3);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_invalid_review_is_not_repaired_or_accepted() {
+    let tmp=TempDir::new("semantic-invalid");
+    let mut cfg=semantic_config("--semantic-verification required");
+    cfg.cwd=tmp.path.clone();
+    let (url,rx)=start_mock_openai_server(vec![done_turn(),semantic_turn(r#"{"claims":[],"claims":[],"covered":[0]}"#)]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    let err=h.prompt("Check this",&mut provider,None,CancellationToken::new()).await.unwrap_err();
+    assert!(err.contains("INVALID_RESPONSE"));
+    assert_eq!(rx.await.unwrap().len(),2);
+}
+
+#[test]
+fn adaptive_semantic_flags_require_opt_in_and_enforce_limits() {
+    use rust_lightweight_agent::cli::parse_args;
+    for flags in ["--task-analysis hybrid","--adaptive auto --task-analysis anything","--adaptive auto --max-analysis-calls 2","--adaptive auto --max-repair-attempts 2","--adaptive auto --max-verification-calls 4","--adaptive auto --semantic-verification yes"] {
+        let cmd=format!("run --api-url http://127.0.0.1:1234/v1 {flags} task");
+        assert!(parse_args(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>()).is_err(),"{flags}");
+    }
+}
+
+
+#[tokio::test]
+async fn adaptive_semantic_large_answer_is_checked_in_bounded_groups() {
+    let tmp=TempDir::new("semantic-groups");
+    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 2");
+    cfg.cwd=tmp.path.clone();
+    let answer=(0..17).map(|i|format!("Item {i} is covered")).collect::<Vec<_>>().join("\n");
+    let verdict=|count:usize|semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":"all items are covered"})).collect::<Vec<_>>(),"covered":[0]}).to_string());
+    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&answer),verdict(16),verdict(1)]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    h.prompt("Confirm all items are covered",&mut provider,None,CancellationToken::new()).await.unwrap();
+    assert_eq!(rx.await.unwrap().len(),3);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_corrects_only_the_agent_written_artifact() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp=TempDir::new("semantic-artifact");
+    let path=tmp.path.join("catalog.json");
+    fs::write(&path,json!({"legal":{"signals":["legal"],"workflow":"write memo","required":["write"],"tools":["write"],"lessons":[],"artifacts":["memo.txt"],"repair":true}}).to_string()).unwrap();
+    let mut cfg=semantic_config("--semantic-verification required");
+    let mut adaptive=Adaptive::from_file("auto",&path).unwrap();
+    adaptive.options=cfg.adaptive.take().unwrap().options;
+    cfg.adaptive=Some(adaptive);
+    cfg.selected_tools=vec!["write".into()];
+    cfg.cwd=tmp.path.clone();
+    let report=json!({"claims":[{"id":0,"status":"supported","source":0,"quote":"memo"},{"id":1,"status":"supported","source":0,"quote":"27.3% < 30%"}],"covered":[0]});
+    let (url,rx)=start_mock_openai_server(vec![adaptive_write("one","memo.txt","27.3% > 30%"),done_turn(),adaptive_write("two","memo.txt","27.3% < 30%"),done_turn(),semantic_turn(&report.to_string())]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    h.prompt("Legal memo on 27.3% < 30%",&mut provider,None,CancellationToken::new()).await.unwrap();
+    assert_eq!(rx.await.unwrap().len(),5);
+    assert_eq!(fs::read_to_string(tmp.path.join("memo.txt")).unwrap(),"27.3% < 30%");
+}
+

@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from run import ROOT, CATALOG, FAMILIES, execute, fixture, grade
+from run import ROOT, CATALOG, FAMILIES, completed, execute, fixture, grade
 
 # Harness² imports fcntl only for the per-task summary file. On Windows,
 # use a byte-range lock on the same lock file for this standalone runner.
@@ -119,7 +119,7 @@ class Editor(Proposer):
                 probes = sorted((context / "pool").iterdir())
                 for probe in (reversed(probes) if index else probes):
                     trajectory = (probe / "rollout.md").read_text(encoding="utf-8")
-                    if "[ACTION] read input.txt" in trajectory and "[OBSERVATION]" in trajectory:
+                    if "[ACTION] read ok" in trajectory and "[OBSERVATION] completed" in trajectory:
                         lines.extend((probe / "harness" / PROMPT).read_text(encoding="utf-8").splitlines())
                 lines.append("Verify the requested field against the source.")
             path.write_text("\n".join(dict.fromkeys(lines)), encoding="utf-8")
@@ -157,9 +157,17 @@ class RustAgentSubstrate:
 
     def read_trajectory(self, stream_path, *, obs_trunc, max_chars, args_trunc=400):
         result = json.loads(stream_path.read_bytes())
-        action = "[ACTION] read input.txt\n" if result["reads"] else ""
-        observation = "[OBSERVATION] " + result["answer"][:obs_trunc] if result["answer"] else ""
-        return (action + observation)[:max_chars]
+        lines = []
+        for step in result.get("trace", [])[:32]:
+            if step.get("tool") in ("read", "calculator"):
+                status = "ok" if step.get("ok") is True else "failed"
+                lines.append(f"[ACTION] {step['tool']} {status}")
+        metrics = result.get("metrics") or {}
+        outcome = metrics.get("outcome")
+        if outcome not in ("completed", "incomplete", "cancelled", "capacity", "turn_limit", "failed"):
+            outcome = "unknown"
+        lines.append("[OBSERVATION] " + outcome[:obs_trunc])
+        return "\n".join(lines)[:max_chars]
 
 
 class Adapter:
@@ -229,20 +237,29 @@ class Adapter:
 
     def deliverable_text(self, run_dir):
         result = json.loads((run_dir/"stream.json").read_bytes())
-        return result["answer"] if result["exit"] == 0 else ""
+        return result["answer"] if completed(result) else ""
 
     def deliverable_files(self, run_dir):
         return {"answer.txt": self.deliverable_text(run_dir)}
 
 
-def improves(base, candidate, target, family):
-    """Require a correct validation run and a measurable gain over a working base."""
-    if target is None or base["exit"] != 0 or not grade(candidate, target, family):
+def promote_candidate(samples, family):
+    """Require three distinct development inputs, no regressions and a measured gain."""
+    if len({s["seed"] for s in samples}) != len(samples) or len(samples) < 3:
         return False
-    if not grade(base, target, family):
-        return True
-    return (type(candidate["tokens"]) is int and type(base["tokens"]) is int
-            and 0 < candidate["tokens"] < base["tokens"])
+    accuracy_gain = False
+    savings = 0
+    known_cost = True
+    for sample in samples:
+        base, candidate, target = sample["base"], sample["candidate"], sample["target"]
+        if target is None or not completed(base) or not grade(candidate, target, family):
+            return False
+        accuracy_gain |= not grade(base, target, family)
+        if all(type(r["tokens"]) is int and r["tokens"] > 0 for r in (base, candidate)):
+            savings += base["tokens"] - candidate["tokens"]
+        else:
+            known_cost = False
+    return accuracy_gain or (known_cost and savings > 0)
 
 
 def study(args, url):
@@ -265,15 +282,15 @@ def study(args, url):
             # the evaluation fixture when no nominee matches the public development input.
             verified = getattr(editor, "source_match", False)
             nominee = adapter.runs[proposed][1]
-            validation = None
-            promote = False
+            validation = []
             if verified:
-                question, data, _ = fixture(family, args.seed + 2)
-                target = source_value(family, question, data)
-                base = execute(args, url, question, data, CATALOG)
-                candidate = execute(args, url, question, data, nominee)
-                promote = improves(base, candidate, target, family)
-                validation = dict(seed=args.seed + 2, base=base, candidate=candidate, promoted=promote)
+                for seed in range(args.seed + 2, args.seed + 5):
+                    question, data, _ = fixture(family, seed)
+                    target = source_value(family, question, data)
+                    base = execute(args, url, question, data, CATALOG)
+                    candidate = execute(args, url, question, data, nominee)
+                    validation.append(dict(seed=seed, base=base, candidate=candidate, target=target))
+            promote = promote_candidate(validation, family)
             catalog = nominee if promote else CATALOG
             prompt, source, expected = fixture(family, args.seed)
             final = execute(args, url, prompt, source, catalog)
@@ -281,7 +298,7 @@ def study(args, url):
             probes = {name: dict(**run, workflow_sha256=digest, passed=grade(run, reference, family))
                       for name, (run, _, digest) in sorted(adapter.runs.items())}
             rows.append(dict(family=family, k=args.k, mode=args.mode, proposed=proposed,
-                             selected=proposed if promote else "base", development=probes, validation=validation,
+                             selected=proposed if promote else "base", development=probes, validation=validation, promoted=promote,
                              development_source_match=verified,
                              workflow=json.loads(catalog.read_bytes())[family]["workflow"],
                              passed=grade(final, expected, family), **final))

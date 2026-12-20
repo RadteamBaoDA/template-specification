@@ -128,9 +128,23 @@ def execute(args, url, prompt, source, catalog=None, timeout=None):
     routes = [e["family"] for e in events if e["type"] == "adaptive_progress"]
     metrics = next((e for e in events if e["type"]=="adaptive_metrics"), None)
     calculations = sum(e["type"]=="tool_execution_end" and e["toolName"]=="calculator" and not e["isError"] for e in events)
-    return dict(calculations=calculations, metrics=metrics, exit=status, ms=duration, turns=len(messages), reads=len(reads),
+    # Only retain actions from the synthetic allowlist. No arguments, paths, IDs or tool outputs.
+    trace = [{"tool": e["toolName"], "ok": not e["isError"]}
+             for e in events if e["type"] == "tool_execution_end"
+             and e.get("toolName") in ("read", "calculator")][:32]
+    return dict(calculations=calculations, metrics=metrics, trace=trace, exit=status, ms=duration, turns=len(messages), reads=len(reads),
                 route=routes[0] if routes else None, answer=answer,
                 tokens=sum(u["totalTokens"] for u in usage) if complete else None)
+
+
+def completed(result):
+    metrics = result.get("metrics")
+    if result["exit"] != 0:
+        return False
+    if metrics is None:
+        return result["route"] is None
+    return (metrics.get("outcome") == "completed" and metrics.get("formatPassed", True) is True
+            and metrics.get("evidenceVerified", True) is True)
 
 
 def grade(result, expected, route):
@@ -138,7 +152,7 @@ def grade(result, expected, route):
         value = json.loads(result["answer"], object_pairs_hook=lambda pairs: pairs)
     except ValueError:
         return False
-    return (result["exit"] == 0 and result["reads"] > 0 and result["route"] == route
+    return (completed(result) and result["reads"] > 0 and result["route"] == route
             and value == [("answer", expected)] and type(value[0][1]) is int)
 
 

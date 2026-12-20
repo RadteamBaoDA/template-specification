@@ -103,6 +103,8 @@ pub struct AgentToolResult {
 )]
 pub enum AgentEvent {
     AdaptiveSelection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_spec: Option<crate::adaptive::semantic::TaskSpec>,
         analysis: crate::adaptive::Analysis,
         revision: String,
         active: usize,
@@ -110,7 +112,15 @@ pub enum AgentEvent {
         steps: Vec<String>,
     },
     AdaptiveMetrics {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantic: Option<crate::adaptive::semantic::Metrics>,
         outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format_passed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_verified: Option<bool>,
+        #[serde(default)]
+        milestones_completed: usize,
         requests: usize,
         tool_calls: usize,
         tool_errors: usize,

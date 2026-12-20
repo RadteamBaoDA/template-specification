@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::adaptive::activity::AdaptiveActivity;
 use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
 use crate::agent::events::EventStream;
 use crate::agent::hooks::{HookEvent, Hooks, MAX_STOP_CONTINUATIONS};
@@ -1867,6 +1868,8 @@ impl Harness {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
+        let started_at = Instant::now();
+        let mut activity = AdaptiveActivity::default();
         let adaptive = if let Some(cfg) = &self.config.adaptive {
             let prompts = match &entry {
                 LoopEntry::Prompt(messages) => messages,
@@ -1890,12 +1893,47 @@ impl Harness {
                     _ => None,
                 })
                 .unwrap_or_default();
-            Some(cfg.select(
+            activity.semantic_enabled = cfg.options.enabled();
+            if cfg.options.hybrid
+                && let Some(tx) = &events_tx
+            {
+                let _ = tx.send(AgentEvent::AdaptiveProgress {
+                    family: "general".into(),
+                    stage: "analyzing".into(),
+                    compact: false,
+                    lesson: false,
+                });
+            }
+            let mut aux = crate::adaptive::semantic::Auxiliary {
+                provider,
+                model: &self.config.model.id,
+                window: self.config.context_window,
+                usage: &mut self.usage,
+                cancel: &cancel,
+            };
+            let (analysis, checks) = cfg
+                .analyze_task(
+                    input,
+                    &mut aux,
+                    &self.registry.selected_names(),
+                    &mut activity.semantic,
+                )
+                .await;
+            if cancel.is_cancelled() {
+                return Err("Operation aborted".into());
+            }
+            let plan = cfg.compose(
                 input,
                 &self.config.model.id,
                 self.config.context_window,
                 &self.registry,
-            )?)
+                analysis,
+                checks,
+            )?;
+            if plan.verify_semantics {
+                activity.review.set_task(input);
+            }
+            Some(plan)
         } else {
             None
         };
@@ -1953,7 +1991,7 @@ impl Harness {
         let checkpoint_header = self.session_header();
         let mut host = HarnessLoopHost {
             adaptive: adaptive.as_ref(),
-            activity: Default::default(),
+            activity,
             repair_pending: None,
             repairing: false,
             config: &self.config,
@@ -1968,7 +2006,7 @@ impl Harness {
             provider,
             events_tx,
             cancel: run_cancel,
-            started_at: Instant::now(),
+            started_at,
             queues: self.queues.clone(),
             usage: &mut self.usage,
             turns: &mut self.turns,
@@ -2000,6 +2038,7 @@ impl Harness {
         if let Some(plan) = &adaptive {
             host.emit(plan.progress("selected"))?;
             host.emit(AgentEvent::AdaptiveSelection {
+                task_spec: plan.spec.clone(),
                 analysis: plan.analysis.clone(),
                 revision: plan.revision.clone(),
                 steps: plan.steps.clone(),
@@ -2094,48 +2133,6 @@ enum LoopEntry {
     Continue,
 }
 
-#[derive(Default)]
-struct AdaptiveActivity {
-    source_reads: usize,
-    read_value: Option<i128>,
-    requests: usize,
-    tool_calls: usize,
-    tool_errors: usize,
-    compressed: usize,
-    checks: usize,
-    failures: BTreeSet<String>,
-    milestone: usize,
-    repeated: usize,
-    written: BTreeMap<String, String>,
-    draft: Option<BTreeMap<String, Vec<u8>>>,
-    attempted: bool,
-}
-
-impl AdaptiveActivity {
-    fn key(name: &str, args: &Fields) -> String {
-        crate::achl::sha256_hex(&serde_json::to_vec(&(name, args)).unwrap_or_default())
-    }
-    fn metrics(
-        &self,
-        outcome: &str,
-        repairing: bool,
-        retried: bool,
-        started: Instant,
-    ) -> AgentEvent {
-        AgentEvent::AdaptiveMetrics {
-            outcome: outcome.to_owned(),
-            requests: self.requests,
-            tool_calls: self.tool_calls,
-            tool_errors: self.tool_errors,
-            retries: usize::from(retried),
-            repairs: usize::from(repairing),
-            checks: self.checks,
-            compressed_observations: self.compressed,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        }
-    }
-}
-
 struct HarnessLoopHost<'a, P: ModelProvider> {
     adaptive: Option<&'a crate::adaptive::Plan>,
     activity: AdaptiveActivity,
@@ -2187,6 +2184,7 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
 
 impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
+        let mut progress = None;
         match &event {
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
@@ -2203,8 +2201,17 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             AgentEvent::ToolExecutionEnd {
                 tool_call_id,
                 is_error,
+                tool_name,
                 ..
             } => {
+                if let Some(plan) = self.adaptive
+                    && !self.repairing
+                    && let Some(index) =
+                        self.activity
+                            .advance(&plan.milestones, tool_name, *is_error)
+                {
+                    progress = Some(plan.progress(&format!("milestone_{index}")));
+                }
                 self.activity.tool_calls += 1;
                 self.activity.tool_errors += usize::from(*is_error);
                 self.pending_tool_calls.remove(tool_call_id);
@@ -2256,6 +2263,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         }
         if let Some(tx) = &self.events_tx {
             let _ = tx.send(event);
+            if let Some(step) = progress {
+                let _ = tx.send(step);
+            }
         }
         Ok(())
     }
@@ -2281,7 +2291,9 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     }
 
     fn is_tool_sequential(&self, name: &str) -> bool {
-        self.registry.tool_is_sequential(name)
+        self.adaptive
+            .is_some_and(|p| p.milestones.iter().any(|step| step == name))
+            || self.registry.tool_is_sequential(name)
     }
 
     fn canonical_tool_name(&self, name: &str) -> Option<String> {
@@ -2488,14 +2500,36 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             }
             return Ok(None);
         }
+        let patch =
+            post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await;
         if let Some(plan) = self.adaptive {
-            if !is_error && tool_call.name == "read" {
-                self.activity.source_reads += 1;
-                self.activity.read_value = if self.activity.source_reads == 1 {
-                    plan.check_read(result)
-                } else {
-                    None
-                };
+            let is_error = is_error || patch.as_ref().and_then(|p| p.is_error).unwrap_or(false);
+            if plan.verify_semantics
+                && !is_error
+                && matches!(
+                    tool_call.name.as_str(),
+                    "read"
+                        | "xlsx_read"
+                        | "pdf_extract"
+                        | "html_extract"
+                        | "csv_aggregate"
+                        | "calculator"
+                        | "citation_check"
+                )
+                && patch
+                    .as_ref()
+                    .is_none_or(|p| p.content.is_none() && p.details.is_none())
+            {
+                self.activity.review.observe(result);
+            }
+            if !is_error
+                && tool_call.name == "read"
+                && patch
+                    .as_ref()
+                    .is_none_or(|p| p.content.is_none() && p.details.is_none())
+            {
+                self.activity
+                    .observe_read(plan, &tool_call.id, args, result);
             }
             if is_error {
                 self.activity
@@ -2513,7 +2547,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     .insert(path.into(), crate::achl::sha256_hex(text.as_bytes()));
             }
         }
-        Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
+        Ok(patch)
     }
 
     async fn execute(
@@ -3913,11 +3947,6 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 self.emit(plan.progress("repeated_failure"))?;
                 return Err("incomplete: repeated failed action".into());
             }
-            if !self.repairing && let Some(next)=plan.milestones.get(self.activity.milestone)
-                && tools.iter().any(|tool|matches!(tool,Message::ToolResult{is_error:false,tool_name,..} if tool_name==next)){
-                self.activity.milestone+=1;
-                self.emit(plan.progress(&format!("milestone_{}",self.activity.milestone)))?;
-            }
             if self.repairing
                 && !tools.is_empty()
                 && (self.activity.draft.is_none()
@@ -3942,12 +3971,15 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                     }
                 })?;
                 self.activity.checks += 1;
-                let exhausted = self
-                    .config
-                    .max_turns
-                    .is_some_and(|limit| self.turn_count_this_run + 1 >= limit);
+                let exhausted = plan.options.repairs == 0
+                    || self
+                        .config
+                        .max_turns
+                        .is_some_and(|limit| self.turn_count_this_run + 1 >= limit);
                 if let Err(err) = plan.verify(root, &draft) {
+                    self.activity.evidence_verified = Some(false);
                     let can_repair = plan.repair
+                        && plan.options.repairs > 0
                         && !self.repairing
                         && err != "source_changed"
                         && !self
@@ -3968,7 +4000,54 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                     self.emit(plan.progress("artifact_repair"))?;
                     return Ok(Decision::Default);
                 }
+                if let Err(err) = self.activity.check_source(plan) {
+                    self.activity.evidence_verified = Some(false);
+                    self.emit(plan.progress("incomplete"))?;
+                    return Err(err);
+                }
                 let failure = plan.check(content, self.activity.read_value).err();
+                self.activity.record_validation(plan, failure);
+                let failure = failure.map(|error| error.reason());
+                if failure.is_none() && plan.verify_semantics {
+                    self.emit(plan.progress("semantic_check"))?;
+                    let mut aux = crate::adaptive::semantic::Auxiliary {
+                        provider: self.provider,
+                        model: &self.config.model.id,
+                        window: self.config.context_window,
+                        usage: self.usage,
+                        cancel: &self.cancel,
+                    };
+                    let stats = &mut self.activity.semantic;
+                    let limit = plan.options.verification_calls.min(3);
+                    let review = self
+                        .activity
+                        .review
+                        .verify(
+                            &mut aux,
+                            stats,
+                            limit,
+                            content,
+                            &draft,
+                            &self.activity.written,
+                        )
+                        .await;
+                    stats.semantic_verified = Some(review.is_ok());
+                    if let Err(problem) = review {
+                        stats.code(problem.code);
+                        if !self.repairing
+                            && !exhausted
+                            && problem.repairable()
+                            && stats.verification_calls < limit
+                            && draft.is_empty()
+                        {
+                            self.repair_pending = Some(problem.hint());
+                            self.emit(plan.progress("repair"))?;
+                            return Ok(Decision::Default);
+                        }
+                        self.emit(plan.progress("incomplete"))?;
+                        return Err(format!("incomplete: {}", problem.code));
+                    }
+                }
                 let stage = match failure {
                     None => "response_format_passed",
                     Some(_) if self.repairing || exhausted => "incomplete",
@@ -3980,7 +4059,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 {
                     return Err(format!("incomplete: {reason}"));
                 }
-                self.repair_pending = failure.map(|reason| match self.activity.read_value {
+                self.repair_pending = failure.map(|reason| match self.activity.read_value.or(plan.verified_integer) {
                     Some(value) => format!(
                         "{reason}. Local checked evaluation of the read function returned {value}"
                     ),

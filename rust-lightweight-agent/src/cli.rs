@@ -118,6 +118,11 @@ COMMON HARNESS OPTIONS:
   --adaptive-catalog <FILE>    Trusted workflow JSON (requires --adaptive)
   --adaptive-sha256 <HEX>      Pin the selected catalog bytes
   --adaptive-fallback          Use built-in workflows only for an absent local catalog
+  --task-analysis <MODE>       local (default) or hybrid, requires --adaptive
+  --semantic-verification <MODE> off (default), auto or required
+  --max-analysis-calls <N>     0 or 1 per run (default 1)
+  --max-verification-calls <N> 0 to 3 per run (default 3)
+  --max-repair-attempts <N>    0 or 1 per run (default 1)
   --adaptive-json              Require a JSON object, allow one tool-free correction
   --append-system-prompt <TXT> Append text to system prompt
   --tools <LIST>               Comma-separated tools (read,bash,powershell,edit,write,grep,find,ls,update_plan,tool_search,delegate_agent)
@@ -531,6 +536,7 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
     let mut pin = None;
     let mut fallback = false;
     let mut adaptive_json = false;
+    let mut semantic: Option<crate::adaptive::semantic::Options> = None;
     let mut permission_explicit = false;
     let mut trust_explicit = false;
     let mut harness = HarnessConfig::default();
@@ -766,6 +772,14 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                 fallback = true;
                 i += 1;
             }
+            flag @ ("--task-analysis"
+            | "--semantic-verification"
+            | "--max-analysis-calls"
+            | "--max-verification-calls"
+            | "--max-repair-attempts") => {
+                semantic.get_or_insert_default().configure(flag, next(i)?)?;
+                i += 2;
+            }
             "--adaptive-json" => {
                 adaptive_json = true;
                 i += 1;
@@ -1000,8 +1014,14 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
             None => crate::adaptive::Adaptive::new(&mode)?,
         };
         cfg.require_json = adaptive_json;
+        cfg.options = semantic.unwrap_or_default();
         harness.adaptive = Some(cfg);
-    } else if adaptive_path.is_some() || adaptive_json || pin.is_some() || fallback {
+    } else if semantic.is_some()
+        || adaptive_path.is_some()
+        || adaptive_json
+        || pin.is_some()
+        || fallback
+    {
         return Err("adaptive options require --adaptive".into());
     }
     Ok(CommonOptions {
