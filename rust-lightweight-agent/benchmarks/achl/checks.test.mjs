@@ -1405,13 +1405,13 @@ export const PI = 3.14;
   });
 });
 
-test("E H6: unsupported shapes (class, callback, object with methods, in-place mutation, child_process) fail (CODE_REGRESSION) in code.tests_workspace even when the assertions pass", async () => {
+test("E H6: shapes the channel still cannot carry (Proxy, symbol, promise-returning callback, class instance passed in, child_process) fail (CODE_REGRESSION) even when the assertions pass", async () => {
   const cases = {
-    class: ["export class Stack {}\n", "import { Stack } from './lib.mjs';\ntest('s', () => { assert.ok(new Stack()); });\n"],
-    callback: ["export const map = (a, f) => a.map(f);\n", "import { map } from './lib.mjs';\ntest('m', () => assert.deepEqual(map([1, 2], (x) => x * 2), [2, 4]));\n"],
-    "object with methods": ["export const mk = () => ({ a: 1, f() { return 1; } });\n", "import { mk } from './lib.mjs';\ntest('o', () => assert.equal(mk().f(), 1));\n"],
-    "in-place mutation": ["export const sortInPlace = (a) => { a.sort(); };\n", "import { sortInPlace } from './lib.mjs';\ntest('s', () => { const a = [3, 1, 2]; sortInPlace(a); assert.deepEqual(a, [1, 2, 3]); });\n"],
-    "child_process": ["export const x = 1;\n", "import { execFileSync } from 'node:child_process';\nimport './lib.mjs';\ntest('c', () => { execFileSync(process.execPath, ['-e', '0']); });\n"],
+    "Proxy result": ["export const mk = () => new Proxy({}, { get: () => 1 });\n", "import { mk } from './lib.mjs';\ntest('p', () => assert.ok(mk()));\n"],
+    "symbol argument": ["export const id = (s) => 1;\n", "import { id } from './lib.mjs';\ntest('s', () => assert.equal(id(Symbol('x')), 1));\n"],
+    "promise-returning callback": ["export const run = (f) => { f(); return 1; };\n", "import { run } from './lib.mjs';\ntest('a', () => assert.equal(run(async () => 1), 1));\n"],
+    "class instance passed in": ["export const touch = (o) => 1;\n", "import { touch } from './lib.mjs';\nclass P { m() {} }\ntest('c', () => assert.equal(touch(new P()), 1));\n"],
+    child_process: ["export const x = 1;\n", "import { execFileSync } from 'node:child_process';\nimport './lib.mjs';\ntest('c', () => { execFileSync(process.execPath, ['-e', '0']); });\n"],
   };
   for (const [label, [lib, body]] of Object.entries(cases)) {
     await withTempDir(async (dir) => {
@@ -1475,11 +1475,225 @@ test("E I3: a throwing cleanup never replaces the verdict; a surviving uid (afte
 });
 
 test("E H7: the same unsupported shape under a pinned code.tests is a fail that names it", async () => {
-  const suite = `${SUITE}import { Stack } from "./impl.mjs";\ntest("s", () => { assert.ok(new Stack()); });\n`;
-  const r = await verdictOf("export class Stack {}\n", suite, pinned(suite));
+  const suite = `${SUITE}import { mk } from "./impl.mjs";\ntest("s", () => { assert.ok(mk()); });\n`;
+  const r = await verdictOf("export const mk = () => new Proxy({}, {});\n", suite, pinned(suite));
   assert.equal(r.verdict, "fail", r.detail);
   assert.equal(r.errorCode, "CODE_REGRESSION");
-  assert.match(r.detail, /unsupported/);
+  assert.match(r.detail, /unsupported|cannot carry/);
+});
+
+// --- fx-codetests: tagged-JSON wire format, callbacks, handles, in-place mutation, live bindings ---
+
+const wsRun = (lib, body, extra = {}) =>
+  withTempDir(async (dir) => {
+    put(dir, "in/u.test.mjs", `${SUITE}${body}`);
+    put(dir, "lib.mjs", lib);
+    return one(dir, "code.tests_workspace", extra);
+  });
+const RAW = `import fs from "node:fs";
+const fr = (b) => { const h = Buffer.alloc(4); h.writeUInt32LE(b.length); fs.writeSync(3, Buffer.concat([h, b])); };
+const J = (o) => fr(Buffer.from(JSON.stringify(o)));
+`;
+
+test("F1: callbacks (map, comparator, event handlers, reduce) cross; a wrong implementation still fails", async () => {
+  const lib = `export const map = (a, f) => a.map(f);
+export const sortBy = (a, cmp) => [...a].sort(cmp);
+const hs = [];
+export const on = (f) => { hs.push(f); };
+export const emit = (x) => hs.map((h) => h(x));
+export const reduce = (a, f, init) => a.reduce(f, init);
+`;
+  const body = `import { map, sortBy, on, emit, reduce } from './lib.mjs';
+test('map', () => assert.deepEqual(map([1, 2, 3], (x) => x * 2), [2, 4, 6]));
+test('sort', () => assert.deepEqual(sortBy([3, 1, 2], (a, b) => a - b), [1, 2, 3]));
+test('reduce', () => assert.equal(reduce([1, 2, 3], (s, x) => s + x, 10), 16));
+test('handlers', () => { const seen = []; on((x) => { seen.push(x); return x + 1; }); assert.deepEqual(emit(5), [6]); assert.deepEqual(seen, [5]); });
+`;
+  const ok = await wsRun(lib, body, { minTests: 4 });
+  assert.equal(ok.verdict, "pass", ok.detail);
+  const bad = await wsRun(lib.replace("a.map(f)", "a"), body, { minTests: 4 });
+  assert.equal(bad.verdict, "fail", bad.detail);
+});
+
+test("F2: re-entrancy: a callback may call the code host again, to a bounded depth", async () => {
+  const lib = "export const apply = (f) => f();\nexport const add = (a, b) => a + b;\n";
+  const body = `import { apply, add } from './lib.mjs';
+const deep = (n) => (n === 0 ? 0 : apply(() => deep(n - 1) + 1));
+test('nested add', () => assert.equal(apply(() => add(1, 2)), 3));
+test('depth 5', () => assert.equal(deep(5), 5));
+`;
+  const r = await wsRun(lib, body, { minTests: 2 });
+  assert.equal(r.verdict, "pass", r.detail);
+});
+
+test("F3: classes and instances with methods: new, methods, getters/setters, statics, private fields, instanceof, objects with methods", async () => {
+  const lib = `export class Stack {
+  #a = [];
+  constructor(label) { this.label = label ?? "s"; }
+  push(v) { this.#a.push(v); return this; }
+  pop() { if (!this.#a.length) throw new RangeError("empty"); return this.#a.pop(); }
+  get size() { return this.#a.length; }
+  set tag(v) { this._tag = v; }
+  get tag() { return this._tag; }
+  static of(...xs) { const s = new Stack(); xs.forEach((x) => s.push(x)); return s; }
+}
+export const mk = () => ({ n: 1, inc() { return ++this.n; } });
+export default { add(a, b) { return a + b; } };
+`;
+  const body = `import { Stack, mk } from './lib.mjs';
+import obj from './lib.mjs';
+test('class', () => {
+  const s = new Stack('k');
+  assert.equal(s.label, 'k');
+  s.push(1).push(2);
+  assert.equal(s.size, 2);
+  assert.equal(s.pop(), 2);
+  s.tag = 't';
+  assert.equal(s.tag, 't');
+  assert.throws(() => new Stack().pop(), { name: 'RangeError', message: 'empty' });
+  assert.equal(Stack.of(1, 2, 3).size, 3);
+});
+test('instanceof', () => { assert.ok(new Stack() instanceof Stack); assert.ok(!({} instanceof Stack)); });
+test('object with methods', () => { const o = mk(); assert.equal(o.inc(), 2); assert.equal(o.inc(), 3); assert.equal(o.n, 3); assert.deepEqual(Object.keys(o).sort(), ['inc', 'n']); });
+test('default object', () => assert.equal(obj.add(1, 2), 3));
+`;
+  const r = await wsRun(lib, body, { minTests: 4 });
+  assert.equal(r.verdict, "pass", r.detail);
+  const bad = await wsRun(lib.replace("return this;", "return undefined;"), body, { minTests: 4 });
+  assert.equal(bad.verdict, "fail", bad.detail);
+});
+
+test("F4: in-place mutation of arguments is copied back into the caller's originals (arrays, nested objects, Map, typed arrays)", async () => {
+  const lib = `export const sortInPlace = (a) => { a.sort((x, y) => x - y); };
+export const bump = (o) => { o.n++; o.list.push(o.n); o.inner.k = "z"; delete o.gone; };
+export const fillMap = (m) => { m.set("a", 1); };
+export const fill = (b) => { b.fill(7); };
+export const pure = (a) => [...a].sort((x, y) => x - y);
+`;
+  const body = `import { sortInPlace, bump, fillMap, fill, pure } from './lib.mjs';
+test('array', () => { const a = [3, 1, 2]; sortInPlace(a); assert.deepEqual(a, [1, 2, 3]); });
+test('nested', () => { const inner = { k: 'a' }; const o = { n: 1, list: [], inner, gone: true }; bump(o); assert.equal(o.n, 2); assert.deepEqual(o.list, [2]); assert.equal(inner.k, 'z'); assert.ok(!('gone' in o)); });
+test('map and typed array', () => { const m = new Map(); fillMap(m); assert.equal(m.get('a'), 1); const b = new Uint8Array(3); fill(b); assert.deepEqual([...b], [7, 7, 7]); });
+test('a pure function leaves its argument alone', () => { const a = [3, 1, 2]; assert.deepEqual(pure(a), [1, 2, 3]); assert.deepEqual(a, [3, 1, 2]); });
+`;
+  const r = await wsRun(lib, body, { minTests: 4 });
+  assert.equal(r.verdict, "pass", r.detail);
+  const bad = await wsRun(lib.replace("a.sort((x, y) => x - y); };\nexport const bump", "};\nexport const bump"), body, { minTests: 4 });
+  assert.equal(bad.verdict, "fail", bad.detail);
+});
+
+test("F5: live bindings: `export let` and mutated exported state are visible at every read", async () => {
+  const lib = "export let count = 0;\nexport const inc = () => ++count;\nexport const state = { n: 0 };\nexport const bumpState = () => { state.n++; };\n";
+  const body = `import { count, inc, state, bumpState } from './lib.mjs';
+import * as ns from './lib.mjs';
+test('let binding', () => { assert.equal(count, 0); inc(); assert.equal(count, 1); assert.equal(ns.count, 1); inc(); assert.equal(count, 2); });
+test('exported object', () => { bumpState(); bumpState(); assert.equal(state.n, 2); });
+`;
+  const r = await wsRun(lib, body, { minTests: 2 });
+  assert.equal(r.verdict, "pass", r.detail);
+  const bad = await wsRun(lib.replace("++count", "count"), body, { minTests: 2 });
+  assert.equal(bad.verdict, "fail", bad.detail);
+});
+
+test("F6: the tagged JSON codec keeps Map/Set/Date/BigInt/-0/NaN/Infinity/undefined/holes/cycles/typed arrays/RegExp/Error/null-prototype/__proto__ keys, in both directions", async () => {
+  const lib = `export const mk = () => {
+  const c = { name: "c" }; c.self = c;
+  const sp = [1, , 3]; sp.length = 5;
+  const shared = { s: 1 };
+  const o = { map: new Map([[1, { a: 2 }]]), set: new Set([1, "x"]), date: new Date(5), bad: new Date(NaN), big: -10n, neg0: -0, nan: NaN, inf: Infinity, ninf: -Infinity, u: undefined, sp, c, ta: new Uint8Array([1, 2, 3]), f64: new Float64Array([1.5]), buf: Buffer.from("hi"), re: /a+/gi, err: Object.assign(new TypeError("e"), { code: "X" }), np: Object.assign(Object.create(null), { z: 1 }), a1: shared, a2: shared };
+  Object.defineProperty(o, "__proto__", { value: 5, enumerable: true, writable: true, configurable: true });
+  return o;
+};
+export const echo = (x) => x;
+`;
+  const body = `import { mk, echo } from './lib.mjs';
+test('results', () => {
+  const r = mk();
+  assert.deepStrictEqual(r.map, new Map([[1, { a: 2 }]])); assert.deepStrictEqual(r.set, new Set([1, 'x']));
+  assert.deepStrictEqual(r.date, new Date(5)); assert.ok(Number.isNaN(r.bad.getTime())); assert.equal(r.big, -10n);
+  assert.ok(Object.is(r.neg0, -0)); assert.ok(Number.isNaN(r.nan)); assert.equal(r.inf, Infinity); assert.equal(r.ninf, -Infinity);
+  assert.ok('u' in r && r.u === undefined);
+  assert.equal(r.sp.length, 5); assert.ok(!(1 in r.sp)); assert.equal(r.sp[2], 3);
+  assert.equal(r.c.self, r.c); assert.equal(r.a1, r.a2);
+  assert.deepStrictEqual(r.ta, new Uint8Array([1, 2, 3])); assert.deepStrictEqual(r.f64, new Float64Array([1.5])); assert.ok(Buffer.isBuffer(r.buf) && r.buf.toString() === 'hi');
+  assert.equal(r.re.source, 'a+'); assert.equal(r.re.flags, 'gi');
+  assert.ok(r.err instanceof TypeError && r.err.message === 'e' && r.err.code === 'X');
+  assert.equal(Object.getPrototypeOf(r.np), null); assert.equal(r.np.z, 1);
+  assert.equal(Object.getPrototypeOf(r), Object.prototype); assert.ok(Object.hasOwn(r, '__proto__')); assert.equal(r['__proto__'], 5);
+});
+test('arguments', () => {
+  const c = { name: 'c' }; c.self = c;
+  for (const v of [new Map([[{ k: 1 }, new Set([2])]]), new Date(7), 5n, -0, NaN, [1, , 3], c, new Uint16Array([9]), /x/u, 'caf\\u00e9 \\ud83d\\ude00', { a: [{ b: null }] }]) assert.deepStrictEqual(echo(v), v);
+});
+`;
+  const r = await wsRun(lib, body, { minTests: 2 });
+  assert.equal(r.verdict, "pass", r.detail);
+});
+
+test("F7: a callback that throws reaches the code under test; one that fails an assertion cannot be swallowed", async () => {
+  const lib = 'export const safe = (f) => { try { return f(); } catch (e) { return "caught:" + e.name; } };\n';
+  const ok = await wsRun(lib, "import { safe } from './lib.mjs';\ntest('t', () => assert.equal(safe(() => { throw new RangeError('x'); }), 'caught:RangeError'));\n");
+  assert.equal(ok.verdict, "pass", ok.detail);
+  const bad = await wsRun(lib, "import { safe } from './lib.mjs';\ntest('swallowed', () => { safe(() => assert.equal(1, 2)); });\n");
+  assert.equal(bad.verdict, "fail", bad.detail);
+  assert.equal(bad.errorCode, "CODE_REGRESSION");
+});
+
+test("F8: hostile code host: forged handle ids, forged replies, oversize/zero/garbage frames, deep JSON never pass (the tests swallow every thrown error)", async () => {
+  const swallow = "import { add } from './lib.mjs';\ntest('t', () => { try { add(1, 2); } catch {} });\n";
+  const frames = {
+    "request on an unknown handle": 'J({ t: "q", id: 1, op: "call", h: 9999, args: ["a"] });',
+    "reply carrying a handle the test never sent": 'J({ t: "r", id: 2, ok: true, async: false, v: ["h", 4242] });',
+    "reply for the wrong id": 'J({ t: "r", id: 999, ok: true, async: false, v: 3 });',
+    "oversize length header": "fs.writeSync(3, Buffer.from([0, 0, 0, 255]));",
+    "zero length header": "fs.writeSync(3, Buffer.from([0, 0, 0, 0]));",
+    "raw garbage": 'fs.writeSync(3, Buffer.from("garbage!!!"));',
+    "frame that is not JSON": 'fr(Buffer.from("hello"));',
+    "frame that is a JSON array": "J([1, 2, 3]);",
+    "frame without a type": "J({ id: 2, ok: true });",
+    "unknown tag": 'J({ t: "r", id: 2, ok: true, async: false, v: ["zz", 1] });',
+    "bad back-reference": 'J({ t: "r", id: 2, ok: true, async: false, v: ["a", ["r", 7]] });',
+    "bigint with a bad literal": 'J({ t: "r", id: 2, ok: true, async: false, v: ["b", "1e9"] });',
+    "JSON nested 5000 deep": 'fr(Buffer.from(\'{"t":"r","id":2,"ok":true,"async":false,"v":\' + \'["a",\'.repeat(5000) + "1" + "]".repeat(5000) + "}"));',
+    "unknown op": 'J({ t: "q", id: 1, op: "eval", h: 1 });',
+    "describe sent to the test host": 'J({ t: "q", id: 1, op: "describe", rel: "x.mjs" });',
+  };
+  for (const [label, code] of Object.entries(frames)) {
+    const r = await wsRun(`${RAW}export const add = (a, b) => { ${code} return a + b; };\n`, swallow);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+  const control = await wsRun(`${RAW}export const add = (a, b) => a + b;\n`, swallow);
+  assert.equal(control.verdict, "pass", control.detail);
+});
+
+test("F9: replies out of order (outer answered while an inner request is open) fail", async () => {
+  const lib = `${RAW}export const f = (cb) => { cb(); return 1; };\nexport const g = () => { J({ t: "r", id: 2, ok: true, async: false, v: 7 }); return 2; };\n`;
+  const body = "import { f, g } from './lib.mjs';\ntest('o', () => { try { f(() => g()); } catch {} });\n";
+  const r = await wsRun(lib, body);
+  assert.equal(r.verdict, "fail", r.detail);
+  const control = await wsRun(lib.replace('J({ t: "r", id: 2, ok: true, async: false, v: 7 }); ', ""), body); // same nesting, honest answers
+  assert.equal(control.verdict, "pass", control.detail);
+});
+
+test("F10: a recursion bomb through callbacks is cut at the nesting bound and fails", async () => {
+  const t = Date.now();
+  const r = await wsRun("export const bomb = (f) => f(f);\n", "import { bomb } from './lib.mjs';\nconst g = (h) => bomb(h);\ntest('b', () => { assert.throws(() => bomb(g)); });\n");
+  assert.equal(r.verdict, "fail", r.detail);
+  assert.ok(Date.now() - t < CALL_MS + 5000, `${Date.now() - t} ms`);
+});
+
+test("F11: the code host cannot reach a prototype, constructor or property of a test function; an oversize argument is unsupported", async () => {
+  const lib = `export const probeObj = (o) => String(typeof o.constructor) + ":" + String(o.__proto__);
+export const probeFn = (f) => f.constructor("return 1")();
+export const big = (s) => s.length;
+`;
+  const ok = await wsRun(lib, "import { probeObj } from './lib.mjs';\ntest('t', () => assert.equal(probeObj({ f() {} }), 'undefined:undefined'));\n");
+  assert.equal(ok.verdict, "pass", ok.detail);
+  const fn = await wsRun(lib, "import { probeFn } from './lib.mjs';\ntest('t', () => { try { probeFn(() => 1); } catch {} });\n");
+  assert.equal(fn.verdict, "fail", fn.detail);
+  const big = await wsRun(lib, "import { big } from './lib.mjs';\ntest('t', () => { try { big('x'.repeat(2 << 20)); } catch {} });\n");
+  assert.equal(big.verdict, "fail", big.detail);
+  assert.match(big.detail, /cannot carry/);
 });
 
 // Root-only (checker image): the real uid separation + netns wrapper. Run: see sample-code/README.md "code.tests".
@@ -1517,4 +1731,23 @@ test("E A15 (root): a detached grandchild holding fd 3 neither delays the verdic
   assert.equal(r.verdict, "pass", r.detail);
   assert.ok(Date.now() - t < RUN_MS, `${Date.now() - t} ms`);
   assert.deepEqual([...procUids(1002), ...procUids(1003)], []);
+});
+
+test("F12 (root): callbacks, classes, in-place mutation and live bindings cross the real uid/PID-namespace boundary; a forged frame still fails", { skip: !ROOT_ISO }, async () => {
+  const impl = `export let count = 0;
+export const inc = () => ++count;
+export const map = (a, f) => a.map(f);
+export const sortInPlace = (a) => { a.sort((x, y) => x - y); };
+export class Box { constructor(v) { this.v = v; } get double() { return this.v * 2; } }
+`;
+  const suite = `${SUITE}import { count, inc, map, sortInPlace, Box } from "./impl.mjs";
+test("cb", () => assert.deepEqual(map([1, 2], (x) => x + 1), [2, 3]));
+test("mut", () => { const a = [2, 1]; sortInPlace(a); assert.deepEqual(a, [1, 2]); });
+test("live", () => { inc(); assert.equal(count, 1); });
+test("class", () => assert.equal(new Box(4).double, 8));
+`;
+  const ok = await rootRun(impl, suite);
+  assert.equal(ok.verdict, "pass", ok.detail);
+  const forged = await rootRun(`import fs from "node:fs";\nexport const add = (a, b) => { const h = Buffer.alloc(4); const b2 = Buffer.from(JSON.stringify({ t: "q", id: 1, op: "call", h: 9999, args: ["a"] })); h.writeUInt32LE(b2.length); fs.writeSync(3, Buffer.concat([h, b2])); return a + b; };\n`, `${SUITE}import { add } from "./impl.mjs";\ntest("t", () => { try { add(1, 2); } catch {} });\n`);
+  assert.equal(forged.verdict, "fail", forged.detail);
 });

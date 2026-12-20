@@ -866,7 +866,7 @@ function makePeer(o) {
       if (proto === Object.prototype || proto === null) {
         const keys = Object.keys(v);
         let data = true;
-        for (const k of keys) {
+        for (const k of Object.getOwnPropertyNames(v)) { // incl. non-enumerable: a class prototype is all methods
           const ds = Object.getOwnPropertyDescriptor(v, k);
           if (!("value" in ds) || typeof ds.value === "function") {
             data = false;
@@ -1074,7 +1074,7 @@ function makePeer(o) {
     return r.async === true ? Promise.resolve(decode(r.v)) : decode(r.v);
   };
   const stubFor = (id, kind, selfId) => {
-    const key = `${kind}${id}:${selfId ?? ""}`;
+    const key = `${kind}${id}:${kind === "f" ? (selfId ?? "") : ""}`;
     let p = stubs.get(key);
     if (p) return p;
     if (stubs.size >= maxHandles) throw new Proto("too many remote handles");
