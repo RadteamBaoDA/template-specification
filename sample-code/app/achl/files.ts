@@ -88,6 +88,7 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
   if (count > MAX_ZIP_ENTRIES) throw new Error("too many entries");
   const names: string[] = [];
   const at = new Map<string, { local: number; method: number; csize: number; size: number }>();
+  const seen = new Set<string>();
   let uncompressed = 0;
   for (let n = 0; n < count; n++) {
     if (off + 46 > b.length || b.readUInt32LE(off) !== 0x02014b50) throw new Error("bad central directory");
@@ -97,6 +98,8 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
     uncompressed += b.readUInt32LE(off + 24);
     if (off + 46 + nameLen > b.length) throw new Error("bad central directory");
     const name = b.subarray(off + 46, off + 46 + nameLen).toString("utf8");
+    if (seen.has(name.toLowerCase())) throw new Error("duplicate entry"); // OPC part names are case-insensitive
+    seen.add(name.toLowerCase());
     names.push(name);
     at.set(name, { local: b.readUInt32LE(off + 42), method: b.readUInt16LE(off + 10), csize: b.readUInt32LE(off + 20), size: b.readUInt32LE(off + 24) });
     off += 46 + nameLen + extraLen + commentLen;
@@ -108,6 +111,19 @@ const MAX_CONTENT_TYPES = 1024 * 1024;
 // Office keys off the declared content type, not the part name: a renamed VBA part still declares one of these.
 const MACRO_TYPES = /macroEnabled|vbaProject|activeX/i;
 
+// UTF-16 (BOM) and numeric character references would otherwise hide a macro type from MACRO_TYPES.
+function decodeXml(b: Buffer): string {
+  let t: string;
+  // UTF-32 BOMs (FF FE 00 00 / 00 00 FE FF): not decodable here, fail closed
+  if ((b[0] === 0xff && b[1] === 0xfe && b[2] === 0 && b[3] === 0) || (b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff)) throw new Error("utf32");
+  if (b[0] === 0xff && b[1] === 0xfe) t = b.subarray(2).toString("utf16le");
+  else if (b[0] === 0xfe && b[1] === 0xff) t = Buffer.from(b.subarray(2)).swap16().toString("utf16le");
+  else t = b.toString("utf8");
+  if (t.includes("\0")) throw new Error("bom-less utf16/utf32"); // NULs between letters would hide MACRO_TYPES
+  const ch = (n: number) => (n <= 0x10ffff ? String.fromCodePoint(n) : "");
+  return t.replace(/&#x([0-9a-f]+);/gi, (_, h) => ch(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => ch(Number(d)));
+}
+
 // Text of [Content_Types].xml (stored or deflated); null when it cannot be read safely.
 function contentTypes(b: Buffer, e: { local: number; method: number; csize: number; size: number }): string | null {
   if (e.size > MAX_CONTENT_TYPES || e.local + 30 > b.length || b.readUInt32LE(e.local) !== 0x04034b50) return null;
@@ -115,8 +131,8 @@ function contentTypes(b: Buffer, e: { local: number; method: number; csize: numb
   if (start + e.csize > b.length) return null;
   const raw = b.subarray(start, start + e.csize);
   try {
-    if (e.method === 0) return raw.toString("utf8");
-    if (e.method === 8) return inflateRawSync(raw, { maxOutputLength: MAX_CONTENT_TYPES }).toString("utf8");
+    if (e.method === 0) return decodeXml(raw);
+    if (e.method === 8) return decodeXml(inflateRawSync(raw, { maxOutputLength: MAX_CONTENT_TYPES }));
   } catch {
     // unreadable
   }

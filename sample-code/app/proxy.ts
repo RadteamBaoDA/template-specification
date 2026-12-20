@@ -149,6 +149,10 @@ export class GrantStore {
     grant.controllers.clear();
     this.byRun.delete(runId);
     this.byDigest.delete(grant.digest);
+    // Readers run right after revoke; prune the totals later unless the run id was re-issued meanwhile.
+    setTimeout(() => {
+      if (!this.byRun.has(runId)) this.totals.delete(runId);
+    }, 10 * 60_000).unref();
   }
 
   // Emergency switch: every outstanding ACHL grant ends now (legacy chat grants are untouched).

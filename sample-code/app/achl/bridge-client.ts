@@ -35,6 +35,7 @@ const RECONNECT_DELAY_MS = 200;
 const AUTH_TIMEOUT_MS = 10_000;
 const SNAPSHOT_CAP = 50 * 1024 * 1024 + 256 * 1024; // 50 MiB + one chunk
 const MAX_QUEUE = 10_000;
+const SNAPSHOT_CODES = new Set(["symlink_refused", "outside_workspace", "special_file_refused", "too_large", "snapshot_failed"]);
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 // Frames carry task content: this class never logs or embeds them in error messages.
@@ -91,6 +92,10 @@ export class BridgeClient {
           buf = buf.slice(i + 1);
           if (!up) {
             if (line === '{"kind":"auth_ok"}') {
+              if (this.closed) {
+                sock.destroy(); // close() raced the handshake: do not leave an authenticated socket behind
+                return fail();
+              }
               up = true;
               this.sock = sock; // writable only once authenticated; earlier requests fail fast instead of hanging
               clearTimeout(timer);
@@ -125,6 +130,7 @@ export class BridgeClient {
       if (this.closed) return;
       try {
         await this.open();
+        if (this.closed) this.sock?.destroy();
         return;
       } catch {
         /* retry */
@@ -143,11 +149,11 @@ export class BridgeClient {
     this.sock?.destroy();
   }
 
-  private failPending(e: Error) {
+  private failPending(e: Error, snapToo = true) {
     const p = this.pending;
     this.pending = [];
     p.forEach((x) => x.reject(e));
-    if (this.snap) {
+    if (snapToo && this.snap) {
       this.snap.reject(e);
       this.snap = null;
     }
@@ -176,6 +182,7 @@ export class BridgeClient {
         this.ackedSeq = seq;
         if (f.kind === "exit") {
           this.exited = true;
+          this.failPending(new Error("agent exited"), false); // a workspace snapshot does not depend on the child
           return this.push({ kind: "exit", code: (f.code as number | null) ?? null });
         }
         return this.onChildLine(String(f.line));
@@ -188,8 +195,11 @@ export class BridgeClient {
       case "error": {
         const e = new Error(`bridge error: ${String(f.code)}`);
         if (f.code === "replay_gap") return this.fatal(e); // the stream cannot be made contiguous again
-        if (f.code === "not_running" && this.pending.length > 0) return this.pending.shift()!.reject(e);
-        if (this.snap) {
+        if (f.code === "not_running" && this.pending.length > 0) {
+          const a = this.pending.findIndex((p) => p.type === "abort"); // an abort's own not_running must not reject an unrelated rpc
+          return this.pending.splice(a >= 0 ? a : 0, 1)[0].reject(e);
+        }
+        if (this.snap && SNAPSHOT_CODES.has(String(f.code))) {
           this.snap.reject(e);
           this.snap = null;
           return;
@@ -286,10 +296,11 @@ export class BridgeClient {
   }
 
   abort(): void {
+    this.pending.push({ id: undefined, type: "abort", resolve: () => {}, reject: () => {} });
     try {
       this.write({ op: "rpc", command: { type: "abort" } });
     } catch {
-      /* not connected: nothing to abort */
+      this.pending.pop(); // not connected: nothing to abort
     }
   }
 
@@ -318,6 +329,7 @@ export class BridgeClient {
     for (;;) {
       const x = this.queue.shift();
       if (x === undefined) {
+        if (this.closed) return;
         await new Promise<void>((r) => (this.wake = r));
         this.wake = null;
         continue;
@@ -331,5 +343,6 @@ export class BridgeClient {
   close(): void {
     this.closed = true;
     this.sock?.destroy();
+    this.wake?.();
   }
 }
