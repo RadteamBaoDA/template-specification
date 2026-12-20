@@ -108,7 +108,7 @@ services:
   # image must be trusted. It is operator-side only (preflight docker checks); sandboxes never get it.
   e2e:
     profiles: ["e2e"]
-    image: agent-sample-app:local
+    image: ${APP_IMAGE:-agent-sample-app:local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.e2e
@@ -138,7 +138,7 @@ services:
   # No docker socket here: the app drives sandboxes only through the OpenSandbox API.
   app:
     profiles: ["app"]
-    image: agent-sample-app:local
+    image: ${APP_IMAGE:-agent-sample-app:local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.e2e

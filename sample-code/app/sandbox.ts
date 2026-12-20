@@ -86,6 +86,8 @@ export interface SdkFacade {
     skipHealthCheck: true;
     /** Explicit egress policy; omitted for agent sandboxes. */
     networkPolicy?: { defaultAction: "deny" | "allow" };
+    /** Server extensions, passed through (checker: bootstrap.execd.isolation unconfines seccomp/apparmor so uid 1000 may create a user+network namespace). */
+    extensions?: Record<string, string>;
   }): Promise<SdkHandle>;
   /** Waits for readiness (health check) within readyTimeoutSeconds. */
   connect(id: string, opts: { readyTimeoutSeconds: number; signal: AbortSignal }): Promise<SdkHandle>;
@@ -131,7 +133,7 @@ export function createRealSdk(cfg: SdkConfig): SdkFacade {
     close: () => s.close(),
   });
   return {
-    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o })),
+    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o } as never)),
     connect: async (id, o) =>
       wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: false, readyTimeoutSeconds: o.readyTimeoutSeconds, signal: o.signal })),
     getState: (id) =>
@@ -498,6 +500,10 @@ export interface CheckerSandboxConfig {
   image: string; // settings.checkerImage
   /** host:port targets (management plane, proxy, gateway) the sandbox must NOT reach; at least one. */
   probeTargets: string[];
+  /** Default true. False only where the server rejects a networkPolicy (docker user-defined network): egress is then enforced by the host firewall and the probe. */
+  networkPolicy?: boolean;
+  /** Default false. True: untrusted code and the probe run in an empty user+network namespace (execd unreachable); needs the unconfined seccomp the server grants for bootstrap.execd.isolation. */
+  isolation?: boolean;
   sdk?: SdkFacade;
 }
 
@@ -541,11 +547,14 @@ const CHECKER_READY_TIMEOUT_SECONDS = CHECKER_BUDGET.ready / 1000;
 const EXECD_LOOPBACK = "127.0.0.1:44772";
 const CHECKER_UID = 1000; // `node` in the base image; only the probe and the checks themselves run as this uid
 const CHECKER_DIR = "/check";
+// Same wrapper run-checks.mjs puts around the runner: uid 1000, own user+network namespace, loopback only, no capabilities.
+export const NETNS_PREFIX = ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh"];
 
 export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
   if (cfg.probeTargets.length === 0) throw new Error("checker sandbox needs at least one egress probe target");
   for (const t of cfg.probeTargets) splitHostPort(t);
   const probeTargets = [EXECD_LOOPBACK, ...cfg.probeTargets];
+  const isolation = cfg.isolation ?? false;
   const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
   // Inputs are root-owned: run-checks.mjs runs as root and drops to uid 1000 only for the checks themselves.
   const owner = { owner: "root", group: "root" };
@@ -562,13 +571,17 @@ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox 
           timeoutSeconds: CHECKER_TTL_SECONDS,
           signal,
           skipHealthCheck: true,
-          networkPolicy: { defaultAction: "deny" },
+          ...(cfg.networkPolicy === false ? {} : { networkPolicy: { defaultAction: "deny" as const } }),
+          ...(isolation ? { extensions: { "bootstrap.execd.isolation": "enable" } } : {}),
         });
         id = created.id;
         await created.close().catch(() => {});
         const handle = await sdk.connect(id, { readyTimeoutSeconds: CHECKER_READY_TIMEOUT_SECONDS, signal });
         try {
-          const probe = await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
+          // Isolation: the probe runs as root through the same wrapper as the checks (empty netns, lo up, then uid 1000), so it proves what the checks see.
+          const probe = isolation
+            ? await handle.run([...NETNS_PREFIX, "node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: 0, gid: 0 }, signal)
+            : await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
           if (probe.exitCode !== 0) throw new Error(`checker sandbox egress probe failed: ${probe.stdout.trim()}`);
           await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
           // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
@@ -582,7 +595,7 @@ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox 
             signal,
           );
           if (decode.exitCode !== 0) throw new Error("checker snapshot decode failed");
-          const result = await handle.run(["node", "--disable-sigusr1", "/opt/checker/run-checks.mjs"], asRoot, signal);
+          const result = await handle.run(["node", "--disable-sigusr1", "/opt/checker/run-checks.mjs", ...(isolation ? ["--netns"] : [])], asRoot, signal);
           if (result.exitCode !== 0) throw new Error(`checker run failed (exit ${result.exitCode})`);
           return parseCheckerStdout(result.stdout);
         } finally {

@@ -398,6 +398,25 @@ describe("round 2 hardening", () => {
     expect(calls.runs.some((r) => isRunChecks(r.command))).toBe(false);
   });
 
+  // OW4 point 7: execd mitigation (empty netns, SYS_ADMIN requested at creation)
+  it("OW4: isolation requests the unconfined seccomp, probes as root through netns-exec.sh and runs the checks with --netns", async () => {
+    const { sdk, calls } = fakeSdk();
+    await createCheckerSandbox({ ...cfgOf(sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal);
+    expect(calls.created[0]).toMatchObject({ extensions: { "bootstrap.execd.isolation": "enable" } });
+    expect(calls.created[0]).not.toHaveProperty("networkPolicy");
+    const probe = calls.runs.find((r) => r.command.includes("-e") && r.command.includes("-Urn"))!;
+    expect(probe.command.slice(0, 10)).toEqual(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh", "node"]);
+    expect(probe.command.slice(-3)).toEqual(["127.0.0.1:44772", "10.0.0.1:8080", "10.0.0.2:80"]);
+    expect(probe.opts).toMatchObject({ uid: 0, gid: 0 });
+    expect(calls.runs.find((r) => isRunChecks(r.command))!.command).toContain("--netns");
+  });
+
+  it("OW4: a reachable execd still fails closed in isolation mode", async () => {
+    const { sdk, calls } = fakeSdk({ run: async (c) => (c.includes("-Urn") ? { exitCode: 4, stdout: "reachable:127.0.0.1:44772\n" } : { exitCode: 0, stdout: "" }) });
+    await expect(createCheckerSandbox({ ...cfgOf(sdk), isolation: true }).run(emptyInput, new AbortController().signal)).rejects.toThrow(/probe/);
+    expect(calls.files).toHaveLength(0);
+  });
+
   // H-5
   it.each([["no port", "10.0.0.1"], ["empty", ""], ["port 0", "h:0"], ["port too big", "h:70000"], ["path", "h:80/x"], ["no host", ":80"]])("H-5: malformed probe target (%s) throws in the constructor", (_l, t) => {
     const { sdk, calls } = fakeSdk();
