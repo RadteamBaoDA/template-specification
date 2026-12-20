@@ -28,6 +28,7 @@ import {
   type ReleaseRow,
   type ReleaseStatus,
   type RiskClass,
+  setReleaseStatus,
 } from "./releases.js";
 import { readTar, writeTar } from "./tarpack.js";
 import { admitStudy, cellInCanary, findTriggers, type Trigger } from "./triggers.js";
@@ -790,10 +791,13 @@ export function createInternalApi(deps: InternalApiDeps): Express {
             const r = record(rel.riskClass, null);
             let st: ReleaseStatus = rel.status;
             const next = statusOf(r.decision);
-            // A held release moves on with new evidence (spec §4.3 Held -> Evaluating); eligible leaves it a canary-ready candidate.
+            // A candidate moves on its decision; eligible leaves it a canary-ready candidate. A held release never goes back to
+            // candidate/review (TRANSITIONS.held, spec §4.3 Held -> Evaluating only): the same digest is refused, and a
+            // learner with new evidence must submit a changed package, which is a new release.
             if (rel.status === "candidate" || rel.status === "held") {
               const to: ReleaseStatus = next ?? "candidate";
-              if (to !== rel.status) db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(to, SEED_SCOPE, digest);
+              if (rel.status === "held" && (to === "candidate" || to === "review")) throw new ApiError(409, "release_held");
+              if (to !== rel.status) setReleaseStatus(db, digest, to, "learner", [`STATUS_${to.toUpperCase()}`]);
               st = to;
             }
             return { reply: r, status: st };

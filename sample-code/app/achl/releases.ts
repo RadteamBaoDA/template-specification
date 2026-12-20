@@ -353,20 +353,27 @@ export const TRANSITIONS: Record<ReleaseStatus, readonly ReleaseStatus[]> = {
   review: ["canary", "rejected", "suspended"],
   canary: ["stable", "suspended"],
   stable: ["retired", "suspended"],
-  retired: ["stable"],
+  retired: ["stable", "suspended"],
   suspended: [],
   rejected: [],
 };
 
-export function setReleaseStatus(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[]): void {
+// One audited status write. `allowed` is the edge table the caller is permitted to use: TRANSITIONS for everyone,
+// plus the single suspended -> review edge for reactivateRelease. Joins the caller's transaction (tx nests).
+function moveRelease(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[], policy: string | undefined, allowed: Partial<Record<ReleaseStatus, readonly ReleaseStatus[]>>): void {
   if (!RELEASE_STATUSES.includes(status)) throw new Error("unknown release status");
   tx(db, () => {
     const cur = getRelease(db, digest);
     if (!cur) throw new Error("unknown release");
-    if (!TRANSITIONS[cur.status].includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
+    if (!allowed[cur.status]?.includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
     db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, RELEASE_SCOPE, digest);
-    audit(db, { actor, reasons, digests: [digest] });
+    audit(db, { actor, policy, reasons, digests: [digest] });
   });
+}
+
+// The only writer of achl_release.status besides reactivateRelease: checks TRANSITIONS and writes one audit row.
+export function setReleaseStatus(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[], policy?: string): void {
+  moveRelease(db, digest, status, actor, reasons, policy, TRANSITIONS);
 }
 
 // The only way out of `suspended` (FR-REL-04): an explicit, audited admin approval moves it to `review`.
@@ -375,8 +382,7 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
     const cur = getRelease(db, digest);
     if (!cur || cur.status !== "suspended") throw new Error("not a suspended release");
     if (!servableContent(db, cur)) throw new Error("release_not_restorable");
-    db.prepare("UPDATE achl_release SET status = 'review' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
-    audit(db, { actor, reasons: ["ADMIN_APPROVED_REACTIVATION"], digests: [digest] });
+    moveRelease(db, digest, "review", actor, ["ADMIN_APPROVED_REACTIVATION"], undefined, { suspended: ["review"] });
   });
 }
 
@@ -421,10 +427,7 @@ export function revokeItem(db: DatabaseSync, itemId: string): void {
     const hit = rows
       .filter((r) => SUSPENDABLE.includes(r.status) && (JSON.parse(r.item_ids) as string[]).includes(itemId))
       .map((r) => r.digest);
-    for (const digest of hit) {
-      db.prepare("UPDATE achl_release SET status = 'suspended' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
-    }
-    audit(db, { actor: "system", reasons: ["ITEM_REVOKED"], digests: hit });
+    for (const digest of hit) setReleaseStatus(db, digest, "suspended", "system", ["ITEM_REVOKED"]);
   });
 }
 

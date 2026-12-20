@@ -20,6 +20,7 @@ import {
   getRelease,
   registerCell,
   revokeItem,
+  reactivateRelease,
   ACHL_POLICY,
   seedBaselineReleases,
   qualifiedRoutes,
@@ -588,5 +589,50 @@ describe("seed baseline releases", () => {
     seedAchl(db, SEED_ROOT);
     db.prepare("UPDATE achl_catalog_item SET sha256 = 'bad' WHERE item_ref = ?").run(SEED_CATALOG[0].ref);
     expect(() => seedBaselineReleases(db, tmp(), ENV, SEED_ROOT)).toThrow(/sha256/);
+  });
+});
+
+describe("release status goes only through the state machine", () => {
+  const rows = (db: DatabaseSync): number => (db.prepare("SELECT COUNT(*) AS n FROM achl_audit").get() as { n: number }).n;
+  const statusOf = (db: DatabaseSync, d: string): string => (db.prepare("SELECT status FROM achl_release WHERE digest = ?").get(d) as { status: string }).status;
+  function held(): { db: DatabaseSync; d: string } {
+    const db = catalogDb();
+    const d = draft("h");
+    create(db, DATA, d);
+    setReleaseStatus(db, d.digest, "held", "test", []);
+    return { db, d: d.digest };
+  }
+
+  it("held -> candidate / review is refused: status and audit unchanged", () => {
+    const { db, d } = held();
+    const before = rows(db);
+    for (const to of ["candidate", "review"] as const) expect(() => setReleaseStatus(db, d, to, "test", [])).toThrow(/illegal release transition: held -> /);
+    expect(statusOf(db, d)).toBe("held");
+    expect(rows(db)).toBe(before);
+  });
+
+  it("an illegal transition throws and writes nothing", () => {
+    const db = catalogDb();
+    const d = draft("r");
+    create(db, DATA, d);
+    setReleaseStatus(db, d.digest, "rejected", "test", []);
+    const before = rows(db);
+    expect(() => setReleaseStatus(db, d.digest, "stable", "test", [])).toThrow(/illegal release transition/);
+    expect(statusOf(db, d.digest)).toBe("rejected");
+    expect(rows(db)).toBe(before);
+  });
+
+  it("revokeItem and reactivateRelease write exactly one audit row per release moved", () => {
+    const db = catalogDb();
+    const d = draft("v");
+    create(db, DATA, d);
+    const before = rows(db);
+    revokeItem(db, "s1@1");
+    expect(statusOf(db, d.digest)).toBe("suspended");
+    expect(rows(db) - before).toBe(1);
+    addItem(db, "s1@1", "skill"); // item re-approved, so the release is servable again
+    reactivateRelease(db, d.digest, "admin");
+    expect(statusOf(db, d.digest)).toBe("review");
+    expect(rows(db) - before).toBe(2);
   });
 });

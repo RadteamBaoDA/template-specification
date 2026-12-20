@@ -2,6 +2,7 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
+import { setReleaseStatus } from "./releases.js";
 import { expireProjections } from "./receipt.js";
 import { revertDeployments } from "./rollout.js";
 
@@ -106,8 +107,8 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
       );
     };
     const suspendRelease = (scope: string, digest: string, reason: string): void => {
-      db.prepare("UPDATE achl_release SET status = 'suspended' WHERE scope = ? AND digest = ?").run(scope, digest);
-      audit(scope, reason, digest);
+      void scope; // ponytail: single scope; setReleaseStatus writes to RELEASE_SCOPE
+      setReleaseStatus(db, digest, "suspended", "system", [reason], "erasure");
       suspendedReleases++;
     };
     let suspendedReleases = 0;
@@ -115,7 +116,7 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
       // Releases whose study or whose evaluation evidence belongs to this study lose their evidence with it.
       const dependents = db
         .prepare(
-          `SELECT scope, digest FROM achl_release WHERE status <> 'suspended' AND (study_id = ?
+          `SELECT scope, digest FROM achl_release WHERE status NOT IN ('suspended', 'rejected') AND (study_id = ?
              OR evaluation_id IN (SELECT id FROM achl_evaluation WHERE study_id = ?))`,
         )
         .all(id, id) as { scope: string; digest: string }[];
@@ -132,7 +133,7 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
     for (let changed = true; changed; ) {
       changed = false;
       const suspended = new Set((db.prepare("SELECT scope, digest FROM achl_release WHERE status = 'suspended'").all() as { scope: string; digest: string }[]).map((r) => `${r.scope}\u0000${r.digest}`));
-      for (const r of db.prepare("SELECT scope, digest, parent, item_ids FROM achl_release WHERE status <> 'suspended'").all() as {
+      for (const r of db.prepare("SELECT scope, digest, parent, item_ids FROM achl_release WHERE status NOT IN ('suspended', 'rejected')").all() as {
         scope: string;
         digest: string;
         parent: string | null;

@@ -969,7 +969,7 @@ describe("WP-2 defects", () => {
     expect(count("achl_audit", "reasons IN ('[\"not_found\"]', '[\"invalid_json\"]', '[\"payload_too_large\"]')")).toBe(3);
   });
 
-  it("B16: a held candidate becomes eligible when re-posted with an eligible evaluation", async () => {
+  it("B16: a held release never goes back to candidate: re-posting the same digest is refused, state and audit unchanged", async () => {
     const s = await startStudy();
     const items = unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
     await reproduce(s);
@@ -977,8 +977,12 @@ describe("WP-2 defects", () => {
     const first = await call("post", "/internal/achl/candidates", body);
     expect(first.body).toMatchObject({ status: "held" });
     await evaluate(s, "eval-2", await runHoldouts(s, items));
+    const decisionRows = () => count("achl_audit", "reasons LIKE '%DECISION_%' OR reasons LIKE '%STATUS_%'");
+    const auditBefore = decisionRows();
     const again = await call("post", "/internal/achl/candidates", { ...body, evaluationId: "eval-2" });
-    expect(again.body).toMatchObject({ status: "candidate", digest: first.body.digest });
-    expect((db.prepare("SELECT status FROM achl_release WHERE digest = ?").get(first.body.digest) as { status: string }).status).toBe("candidate");
+    expect(again.status).toBe(409);
+    expect(again.body).toEqual({ error: "release_held" });
+    expect((db.prepare("SELECT status FROM achl_release WHERE digest = ?").get(first.body.digest) as { status: string }).status).toBe("held");
+    expect(decisionRows()).toBe(auditBefore); // the refused request leaves no decision or transition row
   });
 });
