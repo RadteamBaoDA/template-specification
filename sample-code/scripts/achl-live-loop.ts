@@ -163,7 +163,7 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
       },
     },
     {
-      n: 9, name: "every model request maps to a providers row",
+      n: 9, name: "every loop run names a registered provider; study spend is metered",
       run: async () => {
         // The proxy keeps no per-request log: a request is served only through a grant bound to a providers row (proxy.ts store.resolve),
         // and its usage becomes a charge. So: every run of this loop names an existing provider, and the study's spend is metered.
