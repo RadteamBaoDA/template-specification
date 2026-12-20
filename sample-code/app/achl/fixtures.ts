@@ -262,7 +262,12 @@ export function seedAchl(db: DatabaseSync, rootDir: string): void {
     return { ref: e.ref, kind: e.kind, sha256: createHash("sha256").update(buf).digest("hex"), bytes: buf.length, keywords: tpl.keywords };
   });
   tx(db, () => {
-    const insTemplate = db.prepare("INSERT OR IGNORE INTO achl_template(scope, id, revision, body, created_at) VALUES (?, ?, ?, ?, ?)");
+    const insTemplate = db.prepare(
+      // userChecks may be added to an existing revision in place (cell identity excludes the body); requiredChecks stays immutable.
+      `INSERT INTO achl_template(scope, id, revision, body, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(scope, id, revision) DO UPDATE SET body = CASE
+         WHEN json_extract(excluded.body, '$.userChecks') IS NULL THEN json_remove(achl_template.body, '$.userChecks')
+         ELSE json_set(achl_template.body, '$.userChecks', json(json_extract(excluded.body, '$.userChecks'))) END`);
     for (const t of doc.templates) insTemplate.run(SEED_SCOPE, t.id, t.revision, JSON.stringify(t), nowMs());
     const insCode = db.prepare("INSERT OR IGNORE INTO achl_check_code(check_id, error_code, position) VALUES (?, ?, ?)");
     for (const c of CHECK_CODES) insCode.run(c.checkId, c.code, c.order);

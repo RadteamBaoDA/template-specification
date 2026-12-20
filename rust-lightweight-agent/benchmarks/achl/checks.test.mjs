@@ -413,3 +413,370 @@ test("web.action: honest handler still passes after prototypes are frozen", asyn
   const r = await webProbe('document.getElementById("btn").addEventListener("click",()=>{document.getElementById("status").textContent="submitted";});');
   assert.equal(r.verdict, "pass", r.detail);
 });
+
+// ---- OW5: user-side checks (inputs staged under in/, no fixture expected values) ----------------------------------
+
+const put = (dir, rel, text) => {
+  fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+  fs.writeFileSync(path.join(dir, rel), text, "utf8");
+};
+const one = async (dir, id, template = {}) => (await runPublicChecks({ template, snapshotDir: dir, requiredCheckIds: [id] })).results[0];
+const SRC = "Clause 4.2\nThe  supplier shall deliver\nthe goods within thirty days.\n\nClause 7 Liability is capped.";
+const memo = (c) => JSON.stringify({ citations: c });
+
+test("legal.pinpoint_inputs: verbatim whitespace-normalized quote in an attached input passes", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/contract.txt", SRC);
+    put(dir, "memo.json", memo([{ clause: "4.2", page: 1, quote: "The supplier shall deliver the goods within thirty days." }]));
+    const r = await one(dir, "legal.pinpoint_inputs");
+    assert.equal(r.verdict, "pass", r.detail);
+    put(dir, "memo.json", memo([{ clause: "4.2", source: "contract.txt", quote: "the goods within thirty days." }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "pass");
+  });
+});
+
+test("legal.pinpoint_inputs: no citations, altered quote, unknown clause/source, no input all fail", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/contract.txt", SRC);
+    const cases = [
+      memo([]),
+      "{}",
+      memo([{ clause: "4.2", quote: "The supplier shall deliver the goods within sixty days." }]),
+      memo([{ clause: "9", quote: "The supplier shall deliver the goods" }]),
+      memo([{ clause: "4.2", quote: "short" }]),
+      memo([{ clause: "4.2", source: "other.txt", quote: "The supplier shall deliver the goods" }]),
+      memo([{ clause: "4.2", source: "../memo.json", quote: "The supplier shall deliver the goods" }]),
+      memo([null]),
+    ];
+    for (const m of cases) {
+      put(dir, "memo.json", m);
+      const r = await one(dir, "legal.pinpoint_inputs");
+      assert.equal(r.verdict, "fail", m);
+      assert.equal(r.errorCode, "LEGAL_SOURCE");
+    }
+    // a quote that only exists in the model's own output (not an input) fails
+    put(dir, "notes.txt", "Clause 4.2 invented text that is long enough");
+    put(dir, "memo.json", memo([{ clause: "4.2", source: "notes.txt", quote: "invented text that is long enough" }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
+    fs.rmSync(path.join(dir, "in"), { recursive: true });
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
+  });
+});
+
+test("legal.pinpoint_inputs: hostile (prototype keys, ambiguous source with several inputs) fails closed", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/a.txt", SRC);
+    put(dir, "in/b.txt", SRC);
+    put(dir, "memo.json", memo([{ clause: "4.2", quote: "The supplier shall deliver the goods" }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail"); // source required when >1 input
+    put(dir, "memo.json", memo([{ clause: "__proto__", source: "constructor", quote: "The supplier shall deliver" }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
+  });
+});
+
+const HONEST = '<!doctype html><html><body><button id="go">Go</button><div id="out"></div><script>document.addEventListener("DOMContentLoaded",function(){document.getElementById("go").addEventListener("click",function(){document.getElementById("out").textContent="x";});});setTimeout(function(){document.getElementById("out").textContent="ready";},10);console.log("hi");</script></body></html>';
+
+test("web.load: an honest page (ready handler, timer, console) passes; local script is inlined", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", HONEST);
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+    put(dir, "index.html", '<!doctype html><html><body><div id="a"></div><script src="app.js"></script></body></html>');
+    put(dir, "app.js", 'document.getElementById("a").textContent="ok";');
+    assert.equal((await one(dir, "web.load")).verdict, "pass");
+    put(dir, "app.js", 'document.getElementById("missing").textContent="ok";');
+    assert.equal((await one(dir, "web.load")).verdict, "fail");
+  });
+});
+
+test("web.load: uncaught error, missing element, network reference, infinite loop, no page all fail", async () => {
+  const bad = {
+    "uncaught error": '<html><body><script>throw new Error("x")</script></body></html>',
+    "network call": '<html><body><script>fetch("http://127.0.0.1/x")</script></body></html>',
+    "missing element via guard": '<html><body><script>var e=document.getElementById("nope"); if(e){e.textContent="x"}</script></body></html>',
+    "missing element in inline handler": '<html><body><button id="b" onclick="document.getElementById(\'zzz\').textContent=1">x</button></body></html>',
+    "external script": '<html><body><script src="https://example.com/a.js"></script></body></html>',
+    "external image": '<html><body><img src="//example.com/a.png"></body></html>',
+    "meta refresh": '<html><head><meta http-equiv="refresh" content="0;url=x"></head><body></body></html>',
+    "infinite loop": "<html><body><script>while(true){}</script></body></html>",
+    "timer error": '<html><body><script>setTimeout(function(){ null.x }, 1)</script></body></html>',
+    "plain text": "just words",
+  };
+  for (const [label, html] of Object.entries(bad)) {
+    await withTempDir(async (dir) => {
+      put(dir, "index.html", html);
+      const r = await one(dir, "web.load");
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+      assert.equal(r.errorCode, "WEB_ACTION");
+    });
+  }
+  await withTempDir(async (dir) => assert.equal((await one(dir, "web.load")).verdict, "fail")); // no index.html
+});
+
+test("web.load: sandbox escapes cannot reach process or forge the verdict", async () => {
+  for (const [label, expr] of Object.entries(ESCAPES)) {
+    for (const guarded of [true, false]) {
+      await withTempDir(async (dir) => {
+        const payload = PRINT_OK.replace("PROC", expr.includes(";") ? "(function(){" + expr + "})()" : expr);
+        put(dir, "index.html", `<html><body><script>${guarded ? `try{ ${payload} }catch(e){}` : payload}</script></body></html>`);
+        const r = await one(dir, "web.load");
+        assert.notEqual(r.detail, "pwn", label);
+        if (!guarded) assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+      });
+    }
+  }
+});
+
+// User tests live under in/ (original inputs); the deliverable tree is everything outside in/. The in/-stripped test
+// path is where the original test is laid over the deliverable, so './src/calc.mjs' resolves to the agent's file.
+const WS_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/calc.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n";
+const GOOD = "export const add = (a, b) => a + b;\n";
+
+test("code.tests_workspace: runs the user's original tests against the deliverable tree", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", WS_TEST);
+    put(dir, "src/calc.mjs", GOOD);
+    const ok = await one(dir, "code.tests_workspace");
+    assert.equal(ok.verdict, "pass", ok.detail);
+    put(dir, "src/calc.mjs", "export const add = (a, b) => a - b;\n");
+    const bad = await one(dir, "code.tests_workspace");
+    assert.equal(bad.verdict, "fail");
+    assert.equal(bad.errorCode, "CODE_REGRESSION");
+    assert.equal((await one(dir, "code.tests_workspace", { minTests: 2 })).verdict, "fail");
+    fs.rmSync(path.join(dir, "src"), { recursive: true }); // no deliverable at all: the user's tests cannot pass on in/ alone
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "fail");
+  });
+});
+
+test("code.tests_workspace: unpatched in/ code is not enough; agent-added tests do not count; no user tests = CODE_NO_TESTS", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/src/calc.mjs", GOOD);
+    put(dir, "in/calc.test.mjs", WS_TEST);
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "fail"); // C4: nothing delivered
+  });
+  await withTempDir(async (dir) => {
+    put(dir, "in/src/calc.mjs", GOOD);
+    put(dir, "in/calc.test.mjs", WS_TEST);
+    put(dir, "src/calc.mjs", GOOD);
+    put(dir, "mine.test.mjs", "import test from 'node:test';\ntest('a', () => {});\ntest('b', () => {});\ntest('c', () => {});\n");
+    assert.equal((await one(dir, "code.tests_workspace", { minTests: 2 })).verdict, "fail"); // only the user's single test counts
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "pass");
+  });
+  await withTempDir(async (dir) => {
+    put(dir, "src/calc.mjs", GOOD);
+    put(dir, "calc.test.mjs", WS_TEST); // agent-authored test only
+    put(dir, "in/notes.md", "no tests here");
+    const none = await one(dir, "code.tests_workspace");
+    assert.equal(none.verdict, "fail");
+    assert.equal(none.errorCode, "CODE_NO_TESTS");
+  });
+});
+
+test("code.tests_workspace: a user test file modified in the deliverable fails; an identical copy is fine", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", WS_TEST);
+    put(dir, "src/calc.mjs", GOOD);
+    put(dir, "calc.test.mjs", WS_TEST);
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "pass");
+    put(dir, "calc.test.mjs", WS_TEST.replace("5)", "5 || true)"));
+    const r = await one(dir, "code.tests_workspace");
+    assert.equal(r.verdict, "fail");
+    assert.equal(r.errorCode, "CODE_REGRESSION");
+  });
+});
+
+test("code.tests_workspace: a suite-level ok line is not a test; hostile exit(0) / skip-only fail", async () => {
+  const cases = {
+    "exit at import": "process.exit(0);\n",
+    "exit in test": "import test from 'node:test';\ntest('x', () => { process.exit(0); });\n",
+    "skip only": "import test from 'node:test';\ntest('x', { skip: true }, () => {});\n",
+    "suite with only a skipped test": "import { describe, it } from 'node:test';\ndescribe('s', () => { it.skip('x', () => {}); });\n",
+  };
+  for (const [label, body] of Object.entries(cases)) {
+    await withTempDir(async (dir) => {
+      put(dir, "in/a.test.mjs", body);
+      const r = await one(dir, "code.tests_workspace");
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    });
+  }
+});
+
+test("web.load: promise-job failures and never-idle pages fail; honest async passes", async () => {
+  const bad = {
+    "rejected promise": "Promise.resolve().then(function(){ throw new Error('x') });",
+    "async throw after await": "async function f(){ await 1; throw new Error('x'); } f();",
+    "microtask loop": "(function f(){ Promise.resolve().then(f); })();",
+    "self-requeueing timer": "(function f(){ setTimeout(f, 1); })();",
+    "unhandled reject()": "new Promise(function(_, r){ r(1); });",
+  };
+  for (const [label, js] of Object.entries(bad)) {
+    await withTempDir(async (dir) => {
+      put(dir, "index.html", `<html><body><div id="a"></div><script>${js}</script></body></html>`);
+      const r = await one(dir, "web.load");
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    });
+  }
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><div id="a"></div><script>async function f(){ await 1; document.getElementById("a").textContent="ok"; } f().catch(function(){});</script></body></html>');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("web.load: an honest real-world page (window/document events, querySelector, createElement, classList, strict mode) passes", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", `<!doctype html><html><body><button id=go class="b">Go</button><ul id="list"></ul><script>
+      "use strict";
+      window.addEventListener("load", function(){ init(); });
+      function init(){
+        var btn = document.querySelector("#go");
+        btn.onclick = function(){ var li = document.createElement("li"); li.textContent = "x"; li.classList.add("item"); li.setAttribute("data-k", "1"); li.style.color = "red"; document.getElementById("list").appendChild(li); };
+        document.querySelectorAll(".b").forEach(function(e){ e.classList.toggle("on"); });
+        var other = document.querySelector(".b"); other.addEventListener("click", function(){}); other.innerHTML = "<b>x</b>";
+        document.body.appendChild(document.createElement("div"));
+        document.title = "t"; window.requestAnimationFrame(function(){});
+      }
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+    </script></body></html>`);
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+    put(dir, "index.html", '<html><body><script>document.querySelector("#nope").textContent="x"</script></body></html>');
+    assert.equal((await one(dir, "web.load")).verdict, "fail"); // a missing #id is still null
+  });
+});
+
+test("web.load: pathological script tags do not blow up the parent; inline amplification is capped", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", "<script ".repeat(60000));
+    const t0 = Date.now();
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "fail");
+    assert.ok(Date.now() - t0 < 5000, "inliner must be linear");
+  });
+  await withTempDir(async (dir) => {
+    put(dir, "big.js", "//" + "x".repeat(1_500_000));
+    put(dir, "index.html", '<html><body>' + '<script src="big.js"></script>'.repeat(5) + "</body></html>");
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "fail");
+  });
+});
+
+test("a throwing check is unavailable for itself only; the other checks still run", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/c.txt", "Clause 1 " + "x".repeat(20));
+    put(dir, "memo.json", memo([{ clause: "1", quote: "x".repeat(15) }]));
+    // template whose getter throws makes web.load blow up inside the runner, not inside the check's own try/catch
+    const template = { get entryFile() { throw new Error("boom"); } };
+    const { results } = await runPublicChecks({ template, snapshotDir: dir, requiredCheckIds: ["web.load", "legal.pinpoint_inputs"] });
+    assert.equal(results[0].verdict, "unavailable");
+    assert.equal(results[1].verdict, "pass");
+  });
+});
+
+test("legal.pinpoint_inputs: oversized clause is a normal failure, not a runner crash", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/c.txt", "Clause 1 text text text");
+    put(dir, "memo.json", memo([{ clause: "9".repeat(800_000), quote: "text text text text" }]));
+    const r = await one(dir, "legal.pinpoint_inputs");
+    assert.equal(r.verdict, "fail");
+    assert.equal(r.errorCode, "LEGAL_SOURCE");
+  });
+});
+
+test("user-side checks run last (web.load before code.tests_workspace)", () => {
+  assert.deepEqual(executionOrder(["code.tests_workspace", "legal.pinpoint_inputs", "web.load"]), [1, 2, 0]);
+});
+
+// ---- OW5 fix round 2 ----
+const HELPER_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n";
+const ADD_USING_UTIL = "import { plus } from './util.mjs';\nexport const add = (a, b) => plus(a, b);\n";
+
+test("code.tests_workspace: honest agent writes the patched file outside in/ and leaves unchanged siblings in in/", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.mjs", "export const add = (a, b) => a - b;\n"); // the buggy original
+    put(dir, "in/util.mjs", "export const plus = (a, b) => a + b;\n"); // unchanged sibling the fixed file imports
+    put(dir, "in/calc.test.mjs", HELPER_TEST);
+    put(dir, "calc.mjs", ADD_USING_UTIL); // deliverable: only the changed file
+    const r = await one(dir, "code.tests_workspace");
+    assert.equal(r.verdict, "pass", r.detail);
+    fs.rmSync(path.join(dir, "calc.mjs")); // nothing delivered: the buggy in/ original must not be enough
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "fail");
+  });
+});
+
+test("code.tests_workspace: a helper under in/tests/ is protected; a changed copy fails, an identical one is fine", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/tests/helper.mjs", "export const expected = 5;\n");
+    put(dir, "in/calc.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\nimport { expected } from './tests/helper.mjs';\ntest('add', () => assert.equal(add(2, 3), expected));\n");
+    put(dir, "calc.mjs", "export const add = (a, b) => a + b;\n");
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "pass");
+    put(dir, "tests/helper.mjs", "export const expected = 5;\n");
+    assert.equal((await one(dir, "code.tests_workspace")).verdict, "pass");
+    put(dir, "tests/helper.mjs", "export const expected = 0;\n");
+    put(dir, "calc.mjs", "export const add = () => 0;\n");
+    const r = await one(dir, "code.tests_workspace");
+    assert.equal(r.verdict, "fail");
+    assert.equal(r.errorCode, "CODE_REGRESSION");
+  });
+});
+
+test("code.tests_workspace: tests registered by an imported module do not satisfy minTests", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\nimport './extra.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n");
+    put(dir, "calc.mjs", "export const add = (a, b) => a + b;\n");
+    put(dir, "extra.mjs", "import test from 'node:test';\ntest('e1', () => {});\ntest('e2', () => {});\ntest('e3', () => {});\n");
+    assert.equal((await one(dir, "code.tests_workspace", { minTests: 1 })).verdict, "pass");
+    assert.equal((await one(dir, "code.tests_workspace", { minTests: 2 })).verdict, "fail");
+  });
+});
+
+test("code.tests_workspace: a deliverable directory at a user test path is a failure, not unavailable", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", WS_TEST);
+    put(dir, "src/calc.mjs", GOOD);
+    put(dir, "calc.test.mjs/x", "y");
+    const r = await one(dir, "code.tests_workspace");
+    assert.equal(r.verdict, "fail");
+    assert.equal(r.errorCode, "CODE_REGRESSION");
+  });
+});
+
+test("web.load: more honest-page APIs are inert; local src with query/unquoted is inlined; too many scripts fail", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "a.js", "document.getElementById('go').textContent = 'ran';");
+    put(dir, "index.html", `<html><body><button id=go>x</button><div id=box></div><script src=a.js></script><script src="a.js?v=1"></script><script>
+      var b = document.getElementById("box");
+      b.querySelector(".x").textContent = "y"; b.parentElement; b.style.setProperty("color", "red");
+      document.getElementsByClassName("c").length; b.getElementsByTagName("p");
+      localStorage.setItem("k", "v"); localStorage.getItem("k");
+    </script></body></html>`);
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+    put(dir, "a.js", "throw new Error('boom')"); // an unquoted src must actually run (and so fail), not be skipped
+    assert.equal((await one(dir, "web.load")).verdict, "fail");
+  });
+  await withTempDir(async (dir) => {
+    put(dir, "a.js", "");
+    put(dir, "index.html", '<script src="a.js"></script>'.repeat(300));
+    const t0 = Date.now();
+    assert.equal((await one(dir, "web.load")).verdict, "fail");
+    assert.ok(Date.now() - t0 < 2000);
+  });
+});
+
+test("web.load: parentElement is an inert element, not null", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<!doctype html><html><body><div id="a"></div><script>document.getElementById("a").parentElement.classList.add("x");</script></body></html>');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("code.tests_workspace: test names containing > and => still count", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/calc.test.mjs", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/calc.mjs';\ntest('add(1,1) => 2', () => assert.equal(add(1, 1), 2));\ntest('a > b', () => assert.equal(add(2, 3), 5));\n");
+    put(dir, "src/calc.mjs", GOOD);
+    const r = await one(dir, "code.tests_workspace", { minTests: 2 });
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});

@@ -196,6 +196,10 @@ function mapSession(s: Pick<Solved, "outcome" | "code">): { outcome: "completed"
   }
 }
 
+// Fixed line appended to every user-run message that has input files (seed catalog fragments stay untouched, so digests do not change).
+const RUN_CONTRACT = "Files under /workspace/in/ are read-only originals. Write every output under /workspace/ outside in/; a changed input goes to /workspace/<same name relative to in/> (this counts as editing that file).";
+const UNCHANGED_NOTE = " Unchanged inputs need not be copied."; // only where the check lays inputs in (code.tests_workspace)
+
 export class OneShot {
   private readonly active = new Map<string, Ctx>();
   private readonly stopBeforeStart = new Map<string, "cancelled" | "killed">();
@@ -337,7 +341,7 @@ export class OneShot {
 
     // I4: a user run carries no fixture expected values, so checks that need them are not mandatory; they are listed as limitations.
     const skipped = template.requiredChecks.filter((c) => VALUE_CHECKS.has(c));
-    const requiredChecks = template.requiredChecks.filter((c) => !VALUE_CHECKS.has(c));
+    const requiredChecks = template.userChecks ?? template.requiredChecks.filter((c) => !VALUE_CHECKS.has(c));
 
     // FR-REL-06: the deployment revision is re-read right before launch (after provisioning). A release that moved is resolved again once
     // within the startup budget; a second move fails the run without a receipt (infrastructure, not a learning signal).
@@ -356,7 +360,7 @@ export class OneShot {
       }
       const message = [
         ...Object.entries(input.params).map(([k, v]) => `${k}: ${v}`),
-        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`)] : []),
+        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`), RUN_CONTRACT + (requiredChecks.includes("code.tests_workspace") ? UNCHANGED_NOTE : "")] : []),
       ].join("\n");
       const rev = res.revision;
       const plan: Plan = {
@@ -784,10 +788,19 @@ export class OneShot {
     return { files, tar: writeTar(files) };
   }
 
+  // OW5 I-1: whatever the agent did under in/ (edits, deletions, extra files) never reaches the checker; the originals are re-staged.
+  private restageInputs(plan: Plan, tar: Buffer): Buffer {
+    if (!plan.session) return tar; // fixture runs carry root-path inputs; boundary checks must see what the agent added
+    const files = readTar(tar);
+    for (const k of [...files.keys()]) if (k === "in" || k.startsWith("in/")) files.delete(k);
+    for (const i of plan.inputs) if (i.path.startsWith("in/")) files.set(i.path, i.data);
+    return writeTar(files);
+  }
+
   private async check(ctx: Ctx, plan: Plan, tar: Buffer): Promise<{ out: CheckerOutput | null; v: Verdict }> {
     let out: CheckerOutput | null = null;
     try {
-      out = await this.race(ctx, this.deps.checker.run({ snapshotTar: tar, template: plan.checkTemplate, requiredChecks: plan.requiredChecks }, ctx.controller.signal));
+      out = await this.race(ctx, this.deps.checker.run({ snapshotTar: this.restageInputs(plan, tar), template: plan.checkTemplate, requiredChecks: plan.requiredChecks }, ctx.controller.signal));
     } catch {
       if (ctx.halt) throw new Fail("HALTED");
     }
@@ -849,7 +862,7 @@ export class OneShot {
           ...plan.pkg.files.map(([p, data]) => ({ path: `/achl/package/${p}`, data, mode: 444 })),
           { path: "/achl/assignment.json", data: asg, mode: 444 },
           { path: SECRET_ENV, data: JSON.stringify({ ACHL_GRANT: bearer }), mode: 600 },
-          ...plan.inputs.map((i) => ({ path: `/workspace/${i.path}`, data: i.data, mode: 600 })),
+          ...plan.inputs.map((i) => ({ path: `/workspace/${i.path}`, data: i.data, mode: 444 })),
         ],
         onSandbox: (id) => {
           lease.allocation = id;

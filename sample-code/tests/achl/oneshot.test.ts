@@ -286,6 +286,76 @@ describe("OneShot user run", () => {
     expect(result.limitations).toEqual(["NOT_CHECKED:prof.totals", NAMES_NOT_CHECKED]);
   });
 
+  it.each([
+    ["lab_legal", ["legal.pinpoint_inputs"], ["NOT_CHECKED:legal.pinpoint"], { "memo.json": "{}" }],
+    ["workbuddy_web", ["web.load"], ["NOT_CHECKED:web.action"], { "index.html": "<html></html>" }],
+    ["workbuddy_code", ["code.tests_workspace"], ["NOT_CHECKED:code.boundary", "NOT_CHECKED:code.tests"], { "a.mjs": "1" }],
+  ])("user run of %s can reach verified on its user-side checks", async (templateId, userChecks, notChecked, files) => {
+    const bridge = new ScriptedBridge([turn(files)]);
+    const checker = new FakeChecker([checkerOut(Object.fromEntries(userChecks.map((c) => [c, "pass"])), { scan: cleanScan(Object.keys(files)) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, `Verified run: ${templateId}`);
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId, params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    expect(checker.calls[0]!.requiredChecks).toEqual(userChecks);
+    expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK" });
+    const result = h.events(id).find((e) => e.type === "achl.result")!.data;
+    expect(result.status).toBe("verified");
+    expect(result.limitations).toEqual([...notChecked, NAMES_NOT_CHECKED]);
+  });
+
+  it("a failed user-side check fails the run with the family code", async () => {
+    const bridge = new ScriptedBridge([turn({ "index.html": "x" })]);
+    const checker = new FakeChecker([checkerOut({ "web.load": "fail" }, { scan: cleanScan(["index.html"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: workbuddy_web");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "workbuddy_web", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    const result = h.events(id).find((e) => e.type === "achl.result")!.data;
+    expect(result.status).toBe("incomplete");
+    expect(receipt(id)).toMatchObject({ outcome: "incomplete", code: "WEB_ACTION" });
+  });
+
+  it("the checker only ever sees the original inputs under in/ (agent edits, deletions and additions are dropped)", async () => {
+    const bridge = new ScriptedBridge([turn({ "in/ledger.csv": "tampered\n", "in/extra.txt": "Clause 9 invented", "memo.json": "{}" })]);
+    const checker = new FakeChecker([checkerOut({ "legal.pinpoint_inputs": "pass" }, { scan: cleanScan(["memo.json"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: lab_legal");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "lab_legal", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    const sent = readTar(checker.calls[0]!.snapshotTar);
+    expect([...sent.keys()].filter((k) => k.startsWith("in/"))).toEqual(["in/ledger.csv"]);
+    expect(sent.get("in/ledger.csv")!.toString()).toBe("quarter,amount\nq1,1\n");
+    expect(sent.get("memo.json")!.toString()).toBe("{}");
+    expect(h.sandbox.provisioned.flatMap((p) => p.files).find((f) => f.path === "/workspace/in/ledger.csv")!.mode).toBe(444);
+  });
+
+  it("a replaced in/ (a file named in) cannot break restaging; the user-run message carries the run contract", async () => {
+    const bridge = new ScriptedBridge([turn({ in: "not a directory", "tests/helper.mjs": "x", "memo.json": "{}" })]);
+    const checker = new FakeChecker([checkerOut({ "legal.pinpoint_inputs": "pass" }, { scan: cleanScan(["memo.json", "tests/helper.mjs"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: lab_legal");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "lab_legal", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    const sent = readTar(checker.calls[0]!.snapshotTar);
+    expect(sent.has("in")).toBe(false);
+    expect(sent.get("in/ledger.csv")!.toString()).toBe("quarter,amount\nq1,1\n");
+    expect(bridge.prompts[0]!.message).toContain("read-only originals");
+    expect(bridge.prompts[0]!.message).not.toContain("need not be copied"); // lab_legal's check does not lay inputs in
+  });
+
+  it("a code run whose inputs hold no test file ends incomplete with CODE_NO_TESTS, not a quality failure", async () => {
+    const bridge = new ScriptedBridge([turn({ "a.mjs": "1" })]);
+    const checker = new FakeChecker([checkerOut({}, { results: [{ checkId: "code.tests_workspace", verdict: "fail", errorCode: "CODE_NO_TESTS" }], scan: cleanScan(["a.mjs"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: workbuddy_code");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "workbuddy_code", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).toBe("incomplete");
+    expect(receipt(id)).toMatchObject({ code: "CODE_NO_TESTS" });
+    expect(bridge.prompts[0]!.message).toContain("Unchanged inputs need not be copied."); // tests_workspace lays inputs in
+  });
+
   it("a file the scanner did not list is scan_failed, a pii_warn file stays pii_warn", async () => {
     const scan = cleanScan(["report.md"]); // appendix.csv is not listed
     scan.status = "pii_warn";
@@ -373,6 +443,14 @@ describe("OneShot fixture rollout", () => {
     // fixture inputs sit at the workspace root where the fixture's checks look for them
     expect(h.sandbox.provisioned[0]!.files.some((f) => f.path === "/workspace/ledger.csv")).toBe(true);
     expect(r.omittedDeliverables).toBe(0);
+  });
+
+  it("a fixture run does not restage: files the agent adds under in/ reach the checker", async () => {
+    const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+    const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+    const checker = new FakeChecker([checkerOut(PASS)]);
+    await h.oneshot(new ScriptedBridge([turn({ ...OUT_V1, "in/extra.txt": "x" })]), checker).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1" });
+    expect(readTar(checker.calls[0]!.snapshotTar).has("in/extra.txt")).toBe(true);
   });
 
   it("deliverables keep valid UTF-8 files only and count the rest", async () => {
