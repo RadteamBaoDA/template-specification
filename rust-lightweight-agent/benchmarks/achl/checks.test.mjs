@@ -1378,6 +1378,71 @@ test("web.load TD5: entities decoded once; XML sub-documents; local url()/use do
   assert.equal(await loadV({ "index.html": PG('<p style="filter:url(a.svg#f)">x</p>'), "a.svg": '<svg><use href="b.svg#q"/></svg>', "b.svg": EV }), "fail"); // recursion
 });
 
+test("web.load TD6: css url() tokenizer, inert types, XML DOCTYPE/entities, double decode, base message", async () => {
+  const EV = '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://e.com/i.png"/></svg>';
+  const OK = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1"/></svg>';
+  // 1. quoted strings holding ")" / escapes; over-long and malformed tokens; unknown local types fail; inert types pass
+  assert.equal(await loadV({ "index.html": PG('<p style="filter:url(\'a)b.svg#f\')">x</p>'), "a)b.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<p style="filter:url(\'a)b.svg#f\')">x</p>'), "a)b.svg": OK }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<style>p{a:url("a\\29 b.svg")}</style>'), "a)b.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG("<style>p{filter:url(" + "a/".repeat(400) + "e.svg)}</style>") }), "fail"); // over-long
+  assert.equal(await loadV({ "index.html": PG('<style>p{filter:url("a.svg}</style>') }), "fail"); // unterminated
+  assert.equal(await loadV({ "index.html": PG("<style>p{filter:url(a.svg b)}</style>"), "a.svg": OK }), "fail");
+  assert.equal(await loadV({ "index.html": PG("<style>p{filter:url(blob.dat#f)}</style>"), "blob.dat": "x" }), "fail"); // unknown type
+  assert.equal(await loadV({ "index.html": PG("<style>p{background:url(noext)}</style>"), "noext": "x" }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<style>@font-face{src:url("f.woff2")}p{background:url(a.PNG) /* url( */}</style>') }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<style>p{background:url("x/*") ;filter:url(e.svg)} /* */</style>'), "e.svg": EV }), "fail"); // comment opener inside a string
+  assert.equal(await loadV({ "index.html": PG('<style>@import url("s.css");</style>'), "s.css": "p{margin:0}" }), "pass"); // @import url() is css, not strict
+  // 5. embed/object: inert types are not read; documents still scanned; unknown fail
+  for (const tag of ['<embed src="img.png">', '<object data="clip.mp4"></object>', '<embed src="d.pdf">', '<object data="img.png"></object>'])
+    assert.equal(await loadV({ "index.html": PG(tag) }), "pass", tag);
+  assert.equal(await loadV({ "index.html": PG('<embed src="v.svg">'), "v.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<object data="thing.bin"></object>'), "thing.bin": "x" }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="sub.html"></iframe>'), "sub.html": "<p>ok</p>" }), "pass");
+  // 2. XML DOCTYPE tricks
+  const tags = ['<iframe src="v.svg"></iframe>'];
+  const D = (x) => '<?xml version="1.0"?>' + x + '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  for (const [n, body] of [
+    ["gt in literal", D('<!DOCTYPE x SYSTEM "a>b" [<!ENTITY e "x">]>')],
+    ["subset after literal", D("<!DOCTYPE x SYSTEM 'a>b' [ ]>")],
+    ["attlist", D('<!DOCTYPE x [<!ATTLIST use href CDATA "https://e.com/x">]>')],
+    ["attlist hidden by literal >", D('<!DOCTYPE x SYSTEM "a>b" [<!ATTLIST use href CDATA "https://e.com/x">]>')],
+    ["notation", D('<!DOCTYPE x [<!NOTATION n SYSTEM "u">]>')],
+    ["element", D("<!DOCTYPE x [<!ELEMENT x ANY>]>")],
+    ["external system", D('<!DOCTYPE svg SYSTEM "http://e.com/d.dtd">')],
+    ["external public", D('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "https://e.com/d.dtd">')],
+    ["unterminated doctype", D('<!DOCTYPE svg "a>')],
+  ]) for (const tag of tags) assert.equal(await loadV({ "index.html": PG(tag), "v.svg": body }), "fail", n);
+  assert.equal(await loadV({ "index.html": PG(tags[0]), "v.svg": D("<!DOCTYPE svg>") }), "pass");
+  assert.equal(await loadV({ "index.html": PG(tags[0]), "v.svg": D('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "svg11.dtd">') }), "pass");
+  // 3. entities in XML <style>/<script>
+  const SV = (b) => '<html xmlns="http://www.w3.org/1999/xhtml"><body>' + b + "</body></html>"; // XML-parsed, HTML-tokenized
+  const T = ['<iframe src="v.xhtml"></iframe>'];
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<style>@import url(&#104;ttps://e.com/s.css);</style>") }), "fail");
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<style>@import '&#104;ttps://e.com/s.css';</style>") }), "fail");
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<style>p{background:u&#114;l(https://e.com/i.png)}</style>") }), "fail");
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<script>var a=1&amp;&amp;2</script>") }), "fail");
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<script><![CDATA[var a=1&&2]]></script>") }), "pass");
+  assert.equal(await loadV({ "index.html": PG(T[0]), "v.xhtml": SV("<style><![CDATA[p{color:red}]]></style><p>a &amp; b</p>") }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="v.html"></iframe>'), "v.html": "<script>var a=1&&2</script><p>ok</p>" }), "pass"); // HTML: no decoding
+  // 4. residual double decode on every local reference kind
+  for (const [n, html, extra] of [
+    ["embed", '<embed src="a&amp;#46;svg">', { "a.svg": OK }],
+    ["object", '<object data="a&amp;#46;svg"></object>', { "a.svg": OK }],
+    ["frame", '<frame src="a&amp;#46;html">', { "a.html": "<p>x</p>" }],
+    ["use", '<svg><use href="a&amp;#46;svg#x"/></svg>', { "a.svg": OK }],
+    ["link", '<link rel=stylesheet href="a&amp;#46;css">', { "a.css": "p{}" }],
+    ["style url", '<p style="filter:url(a&amp;#46;svg)">x</p>', { "a.svg": OK }],
+  ]) assert.equal(await loadV({ "index.html": PG(html), ...extra }), "fail", n);
+  // 6. <base href> fails with an explanatory detail
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", PG('<base href="sub/"><p>x</p>'));
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "fail");
+    assert.match(r.detail, /<base href>.*re-roots/);
+  });
+});
+
 test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s", async () => {
   const MB = 2_000_000;
   const cases = {
@@ -1391,6 +1456,11 @@ test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s"
     xmlDoctype2: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<!DOCTYPE x>".repeat(Math.floor(MB / 12)) },
     attrUrls: { "index.html": PG("<svg>" + '<rect fill="url(a.svg"/>'.repeat(200) + "</svg>"), "a.svg": "<svg/>" },
     useMany: { "index.html": PG("<svg>" + '<use href="a.svg#x"/>'.repeat(Math.floor(MB / 22)) + "</svg>"), "a.svg": "<svg/>" },
+    cssTok: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": 'url("'.repeat(Math.floor(MB / 5)) },
+    cssTok2: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "@import ".repeat(Math.floor(MB / 8)) + "\\".repeat(MB / 2) },
+    xmlAmp: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<svg><style>" + "<![CDATA[".repeat(Math.floor(MB / 9)) },
+    xmlQuotes: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<!DOCTYPE x " + '"a" '.repeat(Math.floor(MB / 4)) },
+    xmlAttl: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<!ATT".repeat(Math.floor(MB / 5)) },
     cssUrl: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "url(".repeat(Math.floor(MB / 4)) },
   };
   for (const [k, files] of Object.entries(cases)) {
