@@ -1,0 +1,1157 @@
+# OW4 fix r1 = db87592 vs auto-merge tree of 724b5ee+cf0b9d0 (c0f5307ad55bfb189ae0f77f0d3ccee1c59b491f21dea3929674d1d208b1704b; live-loop had conflict markers there)
+ sample-code/README.md                        |  6 ++--
+ sample-code/app/main.ts                      |  2 +-
+ sample-code/app/sandbox.ts                   | 29 ++++++++++-------
+ sample-code/deploy/Dockerfile.achl           |  9 ++++--
+ sample-code/deploy/checker/netns-exec.sh     | 16 +++++++---
+ sample-code/deploy/checker/run-checks.mjs    | 24 ++++++++++----
+ sample-code/deploy/docker-compose.yml        |  2 +-
+ sample-code/docs/achl-ac-map.md              | 14 ++++-----
+ sample-code/scripts/achl-live-loop.ts        | 41 +++++++++++++++---------
+ sample-code/scripts/checker-live.ts          | 13 ++++++--
+ sample-code/tests/achl/checker.test.ts       | 47 +++++++++++++++++++++++++---
+ sample-code/tests/achl/live-loop.test.ts     | 32 ++++++++++++++++---
+ sample-code/tests/achl/oneshot-image.test.ts | 29 +++++++++++++++++
+ sample-code/tests/config.test.ts             | 10 ++++++
+ sample-code/tests/sandbox.test.ts            |  8 ++---
+ sample-code/tests/scripted-provider.ts       |  2 +-
+ 16 files changed, 220 insertions(+), 64 deletions(-)
+diff --git a/sample-code/README.md b/sample-code/README.md
+index 2192bda..265e2ef 100644
+--- a/sample-code/README.md
++++ b/sample-code/README.md
+@@ -268,25 +268,27 @@ Compose has the same targets as `--profile build` services `agent-achl` and `che
+ 
+ ```bash
+ # .env: ACHL_ENABLED=1  ACHL_THRESHOLD_PROFILE=local  AGENT_OPERATOR_TOKEN  AGENT_MASTER_KEY_B64  AGENT_LEARNER_TOKEN (>= 32 chars)
+ #       AGENT_TRUSTED_LOCAL_URLS=http://127.0.0.1:8799/v1  ACHL_CHECKER_NETWORK_POLICY=off   (user-defined docker network: see below)
+ #       APP_IMAGE / ACHL_SANDBOX_IMAGE / ACHL_CHECKER_IMAGE to use images you built under other tags
+ docker compose --profile build build agent-achl checker && docker compose --profile e2e build e2e
+ docker compose --profile app --profile learn --profile local up -d app learner scripted-provider
+ docker compose --profile app exec -T app npx tsx scripts/achl-live-loop.ts --local     # ~15 minutes, prints PASS/FAIL per step
+ ```
+ 
+-The scripted provider answers the office family deterministically: it reads `source-sheets.json` and writes `workbook.json`, counting the derived Summary tab as a source (an `OFFICE_COVERAGE` failure) unless the system prompt carries the `workbook-reconcile` skill text. So the baseline fails, the `single_workflow` arm swaps in the approved alternate skill, and the candidate passes. The other families only reach a receipt (`CHECK_UNAVAILABLE` or failed checks). Step 7 (editor R2 candidate) runs only when the cheap arm fails, so this loop does not exercise the editor. Stop with `docker compose --profile app --profile learn --profile local down`.
++The scripted provider answers the office family deterministically: it reads `source-sheets.json` and writes `workbook.json`, counting the derived Summary tab as a source (an `OFFICE_COVERAGE` failure) unless the system prompt carries the `workbook-reconcile` skill text. So the baseline fails, the `single_workflow` arm swaps in the approved alternate skill, and the candidate passes. The other families only reach a receipt (`CHECK_UNAVAILABLE` or failed checks). Step 7 (editor R2 candidate) runs only when the cheap arm fails, so this loop does not exercise the editor. `--local` refuses (exit 1, nothing written) when a qualified route other than the scripted provider, another editor role or a different budget already exists, and it pins the loop to the scripted provider. Stop with `docker compose --profile app --profile learn --profile local down -v`: `-v` drops `app-data`, so the scripted route is not left qualified on a stack you later point at a real provider.
+ 
+ ### Checker isolation (execd)
+ 
+-Inside every sandbox OpenSandbox runs execd on `127.0.0.1:44772`, unauthenticated. Verified live: uid 1000 in the checker sandbox can connect to it, which would let checked code act as root in the checker. The checker therefore runs the probe and the pinned checks as uid 1000 in their own user + network namespace (`deploy/checker/netns-exec.sh`: `setpriv --reuid=1000 unshare -Urn`, loopback only, no capabilities, `no_new_privs`); the sandbox is created with the server extension `bootstrap.execd.isolation`, which unconfines seccomp/apparmor so uid 1000 may create that namespace (the checker's root only runs our `run-checks.mjs`). The probe still fails closed: if execd is reachable from where the checks run, no file is written and no check runs. `ACHL_CHECKER_ISOLATION=0` disables the namespace (then a reachable execd blocks every run). `ACHL_CHECKER_NETWORK_POLICY=off` omits the sandbox `networkPolicy`, which the server rejects on a docker user-defined network such as `agent-sample-sandbox`. Re-check on a live stack (compose network namespace): `docker compose --profile e2e run --rm --entrypoint npx e2e tsx scripts/checker-live.ts` prints PASS/FAIL for the positive control (reachable without the wrapper), the blocked probe through the wrapper and a full checker run.
++Inside every sandbox OpenSandbox runs execd on `127.0.0.1:44772`, unauthenticated. Verified live: uid 1000 in the checker sandbox can connect to it, which would let checked code act as root in the checker. The checker therefore runs the probe and the pinned checks as uid 1000 in their own user + network namespace (`deploy/checker/netns-exec.sh`: `setpriv --reuid=1000 unshare -Urn`, loopback only, no capabilities, `no_new_privs`); the sandbox is created with the server extension `bootstrap.execd.isolation`, which removes the container's seccomp/apparmor confinement and adds `SYS_ADMIN` so uid 1000 may create that namespace (the checker's root only runs our `run-checks.mjs`). Because that leaves nested user namespaces creatable, the wrapper writes `0` to `max_user_namespaces` in its own namespace before dropping capabilities (any failure there fails closed), runs from `/` with `python3 -I -S` and absolute tool paths (the cwd holds the untrusted snapshot), and the archive scan runs through the same wrapper as uid 1001. With isolation on, the probe also runs unwrapped as uid 1000 in the container's own network namespace against the egress targets and must report `blocked`, so a missing host firewall cannot go unnoticed when `ACHL_CHECKER_NETWORK_POLICY=off`. Isolation defaults to on everywhere. The probe still fails closed: if execd is reachable from where the checks run, no file is written and no check runs. `ACHL_CHECKER_ISOLATION=0` disables the namespace (then a reachable execd blocks every run). `ACHL_CHECKER_NETWORK_POLICY=off` omits the sandbox `networkPolicy`, which the server rejects on a docker user-defined network such as `agent-sample-sandbox`. Re-check on a live stack (compose network namespace): `docker compose --profile e2e run --rm --entrypoint npx e2e tsx scripts/checker-live.ts` prints PASS/FAIL for the positive control (reachable without the wrapper), the blocked probe through the wrapper, the nested-userns and planted-`socket.py` checks (D0-D2) and a full checker run.
++
++**Residual (owner open point).** The ACHL sandbox image runs execd as the image user `agent` (uid 1000), the same uid as the agent, so execd (unauthenticated, 127.0.0.1) is reachable from agent tools: `/achl` (created at build time, agent-owned, files mode 444) is not a boundary against the agent inside its own run. The container boundary (dropped capabilities, `no_new_privs`, default seccomp, no isolation extension for solver sandboxes) still holds; verdicts come from the separate checker sandbox. An execd auth option on the docker runtime would close this.
+ 
+ ### Threshold profiles
+ 
+ | | `production` | `local` (default) |
+ |---|---|---|
+ | Trigger window | 7 complete UTC days | same |
+ | Eligible runs / failures / rate | 100 / 10 / 5 % | 10 / 3 / 5 % |
+ | Canary stages | 5 → 20 → 50 → 100 %, each at least 24 h and 100 runs per arm | same stages, at least 10 minutes and 10 runs per arm |
+ 
+ A deployment keeps the profile it was created with; changing `ACHL_THRESHOLD_PROFILE` later does not rewrite it. Local-profile results are never production evidence.
+diff --git a/sample-code/app/main.ts b/sample-code/app/main.ts
+index e414253..bd46e8e 100644
+--- a/sample-code/app/main.ts
++++ b/sample-code/app/main.ts
+@@ -238,21 +238,21 @@ export function startServers(
+     const base = sandboxClientConfig(settings);
+     // The checker must not reach the management plane, the proxy or the gateway; built on first use.
+     const checker: CheckerSandbox = deps.checker ?? {
+       run: (input, signal) =>
+         (realChecker ??= createCheckerSandbox({
+           domain: settings.openSandboxDomain,
+           apiKey: settings.openSandboxApiKey,
+           protocol: settings.openSandboxProtocol,
+           image: settings.checkerImage,
+           networkPolicy: settings.checkerNetworkPolicy ?? true,
+-          isolation: settings.checkerIsolation ?? false,
++          isolation: settings.checkerIsolation ?? true,
+           probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
+         })).run(input, signal),
+     };
+     // Verified runs start the TLS bridge, which only the ACHL image carries (live-verified: the plain agent image has no /opt/achl).
+     const achlSandbox = deps.sandbox ?? createSandboxClient({ ...base, image: settings.achlImage });
+     oneshot = new OneShot({
+       db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox: achlSandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
+       clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
+     });
+   }
+diff --git a/sample-code/app/sandbox.ts b/sample-code/app/sandbox.ts
+index dd7a6d0..07a4da9 100644
+--- a/sample-code/app/sandbox.ts
++++ b/sample-code/app/sandbox.ts
+@@ -30,21 +30,21 @@ export interface ProvisionOptions {
+ }
+ 
+ export interface AchlProvisionOptions {
+   files: Array<{ path: string; data: string | Buffer; mode: number }>;
+   signal: AbortSignal;
+ }
+ 
+ export interface SandboxClient {
+   create(runId: string, signal: AbortSignal): Promise<{ id: string }>;
+   provision(id: string, opts: ProvisionOptions): Promise<RunSandbox>;
+-  /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is root-owned (dirs 755, files 444); grant files go under /home/agent/.achl-secret (agent 700). */
++  /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is read-only to the agent by mode only (dirs 755, files 444, owned by the execd user = uid 1000: the agent can still chmod/replace them, owner open point); grant files go under /home/agent/.achl-secret (agent 700). */
+   provisionAchl(id: string, opts: AchlProvisionOptions): Promise<RunSandbox>;
+   findByRun(runId: string): Promise<string[]>;
+   destroy(id: string): Promise<void>;
+ }
+ 
+ // ---- SDK facade: the only place that touches @alibaba-group/opensandbox ----
+ 
+ export interface SdkWriteEntry {
+   path: string;
+   data: string | Uint8Array;
+@@ -79,21 +79,21 @@ export interface SdkFacade {
+   create(opts: {
+     image: string;
+     entrypoint: string[];
+     metadata: Record<string, string>;
+     timeoutSeconds: number;
+     signal: AbortSignal;
+     /** Always true: only the create POST is abortable, so the id is returned; readiness is waited for in connect. */
+     skipHealthCheck: true;
+     /** Explicit egress policy; omitted for agent sandboxes. */
+     networkPolicy?: { defaultAction: "deny" | "allow" };
+-    /** Server extensions, passed through (checker: bootstrap.execd.isolation unconfines seccomp/apparmor so uid 1000 may create a user+network namespace). */
++    /** Server extensions, passed through (checker: bootstrap.execd.isolation removes seccomp/apparmor confinement and adds SYS_ADMIN so uid 1000 may create a user+network namespace; netns-exec.sh then forbids nested userns). */
+     extensions?: Record<string, string>;
+   }): Promise<SdkHandle>;
+   /** Waits for readiness (health check) within readyTimeoutSeconds. */
+   connect(id: string, opts: { readyTimeoutSeconds: number; signal: AbortSignal }): Promise<SdkHandle>;
+   /** Returns the state, or null when the server answers 404. */
+   getState(id: string): Promise<string | null>;
+   list(metadata: Record<string, string>): Promise<{ id: string; state: string }[]>;
+   /** Rejects with SandboxApiException(404) when the sandbox is already gone. */
+   kill(id: string): Promise<void>;
+   ping(): Promise<void>;
+@@ -126,21 +126,21 @@ export function createRealSdk(cfg: SdkConfig): SdkFacade {
+     getEndpoint: (port) => s.getEndpoint(port),
+     createDirectories: (e) => s.files.createDirectories(e),
+     writeFiles: (e) => s.files.writeFiles(e),
+     run: async (command, opts, signal) => {
+       const x = await s.commands.run(command, opts, undefined, signal);
+       return { exitCode: x.exitCode ?? null, stdout: x.logs.stdout.map((m) => m.text).join("") };
+     },
+     close: () => s.close(),
+   });
+   return {
+-    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o } as never)),
++    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o } as Parameters<typeof Sandbox.create>[0] & { extensions?: Record<string, string> })),
+     connect: async (id, o) =>
+       wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: false, readyTimeoutSeconds: o.readyTimeoutSeconds, signal: o.signal })),
+     getState: (id) =>
+       withManager(async (m) => {
+         try {
+           return (await m.getSandboxInfo(id)).status.state;
+         } catch (e) {
+           if (isNotFound(e)) return null;
+           throw e;
+         }
+@@ -272,21 +272,20 @@ const IDLE_ENTRYPOINT = ["sleep", "infinity"]; // image ENTRYPOINT is tini; wss-
+ // OpenSandbox Docker bridge maps only container port 8080 (and execd 44772) as raw host ports; other ports come back as an HTTP /proxy/ path.
+ const WSS_PORT = 8080;
+ const AGENT_USER = "agent";
+ const AGENT_UID = 1000;
+ const TLS_DIR = "/home/agent/.agent-sample";
+ const WORKSPACE = "/workspace";
+ const ACHL_DIR = "/achl";
+ const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
+ const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside the root-owned /achl
+ const ACHL_PREFIXES = [ACHL_DIR, ACHL_SECRET_DIR, WORKSPACE];
+-const ROOT = { owner: "root", group: "root" };
+ // The SDK/server read mode as the decimal digits of an octal mode (default 755), not a numeric 0o value.
+ 
+ export interface SandboxClientConfig {
+   domain: string;
+   apiKey?: string;
+   protocol: "http" | "https";
+   image: string;
+   managementHostPort: string; // host:port that the sandbox must NOT reach
+   proxyProbeHostPort: string; // host:port of the bridge proxy the sandbox must reach
+   managementProbeExtra?: string[]; // more host:port the sandbox must NOT reach (gateway paths)
+@@ -394,41 +393,41 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
+       const handle = await sdk.connect(id, { readyTimeoutSeconds: READY_TIMEOUT_SECONDS, signal: opts.signal });
+       try {
+         const endpoint = await handle.getEndpoint(WSS_PORT);
+         const { host, port } = splitHostPort(endpoint.endpoint);
+         const tlsMaterial = await openssl(host);
+         const agentToken = randomBytes(32).toString("hex");
+         const paths = { cert: `${TLS_DIR}/cert.pem`, key: `${TLS_DIR}/key.pem`, token: `${TLS_DIR}/token` };
+         const proxy = splitHostPort(cfg.proxyProbeHostPort);
+         const mgmt = splitHostPort(cfg.managementHostPort);
+         const under = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
+-        const inAchl = (p: string) => under(p, ACHL_DIR); // root-owned: the agent child cannot replace assignment or package
++        const inAchl = (p: string) => under(p, ACHL_DIR); // execd runs as the image user (agent), so these cannot be root-owned; /achl itself is created at image build time
+         const skip = new Set(["/", "/home", "/home/agent", WORKSPACE]);
+         const dirs = new Map<string, { path: string; mode: number; owner: string; group: string }>();
+         dirs.set(TLS_DIR, { path: TLS_DIR, mode: 700, ...owner });
+-        dirs.set(ACHL_DIR, { path: ACHL_DIR, mode: 755, ...ROOT });
++        dirs.set(ACHL_DIR, { path: ACHL_DIR, mode: 755, ...owner });
+         dirs.set(ACHL_SECRET_DIR, { path: ACHL_SECRET_DIR, mode: 700, ...owner });
+         for (const f of opts.files) {
+           if (!f.path.startsWith("/") || f.path.split("/").includes("..")) throw new Error("achl file path must be absolute and normalized");
+           if (!ACHL_PREFIXES.some((d) => f.path.startsWith(`${d}/`))) throw new Error("achl file path not allowed");
+           for (let d = f.path.slice(0, f.path.lastIndexOf("/")); d && !skip.has(d); d = d.slice(0, d.lastIndexOf("/"))) {
+-            if (!dirs.has(d)) dirs.set(d, inAchl(d) ? { path: d, mode: 755, ...ROOT } : { path: d, mode: 700, ...owner });
++            if (!dirs.has(d)) dirs.set(d, inAchl(d) ? { path: d, mode: 755, ...owner } : { path: d, mode: 700, ...owner });
+           }
+         }
+         try {
+           await handle.createDirectories([...dirs.values()].sort((a, b) => a.path.length - b.path.length));
+           await handle.writeFiles([
+             { path: paths.cert, data: tlsMaterial.cert, mode: 600, ...owner },
+             { path: paths.key, data: tlsMaterial.key, mode: 600, ...owner },
+             { path: paths.token, data: agentToken, mode: 600, ...owner },
+             ...opts.files.map((f) =>
+-              inAchl(f.path) ? { path: f.path, data: f.data, mode: 444, ...ROOT } : { path: f.path, data: f.data, mode: f.mode, ...owner },
++              inAchl(f.path) ? { path: f.path, data: f.data, mode: 444, ...owner } : { path: f.path, data: f.data, mode: f.mode, ...owner },
+             ),
+           ]);
+           await handle.run(
+             [
+               "python3", ACHL_BRIDGE,
+               "--listen", `0.0.0.0:${WSS_PORT}`,
+               "--tls-cert", paths.cert,
+               "--tls-key", paths.key,
+               "--token-file", paths.token,
+             ],
+@@ -495,21 +494,21 @@ export interface CheckerSandbox {
+ 
+ export interface CheckerSandboxConfig {
+   domain: string;
+   apiKey?: string;
+   protocol: "http" | "https";
+   image: string; // settings.checkerImage
+   /** host:port targets (management plane, proxy, gateway) the sandbox must NOT reach; at least one. */
+   probeTargets: string[];
+   /** Default true. False only where the server rejects a networkPolicy (docker user-defined network): egress is then enforced by the host firewall and the probe. */
+   networkPolicy?: boolean;
+-  /** Default false. True: untrusted code and the probe run in an empty user+network namespace (execd unreachable); needs the unconfined seccomp the server grants for bootstrap.execd.isolation. */
++  /** Default true (same as config.ts ACHL_CHECKER_ISOLATION; only an explicit false turns it off). True: untrusted code, the scan and the probe run in an empty user+network namespace (execd unreachable, no nested userns); needs the confinement-free container (no seccomp/apparmor, SYS_ADMIN) the server grants for bootstrap.execd.isolation. */
+   isolation?: boolean;
+   sdk?: SdkFacade;
+ }
+ 
+ // Runs as `node -e` under uid 1000; argv[1..] are host:port targets. It first proves its own connect mechanism
+ // against a listener it starts on loopback (exit 5 if that fails, so a broken tool can never read as "blocked"),
+ // then tries every target in parallel: any successful connect is exit 4, otherwise "blocked" exit 0.
+ export const CHECKER_PROBE_SCRIPT = String.raw`
+ const net = require("node:net");
+ const connect = (host, port, ms) => new Promise((resolve) => {
+@@ -541,27 +540,28 @@ const connect = (host, port, ms) => new Promise((resolve) => {
+ export const CHECKER_BUDGET = { total: 120_000, create: 15_000, ready: 20_000, probe: 5_000, io: 15_000, scan: 15_000, run: 30_000 } as const;
+ const CHECKER_TOTAL_TIMEOUT_MS = CHECKER_BUDGET.total;
+ const CHECKER_TTL_SECONDS = 120;
+ const CHECKER_READY_TIMEOUT_SECONDS = CHECKER_BUDGET.ready / 1000;
+ // The in-sandbox execd listens here; the SDK creates sandboxes with secureAccess:false and that option only gates
+ // the external ingress gateway (Kubernetes), not loopback, so reachability is probed instead of trusted.
+ const EXECD_LOOPBACK = "127.0.0.1:44772";
+ const CHECKER_UID = 1000; // `node` in the base image; only the probe and the checks themselves run as this uid
+ const CHECKER_DIR = "/check";
+ // Same wrapper run-checks.mjs puts around the runner: uid 1000, own user+network namespace, loopback only, no capabilities.
+-export const NETNS_PREFIX = ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh"];
++// Absolute paths; a test pins this to run-checks.mjs netnsPrefix(1000).
++export const NETNS_PREFIX = ["/usr/bin/setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "/usr/bin/unshare", "-Urn", "--", "/bin/sh", "/opt/checker/netns-exec.sh"];
+ 
+ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
+   if (cfg.probeTargets.length === 0) throw new Error("checker sandbox needs at least one egress probe target");
+   for (const t of cfg.probeTargets) splitHostPort(t);
+   const probeTargets = [EXECD_LOOPBACK, ...cfg.probeTargets];
+-  const isolation = cfg.isolation ?? false;
++  const isolation = cfg.isolation ?? true;
+   const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
+   // Inputs are root-owned: run-checks.mjs runs as root and drops to uid 1000 only for the checks themselves.
+   const owner = { owner: "root", group: "root" };
+   return {
+     async run(input, outerSignal) {
+       const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(CHECKER_TOTAL_TIMEOUT_MS)]);
+       const asRoot = { uid: 0, gid: 0, workingDirectory: CHECKER_DIR };
+       let id: string | undefined;
+       try {
+         const created = await sdk.create({
+@@ -576,20 +576,27 @@ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox
+         });
+         id = created.id;
+         await created.close().catch(() => {});
+         const handle = await sdk.connect(id, { readyTimeoutSeconds: CHECKER_READY_TIMEOUT_SECONDS, signal });
+         try {
+           // Isolation: the probe runs as root through the same wrapper as the checks (empty netns, lo up, then uid 1000), so it proves what the checks see.
+           const probe = isolation
+             ? await handle.run([...NETNS_PREFIX, "node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: 0, gid: 0 }, signal)
+             : await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
+           if (probe.exitCode !== 0) throw new Error(`checker sandbox egress probe failed: ${probe.stdout.trim()}`);
++          // Isolation: the probe above ran in an EMPTY netns, so it says nothing about the container's own netns (where root run-checks and
++          // execd live). Probe that too, as uid 1000 without the wrapper, against the egress targets only (execd is reachable there by
++          // design): with networkPolicy off, a missing host firewall must fail closed here instead of going unnoticed.
++          if (isolation) {
++            const outer = await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets.slice(1)], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
++            if (outer.exitCode !== 0) throw new Error(`checker sandbox container egress probe failed: ${outer.stdout.trim()}`);
++          }
+           await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
+           // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
+           await handle.writeFiles([
+             { path: `${CHECKER_DIR}/input.json`, data: JSON.stringify({ template: input.template, requiredChecks: input.requiredChecks, env: input.env ?? {} }), mode: 644, ...owner },
+             { path: `${CHECKER_DIR}/snapshot.b64`, data: input.snapshotTar.toString("base64"), mode: 600, ...owner },
+           ]);
+           const decode = await handle.run(
+             ["sh", "-c", `base64 -d ${CHECKER_DIR}/snapshot.b64 > ${CHECKER_DIR}/snapshot.tar && rm -f ${CHECKER_DIR}/snapshot.b64`],
+             asRoot,
+             signal,
+diff --git a/sample-code/deploy/Dockerfile.achl b/sample-code/deploy/Dockerfile.achl
+index 34da620..de5ed04 100644
+--- a/sample-code/deploy/Dockerfile.achl
++++ b/sample-code/deploy/Dockerfile.achl
+@@ -1,9 +1,12 @@
+ # syntax=docker/dockerfile:1
+ # ACHL sandbox image: the agent base (or the bench image) plus the TLS bridge. Needs python3 in the base.
+ # Standalone: docker build -f Dockerfile.achl --build-context agent-base=docker-image://agent-sample-bench:local .
+ FROM agent-base
+ USER root
+ COPY --chown=root:root --chmod=555 achl-bridge.py /opt/achl/achl-bridge.py
+-# Stays root: OpenSandbox runs execd as the image user, and provisioning needs it to create root-owned /achl and to switch to uid/gid 1000
+-# for the bridge (verified live: with `USER agent`, createDirectories fails with "mkdir /achl: permission denied"). The agent itself
+-# always runs as uid 1000 (commands.run uid/gid), never as root.
++# /achl is created here, owned by the agent user, because execd runs as the image USER (agent, uid 1000) and cannot create a top-level
++# directory or chown to root at run time. Consequence (owner open point): execd is reachable from the agent (same uid), so /achl is NOT
++# a boundary against the agent inside its own run; the container boundary (dropped caps, seccomp) is. Never switch this to USER root:
++# execd would then be a root shell on 127.0.0.1 for the agent.
++RUN install -d -o agent -g agent -m 755 /achl
++USER agent
+diff --git a/sample-code/deploy/checker/netns-exec.sh b/sample-code/deploy/checker/netns-exec.sh
+index 25cbda7..c830ffa 100644
+--- a/sample-code/deploy/checker/netns-exec.sh
++++ b/sample-code/deploy/checker/netns-exec.sh
+@@ -1,9 +1,17 @@
+ #!/bin/sh
+-# Runs as the user-namespace "root" (host uid 1000) inside a fresh user+network namespace (setpriv --reuid=1000 unshare -Urn):
+-# bring loopback up (the checks and the host probe's own positive control need it), then drop every capability and exec the command.
++# Runs as the user-namespace "root" (host uid 1000 or 1001) inside a fresh user+network namespace (setpriv --reuid=N unshare -Urn):
++#   1. bring loopback up (the checks and the host probe's own positive control need it),
++#   2. forbid creating any further user namespace below this one (max_user_namespaces=0 in OUR userns; needs CAP_SYS_RESOURCE, so it
++#      must happen before the cap drop). Without it the container is seccomp-unconfined and untrusted code could `unshare -U` again,
++#      gain full caps in a nested userns and reach nf_tables/mount surface,
++#   3. drop every capability and exec the command.
+ # No other interface exists in this namespace, so execd (127.0.0.1:44772 in the sandbox's own namespace) and the network are unreachable.
+-python3 -c 'import socket,fcntl,struct
++# Every step fails closed (exit 1). Absolute paths, cwd / and python -I -S: the caller's cwd holds the untrusted snapshot, so a planted
++# socket.py/struct.py must never be importable here (this code still has every capability of the namespace).
++cd / || exit 1
++/usr/bin/python3 -I -S -c 'import socket,fcntl,struct
+ s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+ f=struct.unpack("16sH14x",fcntl.ioctl(s,0x8913,struct.pack("16sH14x",b"lo",0)))[1]
+ fcntl.ioctl(s,0x8914,struct.pack("16sH14x",b"lo",f|1))' || exit 1
+-exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
++echo 0 > /proc/sys/user/max_user_namespaces || exit 1
++exec /usr/bin/setpriv --no-new-privs --bounding-set=-all --inh-caps=-all "$@"
+diff --git a/sample-code/deploy/checker/run-checks.mjs b/sample-code/deploy/checker/run-checks.mjs
+index f013562..43f0fa9 100644
+--- a/sample-code/deploy/checker/run-checks.mjs
++++ b/sample-code/deploy/checker/run-checks.mjs
+@@ -15,21 +15,23 @@ const CHECK_DIR = process.env.CHECK_DIR || "/check";
+ const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
+ const SCAN_PY = process.env.CHECKER_SCAN_PY || path.join(CHECKER_DIR, "scan.py");
+ const PYTHON = process.env.CHECKER_PYTHON || "python3";
+ // Budget: the host allows 120 s for the whole run (see CHECKER_BUDGET in app/sandbox.ts); scan 15 s + runner 30 s here.
+ export const SCAN_TIMEOUT_MS = 15_000;
+ export const RUNNER_TIMEOUT_MS_DEFAULT = 30_000;
+ const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNER_TIMEOUT_MS_DEFAULT;
+ const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
+ const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
+ export const UNPRIVILEGED = 1000;
+-const NETNS_EXEC = path.join(CHECKER_DIR, "netns-exec.sh");
++// The one wrapper argv (tests pin app/sandbox.ts NETNS_PREFIX to it): uid N in its own user+network namespace, then netns-exec.sh
++// (lo up, no nested userns, no capabilities). Absolute paths: nothing here may be found through a PATH or cwd the untrusted code can write.
++export const netnsPrefix = (uid) => ["/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "/usr/bin/unshare", "-Urn", "--", "/bin/sh", `${CHECKER_DIR}/netns-exec.sh`];
+ // The scan reads untrusted files, so it runs as its own uid: it cannot signal or ptrace the root run-checks or the
+ // uid-1000 runner, and cannot write the root-owned /check.
+ export const SCAN_UID = 1001;
+ const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
+ const VERDICTS = ["pass", "fail", "unavailable"];
+ const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+ 
+ const cstr = (buf, start, len) => {
+   const end = buf.indexOf(0, start);
+   return buf.subarray(start, end === -1 || end > start + len ? start + len : end).toString("utf8");
+@@ -100,28 +102,37 @@ export function scanSpawnOptions(root, tmp) {
+   return {
+     encoding: "utf8",
+     timeout: SCAN_TIMEOUT_MS,
+     maxBuffer: 4 * 1024 * 1024,
+     cwd: tmp,
+     env: { PATH: process.env.PATH, HOME: tmp, PYTHONUTF8: "1" },
+     ...(root ? { uid: SCAN_UID, gid: SCAN_UID } : {}),
+   };
+ }
+ 
++export function scanCommand(wrap, outDir) {
++  const argv = wrap ? [...netnsPrefix(SCAN_UID), PYTHON, SCAN_PY, outDir] : [PYTHON, SCAN_PY, outDir];
++  return [argv[0], argv.slice(1)];
++}
++
+ // Scan output is parsed as JSON; spawn error, timeout or non-JSON output all become scan_failed. Runs as SCAN_UID
+ // with a private tmp dir; any leftover SCAN_UID process is swept afterwards.
+-function runScan(outDir) {
++function runScan(outDir, netns = false) {
+   if (!fs.existsSync(SCAN_PY)) return null;
+   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "achl-scan-"));
+   try {
+     if (isRoot) fs.chownSync(tmp, SCAN_UID, SCAN_UID);
+-    const r = spawnSync(PYTHON, [SCAN_PY, outDir], scanSpawnOptions(isRoot, tmp));
++    // netns: the scan parses hostile bytes, so it gets the same empty-netns wrapper as the checks (execd unreachable, no caps, no nested userns).
++    const wrap = netns && isRoot;
++    const { uid, gid, ...opts } = scanSpawnOptions(isRoot, tmp);
++    const [cmd, args] = scanCommand(wrap, outDir);
++    const r = spawnSync(cmd, args, wrap ? opts : { ...opts, ...(isRoot ? { uid, gid } : {}) });
+     if (r.error || r.status === null) return { status: "scan_failed" };
+     const parsed = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
+     return parsed && typeof parsed === "object" && !Array.isArray(parsed) && SCAN_STATUSES.includes(parsed.status) ? parsed : { status: "scan_failed" };
+   } catch {
+     return { status: "scan_failed" };
+   } finally {
+     sweepUid(SCAN_UID);
+     fs.rmSync(tmp, { recursive: true, force: true });
+   }
+ }
+@@ -171,21 +182,21 @@ function killUntrusted(pid) {
+ // netns=true (root only, --netns): the runner starts as uid 1000 in its own user + network namespace (`unshare -Urn`; the host
+ // requests a seccomp/apparmor-unconfined sandbox at creation so that is allowed), so the in-sandbox execd on 127.0.0.1 is
+ // unreachable. netns-exec.sh brings lo up and drops all capabilities; if that fails the runner never runs and every check is
+ // unavailable (fail closed).
+ export function runUntrusted(outDir, execPath = process.execPath, netns = false) {
+   return new Promise((resolve) => {
+     const useNetns = netns && isRoot;
+     const drop = isRoot && !useNetns ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
+     // Node 22 cannot resolve a main script inside the user namespace (MODULE_NOT_FOUND), but import() of the same file works.
+     const argv = useNetns ? ["--disable-sigusr1", "-e", `import(${JSON.stringify(pathToFileURL(RUNNER_PATH).href)})`] : ["--disable-sigusr1", RUNNER_PATH];
+-    const [cmd, args] = useNetns ? ["setpriv", ["--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", NETNS_EXEC, execPath, ...argv]] : [execPath, argv];
++    const [cmd, args] = useNetns ? [netnsPrefix(UNPRIVILEGED)[0], [...netnsPrefix(UNPRIVILEGED).slice(1), execPath, ...argv]] : [execPath, argv];
+     const child = spawn(cmd, args, {
+       ...drop,
+       detached: true,
+       stdio: ["ignore", "pipe", "ignore"],
+       cwd: outDir,
+       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs") },
+     });
+     const chunks = [];
+     let size = 0;
+     let bad = false;
+@@ -243,25 +254,26 @@ async function main() {
+   const input = JSON.parse(fs.readFileSync(path.join(CHECK_DIR, "input.json"), "utf8"));
+   if (!Array.isArray(input.requiredChecks) || !input.requiredChecks.every((c) => typeof c === "string")) {
+     throw new Error("input.requiredChecks must be a string array");
+   }
+   const outDir = path.join(CHECK_DIR, "out");
+   fs.rmSync(outDir, { recursive: true, force: true });
+   fs.mkdirSync(outDir);
+   extractTar(path.join(CHECK_DIR, "snapshot.tar"), outDir);
+ 
+   // Scan before any untrusted code runs; it never affects the verdict.
+-  const scan = runScan(outDir);
++  const netns = process.argv.includes("--netns");
++  const scan = runScan(outDir, netns);
+   if (isRoot) chownTree(outDir);
+ 
+   const checksBytes = fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs"));
+-  const line = await runUntrusted(outDir, process.execPath, process.argv.includes("--netns"));
++  const line = await runUntrusted(outDir, process.execPath, netns);
+   const ok = line === null ? null : validRunnerResult(line);
+   const { results, limitations } = ok ?? {
+     results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
+     limitations: ["checks runner did not produce a trusted result"],
+   };
+   const checksVersion = crypto.createHash("sha256").update(checksBytes).digest("hex");
+   process.stdout.write(`${JSON.stringify({ schema: 1, checksVersion, results, limitations, scan })}\n`);
+ }
+ 
+ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+diff --git a/sample-code/deploy/docker-compose.yml b/sample-code/deploy/docker-compose.yml
+index b027668..4d65a2a 100644
+--- a/sample-code/deploy/docker-compose.yml
++++ b/sample-code/deploy/docker-compose.yml
+@@ -168,21 +168,21 @@ services:
+       AGENT_PROVIDER_ALLOWLIST: ${AGENT_PROVIDER_ALLOWLIST:-}
+       AGENT_TRUSTED_LOCAL_URLS: ${AGENT_TRUSTED_LOCAL_URLS:-}
+       # ACHL (README section 11). Off unless ACHL_ENABLED=1; the learner API needs AGENT_LEARNER_TOKEN (>= 32 chars, not the operator token).
+       ACHL_ENABLED: ${ACHL_ENABLED:-0}
+       AGENT_LEARNER_PORT: ${AGENT_LEARNER_PORT:-8789}
+       AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:-}
+       ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
+       ACHL_SANDBOX_IMAGE: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
+       ACHL_CHECKER_IMAGE: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
+       # Checker isolation (README section 11): on a docker user-defined network the server rejects a sandbox networkPolicy, so set
+-      # ACHL_CHECKER_NETWORK_POLICY=off there (the sandbox firewall and the isolation probe still apply). ACHL_CHECKER_ISOLATION=0 disables the empty namespace.
++      # ACHL_CHECKER_NETWORK_POLICY=off there (egress then rests on the host sandbox-firewall; with isolation on, an extra unwrapped probe of the container netns fails the run if the firewall is missing). ACHL_CHECKER_ISOLATION=0 disables the empty namespace.
+       ACHL_CHECKER_NETWORK_POLICY: ${ACHL_CHECKER_NETWORK_POLICY:-deny}
+       ACHL_CHECKER_ISOLATION: ${ACHL_CHECKER_ISOLATION:-1}
+     healthcheck:
+       # Any HTTP answer counts; the guard accepts Host 127.0.0.1:8787.
+       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(()=>process.exit(0),()=>process.exit(1))"]
+       interval: 5s
+       timeout: 5s
+       retries: 12
+ 
+   # Scripted local provider for `npm run achl:live -- --local` (TEST DOUBLE, not a model). Host network = the same namespace as the app,
+diff --git a/sample-code/docs/achl-ac-map.md b/sample-code/docs/achl-ac-map.md
+index 5dc8d8c..70a7a4b 100644
+--- a/sample-code/docs/achl-ac-map.md
++++ b/sample-code/docs/achl-ac-map.md
+@@ -1,27 +1,27 @@
+ # ACHL acceptance-criteria map
+ 
+ Spec: `specification/lightweight-agent/2026-12-19-automatic-continuous-harness-learning-design.en.md` ([A] AC-01..31) and `docs/superpowers/specs/2026-12-19-achl-learning-service-design.md` §12 ([D] gates). The sample has one learning scope (`local`).
+ 
+ Evidence classes are kept apart and never merged into a score:
+ 
+ - **Mocked**: scripted bridge, fake sandbox, fake checker, scripted provider, FakeBE. Proves logic, not a live system.
+-- **Local profile**: thresholds `10 / 3 / 5 %`, 10-minute canary stages (`ACHL_THRESHOLD_PROFILE=local`). No local-profile run has been executed live (see "Live gate").
++- **Local profile**: thresholds `10 / 3 / 5 %`, 10-minute canary stages (`ACHL_THRESHOLD_PROFILE=local`). The live loop ran once with the scripted provider only (see "Live gate"); no real-model run exists.
+ - **Internal only**: every release is `internal_only` (D-8). No official L3 score exists or is claimed.
+ 
+ Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise. "Learner" = `learner/tests/` (host run with `test_h2_demo.py` excluded and `PYTHONPATH=learner;harness2`: 81 passed, which includes the host-only `test_qualify.py` cited for AC-10, 11 and 19-22, and `test_study_arms.py`; the container run is a subset). "Rust" = `rust-lightweight-agent` suites listed under "Contract driver".
+ 
+ ## [A] AC-01..28
+ 
+ | AC | Proof | Mocked | Local profile | Internal only | Status |
+ |---|---|---|---|---|---|
+-| AC-01 | `oneshot` "verified run writes one receipt and releases the slot" (grant revoked, sandbox destroyed, fresh session, pinned release); `resolve` "serves the canary only to buckets below percent..." | yes | – | – | live: `achl:live --local` steps 1 and 9 (scripted provider) |
++| AC-01 | `oneshot` "verified run writes one receipt and releases the slot" (grant revoked, sandbox destroyed, fresh session, pinned release); `resolve` "serves the canary only to buckets below percent..." | yes | – | – | live (scripted provider): a receipt per family (step 1) and charges on registered providers (step 9); grant revocation, sandbox destruction, fresh session and pinned release are mocked only |
+ | AC-02 | `packages` "digest is sha256 of manifest bytes...", "rejects .py, .mjs and shebang items"; `releases` "G-2: the classified manifest must be the launching package; item hashes must match the catalog"; `deploy/test_achl_bridge.py` `test_achl_argv_is_exact_allowlist`, `test_bad_lease_refused_before_env_read` | yes | – | – | mocked |
+ | AC-03 | Capacity and mandatory-tool behaviour belong to the Rust client (`capacity_exceeded`). Rust `checks`/`routes` suites; BE side: `releases` "seed tool lists and limits: narrowed within the template ceiling", tool-expansion diff classes | yes | – | – | contract suites; not re-proven in the BE |
+ | AC-04 | `oneshot` "repair accepted only when v2 passes all checks", "failed repair returns v1 incomplete" | yes | – | – | mocked |
+ | AC-05 | `oneshot` "kill during agent stops grant and deletes sandbox without upload", "a destroy that cannot be confirmed keeps the slot pending and asks for a retry"; `receipt` "stale generation after retry", "stale epoch", "DB fence A/B"; `rollout` "a late receipt from a fenced attempt is rejected" | yes | – | – | mocked |
+ | AC-06 | `privacy.test.ts` (marker in prompt, upload name, upload content, tool output, output content, error string, on the studied cell with feedback, a forced gap and trigger volume on that cell; the marker and the sha256 of the upload and output bytes are absent from every `achl_*` table except `achl_file`, from internal API replies and logs, and from `dataDir` outside `files/`; `COUNT(*) > 0` guards on outbox, bucket, feedback, feedback_daily, gap and receipt). Mutation-checked: a hash planted in `achl_gap`, a marker planted under `catalog/`, and removing the feedback call each fail it | yes | – | – | mocked; "learner volume" and "editor inputs" are not separately scanned (the learner receives ids, numbers, fixture text and, in `alternateItems`, approved catalog text with its sha256: operator-curated, not user content) |
+ | AC-07 | `receipt` "duplicate contiguous", "crash after commit recovered by rescan", "lost wakeup recovered by sweeper"; `projector` "replay is idempotent: a second drain never double counts" | yes | – | – | mocked |
+ | AC-08 | **Out of scope for the sample:** one scope (`local`), no second partition. Partial: `triggers` "never pools two tenants"; `rollout` "scope_revoked on a cell with only a stable release drops it to the baseline", "scope_revoked with a stable and a canary drops both" | yes | – | – | partial (no second live partition) |
+ | AC-09 | Rust `study` suite (`BASELINE_DID_NOT_REPRODUCE`, `study_arms.run`); Learner `test_worker` (reproduction step); `internal-api` "M-3: evaluations and candidates need a reproduced study" | yes | – | – | contract + mocked |
+ | AC-10 | Rust `qualification` suite; Learner `test_qualify.py` (host) | yes | – | – | contract + mocked |
+ | AC-11 | `internal-api` "holdout fixtures hide expected properties", "M-13: holdout rollouts return only code, verdicts, numeric metrics and charge"; `checker` "a required check missing from results is unavailable, never pass"; Learner `test_qualify` `test_missing_grade_lowers_coverage_holds`, `test_zero_score_is_valid_not_missing` | yes | – | – | mocked |
+@@ -49,61 +49,61 @@ AC-29..31 (standalone client, resource override, local output contract) belong t
+ 
+ | Gate | Evidence | Class | Status |
+ |---|---|---|---|
+ | Unit and integration | `npm test`: 35 of 35 files, 685 tests pass. Learner `pytest` 81 passed on the host (test_h2_demo excluded) | mocked | green |
+ | Contract | see "Contract driver" below | contract | 5 suites green; `achl_lifecycle` from a `3beae1f~1` archive |
+ | [H] compatibility | Learner `test_h2_demo.py` (container only: needs `fcntl`) is not in the host 81 | mocked | green in the container |
+ | Live loop (Docker) | `scripts/achl-live-loop.ts` (`npm run achl:live`) | local profile | `--local`: steps 1-6, 8, 9 PASS, 7 not run (below) |
+ | Single runtime (D-8) | Learner `test_preflight.py`; Dockerfile build check (no opencode/bun/claude/codex/gcloud); compose `learner` carries no provider key. The "proxy log" does not exist as a per-request log: a request is served only through a grant bound to a `providers` row (`proxy.ts` `store.resolve(grant.providerId)`), and live-loop step 9 checks sessions and metered charges against `providers` | mocked | partial; live process audit pending |
+ | Privacy (AC-06) | `privacy.test.ts` | mocked | green; learner volume and editor inputs not scanned separately |
+ | Output scan (D-12) | `deploy/checker/test_scan.py` (secret_blocked, pii_warn, scan_failed, clean; refusal with `FIRECRAWL_API_KEY`); `routes` "download refused while pending or blocked"; web `downloadState` (M-8) | mocked | green |
+-| Chat UX (D-10) | `web/e2e/achl.spec.ts`: first test passes; the verified-run test is **skipped** in default E2E | mocked | partial |
++| Chat UX (D-10) | `web/e2e/achl.spec.ts`: first test passes; the verified-run test runs with `E2E_ACHL_SCRIPTED=1` (skipped in the plain default run) | mocked | partial |
+ | Mapping | this file | – | done |
+ 
+ ## Live gate: `npm run achl:live -- --local` (2026-12-20, Docker Desktop, OpenSandbox 1.3.1)
+ 
+ Run against a live stack (compose project with `opensandbox-server`, `app`, `learner` and `scripted-provider`; README section 11 "Run the live loop locally"). The provider is the scripted local double (`tests/scripted-provider.ts`): no real model, no paid call. `--local` seeded it as the sole qualified, priced (3 / 15 USD per Mtok) solver route, assigned the editor role and set a 1 USD budget. Without `--local` and without those settings the script still exits 2 with `BLOCKED on Q-1` (`live-loop` tests); an unpriced sole route is now also reported (N-9b).
+ 
+ | Step | Result |
+ |---|---|
+ | 1 one run per family reaches a receipt | **PASS** (5 families). Caveat: the receipt exists, not that every check passed. The scripted solver only solves the office family; the other families end `incomplete CHECK_UNAVAILABLE` or fail their checks |
+ | 2 seeded `OFFICE_COVERAGE` trigger (local profile) | **PASS** |
+ | 3 a study is leased | **PASS** (the learner container, over the loopback learner API) |
+ | 4 cheap arm produces an R0 or R1 release | **PASS** (R1; the `single_workflow` arm swaps the parent's `workbook-enumerate` for the approved alternate `workbook-reconcile`; baseline rollouts reproduced `OFFICE_COVERAGE`, candidate rollouts verified) |
+ | 5 canary starts automatically | **PASS** |
+ | 6 forced rollback | **PASS** (`canary_reverted`, candidate suspended) |
+ | 7 editor R2 candidate waits in review | **not run**: the script runs it only when step 4 fails. The editor path (plain-mode agent editing skill text through the scripted provider) was not exercised |
+ | 8 audit shows every step | **PASS** |
+ | 9 every model request maps to a `providers` row | **PASS** (91 metered charges) |
+ 
+-Study spend 0.1443 USD of the 1 USD budget. Live defects found and fixed on the way (each one blocked every verified run): the ACHL sandbox image ran execd as `agent` (`mkdir /achl: permission denied`; `Dockerfile.achl` now ends `USER root`), and verified runs used `AGENT_SANDBOX_IMAGE` instead of `ACHL_SANDBOX_IMAGE` (no bridge in the plain image; `app/main.ts` now gives the one-shot its own ACHL client).
++Study spend 0.1443 USD of the 1 USD budget. Live defects found and fixed on the way (each one blocked every verified run): the ACHL sandbox image ran execd as `agent` (`mkdir /achl: permission denied`; `Dockerfile.achl` first ran execd as root; fix round 1 reverted to `USER agent` with `/achl` created at build time, because a root execd is reachable from the agent), and verified runs used `AGENT_SANDBOX_IMAGE` instead of `ACHL_SANDBOX_IMAGE` (no bridge in the plain image; `app/main.ts` now gives the one-shot its own ACHL client).
+ 
+ Task 7 owner open points, now live:
+ 
+-- **execd loopback probe (Q: is execd reachable from uid 1000?)** Yes. In a live checker sandbox, `127.0.0.1:44772` accepted a connection from uid 1000 (`scripts/checker-live.ts` step A: exit 4 `reachable:127.0.0.1:44772`), so the old fail-closed probe blocked every checker run. Mitigation: the checks and the probe run as uid 1000 in their own user + network namespace (`setpriv` + `unshare -Urn`, `deploy/checker/netns-exec.sh`), requested with the server extension `bootstrap.execd.isolation` (it unconfines seccomp/apparmor so uid 1000 may create the namespace). Step B: the same probe through the wrapper reports `blocked` (its own loopback control listener still works); step C: `createCheckerSandbox` with isolation returns a trusted result (`prof.artifacts` pass, scan clean). `unshare -n` as root and iptables were not usable (no `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`; the server only grants the latter through the isolation extension, and the image has no iptables). Trade-off: the checker container runs without seccomp/apparmor confinement; its root only runs our run-checks, the untrusted code runs as uid 1000 with no capabilities and `no_new_privs`.
++- **execd loopback probe (Q: is execd reachable from uid 1000?)** Yes. In a live checker sandbox, `127.0.0.1:44772` accepted a connection from uid 1000 (`scripts/checker-live.ts` step A: exit 4 `reachable:127.0.0.1:44772`), so the old fail-closed probe blocked every checker run. Mitigation: the checks and the probe run as uid 1000 in their own user + network namespace (`setpriv` + `unshare -Urn`, `deploy/checker/netns-exec.sh`), requested with the server extension `bootstrap.execd.isolation` (it removes seccomp/apparmor and adds SYS_ADMIN so uid 1000 may create the namespace; the wrapper then sets `max_user_namespaces=0` so untrusted code cannot nest another one, runs python with `-I -S` from `/`, and the scan runs through it too; proofs D0-D2 and the node:24 re-run are owner-run, see `ow-4-report.md` Fix round 1). Step B: the same probe through the wrapper reports `blocked` (its own loopback control listener still works); step C: `createCheckerSandbox` with isolation returns a trusted result (`prof.artifacts` pass, scan clean). `unshare -n` as root and iptables were not usable (no `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`; the server only grants the latter through the isolation extension, and the image has no iptables). Trade-off: the checker container runs without seccomp/apparmor confinement; its root only runs our run-checks, the untrusted code runs as uid 1000 with no capabilities and `no_new_privs`.
+ - **`networkPolicy` on a docker user-defined network** is rejected by the server (`SANDBOX::INVALID_PARAMETER`), so the checker could not be created at all. `ACHL_CHECKER_NETWORK_POLICY=off` omits it (egress stays blocked by the host firewall, and by the empty namespace for the checks).
+-- **`writeFiles` owner, `commands.run` uid/gid**: exercised by provisioning a live ACHL sandbox (root-owned `/achl`, agent-owned grant files, bridge started as uid 1000, `PROBE_SCRIPT` as uid 1000) and by the checker run (root-owned inputs). The `logs.stdout` newline join is exercised by the probe and checker outputs (single-line JSON parsed).
++- **`writeFiles` owner, `commands.run` uid/gid**: exercised by provisioning a live ACHL sandbox (verified with the earlier root-execd image; the agent-owned layout that replaced it is owner-run to re-verify: agent-owned `/achl` created at build time, agent-owned grant files, bridge started as uid 1000, `PROBE_SCRIPT` as uid 1000) and by the checker run (root-owned inputs). The `logs.stdout` newline join is exercised by the probe and checker outputs (single-line JSON parsed).
+ - Not verified: execd on non-loopback interfaces of the checker, and the SDK `secureAccess` option (Kubernetes only).
+ 
+ ## Spec deviations and rulings
+ 
+ - **P-2 (sweep origin).** The design writes sweep rollouts as origin `eval`. They are written as origin `sweep` (`app/achl/sweep.ts`, `tests/achl/sweep.test.ts`). Triggers count every origin except `eval` (`triggers.ts`), so a sweep counts and study fixture rollouts (`eval`) never do. The canary ledger ignores `eval` and `sweep` (`rollout` "eval and sweep buckets do not count against the canary"). Operator traffic (`synthetic_traffic`) counts like user traffic for the canary and is labelled in the admin cells view (`runsByOrigin`).
+ - **Alternate skill text in the lease reply.** The brief asked for ids and digests; the lease reply also carries the approved catalog text of the family's other skill (the same class of content `parentRelease.items` already carries), because the learner must write the skill file into its tree. No run, user or tool data is in it.
+ - **Lease heartbeat (carried note 4).** Not implemented: every request on a live study extends its 30-minute lease in the BE (`touch` in `liveStudy`), every rollout, editor session and evaluation is such a request, so a long `run_domain` keeps the lease fresh. Harness² runs two phases at once (`PHASE_WIDTH = 2`) and the BE serialises them (`QUEUE_CAP = 2`), so the learner's read timeout is `LONG_TIMEOUT = 2400` s, long enough for the second request to wait for the first and then run. The remaining gap (a single request that waits longer than 30 minutes for the learning slot) is bounded by `QUEUE_CAP = 2`.
+ - **Learner start-up names.** The compose service sets `AGENT_LEARNER_URL` and `AGENT_LEARNER_TOKEN`; the worker now reads those (the older `ACHL_BE_URL` and `ACHL_LEARNER_TOKEN` still work) and uses `/data` as its default root.
+ 
+ ## Step 5 results (2026-12-20, this branch)
+ 
+ | Command | Result |
+ |---|---|
+ | `npm run typecheck` | pass (no output) |
+-| `npx vitest run` | 35 of 35 files, 685 tests pass (OW4: +7 tests; `rollout` "isolation violation fences immediately" no longer depends on the calendar day) |
++| `npx vitest run` | 36 of 36 files, 719 tests pass (after merging feat and OW4 fix round 1; `rollout` "isolation violation fences immediately" no longer depends on the calendar day) |
+ | `npm --prefix web test` | 3 files, 30 tests pass |
+ | `npm run e2e` | 10 passed, 1 skipped (`achl.spec.ts` verified-run test is skipped in default mode); `E2E_ACHL_SCRIPTED=1 npm run e2e`: 10 passed, 1 skipped (the verified-run test runs, the ACHL-off test is skipped); live (`--live-sandbox`, compose `e2e` service): 10 passed, 1 skipped, 0 remaining sandboxes |
+ | `python -m unittest deploy/test_achl_bridge.py deploy/checker/test_scan.py` | 37 tests OK, 18 skipped (the checker venv packages are not on the host Python) |
+ | learner `PYTHONPATH="learner;harness2" python -m pytest learner/tests -q --ignore=learner/tests/test_h2_demo.py` | 81 passed, 13 subtests passed (the container run, `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests`, includes `test_h2_demo.py` and is a different subset) |
+ | `npm run achl:live` | without `--local` and Q-1 settings: `BLOCKED on Q-1`, exit 2. With `-- --local` on the live stack: see "Live gate" |
+ 
+ ## Contract driver (Task 15)
+ 
+ Driver: `scripts/achl-contract-driver.mjs` (revision `achlsvc-0.3.0`), run from `rust-lightweight-agent/`:
+ 
+diff --git a/sample-code/scripts/achl-live-loop.ts b/sample-code/scripts/achl-live-loop.ts
+index e042230..1359a68 100644
+--- a/sample-code/scripts/achl-live-loop.ts
++++ b/sample-code/scripts/achl-live-loop.ts
+@@ -49,25 +49,29 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | n
+   for (;;) {
+     const v = probe();
+     if (v) return v;
+     if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
+     await sleep(5000);
+   }
+ }
+ 
+ const one = <T>(db: DatabaseSync, sql: string, ...p: (string | number)[]): T | undefined => db.prepare(sql).get(...p) as T | undefined;
+ 
+-export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = process.env): Step[] {
++const pricedRoutes = (db: DatabaseSync, only?: string) =>
++  qualifiedRoutes(db).filter((r) => (!only || r.providerId === only) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
++
++/** `only` pins the loop to one provider (--local: the seeded scripted double, never a real route). */
++export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = process.env, only?: string): Step[] {
+   const settings = loadSettings(env);
+   const started = Date.now();
+   const office = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
+-  const route = qualifiedRoutes(db).find((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision))!; // the first priced qualified profile carries the loop
++  const route = pricedRoutes(db, only)[0]!; // the first priced qualified profile carries the loop
+   const cell = cellKey(seedCellIdentity(office, { image: settings.achlImage, profile: route.profile }));
+   const provider = route.providerId;
+   const before = new Set((db.prepare("SELECT id FROM achl_study").all() as { id: string }[]).map((r) => r.id));
+   let study = "";
+   let release = "";
+   let riskClass = "";
+ 
+   const newStudy = () => (db.prepare("SELECT id FROM achl_study WHERE code = 'OFFICE_COVERAGE'").all() as { id: string }[]).find((r) => !before.has(r.id))?.id;
+ 
+   const step8Reasons = ["study_create", "CANARY_ADMITTED", "EMERGENCY_ROLLBACK"];
+@@ -171,73 +175,82 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv =
+ 
+ /** --local: the operator calls of README section 11 steps 2-3, against the scripted local provider. Idempotent; prints one SEED line each. */
+ export async function seedLocal(api: Api, env: NodeJS.ProcessEnv = process.env, print: (line: string) => void = console.log): Promise<string> {
+   const url = env.ACHL_LOCAL_PROVIDER_URL || "http://127.0.0.1:8799/v1";
+   const must = (what: string, r: { status: number; json: unknown }, ok: number[]) => {
+     if (!ok.includes(r.status)) throw new Error(`${what} refused (${r.status}${r.json ? ` ${JSON.stringify(r.json).slice(0, 120)}` : ""})`);
+   };
+   const list = await api("GET", "/api/providers");
+   must("list providers", list, [200]);
+   let id = (list.json as { id: string; name: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME)?.id;
++  // Refuse before any write when the operator already has real config: --local must never drive a paid route or overwrite state.
++  const routes = await api("GET", "/api/achl/admin/routes");
++  must("list routes", routes, [200]);
++  const real = (routes.json as { providerId: string; qualification: string }[]).filter((r) => r.qualification === "live-qualified" && r.providerId !== id);
++  if (real.length) throw new Error(`a qualified route other than the scripted provider exists (${real.map((r) => r.providerId).join(", ")}); --local refuses to run next to real config (use a fresh stack: docker compose down -v)`);
++  const limitUsd = Number(env.ACHL_LOCAL_BUDGET_USD || 1);
++  const budget = await api("GET", "/api/achl/admin/budget");
++  must("read budget", budget, [200]);
++  const cur = (budget.json as { limitUsd: number | null }).limitUsd;
++  if (cur !== null && cur !== limitUsd) throw new Error(`a learning budget of ${cur} USD is already set; --local refuses to overwrite it`);
+   if (!id) {
+     const made = await api("POST", "/api/providers", { name: LOCAL_PROVIDER_NAME, baseUrl: url, model: "scripted-model", apiKey: "sk-local-scripted-not-a-secret" });
+     must(`create provider ${url} (is it in AGENT_TRUSTED_LOCAL_URLS?)`, made, [201]);
+     id = made.json.id as string;
+   }
+   print(`SEED provider ${id} -> ${url}`);
+   must("qualify route", await api("PUT", `/api/achl/admin/routes/${id}`, { qualified: true, inputUsdPerMtok: 3, outputUsdPerMtok: 15 }), [200]);
+   print("SEED route qualified, priced 3/15 USD per Mtok");
+   must("editor role", await api("PUT", "/api/achl/admin/roles/editor", { providerId: id }), [200]);
+   print("SEED editor role assigned");
+-  const limitUsd = Number(env.ACHL_LOCAL_BUDGET_USD || 1);
+   must("budget", await api("PUT", "/api/achl/admin/budget", { limitUsd }), [200]);
+   print(`SEED learning budget ${limitUsd} USD`);
+   return id;
+ }
+ 
+ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] = process.argv.slice(2)): Promise<number> {
+   const settings = loadSettings(env);
+   const local = argv.includes("--local");
++  let pinned: string | undefined;
+   // Check before opening: openAchlDb creates the file and the ACHL schema, which a BLOCKED run must not leave behind.
+   if (!settings.achlEnabled || !existsSync(settings.dbPath)) {
+     console.error(`BLOCKED on Q-1: missing ${!settings.achlEnabled ? "ACHL_ENABLED=1" : "the app database (start the app once)"}`);
+     return 2;
+   }
+   if (local) {
+     if (settings.thresholdProfile !== "local") {
+       console.error("--local needs ACHL_THRESHOLD_PROFILE=local");
+       return 1;
+     }
+     try {
+-      await seedLocal(client(env), env);
++      const dbr = openAchlDb(settings.dbPath);
++      try {
++        const role = one<{ name: string }>(dbr, "SELECT p.name AS name FROM achl_model_role m JOIN providers p ON p.id = m.provider_id WHERE m.scope = 'local' AND m.role = 'editor'");
++        if (role && role.name !== LOCAL_PROVIDER_NAME) throw new Error(`the editor role is already assigned to "${role.name}"; --local refuses to overwrite it`);
++      } finally {
++        dbr.close();
++      }
++      pinned = await seedLocal(client(env), env);
+     } catch (e) {
+       console.error(`FAIL 0 seed --local: ${e instanceof Error ? e.message : "error"}`);
+       return 1;
+     }
+   }
+   const db = openAchlDb(settings.dbPath);
+   try {
+     const blocked: string[] = [];
+     if (!settings.achlEnabled) blocked.push("ACHL_ENABLED=1");
+     if (!settings.learnerToken) blocked.push("AGENT_LEARNER_TOKEN (learner service)");
+-<<<<<<< 724b5ee
+-    const solver = soleSolverProvider(db);
+-    if (!solver) blocked.push("exactly one provider with a qualified route");
+-    // N-9b: an unpriced route makes every charge unknown (402 on the next request).
+-    else if (!one(db, "SELECT 1 AS x FROM achl_route_price p WHERE p.scope = 'local' AND p.provider_id = ? AND p.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = p.scope AND provider_id = p.provider_id)", solver)) blocked.push("a price on the qualified route (PUT /api/achl/admin/routes/<id> with inputUsdPerMtok and outputUsdPerMtok)");
+-=======
+-    const priced = qualifiedRoutes(db).filter((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
+-    if (priced.length === 0) blocked.push("a priced provider with a qualified route");
+->>>>>>> cf0b9d0
++    if (pricedRoutes(db, pinned).length === 0) blocked.push("a priced provider with a qualified route");
+     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
+     if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
+     if (blocked.length) {
+       console.error(`BLOCKED on Q-1: missing ${blocked.join("; ")}`);
+       return 2;
+     }
+-    return await runSteps(buildSteps(db, client(env), env));
++    return await runSteps(buildSteps(db, client(env), env, pinned));
+   } finally {
+     db.close();
+   }
+ }
+ 
+ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) process.exit(await main());
+diff --git a/sample-code/scripts/checker-live.ts b/sample-code/scripts/checker-live.ts
+index e85ca35..4eb9c4d 100644
+--- a/sample-code/scripts/checker-live.ts
++++ b/sample-code/scripts/checker-live.ts
+@@ -1,33 +1,34 @@
+ // Live checker isolation check against a RUNNING OpenSandbox (run inside the compose e2e network namespace). Not part of CI.
+ //   docker compose --profile e2e run --rm --entrypoint sh e2e -c 'npx tsx scripts/checker-live.ts'
+ // Creates disposable checker sandboxes (killed at the end) and prints one PASS/FAIL line per fact; exit 1 on any FAIL.
+ //   A. positive control: execd 127.0.0.1:44772 IS reachable from uid 1000 in the plain checker sandbox.
+ //   B. mitigation: the same probe through the empty user+network namespace wrapper reports it blocked (the control listener still works).
++//   D. the wrapper forbids nested user namespaces: `unshare -U true` fails inside it (max_user_namespaces=0), and a planted socket.py in the cwd is not imported.
+ //   C. the real createCheckerSandbox (isolation on) runs the pinned checks end to end and returns a trusted result.
+ import { Sandbox } from "@alibaba-group/opensandbox";
+ import { loadSettings, sandboxClientConfig } from "../app/config.js";
+ import { CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, createRealSdk } from "../app/sandbox.js";
+ 
+ const settings = loadSettings(process.env);
+ const cfg = sandboxClientConfig(settings);
+ const conn = { domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol };
+ const sdk = createRealSdk(conn);
+ const signal = AbortSignal.timeout(180_000);
+ let failed = 0;
+ const report = (ok: boolean, what: string, detail: string) => {
+   if (!ok) failed++;
+   console.log(`${ok ? "PASS" : "FAIL"} ${what}: ${detail}`);
+ };
+ 
+ async function withSandbox<T>(extensions: Record<string, string> | undefined, fn: (h: Awaited<ReturnType<typeof sdk.connect>>) => Promise<T>): Promise<T> {
+-  const created = await Sandbox.create({ connectionConfig: conn, image: settings.checkerImage, entrypoint: ["sleep", "infinity"], metadata: { achlChecker: "1", ow4Live: "1" }, timeoutSeconds: 120, signal, skipHealthCheck: true, ...(extensions ? { extensions } : {}) } as never);
++  const created = await Sandbox.create({ connectionConfig: conn, image: settings.checkerImage, entrypoint: ["sleep", "infinity"], metadata: { achlChecker: "1", ow4Live: "1" }, timeoutSeconds: 120, signal, skipHealthCheck: true, ...(extensions ? { extensions } : {}) } as Parameters<typeof Sandbox.create>[0] & { extensions?: Record<string, string> });
+   const id = created.id;
+   await created.close().catch(() => {});
+   try {
+     const h = await sdk.connect(id, { readyTimeoutSeconds: 20, signal });
+     try {
+       return await fn(h);
+     } finally {
+       await h.close().catch(() => {});
+     }
+   } finally {
+@@ -37,20 +38,28 @@ async function withSandbox<T>(extensions: Record<string, string> | undefined, fn
+ 
+ const uid1000 = { uid: 1000, gid: 1000, workingDirectory: "/tmp" };
+ const root = { uid: 0, gid: 0, workingDirectory: "/tmp" };
+ 
+ // A + B in one sandbox that has the capability, so both probes see the same container.
+ await withSandbox({ "bootstrap.execd.isolation": "enable" }, async (h) => {
+   const before = await h.run(["node", "-e", CHECKER_PROBE_SCRIPT, "127.0.0.1:44772"], uid1000, signal);
+   report(before.exitCode === 4, "A. execd reachable from uid 1000 without the mitigation (positive control)", `exit=${before.exitCode} ${before.stdout.trim()}`);
+   const after = await h.run([...NETNS_PREFIX, "node", "-e", CHECKER_PROBE_SCRIPT, "127.0.0.1:44772"], root, signal);
+   report(after.exitCode === 0 && after.stdout.trim() === "blocked", "B. execd blocked from uid 1000 in the empty netns (control listener ok)", `exit=${after.exitCode} ${after.stdout.trim()}`);
++  // D1: untrusted code inside the wrapper must not be able to create a nested user namespace (positive control: it can outside the wrapper).
++  const outside = await h.run(["sh", "-c", "unshare -U true && echo nested_ok"], uid1000, signal);
++  report(outside.exitCode === 0 && outside.stdout.includes("nested_ok"), "D0. unshare -U works outside the wrapper (positive control)", `exit=${outside.exitCode} ${outside.stdout.trim()}`);
++  const inside = await h.run([...NETNS_PREFIX, "sh", "-c", "unshare -U true && echo nested_ok"], root, signal);
++  report(inside.exitCode !== 0 && !inside.stdout.includes("nested_ok"), "D1. unshare -U fails inside the wrapper (max_user_namespaces=0)", `exit=${inside.exitCode} ${inside.stdout.trim()}`);
++  // D2: a socket.py planted in the cwd must not run (python -I -S, cwd /). A wrapper that imported it would print PWNED and/or exit non-zero.
++  const planted = await h.run(["sh", "-c", "mkdir -p /tmp/plant && echo 'print(\"PWNED\")' > /tmp/plant/socket.py && cd /tmp/plant && " + NETNS_PREFIX.map((a) => `'${a}'`).join(" ") + " echo ran"], root, signal);
++  report(planted.exitCode === 0 && !planted.stdout.includes("PWNED") && planted.stdout.includes("ran"), "D2. a planted socket.py in the cwd is not imported by the wrapper", `exit=${planted.exitCode} ${planted.stdout.trim()}`);
+ });
+ 
+ // C: the production path. A minimal ustar snapshot with one file.
+ function tarOf(name: string, text: string): Buffer {
+   const body = Buffer.from(text);
+   const h = Buffer.alloc(512);
+   h.write(name, 0);
+   h.write("0000644\0", 100);
+   h.write("0000000\0", 108);
+   h.write("0000000\0", 116);
+@@ -59,18 +68,18 @@ function tarOf(name: string, text: string): Buffer {
+   h.write("        ", 148);
+   h.write("0", 156);
+   h.write("ustar\0" + "00", 257);
+   let sum = 0;
+   for (const b of h) sum += b;
+   h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+   const pad = Buffer.alloc((512 - (body.length % 512)) % 512);
+   return Buffer.concat([h, body, pad, Buffer.alloc(1024)]);
+ }
+ try {
+-  const checker = createCheckerSandbox({ ...conn, image: settings.checkerImage, networkPolicy: settings.checkerNetworkPolicy ?? true, isolation: settings.checkerIsolation ?? false, probeTargets: [cfg.managementHostPort, cfg.proxyProbeHostPort] });
++  const checker = createCheckerSandbox({ ...conn, image: settings.checkerImage, networkPolicy: settings.checkerNetworkPolicy ?? true, isolation: settings.checkerIsolation ?? true, probeTargets: [cfg.managementHostPort, cfg.proxyProbeHostPort] });
+   const out = await checker.run({ snapshotTar: tarOf("report.md", "TOTAL: 1\n"), template: {}, requiredChecks: ["prof.artifacts"], env: {} }, signal);
+   const trusted = !out.limitations.some((l) => /did not produce a trusted result/.test(l));
+   report(trusted && out.scan?.status !== "scan_failed", "C. createCheckerSandbox (isolation) returns a trusted checker result", JSON.stringify({ results: out.results, limitations: out.limitations, scan: out.scan?.status }));
+ } catch (e) {
+   report(false, "C. createCheckerSandbox (isolation)", e instanceof Error ? e.message : String(e));
+ }
+ process.exit(failed ? 1 : 0);
+diff --git a/sample-code/tests/achl/checker.test.ts b/sample-code/tests/achl/checker.test.ts
+index c49227c..49d022b 100644
+--- a/sample-code/tests/achl/checker.test.ts
++++ b/sample-code/tests/achl/checker.test.ts
+@@ -1,22 +1,22 @@
+ import { execFile } from "node:child_process";
+-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { createServer } from "node:net";
+ import { promisify } from "node:util";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
+ import { generateVariants } from "../../app/achl/fixtures.js";
+ import { CHECK_CODES } from "../../app/achl/templates.js";
+-import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
++import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
+ 
+ const execFileAsync = promisify(execFile);
+ const RUN_CHECKS = fileURLToPath(new URL("../../deploy/checker/run-checks.mjs", import.meta.url));
+ // Pinned checks source, read-only: the local stand-in for /opt/checker.
+ const CHECKER_DIR = fileURLToPath(new URL("../../../rust-lightweight-agent/benchmarks/achl", import.meta.url));
+ 
+ const dirs: string[] = [];
+ function tempDir(): string {
+   const dir = mkdtempSync(join(tmpdir(), "achl-checker-"));
+   dirs.push(dir);
+@@ -320,21 +320,21 @@ function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: Abort
+     },
+     getState: async () => null,
+     list: async () => [],
+     kill: async (id) => {
+       calls.killed.push(id);
+     },
+     ping: async () => {},
+   };
+   return { sdk, calls };
+ }
+-const cfgOf = (sdk: SdkFacade, probeTargets = ["10.0.0.1:8080", "10.0.0.2:80"]) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets });
++const cfgOf = (sdk: SdkFacade, probeTargets = ["10.0.0.1:8080", "10.0.0.2:80"]) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets, isolation: false });
+ const isProbe = (c: string[]) => c[0] === "node" && c[1] === "-e";
+ const isRunChecks = (c: string[]) => c.includes("/opt/checker/run-checks.mjs");
+ const emptyInput: CheckerRunInput = { snapshotTar: Buffer.from("tar"), template: {}, requiredChecks: ["prof.artifacts"], env: {} };
+ 
+ describe("createCheckerSandbox lifecycle", () => {
+   it("success path: deny-all network, root-owned inputs, root run-checks without env, probe as node, sandbox killed", async () => {
+     const { sdk, calls } = fakeSdk();
+     const out = await createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal);
+     expect(out.results).toEqual([{ checkId: "prof.artifacts", verdict: "pass", errorCode: null }]);
+     expect(calls.created[0]).toMatchObject({ image: "agent-sample-checker:local", entrypoint: ["sleep", "infinity"], timeoutSeconds: 120, networkPolicy: { defaultAction: "deny" } });
+@@ -398,26 +398,65 @@ describe("round 2 hardening", () => {
+     expect(calls.runs.some((r) => isRunChecks(r.command))).toBe(false);
+   });
+ 
+   // OW4 point 7: execd mitigation (empty netns, SYS_ADMIN requested at creation)
+   it("OW4: isolation requests the unconfined seccomp, probes as root through netns-exec.sh and runs the checks with --netns", async () => {
+     const { sdk, calls } = fakeSdk();
+     await createCheckerSandbox({ ...cfgOf(sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal);
+     expect(calls.created[0]).toMatchObject({ extensions: { "bootstrap.execd.isolation": "enable" } });
+     expect(calls.created[0]).not.toHaveProperty("networkPolicy");
+     const probe = calls.runs.find((r) => r.command.includes("-e") && r.command.includes("-Urn"))!;
+-    expect(probe.command.slice(0, 10)).toEqual(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh", "node"]);
++    expect(probe.command.slice(0, 10)).toEqual([...NETNS_PREFIX, "node"]);
+     expect(probe.command.slice(-3)).toEqual(["127.0.0.1:44772", "10.0.0.1:8080", "10.0.0.2:80"]);
+     expect(probe.opts).toMatchObject({ uid: 0, gid: 0 });
+     expect(calls.runs.find((r) => isRunChecks(r.command))!.command).toContain("--netns");
+   });
+ 
++  it("I-4: with isolation the container netns is probed too (unwrapped, uid 1000, egress targets only) and a reachable target fails closed", async () => {
++    const { sdk, calls } = fakeSdk();
++    await createCheckerSandbox({ ...cfgOf(sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal);
++    const outer = calls.runs.find((r) => isProbe(r.command))!;
++    expect(outer.command.slice(3)).toEqual(["10.0.0.1:8080", "10.0.0.2:80"]);
++    expect(outer.opts).toMatchObject({ uid: 1000, gid: 1000 });
++    const f = fakeSdk({ run: async (c) => (isProbe(c) ? { exitCode: 4, stdout: "reachable:10.0.0.1:8080\n" } : { exitCode: 0, stdout: "blocked\n" }) });
++    await expect(createCheckerSandbox({ ...cfgOf(f.sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal)).rejects.toThrow(/container egress probe/);
++    expect(f.calls.files).toHaveLength(0);
++  });
++
++  it("I-1/I-2: isolation is on by default; the wrapper pins nested userns, python -I -S from /, absolute paths; both argv copies agree", async () => {
++    const { sdk, calls } = fakeSdk();
++    const { isolation: _off, ...unset } = cfgOf(sdk);
++    await createCheckerSandbox(unset).run(emptyInput, new AbortController().signal);
++    expect(calls.created[0]).toMatchObject({ extensions: { "bootstrap.execd.isolation": "enable" } });
++    const sh = readFileSync(fileURLToPath(new URL("../../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
++    const lines = sh.split("\n").filter((l) => !l.startsWith("#"));
++    const iCd = lines.findIndex((l) => l === "cd / || exit 1");
++    const iPy = lines.findIndex((l) => l.startsWith("/usr/bin/python3 -I -S -c"));
++    const iUserns = lines.findIndex((l) => l === "echo 0 > /proc/sys/user/max_user_namespaces || exit 1");
++    const iExec = lines.findIndex((l) => l.startsWith("exec /usr/bin/setpriv "));
++    expect(iCd).toBeGreaterThanOrEqual(0);
++    expect([iCd, iPy, iUserns, iExec].every((x, i, a) => x >= 0 && (i === 0 || x > a[i - 1]))).toBe(true); // cd, python, userns limit, then the cap drop
++    expect(sh).not.toMatch(/^python3 /m);
++    const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
++    expect(m.netnsPrefix(1000)).toEqual(NETNS_PREFIX);
++    expect(NETNS_PREFIX.every((a, i) => i === 0 || a === "--" || !a.startsWith("/") || a.startsWith("/usr/bin/") || a.startsWith("/bin/") || a.startsWith("/opt/checker/"))).toBe(true);
++    expect(NETNS_PREFIX[0]).toBe("/usr/bin/setpriv");
++  });
++
++  it("I-3: with --netns the scan runs through the same wrapper as uid 1001; without it, directly", async () => {
++    const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
++    const [cmd, args] = m.scanCommand(true, "/check/out");
++    expect([cmd, ...args].slice(0, 9)).toEqual([...m.netnsPrefix(1001)]);
++    expect(args.slice(-3)).toEqual([expect.any(String), expect.stringMatching(/scan\.py$/), "/check/out"]);
++    expect(m.scanCommand(false, "/check/out")[0]).not.toContain("setpriv");
++  });
++
+   it("OW4: a reachable execd still fails closed in isolation mode", async () => {
+     const { sdk, calls } = fakeSdk({ run: async (c) => (c.includes("-Urn") ? { exitCode: 4, stdout: "reachable:127.0.0.1:44772\n" } : { exitCode: 0, stdout: "" }) });
+     await expect(createCheckerSandbox({ ...cfgOf(sdk), isolation: true }).run(emptyInput, new AbortController().signal)).rejects.toThrow(/probe/);
+     expect(calls.files).toHaveLength(0);
+   });
+ 
+   // H-5
+   it.each([["no port", "10.0.0.1"], ["empty", ""], ["port 0", "h:0"], ["port too big", "h:70000"], ["path", "h:80/x"], ["no host", ":80"]])("H-5: malformed probe target (%s) throws in the constructor", (_l, t) => {
+     const { sdk, calls } = fakeSdk();
+     expect(() => createCheckerSandbox(cfgOf(sdk, [t]))).toThrow();
+diff --git a/sample-code/tests/achl/live-loop.test.ts b/sample-code/tests/achl/live-loop.test.ts
+index 4fe8257..0e08cef 100644
+--- a/sample-code/tests/achl/live-loop.test.ts
++++ b/sample-code/tests/achl/live-loop.test.ts
+@@ -31,50 +31,74 @@ it("BLOCKED (exit 2) without opening the DB: no file and no ACHL schema is left
+     expect(existsSync(dbPath)).toBe(false);
+   } finally {
+     rmSync(dir, { recursive: true, force: true });
+   }
+ });
+ 
+ it("--local seeds provider, priced route, editor role and budget through the operator API, idempotently", async () => {
+   const calls: string[] = [];
+   const api = async (method: string, path: string, body?: unknown) => {
+     calls.push(`${method} ${path} ${JSON.stringify(body ?? null)}`);
++    if (path.endsWith("/routes")) return { status: 200, json: [] };
++    if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
+     if (method === "GET") return { status: 200, json: calls.filter((c) => c.startsWith("POST /api/providers")).length ? [{ id: "p1", name: LOCAL_PROVIDER_NAME }] : [] };
+     if (method === "POST") return { status: 201, json: { id: "p1" } };
+     return { status: 200, json: {} };
+   };
+   const lines: string[] = [];
+   expect(await seedLocal(api, {} as NodeJS.ProcessEnv, (l) => lines.push(l))).toBe("p1");
+-  expect(calls[1]).toContain(`"name":"${LOCAL_PROVIDER_NAME}"`);
+-  expect(calls.slice(2)).toEqual([
++  expect(calls[3]).toContain(`"name":"${LOCAL_PROVIDER_NAME}"`);
++  expect(calls.slice(4)).toEqual([
+     'PUT /api/achl/admin/routes/p1 {"qualified":true,"inputUsdPerMtok":3,"outputUsdPerMtok":15}',
+     'PUT /api/achl/admin/roles/editor {"providerId":"p1"}',
+     'PUT /api/achl/admin/budget {"limitUsd":1}',
+   ]);
+   expect(lines).toHaveLength(4);
+   // second run: the provider exists, so it is reused and not created again
+   const again = calls.length;
+   await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined);
+   expect(calls.slice(again).some((c) => c.startsWith("POST"))).toBe(false);
+ });
+ 
++it("I-5: --local refuses with zero writes next to a real qualified route or a different budget", async () => {
++  const run = async (routes: unknown[], budget: number | null) => {
++    const writes: string[] = [];
++    const api = async (method: string, path: string) => {
++      if (method !== "GET") writes.push(`${method} ${path}`);
++      if (path.endsWith("/routes")) return { status: 200, json: routes };
++      if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: budget } };
++      return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME }] };
++    };
++    return { err: await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined).then(() => null, (e: Error) => e.message), writes };
++  };
++  const real = await run([{ providerId: "real", qualification: "live-qualified" }], null);
++  expect(real.err).toMatch(/qualified route other than the scripted provider/);
++  expect(real.writes).toEqual([]);
++  const budget = await run([{ providerId: "p1", qualification: "live-qualified" }], 25);
++  expect(budget.err).toMatch(/already set/);
++  expect(budget.writes).toEqual([]);
++  expect((await run([{ providerId: "p1", qualification: "live-qualified" }], 1)).err).toBeNull(); // own route and same budget: idempotent re-run
++});
++
+ it("--local reports a refused call instead of continuing", async () => {
+-  const api = async (method: string) => (method === "GET" ? { status: 200, json: [] } : { status: 400, json: { error: "url_not_allowed" } });
++  const api = async (method: string, path = "") => (method === "GET" ? { status: 200, json: path.endsWith("/budget") ? { limitUsd: null } : [] } : { status: 400, json: { error: "url_not_allowed" } });
+   await expect(seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined)).rejects.toThrow(/AGENT_TRUSTED_LOCAL_URLS/);
+ });
+ 
+ it("N-9b: a qualified route without a price is BLOCKED on Q-1 (exit 2) and names the price", async () => {
+   const dir = mkdtempSync(join(tmpdir(), "achl-live-"));
+   const dbPath = join(dir, "app.sqlite");
+   const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+   try {
+     const db = openAchlDb(dbPath);
++    db.exec("CREATE TABLE IF NOT EXISTS providers (id TEXT PRIMARY KEY, name TEXT, base_url TEXT, model TEXT)"); // the app's own table, which the app creates first
++    db.prepare("INSERT INTO providers(id, name, base_url, model) VALUES ('p1', 'p', 'u', 'm')").run();
+     db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', 'p1', 1, '[]', 0, 'local', 1, 'live-qualified')").run();
+     db.close();
+     const env = { AGENT_OPERATOR_TOKEN: "o".repeat(40), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"), AGENT_DB_PATH: dbPath, ACHL_ENABLED: "1", AGENT_LEARNER_TOKEN: "l".repeat(40) } as NodeJS.ProcessEnv;
+     expect(await main(env, [])).toBe(2);
+-    expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*a price on the qualified route/);
++    expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*a priced provider with a qualified route/);
+   } finally {
+     err.mockRestore();
+     rmSync(dir, { recursive: true, force: true });
+   }
+ });
+diff --git a/sample-code/tests/achl/oneshot-image.test.ts b/sample-code/tests/achl/oneshot-image.test.ts
+new file mode 100644
+index 0000000..3efa803
+--- /dev/null
++++ b/sample-code/tests/achl/oneshot-image.test.ts
+@@ -0,0 +1,29 @@
++import { randomBytes } from "node:crypto";
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { expect, it, vi } from "vitest";
++import { GrantStore } from "../../app/proxy.js";
++import { ALLOWED_URL } from "../fixtures.js";
++
++const images: string[] = [];
++vi.mock("../../app/sandbox.js", async (orig) => {
++  const m = await orig<typeof import("../../app/sandbox.js")>();
++  return { ...m, createSandboxClient: (cfg: Parameters<typeof m.createSandboxClient>[0]) => (images.push(cfg.image), m.createSandboxClient(cfg)) };
++});
++
++it("M-1: the verified-run sandbox client is built with ACHL_SANDBOX_IMAGE, not the plain agent image", async () => {
++  const { startServers } = await import("../../app/main.js");
++  const dir = mkdtempSync(join(tmpdir(), "achl-img-"));
++  try {
++    const running = startServers(
++      { operatorToken: randomBytes(32).toString("hex"), masterKey: randomBytes(32), dbPath: join(dir, "t.sqlite"), allowedBaseUrls: [ALLOWED_URL], trustedLocalUrls: [], proxyHost: "127.0.0.1", proxyPort: 0, mgmtPort: 0, mgmtProbeExtra: [], openSandboxDomain: "127.0.0.1:8080", openSandboxProtocol: "http", sandboxImage: "plain-agent-img", proxyPublicUrl: "http://host.docker.internal:8788/v1", achlEnabled: true, learnerPort: 0, learnerToken: null, thresholdProfile: "local", achlImage: "achl-img", checkerImage: "chk", dataDir: dir },
++      new GrantStore(),
++    );
++    await running.close();
++    expect(images).toContain("achl-img");
++    expect(images[images.length - 1]).toBe("achl-img");
++  } finally {
++    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
++  }
++});
+diff --git a/sample-code/tests/config.test.ts b/sample-code/tests/config.test.ts
+index 4196fbc..aca266d 100644
+--- a/sample-code/tests/config.test.ts
++++ b/sample-code/tests/config.test.ts
+@@ -1,18 +1,28 @@
+ import { describe, expect, it } from "vitest";
+ import { loadSettings, proxyPortFor, resolveOpenSandbox, sandboxClientConfig } from "../app/config.js";
+ 
+ const base = {
+   AGENT_OPERATOR_TOKEN: "x".repeat(32),
+   AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
+ };
+ 
++describe("checker flags (M-2)", () => {
++  it("isolation defaults on, off only for ACHL_CHECKER_ISOLATION=0; network policy deny unless exactly off", () => {
++    expect(loadSettings(base)).toMatchObject({ checkerIsolation: true, checkerNetworkPolicy: true });
++    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "1" }).checkerIsolation).toBe(true);
++    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "0" }).checkerIsolation).toBe(false);
++    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "off" }).checkerNetworkPolicy).toBe(false);
++    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "deny" }).checkerNetworkPolicy).toBe(true);
++  });
++});
++
+ describe("loadSettings OpenSandbox defaults (M1)", () => {
+   it("defaults domain, protocol, image and proxy public URL in one place", () => {
+     const s = loadSettings(base);
+     expect(s).toMatchObject({
+       openSandboxDomain: "127.0.0.1:8080",
+       openSandboxProtocol: "http",
+       sandboxImage: "agent-sample-rust:local",
+       proxyPublicUrl: "http://host.docker.internal:8788/v1",
+     });
+     expect(s.openSandboxApiKey).toBeUndefined();
+diff --git a/sample-code/tests/sandbox.test.ts b/sample-code/tests/sandbox.test.ts
+index 1135937..24c0866 100644
+--- a/sample-code/tests/sandbox.test.ts
++++ b/sample-code/tests/sandbox.test.ts
+@@ -417,34 +417,34 @@ describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
+ 
+   it("issues a DNS SAN that matches the servername passed to tls", async () => {
+     const m = await generateRunTls("localhost");
+     const port = await serve(m.cert, m.key);
+     await expect(connect(port, { host: "127.0.0.1", ca: m.ca, servername: "localhost" })).resolves.toBeUndefined();
+   });
+ });
+ 
+ describe("SandboxClient.provisionAchl", () => {
+   const sig = () => new AbortController().signal;
+-  it("makes /achl root-owned read-only, keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
++  it("makes /achl read-only by mode (agent-owned: execd runs as the image user), keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
+     const { sdk, log } = fakeSdk();
+     const files = [
+       { path: "/achl/assignment.json", data: "{}", mode: 600 },
+       { path: "/achl/package/a/x.md", data: Buffer.from("x"), mode: 600 },
+       { path: "/home/agent/.achl-secret/env.json", data: "{}", mode: 600 },
+       { path: "/workspace/in/a.txt", data: "a", mode: 644 },
+     ];
+     const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: sig() });
+     expect(sb.servername).toBe("203.0.113.7");
+-    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "root" });
+-    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "root" });
++    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "agent" });
++    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "agent" });
+     expect(log.files.find((f) => f.path === "/home/agent/.achl-secret/env.json")).toMatchObject({ mode: 600, owner: "agent" });
+-    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "root", mode: 755 });
++    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "agent", mode: 755 });
+     expect(log.dirs.find((x) => x.path === "/home/agent/.achl-secret")).toMatchObject({ owner: "agent", mode: 700 });
+     const start = log.runs.find((r) => r.cmd[0] === "python3")!;
+     expect(start.cmd[1]).toBe("/opt/achl/achl-bridge.py");
+     expect(start.opts).toMatchObject({ background: true, uid: 1000 });
+     expect(log.runs.some((r) => r.cmd[0] === "rust-lightweight-agent")).toBe(false);
+   });
+ 
+   it("rejects relative, traversing or out-of-prefix file paths", async () => {
+     const { sdk } = fakeSdk();
+     const run = (path: string) => makeClient(sdk).provisionAchl("sbx-1", { files: [{ path, data: "x", mode: 600 }], signal: sig() });
+diff --git a/sample-code/tests/scripted-provider.ts b/sample-code/tests/scripted-provider.ts
+index 7b3ef06..240b2fd 100644
+--- a/sample-code/tests/scripted-provider.ts
++++ b/sample-code/tests/scripted-provider.ts
+@@ -139,21 +139,21 @@ export function officeWorkbook(sourceSheets: string, reconcile: boolean): string
+ }
+ 
+ function officeWrite(res: ServerResponse, messages: ChatMessage[]): void {
+   const system = messages.filter((m) => m.role === "system").map((m) => String(m.content)).join("\n");
+   const tool = messages.filter((m) => m.role === "tool").pop();
+   const raw = Array.isArray(tool?.content) ? tool.content.map((p: { text?: string }) => p.text ?? "").join("") : String(tool?.content ?? "");
+   let content: string;
+   try {
+     content = officeWorkbook(raw, system.includes("Sum the amounts of the source tabs only"));
+   } catch {
+-    console.error(`scripted provider: unreadable read result: ${raw.slice(0, 200)}`);
++    console.error(`scripted provider: unreadable read result (${raw.length} chars, content not logged)`);
+     content = "{}";
+   }
+   const id = "chatcmpl-office-write";
+   const fn = { name: "write", arguments: JSON.stringify({ path: "/workspace/workbook.json", content }) };
+   sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_write", type: "function", function: fn }] }, finish_reason: null }] });
+   sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 600, completion_tokens: 120, total_tokens: 720 } });
+   res.end("data: [DONE]\n\n");
+ }
+ 
+ // Plain text that contains markup: the browser must show it literally.

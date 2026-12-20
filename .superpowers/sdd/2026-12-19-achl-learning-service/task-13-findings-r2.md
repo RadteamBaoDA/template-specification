@@ -1,0 +1,9 @@
+# Task 13 — findings for fix round 2 (from task-13-rereview-r1.md in this dir; read it for file:line)
+
+1. **New-1 (Important):** `admitCandidates` (rollout.ts:275-296) admits an R0/R1 `candidate` whose `parent` is no longer the cell's `stable_digest` (risk was computed against the old parent). Skip any release with `parent !== d.stable_digest` and move it to `held` with an audited `STALE_PARENT_RELEASE` (through setReleaseStatus). Fix the test at rollout.test.ts:751-763 accordingly and add one: B promotes, queued C (parent A) is held, not admitted.
+2. **Same defect in admin approve** (admin.ts:157-183): refuse approve (409 `stale_parent`) when the release's parent is not the current stable. Test.
+3. **Automated MEDIUM / New-3:** `POST /cells/:cell/safety` accepts an optional `digest` (must match `/^[0-9a-f]{64}$/`, else 422 `invalid_digest`) naming the violating release; plumb it into `applySafety`. When it names the stable release, suspend + fence the stable (even while a canary is live); apply `scope_revoked` to the stable too. If the digest is not the cell's stable or canary → 409 `digest_not_deployed` (explicit; nothing contained). Tests.
+4. **New-2:** `activeRuns` (rollout.ts:191-198) returns assignments without receipts incl. RELEASE_MOVED/dead runs, and the fence pushes each into oneshot `stopBeforeStart` forever. Limit to `achl_run` rows with a live lease (lease_expires_at > now and not terminal), and/or make the fence ignore ids that are not active. Test no growth for dead ids.
+5. **New-5:** safety-route actions audited with actor `admin` (not `system`) when invoked through the route; the stable path writes the deployment-revision audit row like the candidate path. Test.
+
+Deferred (do NOT do): New-4 origin mismatch in monitoringMissing; revokeItem on held releases; tx nesting guard.

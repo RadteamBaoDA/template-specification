@@ -1,0 +1,634 @@
+# Review package: 77e41ab..HEAD
+
+## Commits
+547113a feat(achl): add ACHL schema, settings and session profile
+
+## Files changed
+ sample-code/app/achl/db.ts        | 160 ++++++++++++++++++++++++++++++++++++++
+ sample-code/app/config.ts         |  34 +++++++-
+ sample-code/app/store.ts          |  30 +++++--
+ sample-code/scripts/e2e.ts        |   7 ++
+ sample-code/tests/achl/db.test.ts |  84 ++++++++++++++++++++
+ sample-code/tests/config.test.ts  |  40 ++++++++++
+ sample-code/tests/fixtures.ts     |   7 ++
+ 7 files changed, 355 insertions(+), 7 deletions(-)
+
+## Diff
+diff --git a/sample-code/app/achl/db.ts b/sample-code/app/achl/db.ts
+new file mode 100644
+index 0000000..eadfd65
+--- /dev/null
++++ b/sample-code/app/achl/db.ts
+@@ -0,0 +1,160 @@
++import { DatabaseSync } from "node:sqlite";
++
++// Every ACHL table from design §7.3 except `sessions` (which lives in app/store.ts). `scope` is on every learning table.
++export const ACHL_SCHEMA = `
++CREATE TABLE IF NOT EXISTS achl_template (
++  scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
++  PRIMARY KEY (scope, id, revision)
++);
++CREATE TABLE IF NOT EXISTS achl_check_code (
++  check_id TEXT PRIMARY KEY, error_code TEXT NOT NULL, position INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_fixture (
++  scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, family TEXT NOT NULL, codes TEXT NOT NULL,
++  grp TEXT, split TEXT NOT NULL, digest TEXT NOT NULL, generator_seed INTEGER,
++  PRIMARY KEY (scope, id, revision)
++);
++CREATE TABLE IF NOT EXISTS achl_catalog_item (
++  scope TEXT NOT NULL, item_ref TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
++  profile TEXT NOT NULL, language TEXT, triggers TEXT, status TEXT NOT NULL, origin_study TEXT,
++  PRIMARY KEY (scope, item_ref)
++);
++CREATE TABLE IF NOT EXISTS achl_lesson (
++  scope TEXT NOT NULL, item_ref TEXT NOT NULL, cue TEXT, changed_component TEXT, observed_effect TEXT,
++  counterexample TEXT, fixture_refs TEXT, compatible_profile TEXT,
++  PRIMARY KEY (scope, item_ref)
++);
++CREATE TABLE IF NOT EXISTS achl_release (
++  scope TEXT NOT NULL, digest TEXT NOT NULL, parent TEXT, cell TEXT NOT NULL, manifest TEXT NOT NULL,
++  item_ids TEXT NOT NULL, risk_class TEXT NOT NULL, status TEXT NOT NULL, study_id TEXT, evaluation_id TEXT,
++  created_at INTEGER NOT NULL,
++  PRIMARY KEY (scope, digest)
++);
++CREATE TABLE IF NOT EXISTS achl_deployment (
++  scope TEXT NOT NULL, cell TEXT NOT NULL, revision INTEGER NOT NULL, stable_digest TEXT, candidate_digest TEXT,
++  cohort_salt TEXT NOT NULL, percent INTEGER NOT NULL, stage_started_at INTEGER, previous_stable_digest TEXT,
++  policy TEXT, threshold_profile TEXT NOT NULL,
++  PRIMARY KEY (scope, cell)
++);
++CREATE TABLE IF NOT EXISTS achl_assignment (
++  scope TEXT NOT NULL, run_id TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, arm TEXT NOT NULL,
++  bucket INTEGER NOT NULL, origin TEXT NOT NULL CHECK (origin IN ('user', 'eval', 'sweep', 'synthetic_traffic')),
++  assigned_at INTEGER NOT NULL,
++  PRIMARY KEY (scope, run_id)
++);
++CREATE TABLE IF NOT EXISTS achl_run (
++  scope TEXT NOT NULL, run_id TEXT NOT NULL, attempt INTEGER NOT NULL, generation INTEGER NOT NULL, epoch INTEGER NOT NULL,
++  lease_owner TEXT, lease_expires_at INTEGER, sandbox_ids TEXT, snapshot_digests TEXT, terminal_state TEXT,
++  PRIMARY KEY (scope, run_id, attempt)
++);
++CREATE TABLE IF NOT EXISTS achl_receipt (
++  scope TEXT NOT NULL, run_id TEXT NOT NULL, accepted_attempt INTEGER NOT NULL, outcome TEXT NOT NULL, code TEXT,
++  first_code TEXT, projection TEXT, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL,
++  PRIMARY KEY (scope, run_id)
++);
++CREATE TABLE IF NOT EXISTS achl_outbox (
++  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, receipt_run_id TEXT NOT NULL,
++  created_at INTEGER NOT NULL, processed_at INTEGER
++);
++CREATE TABLE IF NOT EXISTS achl_gap (
++  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, cell TEXT NOT NULL, reason_code TEXT NOT NULL,
++  created_at INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_bucket (
++  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, cohort INTEGER NOT NULL, origin TEXT NOT NULL,
++  day TEXT NOT NULL, code TEXT NOT NULL, outcome TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
++  usage_known_runs INTEGER NOT NULL DEFAULT 0, sum_value REAL NOT NULL DEFAULT 0, histogram TEXT,
++  revision INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (scope, cell, release_digest, cohort, origin, day, code, outcome)
++);
++CREATE TABLE IF NOT EXISTS achl_study (
++  scope TEXT NOT NULL, id TEXT NOT NULL, cell TEXT NOT NULL, parent_digest TEXT, code TEXT NOT NULL,
++  window_end TEXT NOT NULL, fixture_revision INTEGER NOT NULL, lease_owner TEXT, lease_expires_at INTEGER,
++  status TEXT NOT NULL, seed INTEGER, split TEXT, spend_micro INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (scope, id)
++);
++CREATE TABLE IF NOT EXISTS achl_budget (
++  scope TEXT NOT NULL, kind TEXT NOT NULL, ceiling_micro INTEGER NOT NULL,
++  PRIMARY KEY (scope, kind)
++);
++CREATE TABLE IF NOT EXISTS achl_charge (
++  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, study_id TEXT NOT NULL, kind TEXT NOT NULL,
++  amount_micro INTEGER NOT NULL, created_at INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_evaluation (
++  scope TEXT NOT NULL, id TEXT NOT NULL, study_id TEXT NOT NULL, arm TEXT NOT NULL, fixture_id TEXT NOT NULL,
++  seed INTEGER NOT NULL, attempt INTEGER NOT NULL, pinned_identities TEXT NOT NULL, verdicts TEXT,
++  cost_micro INTEGER NOT NULL DEFAULT 0, score_status TEXT, accepted INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (scope, id)
++);
++CREATE TABLE IF NOT EXISTS achl_suite_result (
++  scope TEXT NOT NULL, suite TEXT NOT NULL, cell TEXT NOT NULL, candidate TEXT NOT NULL,
++  status TEXT NOT NULL CHECK (status IN ('PASS', 'FAIL', 'BLOCKED_LICENSE', 'BLOCKED_INFRA', 'UNSUPPORTED_DOMAIN', 'MISSING')),
++  proof TEXT, retries INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (scope, suite, cell, candidate)
++);
++CREATE TABLE IF NOT EXISTS achl_audit (
++  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, actor TEXT NOT NULL, policy TEXT, reasons TEXT,
++  digests TEXT, revision INTEGER, created_at INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_route (
++  scope TEXT NOT NULL, provider_id TEXT NOT NULL, route_revision INTEGER NOT NULL, capabilities TEXT,
++  local_only INTEGER NOT NULL DEFAULT 0, region TEXT, token_bound INTEGER, qualification TEXT,
++  PRIMARY KEY (scope, provider_id, route_revision)
++);
++CREATE TABLE IF NOT EXISTS achl_model_role (
++  scope TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('editor', 'selector')), provider_id TEXT NOT NULL,
++  PRIMARY KEY (scope, role)
++);
++CREATE TABLE IF NOT EXISTS learning_slot (
++  id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, acquired_at INTEGER
++);
++CREATE TABLE IF NOT EXISTS achl_file (
++  scope TEXT NOT NULL, id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT,
++  role TEXT NOT NULL CHECK (role IN ('input', 'output')), run_id TEXT, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
++  content_type TEXT, scan_status TEXT NOT NULL, scan_findings TEXT, scanner_versions TEXT, released_by TEXT,
++  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_feedback (
++  scope TEXT NOT NULL, run_id TEXT PRIMARY KEY, vote TEXT NOT NULL CHECK (vote IN ('up', 'down')), reason TEXT,
++  created_at INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS achl_feedback_daily (
++  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, day TEXT NOT NULL,
++  vote TEXT NOT NULL, reason TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (scope, cell, release_digest, day, vote, reason)
++);
++CREATE TABLE IF NOT EXISTS achl_meta (
++  key TEXT PRIMARY KEY, value TEXT NOT NULL
++);
++`;
++
++// Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and records schema_version=1.
++export function openAchlDb(path: string): DatabaseSync {
++  const db = new DatabaseSync(path);
++  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
++  db.exec(ACHL_SCHEMA);
++  db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
++  return db;
++}
++
++// Runs fn inside BEGIN IMMEDIATE ... COMMIT; any throw rolls back and rethrows.
++export function tx<T>(db: DatabaseSync, fn: () => T): T {
++  db.exec("BEGIN IMMEDIATE");
++  try {
++    const result = fn();
++    db.exec("COMMIT");
++    return result;
++  } catch (err) {
++    try {
++      db.exec("ROLLBACK");
++    } catch {
++      // keep the original error
++    }
++    throw err;
++  }
++}
++
++export function nowMs(): number {
++  return Date.now();
++}
+diff --git a/sample-code/app/config.ts b/sample-code/app/config.ts
+index c616e30..ba3038d 100644
+--- a/sample-code/app/config.ts
++++ b/sample-code/app/config.ts
+@@ -1,29 +1,39 @@
++import { dirname } from "node:path";
+ import { splitHostPort } from "./sandbox.js";
+ 
+ export interface Settings {
+   operatorToken: string;
+   masterKey: Buffer;
+   dbPath: string;
+   allowedBaseUrls: string[];
+   trustedLocalUrls: string[];
+   proxyHost: string;
+   proxyPort: number;
+   mgmtPort: number;
+   // Extra host:port targets (e.g. the UI gateway) the provisioning probe must also find unreachable from the sandbox.
+   mgmtProbeExtra: string[];
+   openSandboxDomain: string;
+   openSandboxApiKey?: string;
+   openSandboxProtocol: "http" | "https";
+   sandboxImage: string;
+   // URL the sandbox uses to reach the model proxy on the host.
+   proxyPublicUrl: string;
++  achlEnabled: boolean;
++  learnerPort: number;
++  // Service token for the internal learner API; distinct from the operator token. Null when unset.
++  learnerToken: string | null;
++  thresholdProfile: "production" | "local";
++  achlImage: string;
++  checkerImage: string;
++  // Directory holding dbPath; ACHL artefacts live beside the database.
++  dataDir: string;
+ }
+ 
+ export const DEFAULT_SANDBOX_IMAGE = "agent-sample-rust:local";
+ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+ 
+ export interface OpenSandboxSettings {
+   domain: string;
+   apiKey?: string;
+   protocol: "http" | "https";
+   image: string;
+@@ -81,20 +91,26 @@ function list(value: string | undefined): string[] {
+ }
+ 
+ // Port the proxy listener must use so it matches AGENT_PROXY_PUBLIC_URL; null when neither variable is set.
+ export function proxyPortFor(env: NodeJS.ProcessEnv): number | null {
+   if (env.AGENT_PROXY_PORT) return Number(env.AGENT_PROXY_PORT);
+   if (!env.AGENT_PROXY_PUBLIC_URL) return null;
+   const url = new URL(env.AGENT_PROXY_PUBLIC_URL);
+   return Number(url.port || (url.protocol === "https:" ? 443 : 80));
+ }
+ 
++function flag(value: string | undefined, name: string): boolean {
++  if (value === undefined || value === "" || value === "0" || value === "false") return false;
++  if (value === "1" || value === "true") return true;
++  throw new Error(`${name} must be 0, 1, true or false`);
++}
++
+ // Reads operator settings from the environment. Secrets are never logged or echoed.
+ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
+   const operatorToken = env.AGENT_OPERATOR_TOKEN ?? "";
+   if (operatorToken.length < 32) throw new Error("AGENT_OPERATOR_TOKEN must be at least 32 characters");
+ 
+   const masterKey = Buffer.from(env.AGENT_MASTER_KEY_B64 ?? "", "base64");
+   if (masterKey.length !== 32) throw new Error("AGENT_MASTER_KEY_B64 must decode to 32 bytes");
+ 
+   const port = (name: string, fallback: number): number => {
+     const value = Number(env[name] ?? fallback);
+@@ -106,27 +122,43 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
+   for (const t of mgmtProbeExtra) {
+     try {
+       splitHostPort(t);
+     } catch {
+       throw new Error("AGENT_MGMT_PROBE_EXTRA must be a comma-separated list of host:port");
+     }
+   }
+   const sandbox = resolveOpenSandbox(env);
+   const proxyPort = port("AGENT_PROXY_PORT", 8788);
+ 
++  const learnerToken = env.AGENT_LEARNER_TOKEN || null;
++  if (learnerToken !== null) {
++    if (learnerToken.length < 32) throw new Error("AGENT_LEARNER_TOKEN must be at least 32 characters");
++    if (learnerToken === operatorToken) throw new Error("AGENT_LEARNER_TOKEN must differ from AGENT_OPERATOR_TOKEN");
++  }
++  const thresholdProfile = env.ACHL_THRESHOLD_PROFILE || "local";
++  if (thresholdProfile !== "production" && thresholdProfile !== "local") throw new Error("ACHL_THRESHOLD_PROFILE must be production or local");
++  const dbPath = env.AGENT_DB_PATH ?? "./data/agent.sqlite";
++
+   return {
+     operatorToken,
+     masterKey,
+-    dbPath: env.AGENT_DB_PATH ?? "./data/agent.sqlite",
++    dbPath,
+     allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
+     trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
+     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
+     proxyPort,
+     mgmtPort: port("AGENT_MGMT_PORT", 8787),
+     mgmtProbeExtra,
+     openSandboxDomain: sandbox.domain,
+     openSandboxApiKey: sandbox.apiKey,
+     openSandboxProtocol: sandbox.protocol,
+     sandboxImage: sandbox.image,
+     proxyPublicUrl: env.AGENT_PROXY_PUBLIC_URL || `http://host.docker.internal:${proxyPort}/v1`,
++    achlEnabled: flag(env.ACHL_ENABLED, "ACHL_ENABLED"),
++    learnerPort: port("AGENT_LEARNER_PORT", 8789),
++    learnerToken,
++    thresholdProfile,
++    achlImage: env.ACHL_SANDBOX_IMAGE || "agent-sample-achl:local",
++    checkerImage: env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local",
++    dataDir: dirname(dbPath),
+   };
+ }
+diff --git a/sample-code/app/store.ts b/sample-code/app/store.ts
+index d421a5c..33a4a9c 100644
+--- a/sample-code/app/store.ts
++++ b/sample-code/app/store.ts
+@@ -123,20 +123,22 @@ export interface SessionRecord {
+   status: RunStatus;
+   outcome: string | null;
+   cleanup: Cleanup | null;
+   cleanupReason: CleanupReason | null;
+   errorCode: string | null;
+   sandboxId: string | null;
+   deadline: number | null;
+   createRequestedAt: number | null;
+   createdAt: number;
+   finishedAt: number | null;
++  profile: "chat" | "achl";
++  achlRunId: string | null;
+ }
+ 
+ export interface StoredEvent {
+   seq: number;
+   type: string;
+   data: unknown;
+ }
+ 
+ interface SessionRow {
+   id: string;
+@@ -146,56 +148,70 @@ interface SessionRow {
+   status: RunStatus;
+   outcome: string | null;
+   cleanup: Cleanup | null;
+   cleanup_reason: CleanupReason | null;
+   error_code: string | null;
+   sandbox_id: string | null;
+   deadline: number | null;
+   create_requested_at: number | null;
+   created_at: number;
+   finished_at: number | null;
++  profile: "chat" | "achl" | null;
++  achl_run_id: string | null;
+ }
+ 
+ export class ProviderStore {
+   private readonly db: DatabaseSync;
+ 
+   constructor(
+     dbPath: string,
+     private readonly masterKey: Buffer,
+     private readonly allowlist: Pick<Settings, "allowedBaseUrls" | "trustedLocalUrls">,
+   ) {
+     mkdirSync(dirname(dbPath), { recursive: true });
+     this.db = new DatabaseSync(dbPath);
+     this.db.exec(SCHEMA);
+     this.migrate();
+   }
+ 
+   // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
+   private migrate(): void {
+     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+-    if (version >= 3) return;
+-    this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
+-    this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
+-    this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
+-    this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
+-    this.db.exec("PRAGMA user_version = 3");
++    if (version < 3) {
++      this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
++      this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
++      this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
++      this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
++      this.db.exec("PRAGMA user_version = 3");
++    }
++    // v4: existing rows get the DEFAULT 'chat' when the column is added; ACHL run link stays NULL.
++    if (version < 4) {
++      this.addColumnIfMissing("sessions", "profile", "TEXT DEFAULT 'chat'");
++      this.addColumnIfMissing("sessions", "achl_run_id", "TEXT");
++      this.db.exec("PRAGMA user_version = 4");
++    }
+   }
+ 
+   private addColumnIfMissing(table: string, column: string, definition: string): void {
+     const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[];
+     if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+   }
+ 
+   close(): void {
+     this.db.close();
+   }
+ 
++  // Marks an existing session as an ACHL run; the slot, events and SSE are reused as-is.
++  setAchlRun(sessionId: string, achlRunId: string): void {
++    this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
++  }
++
+   listPublic(): PublicProvider[] {
+     const rows = this.db.prepare("SELECT * FROM providers ORDER BY rowid").all() as unknown as ProviderRow[];
+     return rows.map(toPublic);
+   }
+ 
+   create(input: { name: string; baseUrl: string; model: string; apiKey: string | null }): PublicProvider {
+     return this.tx(() => {
+       this.assertNameFree(input.name, null);
+       const id = randomUUID();
+       const enc = input.apiKey === null ? null : this.encrypt(input.apiKey, id, input.baseUrl);
+@@ -504,20 +520,22 @@ function toSession(row: SessionRow): SessionRecord {
+     status: row.status,
+     outcome: row.outcome,
+     cleanup: row.cleanup,
+     cleanupReason: row.cleanup_reason ?? null,
+     errorCode: row.error_code,
+     sandboxId: row.sandbox_id,
+     deadline: row.deadline,
+     createRequestedAt: row.create_requested_at,
+     createdAt: row.created_at,
+     finishedAt: row.finished_at,
++    profile: row.profile ?? "chat",
++    achlRunId: row.achl_run_id ?? null,
+   };
+ }
+ 
+ function toPublic(row: ProviderRow): PublicProvider {
+   return {
+     id: row.id,
+     name: row.name,
+     baseUrl: row.base_url,
+     model: row.model,
+     hasKey: row.api_key_ct !== null,
+diff --git a/sample-code/scripts/e2e.ts b/sample-code/scripts/e2e.ts
+index 35b08a4..d64cc54 100644
+--- a/sample-code/scripts/e2e.ts
++++ b/sample-code/scripts/e2e.ts
+@@ -145,20 +145,27 @@ async function main(): Promise<number> {
+           trustedLocalUrls: [provider.baseUrl],
+           proxyHost: "127.0.0.1",
+           proxyPort,
+           mgmtPort,
+           mgmtProbeExtra: [],
+           proxyPublicUrl: `http://127.0.0.1:${proxyPort}/v1`,
+           // Unused by the test double; present so the shape matches loadSettings.
+           openSandboxDomain: "127.0.0.1:1",
+           openSandboxProtocol: "http",
+           sandboxImage: DEFAULT_SANDBOX_IMAGE,
++          achlEnabled: false,
++          learnerPort: 0,
++          learnerToken: null,
++          thresholdProfile: "local",
++          achlImage: "agent-sample-achl:local",
++          checkerImage: "agent-sample-checker:local",
++          dataDir,
+         };
+     const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
+     summary.runtime = runtimeLabel;
+     console.log(`runtime: ${runtimeLabel}`);
+     console.log(`provider: scripted local OpenAI-compatible server (no external model)`);
+     console.log(`evidence: ${runDir}`);
+ 
+     const scripted = scriptedSandbox();
+     const verifier = live ? createSandboxClient(sandboxClientConfig(settings)) : scripted;
+     // The built UI is served by the management listener, same origin as the API (createApp mounts web/dist).
+diff --git a/sample-code/tests/achl/db.test.ts b/sample-code/tests/achl/db.test.ts
+new file mode 100644
+index 0000000..adf3188
+--- /dev/null
++++ b/sample-code/tests/achl/db.test.ts
+@@ -0,0 +1,84 @@
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { DatabaseSync } from "node:sqlite";
++import { afterEach, describe, expect, it } from "vitest";
++import { openAchlDb, tx } from "../../app/achl/db.js";
++import { ProviderStore } from "../../app/store.js";
++
++const ACHL_TABLES = [
++  "achl_template", "achl_check_code", "achl_fixture", "achl_catalog_item", "achl_lesson", "achl_release",
++  "achl_deployment", "achl_assignment", "achl_run", "achl_receipt", "achl_outbox", "achl_gap", "achl_bucket",
++  "achl_study", "achl_budget", "achl_charge", "achl_evaluation", "achl_suite_result", "achl_audit", "achl_route",
++  "achl_model_role", "learning_slot", "achl_file", "achl_feedback", "achl_feedback_daily", "achl_meta",
++];
++
++const dirs: string[] = [];
++function tempDir(): string {
++  const dir = mkdtempSync(join(tmpdir(), "achl-db-"));
++  dirs.push(dir);
++  return dir;
++}
++afterEach(() => {
++  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
++});
++
++describe("openAchlDb", () => {
++  it("creates every ACHL table idempotently and records the schema version", () => {
++    const path = join(tempDir(), "achl.sqlite");
++    const db = openAchlDb(path);
++    openAchlDb(path).close();
++    const names = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name);
++    for (const t of ACHL_TABLES) expect(names).toContain(t);
++    expect(names).not.toContain("sessions");
++    expect(db.prepare("SELECT value FROM achl_meta WHERE key='schema_version'").get()).toEqual({ value: "1" });
++    db.close();
++  });
++});
++
++describe("tx", () => {
++  it("rolls back a failed transaction", () => {
++    const db = openAchlDb(":memory:");
++    expect(() =>
++      tx(db, () => {
++        db.prepare("INSERT INTO achl_meta(key, value) VALUES ('probe', '1')").run();
++        throw new Error("boom");
++      }),
++    ).toThrow("boom");
++    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_meta WHERE key='probe'").get()).toEqual({ n: 0 });
++    expect(tx(db, () => 42)).toBe(42);
++    db.close();
++  });
++});
++
++describe("sessions v4 migration", () => {
++  const key = Buffer.alloc(32, 7);
++  const allowlist = { allowedBaseUrls: [], trustedLocalUrls: [] };
++
++  it("keeps existing rows as chat sessions with no ACHL run", () => {
++    const path = join(tempDir(), "v3.sqlite");
++    const old = new DatabaseSync(path);
++    old.exec(`CREATE TABLE sessions (
++      id TEXT PRIMARY KEY, provider_id TEXT, model_label TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
++      outcome TEXT, cleanup TEXT, error_code TEXT, sandbox_id TEXT, created_at INTEGER NOT NULL, deadline INTEGER,
++      create_requested_at INTEGER, finished_at INTEGER, cleanup_reason TEXT);
++      INSERT INTO sessions (id, model_label, prompt, status, created_at) VALUES ('s1', 'm', 'p', 'completed', 1);
++      PRAGMA user_version = 3;`);
++    old.close();
++
++    const store = new ProviderStore(path, key, allowlist);
++    expect(store.getSession("s1")).toMatchObject({ id: "s1", profile: "chat", achlRunId: null });
++    store.close();
++  });
++
++  it("setAchlRun marks a session as an ACHL run and stores its run ID", () => {
++    const path = join(tempDir(), "v4.sqlite");
++    const store = new ProviderStore(path, key, allowlist);
++    const db = new DatabaseSync(path);
++    db.prepare("INSERT INTO sessions (id, model_label, prompt, status, created_at) VALUES ('s2', 'm', 'p', 'starting', 1)").run();
++    db.close();
++    store.setAchlRun("s2", "run-1");
++    expect(store.getSession("s2")).toMatchObject({ profile: "achl", achlRunId: "run-1" });
++    store.close();
++  });
++});
+diff --git a/sample-code/tests/config.test.ts b/sample-code/tests/config.test.ts
+index 3121b32..4196fbc 100644
+--- a/sample-code/tests/config.test.ts
++++ b/sample-code/tests/config.test.ts
+@@ -73,10 +73,50 @@ describe("sandboxClientConfig probe targets (I2)", () => {
+ 
+ describe("proxyPortFor (M3): the proxy listener must match the URL the sandbox is told to use", () => {
+   it("prefers AGENT_PROXY_PORT, then the public URL's port, then null (caller picks a free port)", () => {
+     expect(proxyPortFor({ AGENT_PROXY_PORT: "9100", AGENT_PROXY_PUBLIC_URL: "http://h:9200/v1" })).toBe(9100);
+     expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "http://host.docker.internal:9200/v1" })).toBe(9200);
+     expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "https://proxy.example/v1" })).toBe(443);
+     expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "http://proxy.example/v1" })).toBe(80);
+     expect(proxyPortFor({})).toBeNull();
+   });
+ });
++
++describe("ACHL settings", () => {
++  it("defaults: disabled, port 8789, no learner token, local profile, default images, dataDir from dbPath", () => {
++    const s = loadSettings({ ...base, AGENT_DB_PATH: "/var/lib/agent/agent.sqlite" });
++    expect(s).toMatchObject({
++      achlEnabled: false,
++      learnerPort: 8789,
++      learnerToken: null,
++      thresholdProfile: "local",
++      achlImage: "agent-sample-achl:local",
++      checkerImage: "agent-sample-checker:local",
++      dataDir: "/var/lib/agent",
++    });
++  });
++
++  it("reads ACHL_ENABLED, AGENT_LEARNER_PORT, ACHL_THRESHOLD_PROFILE and the image overrides", () => {
++    const s = loadSettings({
++      ...base,
++      ACHL_ENABLED: "1",
++      AGENT_LEARNER_PORT: "9001",
++      ACHL_THRESHOLD_PROFILE: "production",
++      ACHL_SANDBOX_IMAGE: "img:a",
++      ACHL_CHECKER_IMAGE: "img:b",
++    });
++    expect(s).toMatchObject({ achlEnabled: true, learnerPort: 9001, thresholdProfile: "production", achlImage: "img:a", checkerImage: "img:b" });
++    expect(() => loadSettings({ ...base, ACHL_THRESHOLD_PROFILE: "staging" })).toThrow(/ACHL_THRESHOLD_PROFILE/);
++    expect(() => loadSettings({ ...base, ACHL_ENABLED: "yes" })).toThrow(/ACHL_ENABLED/);
++  });
++
++  it("rejects a learner token shorter than 32 characters or equal to the operator token, without echoing it", () => {
++    expect(loadSettings({ ...base, AGENT_LEARNER_TOKEN: "y".repeat(32) }).learnerToken).toBe("y".repeat(32));
++    expect(() => loadSettings({ ...base, AGENT_LEARNER_TOKEN: "short-token" })).toThrow(/AGENT_LEARNER_TOKEN/);
++    expect(() => loadSettings({ ...base, AGENT_LEARNER_TOKEN: base.AGENT_OPERATOR_TOKEN })).toThrow(/AGENT_LEARNER_TOKEN/);
++    try {
++      loadSettings({ ...base, AGENT_LEARNER_TOKEN: "short-token" });
++    } catch (e) {
++      expect((e as Error).message).not.toContain("short-token");
++    }
++  });
++});
+diff --git a/sample-code/tests/fixtures.ts b/sample-code/tests/fixtures.ts
+index b3cba7c..d9a5ce2 100644
+--- a/sample-code/tests/fixtures.ts
++++ b/sample-code/tests/fixtures.ts
+@@ -30,20 +30,27 @@ export function makeFixture(): Fixture {
+     allowedBaseUrls: [ALLOWED_URL, OTHER_ALLOWED_URL],
+     trustedLocalUrls: [LOCAL_URL],
+     proxyHost: "127.0.0.1",
+     proxyPort: 0,
+     mgmtPort: 0,
+     mgmtProbeExtra: [],
+     openSandboxDomain: "127.0.0.1:8080",
+     openSandboxProtocol: "http",
+     sandboxImage: "agent-sample-rust:local",
+     proxyPublicUrl: "http://host.docker.internal:8788/v1",
++    achlEnabled: false,
++    learnerPort: 0,
++    learnerToken: null,
++    thresholdProfile: "local",
++    achlImage: "agent-sample-achl:local",
++    checkerImage: "agent-sample-checker:local",
++    dataDir: dir,
+   };
+   const app = createApp(settings);
+   const store = app.locals.store as ProviderStore;
+   return {
+     settings,
+     app,
+     store,
+     dir,
+     close() {
+       store.close();

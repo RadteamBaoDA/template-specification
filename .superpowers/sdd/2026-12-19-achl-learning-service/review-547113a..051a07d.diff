@@ -1,0 +1,275 @@
+# Review package: 547113a..HEAD
+
+## Commits
+051a07d fix(achl): safe shared-file locking and schema guards
+
+## Files changed
+ sample-code/app/achl/db.ts        | 33 ++++++++++++---
+ sample-code/app/store.ts          |  4 +-
+ sample-code/tests/achl/db.test.ts | 88 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 119 insertions(+), 6 deletions(-)
+
+## Diff
+diff --git a/sample-code/app/achl/db.ts b/sample-code/app/achl/db.ts
+index eadfd65..88e8140 100644
+--- a/sample-code/app/achl/db.ts
++++ b/sample-code/app/achl/db.ts
+@@ -54,28 +54,29 @@ CREATE TABLE IF NOT EXISTS achl_receipt (
+ );
+ CREATE TABLE IF NOT EXISTS achl_outbox (
+   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, receipt_run_id TEXT NOT NULL,
+   created_at INTEGER NOT NULL, processed_at INTEGER
+ );
+ CREATE TABLE IF NOT EXISTS achl_gap (
+   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, cell TEXT NOT NULL, reason_code TEXT NOT NULL,
+   created_at INTEGER NOT NULL
+ );
+ CREATE TABLE IF NOT EXISTS achl_bucket (
+-  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, cohort INTEGER NOT NULL, origin TEXT NOT NULL,
++  scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, cohort INTEGER NOT NULL,
++  origin TEXT NOT NULL CHECK (origin IN ('user', 'eval', 'sweep', 'synthetic_traffic')),
+   day TEXT NOT NULL, code TEXT NOT NULL, outcome TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
+   usage_known_runs INTEGER NOT NULL DEFAULT 0, sum_value REAL NOT NULL DEFAULT 0, histogram TEXT,
+   revision INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY (scope, cell, release_digest, cohort, origin, day, code, outcome)
+ );
+ CREATE TABLE IF NOT EXISTS achl_study (
+-  scope TEXT NOT NULL, id TEXT NOT NULL, cell TEXT NOT NULL, parent_digest TEXT, code TEXT NOT NULL,
++  scope TEXT NOT NULL, id TEXT NOT NULL, cell TEXT NOT NULL, parent_digest TEXT NOT NULL DEFAULT '', code TEXT NOT NULL,
+   window_end TEXT NOT NULL, fixture_revision INTEGER NOT NULL, lease_owner TEXT, lease_expires_at INTEGER,
+   status TEXT NOT NULL, seed INTEGER, split TEXT, spend_micro INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY (scope, id)
+ );
+ CREATE TABLE IF NOT EXISTS achl_budget (
+   scope TEXT NOT NULL, kind TEXT NOT NULL, ceiling_micro INTEGER NOT NULL,
+   PRIMARY KEY (scope, kind)
+ );
+ CREATE TABLE IF NOT EXISTS achl_charge (
+   id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, study_id TEXT NOT NULL, kind TEXT NOT NULL,
+@@ -109,37 +110,59 @@ CREATE TABLE IF NOT EXISTS achl_model_role (
+ CREATE TABLE IF NOT EXISTS learning_slot (
+   id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, acquired_at INTEGER
+ );
+ CREATE TABLE IF NOT EXISTS achl_file (
+   scope TEXT NOT NULL, id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT,
+   role TEXT NOT NULL CHECK (role IN ('input', 'output')), run_id TEXT, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+   content_type TEXT, scan_status TEXT NOT NULL, scan_findings TEXT, scanner_versions TEXT, released_by TEXT,
+   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+ );
+ CREATE TABLE IF NOT EXISTS achl_feedback (
+-  scope TEXT NOT NULL, run_id TEXT PRIMARY KEY, vote TEXT NOT NULL CHECK (vote IN ('up', 'down')), reason TEXT,
++  scope TEXT NOT NULL, run_id TEXT PRIMARY KEY, vote TEXT NOT NULL CHECK (vote IN ('up', 'down')),
++  reason TEXT CHECK (reason IS NULL OR reason IN ('wrong_result', 'missing_part', 'bad_format', 'other')),
+   created_at INTEGER NOT NULL
+ );
+ CREATE TABLE IF NOT EXISTS achl_feedback_daily (
+   scope TEXT NOT NULL, cell TEXT NOT NULL, release_digest TEXT NOT NULL, day TEXT NOT NULL,
+-  vote TEXT NOT NULL, reason TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
++  vote TEXT NOT NULL,
++  reason TEXT NOT NULL CHECK (reason IN ('wrong_result', 'missing_part', 'bad_format', 'other', 'none')), -- 'none' = no reason
++  n INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY (scope, cell, release_digest, day, vote, reason)
+ );
++CREATE UNIQUE INDEX IF NOT EXISTS achl_study_natural ON achl_study(scope, cell, parent_digest, code, window_end, fixture_revision);
++-- live study statuses: 'leased' (claimed, running) and 'reproduced' (confirmed, awaiting evaluation); one live study per (scope, cell)
++CREATE UNIQUE INDEX IF NOT EXISTS achl_study_live ON achl_study(scope, cell) WHERE status IN ('leased', 'reproduced');
++CREATE UNIQUE INDEX IF NOT EXISTS achl_evaluation_natural ON achl_evaluation(scope, study_id, arm, fixture_id, seed, attempt);
++CREATE TRIGGER IF NOT EXISTS achl_audit_append_only BEFORE UPDATE ON achl_audit
++BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+ CREATE TABLE IF NOT EXISTS achl_meta (
+   key TEXT PRIMARY KEY, value TEXT NOT NULL
+ );
+ `;
+ 
+ // Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and records schema_version=1.
+ export function openAchlDb(path: string): DatabaseSync {
+   const db = new DatabaseSync(path);
+-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
++  // busy_timeout first: switching to WAL needs a lock that another connection may briefly hold.
++  db.exec("PRAGMA busy_timeout=5000");
++  // SQLite does not invoke the busy handler when switching journal mode, so retry "database is locked" ourselves.
++  let mode = "";
++  for (let i = 0; ; i++) {
++    try {
++      mode = (db.prepare("PRAGMA journal_mode=WAL").get() as { journal_mode: string }).journal_mode;
++      break;
++    } catch (err) {
++      if (i >= 50 || !/locked|busy/i.test(String(err))) throw err;
++      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
++    }
++  }
++  if (mode !== "wal" && mode !== "memory") throw new Error("achl_wal_unavailable");
+   db.exec(ACHL_SCHEMA);
+   db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
+   return db;
+ }
+ 
+ // Runs fn inside BEGIN IMMEDIATE ... COMMIT; any throw rolls back and rethrows.
+ export function tx<T>(db: DatabaseSync, fn: () => T): T {
+   db.exec("BEGIN IMMEDIATE");
+   try {
+     const result = fn();
+diff --git a/sample-code/app/store.ts b/sample-code/app/store.ts
+index 33a4a9c..73b6605 100644
+--- a/sample-code/app/store.ts
++++ b/sample-code/app/store.ts
+@@ -162,20 +162,21 @@ interface SessionRow {
+ export class ProviderStore {
+   private readonly db: DatabaseSync;
+ 
+   constructor(
+     dbPath: string,
+     private readonly masterKey: Buffer,
+     private readonly allowlist: Pick<Settings, "allowedBaseUrls" | "trustedLocalUrls">,
+   ) {
+     mkdirSync(dirname(dbPath), { recursive: true });
+     this.db = new DatabaseSync(dbPath);
++    this.db.exec("PRAGMA busy_timeout=5000"); // the file is shared with the ACHL connection
+     this.db.exec(SCHEMA);
+     this.migrate();
+   }
+ 
+   // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
+   private migrate(): void {
+     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+     if (version < 3) {
+       this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
+       this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
+@@ -195,21 +196,22 @@ export class ProviderStore {
+     const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[];
+     if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+   }
+ 
+   close(): void {
+     this.db.close();
+   }
+ 
+   // Marks an existing session as an ACHL run; the slot, events and SSE are reused as-is.
+   setAchlRun(sessionId: string, achlRunId: string): void {
+-    this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
++    const r = this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
++    if (r.changes === 0) throw new ApiError(404, "session_not_found");
+   }
+ 
+   listPublic(): PublicProvider[] {
+     const rows = this.db.prepare("SELECT * FROM providers ORDER BY rowid").all() as unknown as ProviderRow[];
+     return rows.map(toPublic);
+   }
+ 
+   create(input: { name: string; baseUrl: string; model: string; apiKey: string | null }): PublicProvider {
+     return this.tx(() => {
+       this.assertNameFree(input.name, null);
+diff --git a/sample-code/tests/achl/db.test.ts b/sample-code/tests/achl/db.test.ts
+index adf3188..9fe4638 100644
+--- a/sample-code/tests/achl/db.test.ts
++++ b/sample-code/tests/achl/db.test.ts
+@@ -1,10 +1,11 @@
++import { spawn, type ChildProcess } from "node:child_process";
+ import { mkdtempSync, rmSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { DatabaseSync } from "node:sqlite";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { openAchlDb, tx } from "../../app/achl/db.js";
+ import { ProviderStore } from "../../app/store.js";
+ 
+ const ACHL_TABLES = [
+   "achl_template", "achl_check_code", "achl_fixture", "achl_catalog_item", "achl_lesson", "achl_release",
+@@ -75,10 +76,97 @@ describe("sessions v4 migration", () => {
+     const path = join(tempDir(), "v4.sqlite");
+     const store = new ProviderStore(path, key, allowlist);
+     const db = new DatabaseSync(path);
+     db.prepare("INSERT INTO sessions (id, model_label, prompt, status, created_at) VALUES ('s2', 'm', 'p', 'starting', 1)").run();
+     db.close();
+     store.setAchlRun("s2", "run-1");
+     expect(store.getSession("s2")).toMatchObject({ profile: "achl", achlRunId: "run-1" });
+     store.close();
+   });
+ });
++
++describe("shared-file locking", () => {
++  const key = Buffer.alloc(32, 7);
++  const allowlist = { allowedBaseUrls: [], trustedLocalUrls: [] };
++
++  // Another process holds a write transaction for ms; resolves once the lock is held. busy_timeout blocks the thread, so it must be out of process.
++  function holdLock(path: string, ms: number): Promise<ChildProcess> {
++    const code = `const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.argv[1]);d.exec("PRAGMA busy_timeout=5000");d.exec("BEGIN IMMEDIATE");console.log("ready");setTimeout(()=>{d.exec("COMMIT");d.close()},${ms});`;
++    const child = spawn(process.execPath, ["-e", code, path], { stdio: ["ignore", "pipe", "inherit"] });
++    return new Promise((resolve, reject) => {
++      child.stdout!.once("data", () => resolve(child));
++      child.once("error", reject);
++    });
++  }
++  const done = (c: ChildProcess) => new Promise((r) => c.once("exit", r));
++
++  it("ProviderStore write waits for a held ACHL-side transaction", async () => {
++    const path = join(tempDir(), "shared.sqlite");
++    const store = new ProviderStore(path, key, allowlist);
++    openAchlDb(path).close(); // file is now WAL
++    const child = await holdLock(path, 400);
++    expect(() => store.setAchlRun("ghost", "r")).toThrow("session_not_found"); // got the write lock after waiting
++    await done(child);
++    store.close();
++  });
++
++  it("openAchlDb succeeds while another connection holds a write transaction", async () => {
++    const path = join(tempDir(), "shared2.sqlite");
++    const store = new ProviderStore(path, key, allowlist);
++    const child = await holdLock(path, 400);
++    const db = openAchlDb(path);
++    expect(db.prepare("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
++    await done(child);
++    db.close();
++    store.close();
++  });
++});
++
++describe("schema guards", () => {
++  const ins = (db: DatabaseSync, sql: string, ...a: (string | number)[]) => db.prepare(sql).run(...a);
++
++  it("study natural key is unique even with empty parent, and one live study per cell", () => {
++    const db = openAchlDb(":memory:");
++    const q = "INSERT INTO achl_study(scope,id,cell,code,window_end,fixture_revision,status) VALUES ('s',?,'c','E1','w',1,?)";
++    ins(db, q, "a", "done");
++    expect(() => ins(db, q, "b", "done")).toThrow(/UNIQUE/);
++    const q2 = "INSERT INTO achl_study(scope,id,cell,code,window_end,fixture_revision,status) VALUES ('s',?,'c',?,'w',1,?)";
++    ins(db, q2, "c", "E2", "leased");
++    expect(() => ins(db, q2, "d", "E3", "reproduced")).toThrow(/UNIQUE/);
++    ins(db, q2, "e", "E4", "done");
++    db.close();
++  });
++
++  it("evaluation natural key is unique", () => {
++    const db = openAchlDb(":memory:");
++    const q = "INSERT INTO achl_evaluation(scope,id,study_id,arm,fixture_id,seed,attempt,pinned_identities) VALUES ('s',?,'st','A','f',1,1,'{}')";
++    ins(db, q, "e1");
++    expect(() => ins(db, q, "e2")).toThrow(/UNIQUE/);
++    db.close();
++  });
++
++  it("enum guards on feedback reason and bucket origin", () => {
++    const db = openAchlDb(":memory:");
++    ins(db, "INSERT INTO achl_feedback(scope,run_id,vote,reason,created_at) VALUES ('s','r1','up',NULL,1)");
++    expect(() => ins(db, "INSERT INTO achl_feedback(scope,run_id,vote,reason,created_at) VALUES ('s','r2','down','free text',1)")).toThrow(/CHECK/);
++    ins(db, "INSERT INTO achl_feedback_daily(scope,cell,release_digest,day,vote,reason) VALUES ('s','c','d','D','up','none')");
++    expect(() => ins(db, "INSERT INTO achl_feedback_daily(scope,cell,release_digest,day,vote,reason) VALUES ('s','c','d','D','up','bogus')")).toThrow(/CHECK/);
++    expect(() => ins(db, "INSERT INTO achl_bucket(scope,cell,release_digest,cohort,origin,day,code,outcome) VALUES ('s','c','d',1,'bogus','D','c','o')")).toThrow(/CHECK/);
++    db.close();
++  });
++
++  it("achl_audit is append-only for UPDATE, DELETE allowed", () => {
++    const db = openAchlDb(":memory:");
++    ins(db, "INSERT INTO achl_audit(scope,actor,created_at) VALUES ('s','a',1)");
++    expect(() => ins(db, "UPDATE achl_audit SET actor='x'")).toThrow(/append-only/);
++    ins(db, "DELETE FROM achl_audit");
++    db.close();
++  });
++});
++
++describe("setAchlRun on a missing session", () => {
++  it("throws session_not_found", () => {
++    const store = new ProviderStore(join(tempDir(), "m.sqlite"), Buffer.alloc(32, 7), { allowedBaseUrls: [], trustedLocalUrls: [] });
++    expect(() => store.setAchlRun("ghost", "r")).toThrow("session_not_found");
++    store.close();
++  });
++});

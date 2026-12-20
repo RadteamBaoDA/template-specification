@@ -1,0 +1,4 @@
+# Task 14 fix round 1 — open findings
+
+1. [Important] Gates pass on missing input (qualify.py:199-206). A missing liveParentDigest/parentDigest, missing negativeControlsPresent, or missing L0/L1/L2 entries in `internal` fall through to eligible. Fix: hold STALE_PARENT_RELEASE when parent != live (including either side None); hold MISSING_NEGATIVE_CONTROLS unless negativeControlsPresent is True; hold when any of L0/L1/L2 is absent (choose a fixed reason code, e.g. INTERNAL_SUITE_MISSING). Add one test per missing field. No qualification-cases.json case relies on the lenient behaviour.
+2. [Important, plan-mandated; controller ruling: fix] Free-text external status reaches reasonCodes as `EXTERNAL_{status}` (qualify.py:239), violating AR-1 (only numbers, fixed enums, opaque IDs leave modules). Fix: if status does not match ^[A-Z_]{1,32}$, emit EXTERNAL_UNKNOWN; a latest entry with status None/missing gives MISSING_EXTERNAL_STATE. Add tests.

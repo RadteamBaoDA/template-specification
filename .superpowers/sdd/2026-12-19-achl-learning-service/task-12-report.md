@@ -1,0 +1,65 @@
+# Task 12 report: internal API and learning slot
+
+Branch `achl/t12`, commit `c314c01 feat(achl): learner internal API and learning slot`. Status: DONE_WITH_CONCERNS (concerns below).
+
+## Implemented
+- `app/achl/learning-slot.ts` (new): `acquire(db, holder, leaseMs)` / `release(db, holder)` on the `learning_slot` row (holder older than `leaseMs` is taken over; release only by the owner), `queue(fn, key?)` FIFO (per-key chain, default process-wide), `onCancel` / `cancelHolder(db?)` (stops the running holder through registered cancelers, frees the row when `db` is given).
+- `app/achl/oneshot.ts`: `serial` now = `queue` + `acquire`/`release` (throws `learning_slot_busy` when the row is held); `runFixture`/`runEditor` track the slot run so `cancelHolder` can kill it; eval/editor cleanup is retried (`confirmCleanup`: 3 tries inside the slot at `retryMs`, then up to 20 unref'd background tries). New dep `retryMs`.
+- `app/achl/internal-api.ts` (new): `createInternalApi({db, settings, oneshot, clock?})`, routes `GET /internal/achl/triggers`, `POST /studies`, `PATCH /studies/:id`, `GET /fixtures`, `POST /rollouts`, `POST /editor-sessions`, `POST /evaluations`, `POST /candidates`.
+- `app/main.ts`: learner listener on `127.0.0.1:learnerPort` only when `achlEnabled && learnerToken`; `wireGrantUsage(achlDb, grants)` (study grants now charge the study; it was never wired); `retryMs` passed through; deployment `threshold_profile` aligned to `settings.thresholdProfile` at start (seed row starts as `production`, so local-profile admission would otherwise never pass).
+
+## TDD evidence
+Honest note: the implementation was written before the test file was run. RED was then shown by moving the new modules away:
+`npx vitest run tests/achl/internal-api.test.ts` → `Error: Cannot find module './achl/internal-api.js' imported from app/main.ts`, `Tests no tests` (test file fails to load).
+GREEN: same command with the modules present → `Tests 24 passed (24)` (three consecutive runs). The first run had one transient Windows `EPERM` on `rename` inside `buildPackage` (temp dir, antivirus); not reproducible.
+Full: `npx vitest run` → 557 passed, 2 failed in parallel (`tests/agent.test.ts` deadline test, `tests/achl/oneshot.test.ts` "user run without expected values"); both files rerun in isolation: 54 passed. `npm run typecheck` clean. Learner: `python -m pytest test_convert test_adapter_proposer test_worker` → 27 passed. No learner-side edits.
+
+## Rulings
+1. Every row uses `SEED_SCOPE`; no "default" anywhere.
+2. `packageDraft.manifest` / candidate `manifest` take only `active` and `deferred`; absent = the parent's list (tested: assignment `allowedTools` equals the parent's). Any other manifest key (`riskClass`, `limits`, `family`, …) is 400.
+3. Shapes: see the list below.
+4. OneShot eval/editor hold the `learning_slot` row and the FIFO queue; cleanup retry added. User `POST /api/achl/runs` returns 202 while an editor session holds the slot (test uses a held editor run, then `cancelHolder`).
+5. `PATCH {heartbeat}` extends the lease (30 min); every request on a study also extends it. A study whose lease lapsed shows up again in `GET /triggers` and `POST /studies` re-leases the same `studyId`. A live lease gives 409 `ACTIVE_STUDY_EXISTS`.
+6. Candidates: package built from the DB parent, risk only from `createRelease`/`diffReleases`; body keys `cell`, `riskClass`, `parent`, `status` → 400; study cell is the DB cell (never `general`). Integrity recheck before `finalDecision`: parent digest = cell's live stable, evaluation exists for this study and pinned `parentDigest` = study parent, parent policy = cell policy, no `FAIL` in `suiteResults` (turns an eligible verdict into reject). Failure forces `policyValid=false` → hold, with reason codes added.
+7. No scope, run ids, receipts, user data or error text in responses; errors are codes only. Deep key/value scan test passes. The study key returned by `GET /triggers` is an HMAC (the raw one carries scope, cell and parent digest).
+8. `timingSafeEqual` on equal-length buffers (length mismatch → 401); every request (including 401, action `auth_failed`) writes `achl_audit(actor "learner", reasons [action], digests [opaque ids])`; JSON limit 8 MB (413 `payload_too_large`); loopback listener (test: address `127.0.0.1`, absent without token or with ACHL off).
+9. Budget: `remaining(db, studyId)` null or ≤ 0 → 402 before any rollout/editor run; charging is through `wireGrantUsage` (proxy usage of the `eval`/`editor` grant; test records usage on the grant and sees `spend_micro` 2 000 000). No editor role → 412 `editor_role_unset`.
+
+## Shape decisions (vs learner)
+- `GET /triggers` → `[{studyKey (opaque), cellRef, code, fixtureIds}]`; triggers that cannot start (canary, live study, already recorded) are filtered, so the learner's `triggers[0]` is not blocked by a skipped one.
+- `POST /studies` → `{studyId, family, profile (= settings.thresholdProfile, like the fake's "local"), devFixtureIds, holdoutFixtureIds (all approved dev/holdout fixtures of the family), parentRelease {digest, items [{id, kind, text, sha256}]}, budgetUsd (remaining scope budget)}`; 402 for budget reasons, 409 otherwise (`error` = fixed reason code).
+- `GET /fixtures`: dev = `id, revision, family, split, group, codes, digest, prompt, inputs, requiredChecks, checkTemplate`; holdout = `id, revision, family, split, group, codes, digest` only (no prompt/inputs either; the learner never reads them for holdout).
+- `POST /rollouts` → `RolloutResult` as is; `packageDraft {items, manifest}` or `releaseDigest` (a release of the study's cell, not rejected/suspended/retired). Draft needs exactly one prompt and one skill item.
+- `POST /editor-sessions`: input tar = learner's archive with `harness/…`; response `treeTarB64` = clean ustar of the `harness/` subtree with the prefix removed (learner extracts it into its own `harness/`), `text`, `chargeUsd`. Failures: 502 `editor_failed`.
+- `POST /evaluations` body as the learner sends it (`studyId, evaluationId, parentDigest, scoreStatus, verdicts[{fixtureId, baseline, candidate}], costs{usd}`) → `{id}`; stored as one `paired` row, `pinned_identities {parentDigest}`; 409 on a repeated id.
+- `POST /candidates` body as sent (`items [{id, kind, text, sha256}]`, `manifest`, `diff`, `lesson {cue, lesson, evidence, confidence}`, `evaluationId`, `evidence`, `suiteResults`) → `{digest, status, riskClass}`. `status`: `candidate` (eligible R0/R1 = canary-ready, evaluation id stored on the row), `review` (R2), `held`, `rejected`. New items get `achl_catalog_item` rows with status `candidate` (needed so `loadPackage` can launch the release later); never `approved`. `lesson` becomes a `lesson-<hash>` item (novel text → R2). `suiteResults` land in `achl_suite_result`.
+- Learner-reported `diff` kinds `code` / `plugin` / `unknown` (and code/plugin items) are never packaged: no release row; risk R3 → `rejected`, unknown → `held`; decision written to `achl_audit`. The reported diff can only raise risk.
+
+## Self-review
+- No learner-supplied risk, cell, parent or status is read anywhere; item `sha256` is verified against the text.
+- Single `internal-api.ts` is ~660 lines (routes, validation, draft assembly in one file); within the brief's intent but the largest file in the module.
+- Not run: the real Python worker against the real API (only the fake BE and the shape comparison above).
+
+## Concerns
+1. Solver provider for rollouts: no source exists, so the API uses the newest `achl_route` provider (`solver_route_unset` 412 if none). A per-cell binding is needed if several providers are routed.
+2. `eligible` is returned as release status `candidate`; if Task 13/14 expects another name for "canary-ready" this is one line in `statusOf`.
+3. A tree with more than one skill (or none) is 422 `invalid_draft` (Rust package takes exactly one skill); the learner would see a failed rollout/candidate.
+4. The candidate package includes the lesson, so its digest differs from the lesson-less package the learner evaluated on holdout; evidence is tied by study and evaluation id, not by digest.
+5. `acquire` evaluates the lease with the caller's `leaseMs` (the table has no lease column); all callers use `SLOT_LEASE_MS`.
+6. Candidate for a duplicate digest returns the existing release's status (first verdict stands).
+7. `main.ts` now rewrites `achl_deployment.threshold_profile` at start to `settings.thresholdProfile` (no revision bump); Task 13 may want to own this.
+8. Known intermittent parallel-load failures (not caused by this change): `tests/agent.test.ts` ("denies an unanswered request…") and `tests/achl/oneshot.test.ts` ("a user run without expected values…"); both pass in isolation.
+
+## Fix round 1
+
+Tests written first, run RED, then fixed (`npx vitest run tests/achl/internal-api.test.ts`). RED run (16 failed / 25 passed before any code change besides `SeedEnv.thresholdProfile` plumbing so the study fixture could start): I-1 (cited-other-digest held, never-run digest, forged verdicts, rollout records, lesson package), I-2, I-3 (audit count 0, rollback 200), I-4 (`expected 'local' to be 'production'`), I-5 (`expected 200 to be 412`), M-3 (`400` vs 409), M-4 (`200` vs 400), M-7 (`'dead-process' to be null`), M-13 (key list), B queue cap (timeout), B budget (`expected 200 to be 402`). GREEN: same file, 41 passed (4 consecutive runs); full `npx vitest run` 26 files / 576 passed; `npm run typecheck` clean; learner `python -m pytest learner/tests --ignore=learner/tests/test_h2_demo.py` 65 passed (PYTHONPATH=harness2).
+
+- **I-1** (`internal-api.ts`): `packageDraft` accepts `lesson`; every BE-run rollout is recorded in `achl_evaluation` from the `runFixture` result (arm `parent` | `cand:<digest>`, fixture, `{parentDigest, packageDigest, split, code}`, verdicts, cost from the BE charge); `RolloutResult.packageDigest` added in `oneshot.ts`. `POST /evaluations` takes `packageDigest`; it needs baseline+candidate records for every holdout fixture (else 409 `evidence_incomplete`), compares the learner's `parentDigest`/`verdicts` with the server record (409 `evaluation_mismatch`), ignores `costs` (validated only), stores the server verdicts and cost, `accepted=1`. `POST /candidates` computes the digest from items+manifest+lesson and holds with `EVALUATION_MISSING` / `EVALUATION_MISMATCH` / `EVIDENCE_INCOMPLETE` unless a paired evaluation pinned to that digest and the holdout records exist (code/plugin/unknown blockers skip it: never packaged). Tests: other-digest evaluation, never-run digest, forged verdicts/parent/costs, rollout record row, lesson package == candidate digest.
+- **I-2**: L0/L1/L2 must each be `PASS`; missing/other non-FAIL → `EVIDENCE_INCOMPLETE` → hold (FAIL → reject as before). Test `{}`, missing L2, `BLOCKED_INFRA`.
+- **I-3**: release insert + status + decision audit in one `tx`; audit for every decision (eligible/review/hold/reject, also blocker path and an already-existing release): `policy` = cell's deployment threshold profile, reasons `DECISION_<X>`, `RISK_<class>`, then codes. `setReleaseStatus` no longer used. Tests: audit row content, rollback via an audit trigger leaves no release.
+- **I-4**: main.ts boot UPDATE removed; `seedBaselineReleases` takes `thresholdProfile` (first creation only, via `casDeployment`). Tests: existing `production` row unchanged after `startServers`; fresh seed gets the setting.
+- **I-5**: solver = the single provider whose latest route revision is qualified; otherwise 412 `solver_unpinned` (tests: two, none, one).
+- **B**: guard (budget re-check) passed into `runFixture`/`runEditor`, run inside the slot after acquire (`serial(fn, guard)`); per-study cap of 2 queued/running requests → 429 `study_queue_full`. Tests: request queued behind the run that spent the budget → 402, one sandbox only; third concurrent → 429.
+- **M-3** evaluations/candidates need status `reproduced` (409 `study_not_reproduced`). **M-4** reason codes must be in the learner set (+ `EXTERNAL_<STATUS>` family) and `scoreStatus` in the suite status enum → 400. **M-5** check now `t.cell === GENERAL_CELL` (no RED possible: `getCellIdentity('general')` is undefined, so the old dead check was covered by `!ident`; test asserts no study for a general-cell trigger). **M-7** `learning_slot` holder cleared at startup. **M-13** holdout rollouts reply `{code, verdicts, metrics(numbers only), chargeUsd, packageDigest}`; dev unchanged.
+- **Extra**: `packages.ts` `buildPackage` retries the final rename a few times on Windows `EPERM/EBUSY` (the extra package builds made this flake in the tests).
+- **Learner contract change** (`learner/achl_learner/adapter.py`, `worker.py`): `adapter.lesson` rides in every candidate `packageDraft` (set before holdout rollouts); the adapter stores the reply `packageDigest` (`digest.txt`, `package_digest(run_dir)`); the evaluation body now carries `packageDigest`. Holdout replies without deliverables/trajectory already read as empty; new pytest covers that and the lesson/digest flow (`fake_be.py` mimics the BE holdout reply).
