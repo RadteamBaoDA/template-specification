@@ -29,7 +29,7 @@ export interface StageInput {
   p95Ratio: number;
   tokenRatio: number;
   missingCheckDelta: number;
-  // verified / assigned per arm (FR-REL-03 operational guard); interrupted and cancelled runs count in assigned.
+  // verified / assigned per arm (FR-REL-03 operational guard); interrupted, cancelled and absent runs count in assigned.
   candidateOpRate?: number;
   stableOpRate?: number;
   // No day-bucket rows for an arm that completed runs: the projector is down or lagging.
@@ -71,7 +71,7 @@ export interface LedgerCounts {
   interrupted: number;
   failed: number;
   absent: number;
-  // Runs with a receipt (hence a projected bucket run), whatever their outcome. tick reads it as `?? 0`.
+  // Runs with a receipt whose outbox row is processed (hence a projected bucket run), whatever their outcome. tick reads it as `?? 0`.
   receipted?: number;
 }
 
@@ -93,13 +93,14 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
   const rows = db
     .prepare(
       `SELECT r.outcome AS outcome, r.code AS code,
+              NOT EXISTS (SELECT 1 FROM achl_outbox o WHERE o.scope = a.scope AND o.receipt_run_id = a.run_id AND o.processed_at IS NULL) AS projected,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id) AS has_run,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL AND u.lease_expires_at > ?) AS live
          FROM achl_assignment a
          LEFT JOIN achl_receipt r ON r.scope = a.scope AND r.run_id = a.run_id
         WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; has_run: number; live: number }[];
+    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; projected: number; has_run: number; live: number }[];
   const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0, receipted: 0 };
   for (const r of rows) {
     if (r.outcome === null) {
@@ -107,7 +108,7 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
       else c.absent++;
       continue;
     }
-    c.receipted!++;
+    if (r.projected) c.receipted!++; // a pending projection is lag, not a missing one
     if (r.outcome === "verified") c.verified++;
     else if (r.outcome === "cancelled") c.cancelled++;
     else if (classify(r.outcome, r.code).outcome === "failed") c.failed++;
