@@ -10,9 +10,9 @@ import { startServers } from "../app/main.js";
 import { runSweep } from "../app/achl/sweep.js";
 
 // True when something accepts connections on the loopback port (port 0 = ephemeral, never in use).
-const answers = (port: number): Promise<boolean> =>
+const answers = (port: number, host = "127.0.0.1"): Promise<boolean> =>
   port === 0 ? Promise.resolve(false) : new Promise((res) => {
-    const c = connect({ port, host: "127.0.0.1" }, () => (c.destroy(), res(true)));
+    const c = connect({ port, host }, () => (c.destroy(), res(true)));
     c.on("error", () => res(false));
   });
 
@@ -23,7 +23,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     console.error("achl:sweep needs ACHL_ENABLED=1");
     return 1;
   }
-  if ((await answers(settings.mgmtPort)) || (await answers(settings.proxyPort))) {
+  if ((await answers(settings.mgmtPort)) || (await answers(settings.proxyPort, settings.proxyHost))) {
     console.error("achl:sweep refused (app_running): an app is listening on the management or proxy port; stop it first, the sweep would recover its sessions and release its learning slot");
     return 1;
   }

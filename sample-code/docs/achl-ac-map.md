@@ -73,7 +73,7 @@ Run against a live stack (compose project with `opensandbox-server`, `app`, `lea
 | 6 forced rollback | **PASS** (`canary_reverted`, candidate suspended) |
 | 7 editor R2 candidate waits in review | **not run**: the script runs it only when step 4 fails. The editor path (plain-mode agent editing skill text through the scripted provider) was not exercised |
 | 8 audit shows every step | **PASS** |
-| 9 every model request maps to a `providers` row | **PASS** (91 metered charges) |
+| 9 every loop run names a registered provider; study spend is metered | **PASS** (91 metered charges) |
 
 Study spend 0.1443 USD of the 1 USD budget. Live defects found and fixed on the way (each one blocked every verified run): the ACHL sandbox image ran execd as `agent` (`mkdir /achl: permission denied`; `Dockerfile.achl` first ran execd as root; fix round 1 reverted to `USER agent` with `/achl` created at build time, because a root execd is reachable from the agent), and verified runs used `AGENT_SANDBOX_IMAGE` instead of `ACHL_SANDBOX_IMAGE` (no bridge in the plain image; `app/main.ts` now gives the one-shot its own ACHL client).
 

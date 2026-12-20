@@ -204,6 +204,7 @@ export class OneShot {
   private readonly active = new Map<string, Ctx>();
   private readonly stopBeforeStart = new Map<string, "cancelled" | "killed">();
   private slotRun: string | null = null; // run id that holds the learning slot now
+  private readonly disposeCancel: () => void; // emergency-switch hook; removed at shutdown so a closed instance is never stopped
   private readonly retryMs: number;
   private readonly clock: () => number;
   private readonly startupMs: number;
@@ -215,7 +216,7 @@ export class OneShot {
     this.totalMs = deps.totalMs ?? TOTAL_MS;
     this.retryMs = deps.retryMs ?? 5_000;
     // Emergency switch: stop the run that holds the learning slot.
-    onCancel(() => {
+    this.disposeCancel = onCancel(() => {
       if (this.slotRun) this.stop(this.slotRun, "killed");
     });
   }
@@ -231,6 +232,7 @@ export class OneShot {
    *  Work that was queued behind the learning slot starts halted or is refused, so nothing outlives the wait. */
   async shutdown(waitMs = 5_000): Promise<void> {
     this.closing = true;
+    this.disposeCancel();
     const until = Date.now() + waitMs;
     do {
       for (const id of [...this.active.keys()]) this.stop(id, "killed");
@@ -486,12 +488,15 @@ export class OneShot {
         for (const [path, bytes] of [...(s.files ?? [])].sort(([a], [b]) => (a < b ? -1 : 1))) {
           const original = fixture.inputs[path];
           if (original !== undefined && Buffer.from(original, "utf8").equals(bytes)) continue;
-          if (total + bytes.length > MAX_DELIVERABLES) break;
           let text: string;
           try {
             text = utf8.decode(bytes);
           } catch {
             omitted += 1; // binary output: counted, never mangled into text
+            continue;
+          }
+          if (total + bytes.length > MAX_DELIVERABLES) {
+            omitted += 1; // over the cap: counted, and smaller later files still fit
             continue;
           }
           total += bytes.length;

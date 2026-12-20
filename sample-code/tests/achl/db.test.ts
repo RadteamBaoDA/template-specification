@@ -95,9 +95,14 @@ describe("shared-file locking", () => {
     return new Promise((resolve, reject) => {
       child.stdout!.once("data", () => resolve(child));
       child.once("error", reject);
+      child.once("exit", (c) => reject(new Error(`holder exited ${c}`))); // a helper that dies before locking must not hang the test
     });
   }
   const done = (c: ChildProcess) => new Promise((r) => c.once("exit", r));
+
+  it("a lock holder that exits before it locks rejects instead of hanging", async () => {
+    await expect(holdLock(join(tempDir(), "missing-dir", "x.sqlite"), 10)).rejects.toThrow("holder exited");
+  });
 
   it("ProviderStore write waits for a held ACHL-side transaction", async () => {
     const path = join(tempDir(), "shared.sqlite");

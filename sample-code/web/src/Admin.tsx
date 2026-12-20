@@ -23,6 +23,15 @@ import {
 
 // AR-1: this view shows ids, digests, enums and numbers only. No prompt, file content or error text. Errors show their code.
 const errorCode = (err: unknown): string => (err instanceof ApiError ? err.message : "request_failed");
+
+/** Probes the ACHL user routes: null when ACHL answers, else the error code it gave (achl_disabled, unauthorized, ...). */
+export async function probeAchl(): Promise<string | null> {
+  return listTemplates().then(() => null, (err) => errorCode(err));
+}
+
+/** Banner for a failed probe: only achl_disabled says ACHL is off; any other failure keeps its code. */
+export const achlOffNotice = (code: string): string =>
+  code === "achl_disabled" ? "ACHL is disabled: this view is read-only." : `ACHL state unknown (${code}): this view is read-only.`;
 const pct = (rate: number | null): string => (rate === null ? "—" : `${(rate * 100).toFixed(1)}%`);
 const when = (ms: number | null): string => (ms === null ? "—" : new Date(ms).toISOString());
 
@@ -48,6 +57,7 @@ export function Admin() {
   // ACHL off (boot flag or emergency switch): the user routes answer 503 achl_disabled, so the view is read-only.
   // null until the probe settles; the controls start locked rather than assumed live.
   const [achlOn, setAchlOn] = useState<boolean | null>(null);
+  const [achlCode, setAchlCode] = useState<string | null>(null);
   const [profile, setProfile] = useState<string | null>(null);
   const readOnly = isReadOnly(achlOn);
 
@@ -62,7 +72,9 @@ export function Admin() {
       setLoadError(`Could not load: ${errorCode(err)}`);
     }
     setProfile(await adminProfile().then((p) => p.profile, () => null));
-    setAchlOn(await listTemplates().then(() => true, () => false));
+    const code = await probeAchl();
+    setAchlCode(code);
+    setAchlOn(code === null);
   }, []);
 
   useEffect(() => {
@@ -100,7 +112,7 @@ export function Admin() {
       {profile && <p>Active threshold profile: {badge}</p>}
       {loadError && <p role="alert">{loadError}</p>}
       {notice && <p role="status">{notice}</p>}
-      {achlOn === false && <p role="status">ACHL is disabled: this view is read-only.</p>}
+      {achlOn === false && <p role="status">{achlOffNotice(achlCode ?? "request_failed")}</p>}
       <section aria-label="Release detail">
         <h3>Release</h3>
         <form onSubmit={(e) => void loadRelease(e)}>

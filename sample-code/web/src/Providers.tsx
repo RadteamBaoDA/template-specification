@@ -67,13 +67,18 @@ export function Providers({ providers, loading, loadError, onReload, onSaved }: 
       )}
       {actionError && <p role="alert">{actionError}</p>}
       <ul className="list">
-        {providers.map((p) => (
+        {providers.map((p) => {
+          // Seeded from AGENT_MODELS: the server refuses edits and deletes, so the controls are not offered.
+          const envManaged = p.envManaged;
+          return (
           <li key={p.id} className="card">
             <div>
               <strong>{p.name}</strong>
               <div className="muted">{p.model}</div>
               <div className="muted">{p.hasKey ? "Key saved (hidden)" : "No key"}</div>
+              {envManaged && <div className="muted">Managed by AGENT_MODELS (read-only here)</div>}
             </div>
+            {!envManaged && (
             <div className="actions">
               <button type="button" onClick={() => setEditing({ mode: "edit", provider: p })}>
                 Edit
@@ -93,8 +98,10 @@ export function Providers({ providers, loading, loadError, onReload, onSaved }: 
                 </button>
               )}
             </div>
+            )}
           </li>
-        ))}
+          );
+        })}
       </ul>
     </section>
   );

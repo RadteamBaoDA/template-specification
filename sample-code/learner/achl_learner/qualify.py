@@ -77,6 +77,10 @@ def paired_bootstrap(p):
     ):
         return {"ok": False, "reason": "INVALID_PARAMETERS"}
 
+    if not all(isinstance(t, dict) and _hashable(t.get("domain")) and _hashable(t.get("groupId"))
+               for t in tasks) or not _hashable_list(p.get("registeredDomains")):
+        return {"ok": False, "reason": "INVALID_PARAMETERS"}
+
     assigned = len(tasks)
     base_graded = 0
     cand_graded = 0
@@ -154,8 +158,46 @@ def _hold(codes, **extra):
             "reasonCodes": codes, **extra}
 
 
+def _hashable(v):
+    try:
+        hash(v)
+    except TypeError:
+        return False
+    return True
+
+
+def _hashable_list(v):
+    """Missing/falsy, or a list whose items can be set members (what `set(v or [])` needs)."""
+    if not v:
+        return True
+    return isinstance(v, list) and all(_hashable(x) for x in v)
+
+
+def _shape_ok(inp):
+    """Containers and counters must have the shape decide_evidence reads; anything else is refused, never a crash."""
+    if not isinstance(inp, dict):
+        return False
+    policy = inp.get("policy") or {}
+    history = inp.get("externalHistory") or []
+    internal = inp.get("internal") or {}
+    if not isinstance(policy, dict) or not isinstance(internal, dict) or not isinstance(history, list):
+        return False
+    if not all(isinstance(e, dict) for e in history):
+        return False
+    if not (_hashable_list(inp.get("devGroups")) and _hashable_list(inp.get("holdoutGroups"))
+            and _hashable_list(policy.get("allowedFallbackReasons"))):
+        return False
+    if internal.get("L2Bootstrap") is not None and not isinstance(internal["L2Bootstrap"], dict):
+        return False
+    if policy.get("retryLimit") is not None and not _is_finite_number(policy.get("retryLimit")):
+        return False
+    return all(e.get("retryCount") is None or _is_finite_number(e.get("retryCount")) for e in history)
+
+
 def decide_evidence(inp):
     """D-5 evidence decision. Never sees the risk class; no `review` / R3 outcomes."""
+    if not _shape_ok(inp):
+        return {**_hold(["INVALID_INPUT"]), "policyValid": False}
     policy = inp.get("policy") or {}
     if policy.get("missing") or policy.get("conflicting") or not policy.get("version"):
         return {"decision": "hold", "policyValid": False, "evidenceSource": "none",
@@ -217,7 +259,7 @@ def decide_evidence(inp):
         if not policy.get("domainRegisteredPreExec"):
             return _hold(["DOMAIN_NOT_REGISTERED_PRE_EXEC"], **valid)
         source = "internal_only"
-    elif status is None:
+    elif not status:
         return _hold(["MISSING_EXTERNAL_STATE"], **valid)
     else:
         # AR-1: only fixed enums leave the module; free text collapses to UNKNOWN.
