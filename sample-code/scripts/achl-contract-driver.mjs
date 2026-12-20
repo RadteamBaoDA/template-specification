@@ -11,7 +11,7 @@ const ROOT = resolve(HERE, "..");
 const ROUTE_CASES = resolve(ROOT, "../rust-lightweight-agent/benchmarks/achl/route-cases.json");
 
 register();
-const { runCases } = await import("../app/achl/contract/index.ts");
+const { runCases } = await import("./achl-contract/index.ts");
 
 // Only the registry keys are read, never `cases`.
 const { profiles, editorVersion, judgeVersion } = JSON.parse(readFileSync(ROUTE_CASES, "utf8"));

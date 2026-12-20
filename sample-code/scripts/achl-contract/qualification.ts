@@ -1,5 +1,5 @@
-import { classifyRisk, finalDecision, type EvidenceDecision } from "../releases.js";
-import { parseEvidence } from "../internal-api.js";
+import { classifyRisk, finalDecision, type EvidenceDecision } from "../../app/achl/releases.js";
+import { parseEvidence } from "../../app/achl/internal-api.js";
 import type { Json, Staged } from "./stage.js";
 
 // Evidence (D-5) is decided by the learner's qualify module; the risk class and the final combination are the BE's.

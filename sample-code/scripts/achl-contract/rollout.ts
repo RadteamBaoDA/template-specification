@@ -1,11 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import { authorize, ROLE_ACTIONS, type Action, type Role } from "../admin.js";
-import { GrantStore } from "../../proxy.js";
-import { recordAssignment, resolveRelease, cohortBucket } from "../resolve.js";
-import { admitCandidate, applySafety, checkLedger, evaluateStage, STAGES, type SafetySignal, type StageInput } from "../rollout.js";
-import { renderUserResult } from "../routes.js";
-import { authorizeGeneral, casDeployment, cellKey, getDeployment, GENERAL_CELL, registerCell, type CellIdentity } from "../releases.js";
-import { SEED_SCOPE } from "../fixtures.js";
+import { authorize, ROLE_ACTIONS, type Action, type Role } from "../../app/achl/admin.js";
+import { GrantStore } from "../../app/proxy.js";
+import { recordAssignment, resolveRelease, cohortBucket } from "../../app/achl/resolve.js";
+import { admitCandidate, applySafety, checkLedger, evaluateStage, STAGES, type SafetySignal, type StageInput } from "../../app/achl/rollout.js";
+import { renderUserResult } from "../../app/achl/routes.js";
+import { authorizeGeneral, casDeployment, cellKey, getDeployment, GENERAL_CELL, registerCell, type CellIdentity } from "../../app/achl/releases.js";
+import { SEED_SCOPE } from "../../app/achl/fixtures.js";
 import { insertRelease, reason, revNum, type Json, type Staged } from "./stage.js";
 
 const CELL = "contract-cell";

@@ -1,9 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { commitReceipt, EventLedger, expireProjections, rescanCommitted, sweepOutbox, type LedgerEvent, type Lease } from "../receipt.js";
-import { OneShot } from "../oneshot.js";
-import { GrantStore } from "../../proxy.js";
-import type { SandboxClient } from "../../sandbox.js";
-import { SEED_SCOPE } from "../fixtures.js";
+import { commitReceipt, EventLedger, expireProjections, rescanCommitted, sweepOutbox, type LedgerEvent, type Lease } from "../../app/achl/receipt.js";
+import { OneShot } from "../../app/achl/oneshot.js";
+import { GrantStore } from "../../app/proxy.js";
+import type { SandboxClient } from "../../app/sandbox.js";
+import { SEED_SCOPE } from "../../app/achl/fixtures.js";
 import { type Json, type Staged } from "./stage.js";
 
 // A sandbox double: create/findByRun/destroy are all the teardown touches.

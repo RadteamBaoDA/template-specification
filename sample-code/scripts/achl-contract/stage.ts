@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type ReleaseStatus } from "../releases.js";
-import { SEED_SCOPE } from "../fixtures.js";
+import { type ReleaseStatus } from "../../app/achl/releases.js";
+import { SEED_SCOPE } from "../../app/achl/fixtures.js";
 
 // Shared staging for the contract adapters. Reply shapes are plain JSON objects.
 export type Json = Record<string, any>;
