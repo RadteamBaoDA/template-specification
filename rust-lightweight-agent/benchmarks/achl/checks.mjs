@@ -1066,7 +1066,8 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
       passed = 0;
       // Attributes parsed as name="value" pairs: node's reporter leaves ">" unescaped inside values (e.g. 'a => b').
-      for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/?>/g)) {
+      // Self-closing only: a failed or skipped test carries a child element.
+      for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/>/g)) {
         const raw = /\sfile="([^"]*)"/.exec(m[1]);
         if (!raw) continue;
         const file = raw[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&apos;", "'").replaceAll("&amp;", "&");
