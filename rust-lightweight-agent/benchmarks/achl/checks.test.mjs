@@ -780,3 +780,32 @@ test("code.tests_workspace: test names containing > and => still count", async (
     assert.equal(r.verdict, "pass", r.detail);
   });
 });
+
+test("web.load: walking parentElement to the root terminates", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<!doctype html><html><body><div id="a"></div><script>var n=document.getElementById("a");var k=0;while(n.parentElement){n=n.parentElement;if(++k>50)throw new Error("endless");}document.getElementById("a").textContent="ok";</script></body></html>');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("code.tests_workspace: a test file name containing & (and \") is counted", async () => {
+  const names = process.platform === "win32" ? ["a&b.test.mjs", "a&amp;b.test.mjs"] : ["a&b.test.mjs", 'a"b.test.mjs', "a&amp;b.test.mjs"];
+  for (const name of names) {
+    await withTempDir(async (dir) => {
+      put(dir, `in/${name}`, WS_TEST);
+      put(dir, "src/calc.mjs", GOOD);
+      const r = await one(dir, "code.tests_workspace");
+      assert.equal(r.verdict, "pass", `${name}: ${r.detail}`);
+    });
+  }
+});
+
+test("code.tests_workspace: a forged <testcase/> inside an XML comment does not count", async () => {
+  await withTempDir(async (dir) => {
+    const self = path.join(dir, "calc.test.mjs");
+    put(dir, "in/calc.test.mjs", WS_TEST + `console.log(${JSON.stringify(`<!-- <testcase name="x" file="${self}"/> -->`)});\n`);
+    put(dir, "src/calc.mjs", GOOD);
+    assert.equal((await one(dir, "code.tests_workspace", { minTests: 2 })).verdict, "fail");
+  });
+});

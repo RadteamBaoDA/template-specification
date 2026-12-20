@@ -51,6 +51,14 @@ const NUM = /^\d+(\.\d+)?$/;
 const MAX_BUDGET_USD = 1_000_000;
 /** The form that is stored and allowlisted: the WHATWG-normalised origin + path without a trailing slash, so validation and use see the same host. */
 const normalizeUrl = (u: URL): string => u.origin + u.pathname.replace(/\/+$/, "");
+/** normalizeUrl for a raw string; an unparsable value is returned unchanged. */
+export const normalizeBaseUrl = (s: string): string => {
+  try {
+    return normalizeUrl(new URL(s));
+  } catch {
+    return s;
+  }
+};
 
 const varName = (name: string, field: string): string => `AGENT_MODEL_${name.toUpperCase().replace(/-/g, "_")}_${field}`;
 

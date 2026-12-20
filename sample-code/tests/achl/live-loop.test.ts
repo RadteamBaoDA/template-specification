@@ -62,6 +62,20 @@ it("--local seeds provider, priced route, editor role and budget through the ope
   expect(calls.slice(again).some((c) => c.startsWith("POST"))).toBe(false);
 });
 
+it("--local reuses a provider whose stored base URL differs only by normalisation (trailing slash, host case)", async () => {
+  const calls: string[] = [];
+  const api = async (method: string, path: string, body?: unknown) => {
+    calls.push(`${method} ${path} ${JSON.stringify(body ?? null)}`);
+    if (path.endsWith("/routes")) return { status: 200, json: [] };
+    if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
+    if (method === "GET") return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME, baseUrl: "http://127.0.0.1:8799/v1" }] };
+    return { status: 200, json: {} };
+  };
+  const env = { ACHL_LOCAL_PROVIDER_URL: "HTTP://127.0.0.1:8799/v1/" } as NodeJS.ProcessEnv;
+  expect(await seedLocal(api, env, () => undefined)).toBe("p1");
+  expect(calls.some((c) => c.startsWith("POST /api/providers"))).toBe(false);
+});
+
 it("I-5: --local refuses with zero writes next to a real qualified route or a different budget", async () => {
   const run = async (routes: unknown[], budget: number | null) => {
     const writes: string[] = [];

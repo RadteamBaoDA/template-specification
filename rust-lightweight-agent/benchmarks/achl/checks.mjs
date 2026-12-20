@@ -50,7 +50,7 @@ function webShim(list, wide) {
   const nul = () => null;
   const none = () => [];
   const PROPS = ["onclick", "onchange", "oninput", "onsubmit", "onkeydown", "onkeyup", "onload", "onerror", "innerHTML", "innerText", "className", "value", "hidden", "disabled", "checked", "src", "href", "title", "type", "name", "placeholder"];
-  const mk = (i, idv) => {
+  const mk = (i, idv, isRoot) => {
     const el = {};
     defProp(el, "id", { value: idv, enumerable: true });
     defProp(el, "textContent", {
@@ -76,7 +76,7 @@ function webShim(list, wide) {
       defProp(el, "dataset", { value: {} });
       defProp(el, "children", { value: freeze([]) });
       defProp(el, "parentNode", { value: null });
-      defProp(el, "parentElement", { get: () => inert() });
+      defProp(el, "parentElement", isRoot ? { value: null } : { get: () => root() }); // one shared root, so a walk up ends
       for (const k of ["setAttribute", "removeAttribute", "removeEventListener", "click", "focus", "blur", "remove", "append", "prepend", "replaceChildren", "scrollIntoView"]) defProp(el, k, { value: noop });
       for (const k of ["appendChild", "removeChild"]) defProp(el, k, { value: (c) => c });
       defProp(el, "insertBefore", { value: (c) => c });
@@ -92,13 +92,15 @@ function webShim(list, wide) {
     return freeze(el);
   };
   for (let i = 0; i < n; i++) els[i] = mk(i, ids[i]);
-  const inert = () => {
+  const inert = (isRoot) => {
     const i = ids.length;
     ids[i] = "";
     texts[i] = "";
     handlers[i] = [];
-    return mk(i, "");
+    return mk(i, "", isRoot);
   };
+  let rootEl;
+  const root = () => (rootEl ??= inert(true));
   const ready = [];
   const onWin = (type, fn) => {
     if ((type === "DOMContentLoaded" || type === "load") && typeof fn === "function") ready[ready.length] = fn;
@@ -1061,7 +1063,7 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       // Only tests whose source file is one of the user's test files count (a module the test imports may register more).
       let xml = "";
       try {
-        xml = fs.readFileSync(xmlFile, "utf8");
+        xml = fs.readFileSync(xmlFile, "utf8").replace(/<!--[\s\S]*?-->/g, ""); // diagnostics could carry a forged <testcase/>
       } catch {}
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
       passed = 0;
@@ -1070,7 +1072,8 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/>/g)) {
         const raw = /\sfile="([^"]*)"/.exec(m[1]);
         if (!raw) continue;
-        const file = raw[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+        // exact inverse of node's attribute escape (& first on the way in, so &amp; is decoded before &quot; on the way out)
+        const file = raw[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
         if (mine.has(file.toLowerCase())) passed++;
       }
     }

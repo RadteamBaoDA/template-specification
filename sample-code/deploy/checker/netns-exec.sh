@@ -4,19 +4,20 @@
 #   2. install a seccomp filter (no_new_privs + SECCOMP_MODE_FILTER, stdlib ctypes only) that forbids creating any further user namespace
 #      or touching the mount surface: unshare/setns/mount/pivot_root/umount2/open_tree/move_mount/fsopen/fsconfig/fsmount/fspick/
 #      mount_setattr/open_tree_attr -> EPERM, clone with CLONE_NEWUSER -> EPERM, clone3 -> ENOSYS (glibc falls back to clone, so threads
-#      still work). On x86_64 any syscall nr with the x32 bit (0x40000000) set -> EPERM, so the x32 ABI cannot bypass the compares.
+#      still work); also EPERM for add_key/request_key/keyctl/perf_event_open/bpf/userfaultfd/io_uring_* (Docker default-profile parity).
+#      On x86_64 any syscall nr with the x32 bit (0x40000000) set -> EPERM, so the x32 ABI cannot bypass the compares.
 #      Needed because the container is seccomp-unconfined (bootstrap.execd.isolation) and untrusted code could otherwise `unshare -U`
 #      again, gain full caps in a nested userns and reach nf_tables/mount. A sysctl write (max_user_namespaces) is not used: Docker
 #      mounts /proc/sys read-only and that mount is locked inside a child userns. Unknown arch -> exit 1.
 #      The filter is installed by the python process that then exec()s setpriv itself (python is NOT a child): the filter is inherited
 #      by setpriv, the check command and everything it spawns. A self-check (unshare(CLONE_NEWUSER) must fail) gates the exec.
-#   3. setpriv drops every capability and execs the command. The python program is passed with -c (not on stdin) so the check keeps its stdin.
+#   3. SIGPIPE/SIGXFSZ are reset to SIG_DFL (python ignores them), then setpriv (given `--` before the command) drops every capability and execs the command. The python program is passed with -c (not on stdin) so the check keeps its stdin.
 # No other interface exists in this namespace, so execd (127.0.0.1:44772 in the sandbox's own namespace) and the network are unreachable.
 # Every step fails closed (exit 1). Absolute paths, cwd / and python -I -S: the caller's cwd holds the untrusted snapshot, so a planted
 # socket.py/struct.py must never be importable here (this code still has every capability of the namespace).
 cd / || exit 1
 PY=$(cat <<'PY'
-import os, sys, socket, fcntl, struct, ctypes
+import os, sys, socket, fcntl, struct, ctypes, signal
 if not sys.argv[1:]:
     raise SystemExit(1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -26,7 +27,9 @@ if os.uname().machine not in ("x86_64", "aarch64"):
     raise SystemExit(1)
 # (AUDIT_ARCH, unshare, setns, mount, pivot_root, umount2, clone); the rest are arch-independent.
 ARCHS = ((0xC000003E, 272, 308, 165, 155, 166, 56), (0xC00000B7, 97, 268, 40, 41, 39, 220))
-GENERIC = (428, 429, 430, 431, 432, 433, 442, 467)
+GENERIC = (428, 429, 430, 431, 432, 433, 442, 467, 425, 426, 427)  # + io_uring_setup/enter/register (libuv falls back)
+# Per-arch EPERM set (parity with Docker's default profile): add_key, request_key, keyctl, perf_event_open, bpf, userfaultfd.
+EXTRA = {0xC000003E: (248, 249, 250, 298, 321, 323), 0xC00000B7: (217, 218, 219, 241, 280, 282)}
 LD, JEQ, JGE, JSET, RET = 0x20, 0x15, 0x35, 0x45, 0x06
 prog, labels = [], {}
 def ins(c, k, jt=0, jf=0):
@@ -38,7 +41,7 @@ for n, (arch, *nrs) in enumerate(ARCHS):
     ins(LD, 0)
     if arch == 0xC000003E:
         ins(JGE, 0x40000000, "eperm", 0)
-    for nr in nrs[:-1] + list(GENERIC):
+    for nr in nrs[:-1] + list(GENERIC) + list(EXTRA[arch]):
         ins(JEQ, nr, "eperm", 0)
     ins(JEQ, 435, "enosys", 0)
     ins(JEQ, nrs[-1], 0, "allow")
@@ -64,7 +67,9 @@ if libc.prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:
     raise SystemExit(1)
 if libc.unshare(0x10000000) != -1:
     raise SystemExit(1)
-os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", *sys.argv[1:]])
+for sg in (signal.SIGPIPE, signal.SIGXFSZ):  # python ignores these; the ignore would leak into the check
+    signal.signal(sg, signal.SIG_DFL)
+os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--", *sys.argv[1:]])
 PY
 ) || exit 1
 exec /usr/bin/python3 -I -S -c "$PY" "$@"

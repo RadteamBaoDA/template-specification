@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { loadSettings } from "../app/config.js";
+import { normalizeBaseUrl } from "../app/env-models.js";
 import { openAchlDb } from "../app/achl/db.js";
 import { roleProvider } from "../app/achl/model-roles.js";
 import { cellKey, qualifiedRoutes, seedCellIdentity } from "../app/achl/releases.js";
@@ -184,7 +185,7 @@ export async function seedLocal(api: Api, env: NodeJS.ProcessEnv = process.env, 
   };
   const list = await api("GET", "/api/providers");
   must("list providers", list, [200]);
-  let id = (list.json as { id: string; name: string; baseUrl?: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME && p.baseUrl === url)?.id;
+  let id = (list.json as { id: string; name: string; baseUrl?: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME && p.baseUrl !== undefined && normalizeBaseUrl(p.baseUrl) === normalizeBaseUrl(url))?.id;
   // Refuse before any write when the operator already has real config: --local must never drive a paid route or overwrite state.
   const routes = await api("GET", "/api/achl/admin/routes");
   must("list routes", routes, [200]);

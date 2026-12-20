@@ -465,6 +465,11 @@ describe("round 2 hardening", () => {
     expect(sh).not.toMatch(/python3[^\n]* - <</); // program is never fed on stdin
     expect(sh).toContain("libc.unshare(0x10000000) != -1"); // self-check gates the exec
     expect(sh).toContain('os.execv("/usr/bin/setpriv"');
+    expect(sh).toContain('"--inh-caps=-all", "--", *sys.argv[1:]'); // `--` before the check argv
+    expect(sh).toMatch(/signal\.signal\(sg, signal\.SIG_DFL\)/); // SIGPIPE/SIGXFSZ ignore must not leak
+    expect(sh).toContain("(248, 249, 250, 298, 321, 323)"); // x86_64 add_key/request_key/keyctl/perf_event_open/bpf/userfaultfd
+    expect(sh).toContain("(217, 218, 219, 241, 280, 282)"); // aarch64
+    expect(sh).toContain("425, 426, 427"); // io_uring
     expect(sh).toMatch(/JGE, 0x40000000, "eperm"/); // x32 ABI guard
     expect(sh).toMatch(/not in \("x86_64", "aarch64"\):\s*raise SystemExit\(1\)/); // fail closed on an unsupported arch
     const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
