@@ -278,6 +278,29 @@ class DecideEvidenceTests(unittest.TestCase):
             self.assertEqual(out["reasonCodes"], ["MISSING_EXTERNAL_STATE"])
 
 
+class InputShapeTests(unittest.TestCase):
+    def test_policy_not_a_dict_holds_as_invalid_input(self):
+        out = decide_evidence({"policy": "x"})
+        self.assertEqual(out["decision"], "hold")
+        self.assertFalse(out["policyValid"])
+        self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+
+    def test_wrong_container_shapes_hold_as_invalid_input(self):
+        for over in ({"externalHistory": "PASS"}, {"externalHistory": ["PASS"]}, {"internal": ["L0"]}):
+            out = decide_evidence(_base(**over))
+            self.assertEqual(out["decision"], "hold", over)
+            self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"], over)
+
+    def test_non_numeric_retry_count_holds_as_invalid_input(self):
+        out = decide_evidence(_base(externalHistory=[{"status": "INFRA_ERROR", "retryCount": "two"}]))
+        self.assertEqual(out["decision"], "hold")
+        self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+
+    def test_empty_external_status_is_missing_not_unknown(self):
+        out = decide_evidence(_base(externalHistory=[{"status": ""}]))
+        self.assertEqual(out["reasonCodes"], ["MISSING_EXTERNAL_STATE"])
+
+
 class EvaluationIdTests(unittest.TestCase):
     def test_format(self):
         self.assertRegex(new_evaluation_id(), re.compile(r"^eval-[0-9a-f]{32}$"))

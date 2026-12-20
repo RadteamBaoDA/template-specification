@@ -154,8 +154,28 @@ def _hold(codes, **extra):
             "reasonCodes": codes, **extra}
 
 
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _shape_ok(inp):
+    """Containers and counters must have the shape decide_evidence reads; anything else is refused, never a crash."""
+    policy = inp.get("policy") or {}
+    history = inp.get("externalHistory") or []
+    internal = inp.get("internal") or {}
+    if not isinstance(policy, dict) or not isinstance(internal, dict) or not isinstance(history, list):
+        return False
+    if not all(isinstance(e, dict) for e in history):
+        return False
+    if policy.get("retryLimit") is not None and not _is_num(policy.get("retryLimit")):
+        return False
+    return all(e.get("retryCount") is None or _is_num(e.get("retryCount")) for e in history)
+
+
 def decide_evidence(inp):
     """D-5 evidence decision. Never sees the risk class; no `review` / R3 outcomes."""
+    if not _shape_ok(inp):
+        return {**_hold(["INVALID_INPUT"]), "policyValid": False}
     policy = inp.get("policy") or {}
     if policy.get("missing") or policy.get("conflicting") or not policy.get("version"):
         return {"decision": "hold", "policyValid": False, "evidenceSource": "none",
@@ -217,7 +237,7 @@ def decide_evidence(inp):
         if not policy.get("domainRegisteredPreExec"):
             return _hold(["DOMAIN_NOT_REGISTERED_PRE_EXEC"], **valid)
         source = "internal_only"
-    elif status is None:
+    elif not status:
         return _hold(["MISSING_EXTERNAL_STATE"], **valid)
     else:
         # AR-1: only fixed enums leave the module; free text collapses to UNKNOWN.
