@@ -33,7 +33,7 @@ export function normalizeHist(h: number[]): number[] {
   if (h.length === HIST_BINS) return h;
   const out = new Array<number>(HIST_BINS).fill(0);
   h.forEach((n, i) => {
-    const j = i < LEGACY_EDGES.length ? binOf(LEGACY_EDGES[i]!) : HIST_BINS - 1;
+    const j = binOf(i < LEGACY_EDGES.length ? LEGACY_EDGES[i]! : 128_000); // the old open bin stood for 128k
     out[j] = (out[j] ?? 0) + n;
   });
   return out;

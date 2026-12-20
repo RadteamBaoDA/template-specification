@@ -629,7 +629,7 @@ export function qualifiedRoutes(db: DatabaseSync): QualifiedRoute[] {
   const rows = db
     .prepare(
       `SELECT r.provider_id, r.route_revision, p.model FROM achl_route r JOIN providers p ON p.id = r.provider_id
-        WHERE r.scope = ? AND r.qualification IN ('live-qualified', 'mocked', 'mocked_ok')
+        WHERE r.scope = ? AND r.qualification IN ('live-qualified', 'mocked', 'mocked_ok') AND (r.model_id IS NULL OR r.model_id = p.model)
           AND r.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)
         ORDER BY r.provider_id`,
     )

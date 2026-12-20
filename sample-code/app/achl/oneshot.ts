@@ -450,6 +450,9 @@ export class OneShot {
       const provider = store.resolve(input.profile.provider ?? "");
       const route = this.routeOf(provider.id);
       if (!route) throw new Error("route_not_qualified");
+      // The run must be on the route revision (and model) the cell and package are pinned to; the slot wait can outlast a route PUT.
+      const pinned = routeProfile(provider.id, provider.model, route.revision);
+      if (pinned !== input.profile.profileId || pkg.manifest.profile !== pinned) throw new Error("solver_unpinned");
       const runId = `fx-${randomUUID()}`;
       const ctx = this.newCtx(runId);
       this.slotRun = runId;

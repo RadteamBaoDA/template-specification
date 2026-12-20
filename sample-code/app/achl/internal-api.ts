@@ -380,6 +380,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       if (!t) throw new ApiError(409, "no_such_trigger");
       const ident = getCellIdentity(db, t.cell);
       if (!ident || t.cell === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
+      solverProvider(t.cell); // 412 when the cell's pinned route is no longer qualified
       const dep = stableOf(t.cell);
       if (dep.stable !== t.parent) throw new ApiError(409, "parent_not_live");
 
@@ -474,6 +475,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       learning_slot_busy: [503, "learning_slot_busy"],
       editor_role_unset: [412, "editor_role_unset"],
       route_not_qualified: [412, "route_not_qualified"],
+      solver_unpinned: [412, "solver_unpinned"],
       fixture_not_found: [404, "fixture_not_found"],
       template_not_found: [404, "template_not_found"],
       editor_failed: [502, "editor_failed"],

@@ -57,7 +57,7 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
   const settings = loadSettings(env);
   const started = Date.now();
   const office = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  const route = qualifiedRoutes(db)[0]!; // the first qualified solver profile carries the loop
+  const route = qualifiedRoutes(db).find((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision))!; // the first priced qualified profile carries the loop
   const cell = cellKey(seedCellIdentity(office, { image: settings.achlImage, profile: route.profile }));
   const provider = route.providerId;
   const before = new Set((db.prepare("SELECT id FROM achl_study").all() as { id: string }[]).map((r) => r.id));

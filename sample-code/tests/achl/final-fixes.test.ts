@@ -11,7 +11,7 @@ import { ProviderStore } from "../../app/store.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { charge } from "../../app/achl/budget.js";
-import { cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { cellKey, qualifiedRoutes, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -94,6 +94,16 @@ describe("A-I3 / B-I4: qualify, price and reconcile without SQL", () => {
     expect(cells(`${other}/m2@1`)).toBeGreaterThan(0);
     expect((await put(`/routes/${providerId}`, { qualified: false, inputUsdPerMtok: -1 })).status).toBe(422); // invalid price, even unqualified
     expect((await put(`/routes/${providerId}`, { qualified: false, capabilities: Array.from({ length: 33 }, () => "x") })).status).toBe(422);
+  });
+
+  it("I-2: a provider model edit after qualification un-qualifies the profile until the next PUT opens a new revision", async () => {
+    await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2 });
+    expect(qualifiedRoutes(db).map((r) => r.profile)).toEqual([`${providerId}/m1@1`]);
+    db.prepare("UPDATE providers SET model = 'm9' WHERE id = ?").run(providerId);
+    expect(qualifiedRoutes(db)).toEqual([]); // the attested model no longer matches
+    const again = await put(`/routes/${providerId}`, { qualified: true });
+    expect(again.body).toMatchObject({ routeRevision: 2, profile: `${providerId}/m9@2` });
+    expect(qualifiedRoutes(db).map((r) => r.profile)).toEqual([`${providerId}/m9@2`]);
   });
 
   it("a priced route lets a study charge; an unknown charge is listed and POST /studies/:id/reconcile clears it", async () => {

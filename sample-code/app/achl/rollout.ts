@@ -17,6 +17,7 @@ const RATIO_LIMIT = 1.1;
 const HOUR = 3_600_000;
 export const TICK_MS = 60_000;
 // Representative token count per histogram bin (its upper bound); the open last bin is taken as the last edge.
+// ponytail: the ratio of bin upper bounds is exact only to +-1 bin (5 %); it errs toward holding. Log-interpolate within the bin if finer is needed.
 const BIN_TOKENS = [...TOKEN_EDGES, TOKEN_EDGES[TOKEN_EDGES.length - 1]!];
 
 export interface StageInput {

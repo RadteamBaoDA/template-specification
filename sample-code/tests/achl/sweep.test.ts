@@ -13,7 +13,7 @@ import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { OneShot } from "../../app/achl/oneshot.js";
 import { drain } from "../../app/achl/projector.js";
-import { qualifiedRoutes, seedBaselineReleases } from "../../app/achl/releases.js";
+import { qualifiedRoutes, routeProfile, seedBaselineReleases } from "../../app/achl/releases.js";
 import { runSweep } from "../../app/achl/sweep.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
 import { END, FakeChecker, ScriptedBridge, checkerOut, fakeSandbox } from "./scripted-bridge.js";
@@ -58,7 +58,12 @@ it("a sweep run is recorded with origin sweep (P-2), a study rollout stays eval,
   // an eval-origin rollout, as a study makes
   const fixture = (db.prepare("SELECT id FROM achl_fixture WHERE scope = 'local' AND body LIKE '%workbuddy_office%' AND body LIKE '%\"dev\"%' LIMIT 1").get() as { id: string }).id;
   const stable = (db.prepare("SELECT stable_digest AS d FROM achl_deployment WHERE stable_digest IS NOT NULL AND cell IN (SELECT cell FROM achl_release WHERE manifest LIKE '%workbuddy_office%') LIMIT 1").get() as { d: string }).d;
-  await oneshot.runFixture({ fixtureId: fixture, packageDigest: stable, profile: { profileId: "local", provider: provider.id }, origin: "eval" });
+  await oneshot.runFixture({ fixtureId: fixture, packageDigest: stable, profile: { profileId: routeProfile(provider.id, "m1", 1), provider: provider.id }, origin: "eval" });
+  // I-1: a route revised after the cell was pinned (or a profile the package was not built for) never runs on the cell
+  await expect(oneshot.runFixture({ fixtureId: fixture, packageDigest: stable, profile: { profileId: routeProfile(provider.id, "m1", 2), provider: provider.id }, origin: "eval" })).rejects.toThrow("solver_unpinned");
+  db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 2, '[]', 0, 'local', 1, 'live-qualified')").run(provider.id);
+  await expect(oneshot.runFixture({ fixtureId: fixture, packageDigest: stable, profile: { profileId: routeProfile(provider.id, "m1", 1), provider: provider.id }, origin: "eval" })).rejects.toThrow("solver_unpinned");
+  db.prepare("DELETE FROM achl_route WHERE route_revision = 2").run();
   drain(db);
   const origins = db.prepare("SELECT origin, SUM(runs) AS runs FROM achl_bucket GROUP BY origin").all() as { origin: string; runs: number }[];
   expect(origins).toEqual([{ origin: "eval", runs: 1 }, { origin: "sweep", runs: 1 }]);

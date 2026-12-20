@@ -359,7 +359,7 @@ describe("OneShot fixture rollout", () => {
       },
     ]);
     const checker = new FakeChecker([checkerOut(PASS)]);
-    const r = await h.oneshot(bridge, checker).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: "m1", provider: h.providerId }, origin: "eval", studyId: "st1" });
+    const r = await h.oneshot(bridge, checker).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1" });
     expect(seen).toMatchObject({ purpose: "eval", studyId: "st1", achl: { routeRevision: "1" } });
     expect(r.code).toBe("OK");
     expect(r.verdicts).toEqual([{ checkId: "prof.artifacts", verdict: "pass" }, { checkId: "prof.totals", verdict: "pass" }]);
@@ -379,7 +379,7 @@ describe("OneShot fixture rollout", () => {
     const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
     const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
     const bridge = new ScriptedBridge([{ lines: [END], files: { ...OUT_V1, "blob.bin": Buffer.from([0xff, 0xfe, 0x00, 0x80]) } }]);
-    const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: "m1", provider: h.providerId }, origin: "eval", studyId: "st1" });
+    const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1" });
     expect(Object.keys(r.deliverables).sort()).toEqual(["appendix.csv", "report.md"]);
     expect(r.omittedDeliverables).toBe(1);
   });
