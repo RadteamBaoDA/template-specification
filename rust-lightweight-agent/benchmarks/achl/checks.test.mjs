@@ -1696,6 +1696,13 @@ export const big = (s) => s.length;
   assert.match(big.detail, /cannot carry/);
 });
 
+test("F13: a large exported constant (not tracked per frame) does not taint the run", async () => {
+  const lib = "export const table = Array.from({ length: 15000 }, (_, i) => ({ i, s: 'row' + i }));\nexport const add = (a, b) => a + b;\nexport let n = 0;\nexport const inc = () => ++n;\n";
+  const body = "import { table, add, n, inc } from './lib.mjs';\ntest('t', () => { assert.equal(add(1, 2), 3); assert.equal(table.length, 15000); inc(); assert.equal(n, 1); });\n";
+  const r = await wsRun(lib, body);
+  assert.equal(r.verdict, "pass", r.detail);
+});
+
 // Root-only (checker image): the real uid separation + netns wrapper. Run: see sample-code/README.md "code.tests".
 test("E root: with ACHL_REQUIRE_ROOT_ISO=1 the root-gated tests must run, not skip", { skip: process.env.ACHL_REQUIRE_ROOT_ISO !== "1" }, () => {
   assert.ok(ROOT_ISO, "ACHL_REQUIRE_ROOT_ISO=1 but not root in the checker image (uid 0 and /opt/checker/run-checks.mjs)");

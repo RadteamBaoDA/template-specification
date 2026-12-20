@@ -1028,7 +1028,12 @@ function makePeer(o) {
           throw new Proto("unknown tag");
       }
     };
-    return go(root, 0, tmpl);
+    try {
+      return go(root, 0, tmpl);
+    } catch (e) {
+      if (e instanceof Proto || e instanceof Unsup) throw e;
+      throw new Proto("value could not be decoded"); // any other fault on peer-supplied data is a protocol fault, never a stray exception
+    }
   };
 
   // ---- remote handles (Proxy) ---------------------------------------------------------------------------------------
@@ -1314,7 +1319,7 @@ async function codeHostMain(cfg, makePeer) {
         try {
           e = peer.encode(m.ns[name]);
           s = JSON.stringify(e);
-          if (s.length > 262144) throw new Error("export value too large to track");
+          if (s.length > 262144) continue; // too large to re-send per frame: not tracked (its describe-time value stays)
         } catch (err) {
           e = ["!", String(err?.message ?? err).slice(0, 100)];
           s = JSON.stringify(e);
@@ -1401,7 +1406,9 @@ function testHostHooks(cfg, makePeer) {
         note(`export ${u[1]} of ${u[0]} became unsupported: ${String(u[2][1]).slice(0, 80)}`);
         continue;
       }
-      ent.setters[i](peer.decode(u[2]));
+      const v = peer.decode(u[2]);
+      ent.vals[i] = v; // a module not evaluated yet reads this
+      ent.setters[i]?.(v);
     }
   };
   peer = makePeer({
