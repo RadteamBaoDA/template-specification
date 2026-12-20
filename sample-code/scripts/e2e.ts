@@ -257,7 +257,7 @@ async function main(): Promise<number> {
     if (modelArgs.model !== null) selectModels(cfg, modelArgs); // an unknown --model is refused with the AGENT_MODELS list
     const models = cfg?.models ?? [];
     if (models.length === 0) throw new Error("no models configured: set AGENT_MODELS (see .env.example)");
-    return runModels(models, planFor(models, { ...modelArgs, planPath }));
+    return runModels(models, planFor(models, { ...modelArgs, planPath: planPath === null ? null : resolve(ROOT, planPath) })); // relative plan paths are from sample-code/
   }
   const live = process.argv.slice(2).includes("--live-sandbox");
   const achlScripted = process.env.E2E_ACHL_SCRIPTED === "1";
