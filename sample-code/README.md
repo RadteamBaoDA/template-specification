@@ -335,7 +335,7 @@ The checker scans every output for secrets (detect-secrets, pinned entropy limit
 
 - The proxy adds `stream_options.include_usage` to streamed requests so cost can be reconciled. A strict provider may answer `400` to that field; no usage then means an unknown charge, which holds promotion. Do not use such a provider as the solver without a route fix.
 - Live OpenSandbox, a funded provider with a qualified, priced route (step 2), the editor role and a budget are required for the live loop; this repository's `docs/achl-ac-map.md` records it as blocked until they exist.
-- Run the learner tests in its container: `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests` (the image entrypoint is the worker).
+- The learner image ships no tests or pytest. Run them from the host, from `sample-code/`, with the pinned harness2 clone on the path: `PYTHONPATH="learner;<harness2>" python -m pytest learner/tests -q --ignore=learner/tests/test_h2_demo.py` (use `:` instead of `;` on Linux/macOS). `tests/achl/learner-contract.test.ts` (part of `npx vitest run`) also runs one real learner cycle against the real BE; it skips when python or harness2 is missing (`ACHL_HARNESS2` overrides the default clone path).
 
 ## 12. Env-seeded models (3 models: frontier and local) and per-model e2e
 
