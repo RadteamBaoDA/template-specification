@@ -519,13 +519,14 @@ const WEB_INIT_SCRIPT = `(() => {
   // carries the strict CSP, whose violation reports reach the checker; blob:/data: and foreign URLs are violations).
   // RTCPeerConnection is allowed without iceServers (no STUN/TURN: nothing to reach; the browser is pinned to no UDP).
   if (first && "WebTransport" in window) lock("WebTransport", function () { bad("WebTransport"); });
+  const URL_ = URL, String_ = String, construct_ = Reflect.construct, origin_ = window.origin; // captured before page code runs (CSP worker-src 'self' is the enforcement; this records the violation)
   if (first && "SharedWorker" in window) lock("SharedWorker", new Proxy(SharedWorker, { construct(t, a, nt) {
-    let u; try { u = new URL(String(a[0]), document.baseURI); } catch { u = null; }
-    if (!u || !/^https?:$/.test(u.protocol) || u.origin !== window.origin) bad("SharedWorker with a non-same-origin script");
+    let u; try { u = new URL_(String_(a[0]), document.baseURI); } catch { u = null; }
+    if (!u || !/^https?:$/.test(u.protocol) || u.origin !== origin_) bad("SharedWorker with a non-same-origin script");
     try { window.__achlSharedWorker(u.href); } catch {}
     // the browser reports no response for a shared worker's script request: tell the checker so it is not counted as in flight
     // construct from the URL that was checked: a[0] may be an object whose toString answers differently on a second read
-    return Reflect.construct(t, [u.href, ...Array.prototype.slice.call(a, 1)], nt);
+    return construct_(t, a.length > 1 ? [u.href, a[1]] : [u.href], nt); // SharedWorker(url, options)
   } }));
   const ice = (cfg) => {
     const c = cfg == null ? {} : { ...cfg }; // one read of every property: no getter can answer differently later
