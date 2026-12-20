@@ -31,6 +31,9 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 tokio-util = "0.7.20"
 webpki-roots = "1.0.12"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "crypto"] }
 

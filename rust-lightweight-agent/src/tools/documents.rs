@@ -147,8 +147,139 @@ fn pdf_text(data: &[u8], cap: u64) -> Result<String, String> {
     }
     Ok(text)
 }
-// ponytail: lopdf inflates /Type /XRef streams itself before any load hook, so an xref-stream bomb is not bounded
-// here (input is capped at 8 MiB by `load`). Upgrade: fork/patch lopdf or parse the trailer ourselves first.
+
+// lopdf inflates /Type /XRef streams itself before any load hook and Form XObjects can multiply output per draw, so
+// the in-process guards above are only the first layer: on unix extraction runs in `pdf_text_sandboxed`.
+#[cfg(unix)]
+const CHILD_ARG: &str = "__pdf-extract-child";
+const CHILD_MAGIC: &[u8] = b"ACHL-PDF-OK\n";
+
+/// Hidden entry point (`<exe> __pdf-extract-child`): PDF on stdin, magic line + text on stdout, error on stderr.
+pub fn pdf_child_main() -> std::process::ExitCode {
+    let mut data = Vec::new();
+    let r = io::stdin().take(MAX_PDF_INPUT).read_to_end(&mut data).map_err(err).and_then(|_| pdf_text(&data, EXPANDED_LIMIT));
+    match r {
+        Ok(text) => {
+            let mut out = io::stdout().lock();
+            if out.write_all(CHILD_MAGIC).and_then(|_| out.write_all(text.as_bytes())).and_then(|_| out.flush()).is_ok() {
+                return std::process::ExitCode::SUCCESS;
+            }
+            std::process::ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+const MAX_PDF_INPUT: u64 = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+const CHILD_AS_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(unix)]
+const CHILD_CPU_SECS: u64 = 20;
+#[cfg(unix)]
+const CHILD_WALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `cmd` as a bounded extractor: PDF to stdin, stdout read streaming with a hard `cap` on text bytes, wall
+/// timeout (kill on expiry). Any non-zero exit, signal, timeout, cap overrun or missing magic is an error, never
+/// partial text.
+#[cfg(unix)]
+fn run_bounded(mut cmd: std::process::Command, data: &[u8], cap: u64, wall: std::time::Duration) -> Result<String, String> {
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::Instant;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("PDF extractor failed to start: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let over = std::sync::Arc::new(AtomicBool::new(false));
+    let over2 = over.clone();
+    let limit = cap + CHILD_MAGIC.len() as u64;
+    let input = data.to_vec();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut stdout).take(limit + 1).read_to_end(&mut buf);
+        if buf.len() as u64 > limit {
+            over2.store(true, SeqCst);
+        }
+        buf
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut stderr).take(512).read_to_end(&mut buf);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        if over.load(SeqCst) || start.elapsed() > wall {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Reader threads are detached: a grandchild could still hold the pipes open.
+            return Err(if over.load(SeqCst) { PDF_LIMIT_MSG } else { "PDF extraction timed out" }.into());
+        }
+        match child.try_wait().map_err(err)? {
+            Some(s) => break s,
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+    let out = out_t.join().unwrap_or_default();
+    let msg = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).trim().to_string();
+    if over.load(SeqCst) {
+        return Err(PDF_LIMIT_MSG.into());
+    }
+    if !status.success() {
+        return Err(if status.code() == Some(1) && !msg.is_empty() {
+            msg
+        } else {
+            "PDF extraction was terminated (resource limit exceeded or crashed)".into()
+        });
+    }
+    let text = out.strip_prefix(CHILD_MAGIC).ok_or("PDF extractor returned invalid output")?;
+    String::from_utf8(text.to_vec()).map_err(|_| "PDF extractor returned invalid output".into())
+}
+
+/// Extracts PDF text in a re-exec'd child of this binary with RLIMIT_AS / RLIMIT_CPU, a wall timeout and a capped
+/// stdout. `ACHL_PDF_EXE` overrides the helper binary (integration tests, where current_exe is the test harness).
+#[cfg(unix)]
+fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::env::var_os("ACHL_PDF_EXE") {
+        Some(p) => p.into(),
+        None => std::env::current_exe().map_err(err)?,
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(CHILD_ARG).env_clear();
+    // SAFETY: the closure only calls async-signal-safe setrlimit.
+    unsafe {
+        cmd.pre_exec(|| {
+            let set = |res, v: u64| {
+                let l = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
+                if libc::setrlimit(res, &l) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+            };
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            set(libc::RLIMIT_AS, CHILD_AS_BYTES)?;
+            set(libc::RLIMIT_CPU, CHILD_CPU_SECS)
+        });
+    }
+    run_bounded(cmd, data, EXPANDED_LIMIT, CHILD_WALL)
+}
+
+// ponytail: Windows dev builds keep the in-process (round-1 lopdf guard only) path, so xref-stream bombs and Form
+// XObject amplification are bounded only by the 8 MiB input cap. Upgrade: Job Object (see winjob.rs) child.
+#[cfg(not(unix))]
+fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
+    pdf_text(data, EXPANDED_LIMIT)
+}
 
 fn xlsx_read(
     data: &[u8],
@@ -266,7 +397,7 @@ pub(super) fn execute(
     }
     match name {
         "pdf_extract" => {
-            let text = pdf_text(&load(ws, path)?, EXPANDED_LIMIT)?;
+            let text = pdf_text_sandboxed(&load(ws, path)?)?;
             if text.trim().is_empty() {
                 return Err("No embedded PDF text found".into());
             }
@@ -402,5 +533,36 @@ mod tests {
             let e = pdf_text(&pdf("", "", b"x", "4 0 R", t), CAP).unwrap_err();
             assert_eq!(e, PDF_UNSUPPORTED_MSG, "{t}");
         }
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> std::process::Command {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(script);
+        c
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_output_over_cap_is_killed() {
+        let w = std::time::Duration::from_secs(10);
+        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; yes | head -c 5000000"), b"x", 1000, w).unwrap_err();
+        assert_eq!(e, PDF_LIMIT_MSG);
+        // Endless producer: must be killed, not drained.
+        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; exec yes"), b"x", 1000, w).unwrap_err();
+        assert_eq!(e, PDF_LIMIT_MSG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_ok_failure_timeout_and_bad_magic() {
+        let w = std::time::Duration::from_secs(10);
+        assert_eq!(run_bounded(sh("printf 'ACHL-PDF-OK\\nhello'"), b"x", 1000, w).unwrap(), "hello");
+        assert_eq!(run_bounded(sh("echo nope >&2; exit 1"), b"x", 1000, w).unwrap_err(), "nope");
+        assert!(run_bounded(sh("printf 'ACHL-PDF-OK\\npartial'; kill -9 $$"), b"x", 1000, w).is_err());
+        assert!(run_bounded(sh("printf garbage"), b"x", 1000, w).is_err());
+        let t = std::time::Instant::now();
+        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("timed out") && t.elapsed().as_secs() < 5);
     }
 }
