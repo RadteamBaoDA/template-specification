@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-documents = ["dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:pdf-extract"]
+documents = ["dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:pdf-extract", "dep:flate2"]
 
 [dependencies]
 rust_decimal = { version = "1.43", default-features = false, features = ["std"] }
@@ -15,6 +15,7 @@ calamine = { version = "0.40", optional = true }
 rust_xlsxwriter = { version = "0.106", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 pdf-extract = { version = "0.12", optional = true }
+flate2 = { version = "1", optional = true }
 base64 = "0.23.1"
 futures-util = { version = "0.3.34", features = ["sink"] }
 ignore = "0.4"

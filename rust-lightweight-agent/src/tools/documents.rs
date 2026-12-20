@@ -11,6 +11,61 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Shared cap on decompressed bytes (xlsx archive entries, pdf streams) and on extracted pdf text.
+const EXPANDED_LIMIT: u64 = 32 * 1024 * 1024;
+const PDF_LIMIT_MSG: &str = "PDF exceeds expanded size limit";
+
+/// Inflates every zlib stream found in the raw PDF (bounded, nothing is kept) before the PDF parser sees it, so a
+/// decompression bomb is refused instead of exhausted into memory. Only the summed output counts against `cap`.
+// ponytail: raw scan sees streams that start with a zlib header (the Flate case); a Flate stream hidden behind
+// ASCII85/LZW is not pre-inflated. Text output is capped separately. Upgrade: walk lopdf streams with a bounded decoder.
+fn pdf_check_expanded(data: &[u8], cap: u64) -> Result<(), String> {
+    let mut remaining = cap;
+    let mut pos = 0;
+    while let Some(i) = data[pos..].windows(6).position(|w| w == b"stream") {
+        let at = pos + i;
+        pos = at + 6;
+        if data[..at].ends_with(b"end") {
+            continue;
+        }
+        let mut start = pos;
+        if data.get(start) == Some(&b'\r') {
+            start += 1;
+        }
+        if data.get(start) == Some(&b'\n') {
+            start += 1;
+        }
+        let end = data[start..]
+            .windows(9)
+            .position(|w| w == b"endstream")
+            .map_or(data.len(), |e| start + e);
+        pos = end;
+        let seg = &data[start..end];
+        if seg.len() < 2 || seg[0] & 0x0f != 8 || (u16::from(seg[0]) << 8 | u16::from(seg[1])) % 31 != 0 {
+            continue;
+        }
+        let mut decoder = flate2::read::ZlibDecoder::new(seg);
+        let mut buf = [0u8; 64 * 1024];
+        // A corrupt stream just ends the loop; the parser deals with it.
+        while let Ok(n) = decoder.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(n as u64).ok_or(PDF_LIMIT_MSG)?;
+        }
+    }
+    Ok(())
+}
+
+fn pdf_text(data: &[u8], cap: u64) -> Result<String, String> {
+    pdf_check_expanded(data, cap)?;
+    let text = pdf_extract::extract_text_from_mem(data).map_err(err)?;
+    if text.len() as u64 > cap {
+        return Err(PDF_LIMIT_MSG.into());
+    }
+    Ok(text)
+}
+
 fn xlsx_read(
     data: &[u8],
     sheet: Option<&str>,
@@ -18,7 +73,7 @@ fn xlsx_read(
 ) -> Result<Value, String> {
     // Check actual decompressed bytes before feeding the archive to calamine.
     let mut archive = zip::ZipArchive::new(Cursor::new(data)).map_err(err)?;
-    let mut remaining = 32 * 1024 * 1024u64;
+    let mut remaining = EXPANDED_LIMIT;
     if archive.len() > 1024 {
         return Err("Too many archive entries".into());
     }
@@ -127,7 +182,7 @@ pub(super) fn execute(
     }
     match name {
         "pdf_extract" => {
-            let text = pdf_extract::extract_text_from_mem(&load(ws, path)?).map_err(err)?;
+            let text = pdf_text(&load(ws, path)?, EXPANDED_LIMIT)?;
             if text.trim().is_empty() {
                 return Err("No embedded PDF text found".into());
             }
@@ -150,5 +205,41 @@ pub(super) fn execute(
             Ok(json!({"path":path.trim(),"bytes":bytes.len()}))
         }
         _ => Err("Unsupported document tool".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pdf_with_stream(payload: &[u8]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".to_vec();
+        pdf.extend_from_slice(payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf
+    }
+
+    fn deflate(raw: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn pdf_stream_inflating_past_cap_is_refused_before_parsing() {
+        // 1 MiB of zeros compresses to ~1 KiB; the (lowered) cap is 64 KiB.
+        let bomb = pdf_with_stream(&deflate(&vec![0u8; 1 << 20]));
+        assert!(bomb.len() < 4096);
+        assert_eq!(pdf_text(&bomb, 64 * 1024).unwrap_err(), PDF_LIMIT_MSG);
+    }
+
+    #[test]
+    fn pdf_cap_sums_streams_and_allows_small_ones() {
+        let one = deflate(&vec![b'a'; 40 * 1024]);
+        let mut pdf = pdf_with_stream(&one);
+        pdf.extend_from_slice(&pdf_with_stream(&one));
+        assert!(pdf_check_expanded(&pdf, 100 * 1024).is_ok());
+        assert_eq!(pdf_check_expanded(&pdf, 70 * 1024).unwrap_err(), PDF_LIMIT_MSG);
+        assert!(pdf_check_expanded(&pdf_with_stream(&one), 70 * 1024).is_ok());
     }
 }
