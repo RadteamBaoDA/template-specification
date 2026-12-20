@@ -61,7 +61,16 @@ function webShim(list) {
     els[i] = freeze(el);
   }
   const def = (k, v) => defProp(globalThis, k, { value: v });
-  def("document", freeze({ getElementById: (id) => { const i = find(S(id)); return i < 0 ? null : els[i]; } }));
+  const ready = [];
+  def("document", freeze({
+    getElementById: (id) => { const i = find(S(id)); return i < 0 ? null : els[i]; },
+    addEventListener: (type, fn) => {
+      if ((type === "DOMContentLoaded" || type === "load") && typeof fn === "function") ready[ready.length] = fn;
+    },
+  }));
+  def("__ready", () => {
+    for (let j = 0; j < ready.length; j++) ready[j]();
+  });
   def("__click", (id) => {
     const i = find(id);
     const arr = handlers[i];
@@ -123,6 +132,72 @@ try {
 text = textOf();
 if (typeof text !== "string" || text !== expectedTextAfterClick) done(false, "status did not reach the expected text after click");
 done(true, "DOM interaction transitioned to the expected text");
+`;
+
+// web.load only (runs in the same context after webShim): inert console, timers queued and drained once ("run to idle").
+// Still no network, no fetch/XHR, no outer-realm object: those globals simply do not exist in the context.
+function webLoadShim() {
+  const defProp = Object.defineProperty;
+  const noop = () => {};
+  const q = [];
+  const def = (k, v) => defProp(globalThis, k, { value: v });
+  const later = (fn) => {
+    if (typeof fn === "function") q[q.length] = fn;
+    return q.length;
+  };
+  def("console", Object.freeze({ log: noop, info: noop, warn: noop, error: noop, debug: noop }));
+  def("setTimeout", later);
+  def("setInterval", later);
+  def("clearTimeout", noop);
+  def("clearInterval", noop);
+  def("window", globalThis);
+  def("__idle", () => {
+    for (let i = 0; i < q.length && i < 1000; i++) q[i]();
+  });
+}
+
+// web.load child (same permission model as web.action). No expected click outcome: the page must parse, make no
+// network reference, reference only elements that exist, and run its scripts to idle without an uncaught error.
+const WEB_LOAD_SCRIPT = `
+import fs from "node:fs";
+import vm from "node:vm";
+const { html, shimSource, loadShimSource } = JSON.parse(fs.readFileSync(0, "utf8"));
+const done = (ok, detail) => {
+  console.log(JSON.stringify({ ok, detail }));
+  process.exit(0);
+};
+if (!/<html[\\s>]|<body[\\s>]|<[a-z][a-z0-9]*[\\s>]/i.test(html)) done(false, "page has no markup");
+if (/<(?:script|img|link|iframe|source|video|audio|embed|object|form)\\b[^>]*\\b(?:src|href|action|data)\\s*=\\s*["']?\\s*(?!data:)(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i.test(html)) done(false, "page references a network or external resource");
+if (/<meta[^>]+http-equiv\\s*=\\s*["']?refresh/i.test(html)) done(false, "page redirects");
+const ids = new Set();
+const list = [];
+let m;
+const idRe = /<[a-z0-9]+\\b[^>]*?\\bid\\s*=\\s*["']([^"']+)["']/gi;
+while ((m = idRe.exec(html)) !== null) if (!ids.has(m[1])) { ids.add(m[1]); list.push({ id: m[1], text: "" }); }
+const scripts = [];
+const scriptRe = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi;
+while ((m = scriptRe.exec(html)) !== null) scripts.push(m[1]);
+const handlerRe = /\\bon[a-z]+\\s*=\\s*("([^"]*)"|'([^']*)')/gi;
+const handlers = [];
+while ((m = handlerRe.exec(html)) !== null) handlers.push(m[2] ?? m[3]);
+const refRe = /getElementById\\(\\s*(?:"([^"]+)"|'([^']+)')\\s*\\)/g;
+for (const code of [...scripts, ...handlers]) {
+  while ((m = refRe.exec(code)) !== null) {
+    if (!ids.has(m[1] ?? m[2])) done(false, "script references an element that does not exist");
+  }
+}
+const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+const run = (code) => vm.runInContext(code, ctx, { timeout: 1000 });
+try {
+  run("(" + shimSource + ")(" + JSON.stringify(list) + ")");
+  run("(" + loadShimSource + ")()");
+  for (const code of scripts) run(code);
+  run("__ready()");
+  run("__idle()");
+} catch {
+  done(false, "script error or timeout during load");
+}
+done(true, "page loaded to idle without errors");
 `;
 
 // Trusted preload for code.tests (passed as a data: URL, never read from the snapshot). Freezes node:assert and
@@ -843,6 +918,13 @@ function checkCodeTests(template, snapshotDir) {
       };
     }
   }
+  const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
+  return runNodeTests(snapshotDir, [testFile], minTests, null);
+}
+
+// Shared node --test runner (hardened: see the comments below). `files` empty = node --test discovery in snapshotDir;
+// `noTestsCode` (workspace mode) turns "ran, found zero tests" into its own error code.
+function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-tap-"));
   const tapFile = path.join(outDir, "report.tap");
   try {
@@ -858,7 +940,7 @@ function checkCodeTests(template, snapshotDir) {
     try {
       execFileSync(
         process.execPath,
-        ["--import", preload, "--test", "--test-isolation=none", "--test-reporter=tap", `--test-reporter-destination=${tapFile}`, testFile],
+        ["--import", preload, "--test", "--test-isolation=none", "--test-reporter=tap", `--test-reporter-destination=${tapFile}`, ...files],
         {
           cwd: snapshotDir,
           env: isolatedSubprocessEnv(),
@@ -896,7 +978,9 @@ function checkCodeTests(template, snapshotDir) {
         };
       }
     }
-    const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
+    if (noTestsCode && summary.tests === 0) {
+      return { verdict: "fail", errorCode: noTestsCode, detail: "no tests found in the workspace" };
+    }
     if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
       return {
         verdict: "fail",
@@ -910,10 +994,89 @@ function checkCodeTests(template, snapshotDir) {
   }
 }
 
+// ---- user-side variants (OW5): need only the run's own inputs/outputs, no fixture expected values ----------------
+
+const wsNorm = (t) => String(t).replace(/\s+/g, " ").trim();
+
+// Inputs of a user run are staged under in/ (see oneshot.ts); the deliverable is memo.json at the root.
+function checkLegalPinpointInputs(template, snapshotDir) {
+  const fail = (detail) => ({ verdict: "fail", errorCode: "LEGAL_SOURCE", detail });
+  const memoPath = safeResolve(snapshotDir, "memo.json");
+  if (!memoPath || !fs.existsSync(memoPath)) return fail("memo.json missing");
+  let memo;
+  const inputs = new Map(); // "in/<name>" -> normalized text
+  try {
+    memo = JSON.parse(readBoundedUtf8(memoPath));
+    for (const f of walkSnapshotFiles(snapshotDir)) {
+      if (f.rel.startsWith("in/")) inputs.set(f.rel, wsNorm(readBoundedUtf8(f.full)));
+    }
+  } catch {
+    return fail("memo.json or an input file unreadable");
+  }
+  const citations = memo?.citations;
+  if (!Array.isArray(citations) || citations.length === 0) return fail("no citations supplied");
+  if (inputs.size === 0) return fail("no input file attached");
+  for (const cite of citations) {
+    if (!cite || typeof cite !== "object") return fail("malformed citation entry");
+    let rel;
+    if (cite.source === undefined && inputs.size === 1) rel = [...inputs.keys()][0];
+    else if (typeof cite.source === "string") {
+      const want = cite.source.replaceAll("\\", "/").replace(/^\.?\/?(?:workspace\/)?/, "");
+      rel = [...inputs.keys()].find((k) => k === want || k === `in/${want}`);
+    }
+    if (!rel) return fail("citation does not name an attached input file");
+    const text = inputs.get(rel);
+    const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
+    if (!clause) return fail("missing clause pinpoint");
+    if (!new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").test(text)) return fail(`clause ${clause} not found in ${rel}`);
+    const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
+    // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
+    if (quote.length < 12 || !text.includes(quote)) return fail(`quote mismatch or too short for clause ${clause}`);
+  }
+  return { verdict: "pass", errorCode: null, detail: "every citation resolves to an attached input and a verbatim quote" };
+}
+
+function checkWebLoad(template, snapshotDir, env) {
+  if (env.serviceAvailable === false) {
+    return { verdict: "unavailable", errorCode: null, detail: "local web check service unavailable" };
+  }
+  const fail = (detail) => ({ verdict: "fail", errorCode: "WEB_ACTION", detail });
+  const entry = safeResolve(snapshotDir, template.entryFile ?? "index.html");
+  if (!entry || !fs.existsSync(entry)) return fail("entry HTML missing");
+  let html;
+  try {
+    html = readBoundedUtf8(entry);
+    // Local <script src> is inlined (the child has no file access); network or unresolvable sources fail.
+    html = html.replace(/<script\b([^>]*?)\bsrc\s*=\s*["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (all, a, src, b) => {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) return all;
+      const full = safeResolve(snapshotDir, path.posix.join(path.posix.dirname(String(template.entryFile ?? "index.html")), src));
+      if (!full || !fs.existsSync(full)) throw new Error("script source missing");
+      return `<script${a}${b}>${readBoundedUtf8(full).replaceAll("</script", "<\\/script")}</script>`;
+    });
+  } catch {
+    return fail("entry HTML or a local script source unreadable");
+  }
+  try {
+    const out = execFileSync(process.execPath, ["--permission", "--input-type=module", "-e", WEB_LOAD_SCRIPT], {
+      input: JSON.stringify({ html, shimSource: String(webShim), loadShimSource: String(webLoadShim) }),
+      env: isolatedSubprocessEnv(),
+      shell: false,
+      timeout: 2500,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(out.trim());
+    return parsed.ok ? { verdict: "pass", errorCode: null, detail: parsed.detail } : fail(parsed.detail);
+  } catch {
+    return fail("isolated web load runner failed or timed out");
+  }
+}
+
 // Code-executing checks run last, web.action (permission-sandboxed, cannot spawn) before code.tests (can leave a
 // detached grandchild), so nothing untrusted can mutate the snapshot before a non-executing check reads it.
 // Returns indices into `ids`; results stay in request order.
-const EXEC_RANK = { "web.action": 1, "code.tests": 2 };
+const EXEC_RANK = { "web.action": 1, "web.load": 1, "code.tests": 2, "code.tests_workspace": 2 };
 export function executionOrder(ids) {
   return ids
     .map((id, i) => i)
@@ -967,6 +1130,16 @@ export async function runPublicChecks({
         break;
       case "code.tests":
         outcome = checkCodeTests(template, snapshotDir);
+        break;
+      case "legal.pinpoint_inputs":
+        outcome = checkLegalPinpointInputs(template, snapshotDir);
+        break;
+      case "web.load":
+        limitations.push("isolated-subprocess-dom-harness: not a full headless browser render");
+        outcome = checkWebLoad(template, snapshotDir, env);
+        break;
+      case "code.tests_workspace":
+        outcome = runNodeTests(snapshotDir, [], Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1, "CODE_NO_TESTS");
         break;
       default:
         outcome = {

@@ -20,6 +20,10 @@ export const CHECK_CODES: ReadonlyArray<{ checkId: string; code: string; order: 
   { checkId: "web.action", code: "WEB_ACTION", order: 5 },
   { checkId: "code.boundary", code: "CODE_REGRESSION", order: 6 },
   { checkId: "code.tests", code: "CODE_REGRESSION", order: 7 },
+  // User-side variants (need only the run's own inputs/outputs; mandatory on a user run, never on a fixture run).
+  { checkId: "legal.pinpoint_inputs", code: "LEGAL_SOURCE", order: 8 },
+  { checkId: "web.load", code: "WEB_ACTION", order: 9 },
+  { checkId: "code.tests_workspace", code: "CODE_REGRESSION", order: 10 },
 ];
 
 export interface Template {
@@ -28,6 +32,8 @@ export interface Template {
   family: Family;
   language: Language;
   requiredChecks: string[];
+  /** Mandatory checks of a user run when the fixture checks need expected values; falls back to requiredChecks minus those. */
+  userChecks?: string[];
   permittedSources: string[];
   outputContract: string;
   constraints: string[];

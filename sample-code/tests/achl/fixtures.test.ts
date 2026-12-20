@@ -125,7 +125,7 @@ describe("generateFixtures", () => {
 });
 
 describe("CHECK_CODES", () => {
-  it("lists the eight check codes in the fixed order", () => {
+  it("lists the eleven check codes in the fixed order", () => {
     expect(CHECK_CODES).toEqual([
       { checkId: "prof.artifacts", code: "PROF_MISSING_OUTPUT", order: 0 },
       { checkId: "prof.totals", code: "PROF_TOTAL_MISMATCH", order: 1 },
@@ -135,6 +135,9 @@ describe("CHECK_CODES", () => {
       { checkId: "web.action", code: "WEB_ACTION", order: 5 },
       { checkId: "code.boundary", code: "CODE_REGRESSION", order: 6 },
       { checkId: "code.tests", code: "CODE_REGRESSION", order: 7 },
+      { checkId: "legal.pinpoint_inputs", code: "LEGAL_SOURCE", order: 8 },
+      { checkId: "web.load", code: "WEB_ACTION", order: 9 },
+      { checkId: "code.tests_workspace", code: "CODE_REGRESSION", order: 10 },
     ]);
   });
 });
@@ -147,7 +150,7 @@ describe("seedAchl", () => {
       seedAchl(db, SEED_ROOT);
       const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
       expect(count("SELECT COUNT(*) n FROM achl_template")).toBe(FAMILIES.length);
-      expect(count("SELECT COUNT(*) n FROM achl_check_code")).toBe(8);
+      expect(count("SELECT COUNT(*) n FROM achl_check_code")).toBe(11);
       expect(count("SELECT COUNT(*) n FROM achl_catalog_item WHERE status='approved'")).toBe(15);
       expect(listFixtures(db, { family: "lab_legal", split: "dev", status: "approved" }).length).toBeGreaterThan(0);
       expect(listFixtures(db, { family: "lab_legal" })).toEqual(generateFixtures("lab_legal", Array.from({ length: 12 }, (_, i) => i + 1)));

@@ -337,7 +337,7 @@ export class OneShot {
 
     // I4: a user run carries no fixture expected values, so checks that need them are not mandatory; they are listed as limitations.
     const skipped = template.requiredChecks.filter((c) => VALUE_CHECKS.has(c));
-    const requiredChecks = template.requiredChecks.filter((c) => !VALUE_CHECKS.has(c));
+    const requiredChecks = template.userChecks ?? template.requiredChecks.filter((c) => !VALUE_CHECKS.has(c));
 
     // FR-REL-06: the deployment revision is re-read right before launch (after provisioning). A release that moved is resolved again once
     // within the startup budget; a second move fails the run without a receipt (infrastructure, not a learning signal).

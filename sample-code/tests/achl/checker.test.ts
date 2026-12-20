@@ -149,6 +149,17 @@ describe("checker verdicts", () => {
     expect(evaluate(output([passResult("prof.artifacts"), passResult("prof.artifacts")]), ["prof.artifacts"])).toMatchObject({ verdict: "unavailable" });
   });
 
+  it.each([
+    ["legal.pinpoint_inputs", "LEGAL_SOURCE"],
+    ["web.load", "WEB_ACTION"],
+    ["code.tests_workspace", "CODE_REGRESSION"],
+  ])("user-side check %s: pass -> OK, fail -> %s, unavailable or missing -> CHECK_UNAVAILABLE", (id, code) => {
+    expect(evaluate(output([passResult(id)]), [id])).toMatchObject({ verdict: "pass", code: "OK" });
+    expect(evaluate(output([{ checkId: id, verdict: "fail", errorCode: code }]), [id])).toMatchObject({ verdict: "fail", code, failed: [{ checkId: id, errorCode: code }] });
+    expect(evaluate(output([{ checkId: id, verdict: "unavailable", errorCode: null }]), [id])).toMatchObject({ verdict: "unavailable", code: "CHECK_UNAVAILABLE" });
+    expect(evaluate(output([]), [id])).toMatchObject({ verdict: "unavailable" });
+  });
+
   it("every CHECK_CODES entry maps a known check id", () => {
     expect(CHECK_CODES.map((c) => c.checkId)).toContain("office.coverage");
   });

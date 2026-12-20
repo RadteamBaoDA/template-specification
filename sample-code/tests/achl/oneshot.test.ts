@@ -286,6 +286,34 @@ describe("OneShot user run", () => {
     expect(result.limitations).toEqual(["NOT_CHECKED:prof.totals", NAMES_NOT_CHECKED]);
   });
 
+  it.each([
+    ["lab_legal", ["legal.pinpoint_inputs"], ["NOT_CHECKED:legal.pinpoint"], { "memo.json": "{}" }],
+    ["workbuddy_web", ["web.load"], ["NOT_CHECKED:web.action"], { "index.html": "<html></html>" }],
+    ["workbuddy_code", ["code.tests_workspace"], ["NOT_CHECKED:code.boundary", "NOT_CHECKED:code.tests"], { "a.mjs": "1" }],
+  ])("user run of %s can reach verified on its user-side checks", async (templateId, userChecks, notChecked, files) => {
+    const bridge = new ScriptedBridge([turn(files)]);
+    const checker = new FakeChecker([checkerOut(Object.fromEntries(userChecks.map((c) => [c, "pass"])), { scan: cleanScan(Object.keys(files)) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, `Verified run: ${templateId}`);
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId, params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    expect(checker.calls[0]!.requiredChecks).toEqual(userChecks);
+    expect(receipt(id)).toMatchObject({ outcome: "verified", code: "OK" });
+    const result = h.events(id).find((e) => e.type === "achl.result")!.data;
+    expect(result.status).toBe("verified");
+    expect(result.limitations).toEqual([...notChecked, NAMES_NOT_CHECKED]);
+  });
+
+  it("a failed user-side check fails the run with the family code", async () => {
+    const bridge = new ScriptedBridge([turn({ "index.html": "x" })]);
+    const checker = new FakeChecker([checkerOut({ "web.load": "fail" }, { scan: cleanScan(["index.html"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: workbuddy_web");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "workbuddy_web", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).not.toBe("verified");
+  });
+
   it("a file the scanner did not list is scan_failed, a pii_warn file stays pii_warn", async () => {
     const scan = cleanScan(["report.md"]); // appendix.csv is not listed
     scan.status = "pii_warn";

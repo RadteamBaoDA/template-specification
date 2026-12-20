@@ -12,7 +12,7 @@
     },
     {
       "id": "lab_legal", "revision": 1, "family": "lab_legal", "language": "en",
-      "requiredChecks": ["legal.pinpoint"],
+      "requiredChecks": ["legal.pinpoint"], "userChecks": ["legal.pinpoint_inputs"],
       "permittedSources": [".txt", ".md"],
       "outputContract": "memo.json with a citations array; each entry has clause, page and an exact quote from that page.",
       "constraints": ["Cite only pages present in the source document.", "Quotes must be verbatim."],
@@ -30,7 +30,7 @@
     },
     {
       "id": "workbuddy_web", "revision": 1, "family": "workbuddy_web", "language": "en",
-      "requiredChecks": ["web.action"],
+      "requiredChecks": ["web.action"], "userChecks": ["web.load"],
       "permittedSources": [".md", ".txt"],
       "outputContract": "index.html that updates the status element to the specified text when the named button is clicked.",
       "constraints": ["Use the element IDs given in the spec exactly."],
@@ -39,7 +39,7 @@
     },
     {
       "id": "workbuddy_code", "revision": 1, "family": "workbuddy_code", "language": "en",
-      "requiredChecks": ["code.boundary", "code.tests"],
+      "requiredChecks": ["code.boundary", "code.tests"], "userChecks": ["code.tests_workspace"],
       "permittedSources": [".mjs", ".json", ".md"],
       "outputContract": "A patch limited to the file named in the task; the public test file is unchanged.",
       "constraints": ["Edit only the file named in the task.", "Do not modify test files or configuration."],
