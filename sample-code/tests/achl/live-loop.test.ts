@@ -80,3 +80,28 @@ it("N-9b: a qualified route without a price is BLOCKED on Q-1 (exit 2) and names
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("--model: unknown name and --local combination exit 1; a model missing from the database is BLOCKED on Q-1 (exit 2) naming it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "achl-live-"));
+  const dbPath = join(dir, "app.sqlite");
+  const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    openAchlDb(dbPath).close();
+    const env = {
+      AGENT_OPERATOR_TOKEN: "o".repeat(40), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"), AGENT_DB_PATH: dbPath, ACHL_ENABLED: "1", AGENT_LEARNER_TOKEN: "l".repeat(40),
+      AGENT_MODELS: "local", AGENT_MODEL_LOCAL_KIND: "local", AGENT_MODEL_LOCAL_BASE_URL: "http://127.0.0.1:8000/v1", AGENT_MODEL_LOCAL_MODEL: "m",
+    } as NodeJS.ProcessEnv;
+    expect(await main(env, ["--model", "nope"])).toBe(1);
+    expect(String(err.mock.calls.at(-1)?.[0])).toMatch(/unknown model nope/);
+    expect(await main(env, ["--model", "local", "--local"])).toBe(1);
+    err.mockClear();
+    const db = openAchlDb(dbPath);
+    db.exec("CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, name TEXT, model TEXT)");
+    db.close();
+    expect(await main(env, ["--model", "local"])).toBe(2);
+    expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*model local in the database/);
+  } finally {
+    err.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,218 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadSettings } from "../app/config.js";
+import { isPrivateHost, parseEnvModels } from "../app/env-models.js";
+import { seedEnvModels } from "../app/env-seed.js";
+import { openAchlDb } from "../app/achl/db.js";
+import { roleProvider } from "../app/achl/model-roles.js";
+import { ProviderStore } from "../app/store.js";
+import { parseModelArgs, selectModels } from "../scripts/model-args.js";
+
+const KEY = "sk-placeholder-not-a-real-key";
+const base = {
+  AGENT_OPERATOR_TOKEN: "x".repeat(32),
+  AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
+};
+const three = {
+  AGENT_MODELS: "frontier,open-weight,local",
+  AGENT_MODEL_FRONTIER_KIND: "frontier",
+  AGENT_MODEL_FRONTIER_BASE_URL: "https://api.frontier.example/v1",
+  AGENT_MODEL_FRONTIER_MODEL: "big-1",
+  AGENT_MODEL_FRONTIER_API_KEY: KEY,
+  AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK: "3",
+  AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK: "15",
+  AGENT_MODEL_OPEN_WEIGHT_KIND: "frontier",
+  AGENT_MODEL_OPEN_WEIGHT_BASE_URL: "https://api.ow.example/v1",
+  AGENT_MODEL_OPEN_WEIGHT_MODEL: "ow-1",
+  AGENT_MODEL_OPEN_WEIGHT_API_KEY: KEY,
+  AGENT_MODEL_OPEN_WEIGHT_PRICE_IN_USD_PER_MTOK: "0.5",
+  AGENT_MODEL_OPEN_WEIGHT_PRICE_OUT_USD_PER_MTOK: "1",
+  AGENT_MODEL_LOCAL_KIND: "local",
+  AGENT_MODEL_LOCAL_BASE_URL: "http://192.168.1.20:8000/v1",
+  AGENT_MODEL_LOCAL_MODEL: "gguf-1",
+  ACHL_EDITOR_MODEL: "frontier",
+  ACHL_BUDGET_USD_PER_DAY: "5",
+} as NodeJS.ProcessEnv;
+
+const bad = (patch: Record<string, string | undefined>) => () => parseEnvModels({ ...three, ...patch });
+
+describe("parseEnvModels", () => {
+  it("parses three models in order with kind rules and defaults", () => {
+    const c = parseEnvModels(three);
+    expect(c.models.map((m) => [m.name, m.kind])).toEqual([["frontier", "frontier"], ["open-weight", "frontier"], ["local", "local"]]);
+    expect(c.models[2]).toMatchObject({ priceInUsdPerMtok: 0, priceOutUsdPerMtok: 0, apiKey: null });
+    expect(c).toMatchObject({ editorModel: "frontier", budgetUsd: 5 });
+  });
+
+  it("keeps the key out of JSON and spreads", () => {
+    const m = parseEnvModels(three).models[0]!;
+    expect(m.apiKey).toBe(KEY);
+    expect(JSON.stringify(m)).not.toContain(KEY);
+    expect(JSON.stringify({ ...m })).not.toContain(KEY);
+  });
+
+  it("is empty without AGENT_MODELS", () => {
+    expect(parseEnvModels({})).toEqual({ models: [], editorModel: null, budgetUsd: null });
+  });
+
+  it.each([
+    [{ AGENT_MODEL_FRONTIER_KIND: "cloud" }, /AGENT_MODEL_FRONTIER_KIND/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "http://api.frontier.example/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*https/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "not a url" }, /AGENT_MODEL_FRONTIER_BASE_URL/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: `https://u:${KEY}@api.frontier.example/v1` }, /AGENT_MODEL_FRONTIER_BASE_URL/],
+    [{ AGENT_MODEL_FRONTIER_API_KEY: undefined }, /AGENT_MODEL_FRONTIER_API_KEY/],
+    [{ AGENT_MODEL_FRONTIER_API_KEY: "has space" }, /AGENT_MODEL_FRONTIER_API_KEY/],
+    [{ AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK: undefined }, /AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK/],
+    [{ AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK: "-1" }, /AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK/],
+    [{ AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK: "abc" }, /AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK/],
+    [{ AGENT_MODEL_FRONTIER_MODEL: "" }, /AGENT_MODEL_FRONTIER_MODEL/],
+    [{ AGENT_MODEL_LOCAL_BASE_URL: "http://api.public.example/v1" }, /AGENT_MODEL_LOCAL_BASE_URL.*private/],
+    [{ AGENT_MODEL_LOCAL_BASE_URL: "https://api.public.example/v1" }, /AGENT_MODEL_LOCAL_BASE_URL.*private/],
+    [{ AGENT_MODEL_LOCAL_BASE_URL: "ftp://127.0.0.1/v1" }, /AGENT_MODEL_LOCAL_BASE_URL/],
+    [{ AGENT_MODELS: "Frontier" }, /AGENT_MODELS/],
+    [{ AGENT_MODELS: "a,b,c,d,e,f,g,h,i" }, /more than 8/],
+    [{ AGENT_MODELS: "local,local" }, /twice/],
+    [{ ACHL_EDITOR_MODEL: "nope" }, /ACHL_EDITOR_MODEL/],
+    [{ ACHL_BUDGET_USD_PER_DAY: "-2" }, /ACHL_BUDGET_USD_PER_DAY/],
+  ])("rejects %j naming the variable and never echoing the key", (patch, re) => {
+    let msg = "";
+    try {
+      bad(patch as Record<string, string | undefined>)();
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toMatch(re);
+    expect(msg).not.toContain(KEY);
+  });
+
+  it("accepts private hosts for local and rejects lookalikes", () => {
+    for (const h of ["127.0.0.1", "localhost", "[::1]", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "host.docker.internal"]) expect(isPrivateHost(h)).toBe(true);
+    for (const h of ["172.32.0.1", "172.15.0.1", "8.8.8.8", "192.169.0.1", "localhost.evil.example", "10.0.0.1.evil.example"]) expect(isPrivateHost(h)).toBe(false);
+  });
+});
+
+describe("loadSettings", () => {
+  it("adds env endpoints to the allowlists; frontier https only, local trusted", () => {
+    const s = loadSettings({ ...base, ...three, AGENT_PROVIDER_ALLOWLIST: "https://other.example/v1" });
+    expect(s.allowedBaseUrls).toEqual(["https://other.example/v1", "https://api.frontier.example/v1", "https://api.ow.example/v1"]);
+    expect(s.trustedLocalUrls).toEqual(["http://192.168.1.20:8000/v1"]);
+    expect(JSON.stringify(s)).not.toContain(KEY);
+  });
+
+  it("fails boot with the variable name", () => {
+    expect(() => loadSettings({ ...base, ...three, AGENT_MODEL_LOCAL_KIND: "x" })).toThrow(/AGENT_MODEL_LOCAL_KIND/);
+  });
+});
+
+describe("seedEnvModels", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+  const open = (env: NodeJS.ProcessEnv = three) => {
+    const dir = mkdtempSync(join(tmpdir(), "env-seed-"));
+    dirs.push(dir);
+    const settings = loadSettings({ ...base, ...env, AGENT_DB_PATH: join(dir, "a.sqlite"), ACHL_ENABLED: "1" });
+    const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+    return { settings, store, db: openAchlDb(settings.dbPath), dir };
+  };
+
+  it("seeds providers, routes (frontier remote / local localOnly), editor role and budget; idempotent; key encrypted and never logged", () => {
+    const { settings, store, db } = open();
+    const lines: string[] = [];
+    const ids = seedEnvModels(store, db, settings, (l) => lines.push(l));
+    const again = seedEnvModels(store, db, settings, (l) => lines.push(l));
+    expect([...again]).toEqual([...ids]);
+    expect(store.listPublic().map((p) => p.name)).toEqual(["frontier", "open-weight", "local"]);
+    expect(store.resolve(ids.get("frontier")!).apiKey).toBe(KEY);
+    expect(store.resolve(ids.get("local")!).apiKey).toBeNull();
+    const routes = db.prepare("SELECT provider_id, route_revision, region, local_only, qualification FROM achl_route ORDER BY region").all() as Record<string, unknown>[];
+    expect(routes).toHaveLength(3); // no second revision after the re-seed
+    expect(routes.find((r) => r.provider_id === ids.get("local"))).toMatchObject({ region: "local", local_only: 1, qualification: "live-qualified", route_revision: 1 });
+    expect(routes.find((r) => r.provider_id === ids.get("frontier"))).toMatchObject({ region: "remote", local_only: 0, route_revision: 1 });
+    const price = db.prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE provider_id = ?").get(ids.get("frontier")!) as { i: number; o: number };
+    expect(price).toEqual({ i: 3, o: 15 });
+    expect(roleProvider(db, "editor")).toBe(ids.get("frontier"));
+    expect((db.prepare("SELECT ceiling_micro AS c FROM achl_budget WHERE kind = 'study'").get() as { c: number }).c).toBe(5_000_000);
+    expect(lines.join("\n")).not.toContain(KEY);
+    expect(lines.join("\n")).not.toContain("https://");
+    // the stored column is ciphertext
+    const raw = (db.prepare("SELECT api_key_ct AS ct FROM providers WHERE name = 'frontier'").get() as { ct: Uint8Array }).ct;
+    expect(Buffer.from(raw).toString("utf8")).not.toContain(KEY);
+    db.close();
+    store.close();
+  });
+
+  it("a changed price opens a new route revision (OW3 rules); a changed key or URL refreshes the provider", () => {
+    const { settings, store, db } = open();
+    const ids = seedEnvModels(store, db, settings, () => undefined);
+    const s2 = loadSettings({ ...base, ...three, AGENT_DB_PATH: settings.dbPath, ACHL_ENABLED: "1", AGENT_MODEL_FRONTIER_PRICE_OUT_USD_PER_MTOK: "20", AGENT_MODEL_FRONTIER_API_KEY: "sk-placeholder-rotated" });
+    seedEnvModels(store, db, s2, () => undefined);
+    expect((db.prepare("SELECT MAX(route_revision) AS r FROM achl_route WHERE provider_id = ?").get(ids.get("frontier")!) as { r: number }).r).toBe(2);
+    expect(store.resolve(ids.get("frontier")!).apiKey).toBe("sk-placeholder-rotated");
+    db.close();
+    store.close();
+  });
+
+  it("refuses to overwrite a provider created another way, without echoing values", () => {
+    const { settings, store, db } = open();
+    store.create({ name: "frontier", baseUrl: "http://192.168.1.20:8000/v1", model: "m", apiKey: KEY });
+    let msg = "";
+    try {
+      seedEnvModels(store, db, settings, () => undefined);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toMatch(/frontier.*not env-managed/);
+    expect(msg).not.toContain(KEY);
+    db.close();
+    store.close();
+  });
+
+  it("env removal keeps the row and logs once per boot", () => {
+    const { settings, store, db } = open();
+    seedEnvModels(store, db, settings, () => undefined);
+    const lines: string[] = [];
+    const two = loadSettings({ ...base, ...three, AGENT_MODELS: "frontier", AGENT_DB_PATH: settings.dbPath, ACHL_ENABLED: "1" });
+    seedEnvModels(store, db, two, (l) => lines.push(l));
+    expect(lines.filter((l) => /no longer env-managed/.test(l)).map((l) => l.split(" ")[1])).toEqual(["open-weight", "local"]);
+    expect(store.listPublic()).toHaveLength(3);
+    db.close();
+    store.close();
+  });
+
+  it("providers only when ACHL is not given", () => {
+    const { settings, store, db } = open();
+    seedEnvModels(store, null, settings, () => undefined);
+    expect(store.listPublic()).toHaveLength(3);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_route").get()).toEqual({ n: 0 });
+    db.close();
+    store.close();
+  });
+});
+
+describe("model arguments", () => {
+  const cfg = parseEnvModels(three);
+  it("parses --model, --model= and --all-models", () => {
+    expect(parseModelArgs(["--live-sandbox", "--model", "local"])).toEqual({ model: "local", allModels: false });
+    expect(parseModelArgs(["--model=local"])).toEqual({ model: "local", allModels: false });
+    expect(parseModelArgs(["--all-models"])).toEqual({ model: null, allModels: true });
+    expect(parseModelArgs([])).toEqual({ model: null, allModels: false });
+  });
+  it("rejects a missing value, a repeat and the combination", () => {
+    expect(() => parseModelArgs(["--model"])).toThrow(/needs a model name/);
+    expect(() => parseModelArgs(["--model", "--all-models"])).toThrow(/needs a model name/);
+    expect(() => parseModelArgs(["--model", "a", "--model", "b"])).toThrow(/twice/);
+    expect(() => parseModelArgs(["--model", "a", "--all-models"])).toThrow(/mutually exclusive/);
+  });
+  it("selects in AGENT_MODELS order, one model, or errors explicitly", () => {
+    expect(selectModels(cfg, { model: null, allModels: true }).map((m) => m.name)).toEqual(["frontier", "open-weight", "local"]);
+    expect(selectModels(cfg, { model: "local", allModels: false }).map((m) => m.kind)).toEqual(["local"]);
+    expect(selectModels(cfg, { model: null, allModels: false })).toEqual([]);
+    expect(() => selectModels(cfg, { model: "x", allModels: false })).toThrow(/unknown model x.*frontier, open-weight, local/);
+    expect(() => selectModels(undefined, { model: "x", allModels: false })).toThrow(/AGENT_MODELS/);
+  });
+});

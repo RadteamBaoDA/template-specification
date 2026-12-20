@@ -101,6 +101,7 @@ Task 7 owner open points, now live:
 | `npm run e2e` | 10 passed, 1 skipped (`achl.spec.ts` verified-run test is skipped in default mode); `E2E_ACHL_SCRIPTED=1 npm run e2e`: 10 passed, 1 skipped (the verified-run test runs, the ACHL-off test is skipped); live (`--live-sandbox`, compose `e2e` service): 10 passed, 1 skipped, 0 remaining sandboxes |
 | `python -m unittest deploy/test_achl_bridge.py deploy/checker/test_scan.py` | 37 tests OK, 18 skipped (the checker venv packages are not on the host Python) |
 | learner `PYTHONPATH="learner;harness2" python -m pytest learner/tests -q --ignore=learner/tests/test_h2_demo.py` | 81 passed, 13 subtests passed (the container run, `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests`, includes `test_h2_demo.py` and is a different subset) |
+| `npm run achl:live -- --model <name>` / `npm run e2e -- --live-sandbox --model <name>` / `--all-models` | env-seeded models (README section 12): unit-tested argument parsing, selection and seeding (`tests/env-models.test.ts`); **not run live** (owner runs them) |
 | `npm run achl:live` | without `--local` and Q-1 settings: `BLOCKED on Q-1`, exit 2. With `-- --local` on the live stack: see "Live gate" |
 
 ## Contract driver (Task 15)

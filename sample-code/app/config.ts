@@ -1,4 +1,5 @@
 import { dirname } from "node:path";
+import { parseEnvModels, type EnvModelConfig } from "./env-models.js";
 import { splitHostPort } from "./sandbox.js";
 
 export interface Settings {
@@ -29,6 +30,8 @@ export interface Settings {
   checkerNetworkPolicy?: boolean;
   /** ACHL_CHECKER_ISOLATION=0 disables the empty network namespace for the checks (then execd reachable from uid 1000 fails closed). */
   checkerIsolation?: boolean;
+  /** Models seeded into the DB at boot (AGENT_MODELS). Their endpoints are already in the two URL lists above. */
+  envModels?: EnvModelConfig;
   // Directory holding dbPath; ACHL artefacts live beside the database.
   dataDir: string;
 }
@@ -141,13 +144,18 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   const thresholdProfile = env.ACHL_THRESHOLD_PROFILE || "local";
   if (thresholdProfile !== "production" && thresholdProfile !== "local") throw new Error("ACHL_THRESHOLD_PROFILE must be production or local");
   const dbPath = env.AGENT_DB_PATH ?? "./data/agent.sqlite";
+  // Env models extend the allowlists automatically: https frontier endpoints and private local endpoints, exactly as written.
+  const envModels = parseEnvModels(env);
+  const allowedBaseUrls = list(env.AGENT_PROVIDER_ALLOWLIST);
+  const trustedLocalUrls = list(env.AGENT_TRUSTED_LOCAL_URLS);
+  for (const m of envModels.models) (m.kind === "frontier" ? allowedBaseUrls : trustedLocalUrls).push(m.baseUrl);
 
   return {
     operatorToken,
     masterKey,
     dbPath,
-    allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
-    trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
+    allowedBaseUrls,
+    trustedLocalUrls,
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
     proxyPort,
     mgmtPort: port("AGENT_MGMT_PORT", 8787),
@@ -165,6 +173,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     checkerImage: env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local",
     checkerNetworkPolicy: env.ACHL_CHECKER_NETWORK_POLICY !== "off",
     checkerIsolation: env.ACHL_CHECKER_ISOLATION !== "0",
+    envModels,
     dataDir: dirname(dbPath),
   };
 }

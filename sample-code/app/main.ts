@@ -25,6 +25,7 @@ import { errorHandler, providerRouter } from "./providers.js";
 import { createCheckerSandbox, createSandboxClient, type CheckerSandbox, type SandboxClient } from "./sandbox.js";
 import type { SocketFactory } from "./agent.js";
 import { isLiveRun, RunLifecycle, RunService, sessionRouter } from "./runs.js";
+import { seedEnvModels } from "./env-seed.js";
 import { ProviderStore } from "./store.js";
 
 export type { Settings } from "./config.js";
@@ -178,6 +179,7 @@ export function startServers(
   const achlDb = envEnabled || hasAchlSchema(settings.dbPath) ? openAchlDb(settings.dbPath) : null;
   // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
   if (achlDb) applyPersistedEmergency(achlDb, settings);
+  let envSeeded = false; // AGENT_MODELS: with ACHL on, seeded after the catalog (routes, editor role, budget need it); otherwise providers only
   const app = createApp(settings, store, {
     startRun: (id) => lifecycle.startRun(id),
     // Verified runs are driven by the one-shot, not by RunLifecycle.
@@ -215,6 +217,8 @@ export function startServers(
     if (settings.achlEnabled) {
       seedAchl(achlDb, SEED_ROOT);
       // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
+      seedEnvModels(store, achlDb, settings);
+      envSeeded = true;
       seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
       achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     }
@@ -256,6 +260,7 @@ export function startServers(
       clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
     });
   }
+  if (!envSeeded) seedEnvModels(store, null, settings);
   const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
   const proxy = createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb, settings) }).listen(settings.proxyPort, settings.proxyHost);
   const servers = [mgmt, proxy];

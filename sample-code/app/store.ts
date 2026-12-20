@@ -190,6 +190,11 @@ export class ProviderStore {
       this.addColumnIfMissing("sessions", "achl_run_id", "TEXT");
       this.db.exec("PRAGMA user_version = 4");
     }
+    // v5: providers seeded from AGENT_MODELS are env-managed; a UI-created provider with the same name is never overwritten.
+    if (version < 5) {
+      this.addColumnIfMissing("providers", "env_managed", "INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("PRAGMA user_version = 5");
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -224,6 +229,30 @@ export class ProviderStore {
         .run(id, input.name, input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null);
       return toPublic(this.row(id));
     });
+  }
+
+  /** Boot seeding of an AGENT_MODELS entry: insert, or refresh a provider that an earlier boot created. Refuses a provider made any other way. */
+  upsertEnvProvider(input: { name: string; baseUrl: string; model: string; apiKey: string | null }): string {
+    return this.tx(() => {
+      const cur = this.db.prepare("SELECT id, env_managed FROM providers WHERE name = ?").get(input.name) as { id: string; env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${input.name}: a provider with this name already exists and is not env-managed; rename one of them`);
+      const id = cur?.id ?? randomUUID();
+      const enc = input.apiKey === null ? null : this.encrypt(input.apiKey, id, input.baseUrl);
+      if (cur) {
+        this.db
+          .prepare("UPDATE providers SET base_url = ?, model = ?, api_key_iv = ?, api_key_tag = ?, api_key_ct = ? WHERE id = ?")
+          .run(input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null, id);
+      } else {
+        this.db
+          .prepare("INSERT INTO providers (id, name, base_url, model, api_key_iv, api_key_tag, api_key_ct, env_managed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)")
+          .run(id, input.name, input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null);
+      }
+      return id;
+    });
+  }
+
+  envManagedNames(): string[] {
+    return (this.db.prepare("SELECT name FROM providers WHERE env_managed = 1 ORDER BY rowid").all() as { name: string }[]).map((r) => r.name);
   }
 
   update(id: string, patch: ProviderPatch): PublicProvider {

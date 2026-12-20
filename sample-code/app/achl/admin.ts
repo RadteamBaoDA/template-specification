@@ -84,6 +84,48 @@ const revisionIn = (b: Record<string, unknown>): number => {
   return b.expectedRevision as number;
 };
 
+/** The PUT /routes/:providerId logic (merge, revision bump, price, cell seeding); also the env-model seeding path. */
+export function applyRoute(db: DatabaseSync, settings: Settings, providerId: string, b: Record<string, unknown>): { providerId: string; qualification: string; routeRevision: number; profile: string } {
+  const prov = db.prepare("SELECT model FROM providers WHERE id = ?").get(providerId) as { model: string } | undefined;
+  if (!prov) throw new ApiError(404, "provider_not_found");
+  if (typeof b.qualified !== "boolean") throw new ApiError(422, "invalid_qualified");
+  const isPrice = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 10_000;
+  if ((b.inputUsdPerMtok !== undefined && !isPrice(b.inputUsdPerMtok)) || (b.outputUsdPerMtok !== undefined && !isPrice(b.outputUsdPerMtok))) throw new ApiError(422, "invalid_price");
+  const cur = db
+    .prepare(
+      `SELECT r.route_revision AS rev, r.model_id, r.capabilities, r.local_only, r.region, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
+         FROM achl_route r LEFT JOIN achl_route_price p ON p.scope = r.scope AND p.provider_id = r.provider_id AND p.route_revision = r.route_revision
+        WHERE r.scope = ? AND r.provider_id = ? ORDER BY r.route_revision DESC LIMIT 1`,
+    )
+    .get(SEED_SCOPE, providerId) as { rev: number; model_id: string | null; capabilities: string | null; local_only: number; region: string | null; i: number | null; o: number | null } | undefined;
+  const inP = (b.inputUsdPerMtok as number | undefined) ?? cur?.i ?? null;
+  const outP = (b.outputUsdPerMtok as number | undefined) ?? cur?.o ?? null;
+  if (b.qualified && (inP === null || outP === null)) throw new ApiError(422, "invalid_price");
+  const caps = b.capabilities ?? (cur ? (JSON.parse(cur.capabilities ?? "[]") as unknown) : []);
+  if (!Array.isArray(caps) || caps.length > 32 || !caps.every((c) => typeof c === "string" && c.length <= 40)) throw new ApiError(422, "invalid_capabilities");
+  const region = b.region ?? cur?.region ?? "local";
+  if (typeof region !== "string" || region.length === 0 || region.length > 40) throw new ApiError(422, "invalid_region");
+  if (b.localOnly !== undefined && typeof b.localOnly !== "boolean") throw new ApiError(422, "invalid_localOnly");
+  const localOnly = (b.localOnly === undefined ? cur?.local_only === 1 : b.localOnly === true) ? 1 : 0;
+  const qualification = b.qualified ? "live-qualified" : "unqualified";
+  const capsJson = JSON.stringify(caps);
+  const termsChanged = cur !== undefined && (capsJson !== (cur.capabilities ?? "[]") || region !== (cur.region ?? "local") || localOnly !== cur.local_only || inP !== cur.i || outP !== cur.o || (cur.model_id !== null && cur.model_id !== prov.model));
+  const rev = cur === undefined ? 1 : termsChanged ? cur.rev + 1 : cur.rev;
+  tx(db, () => {
+    db.prepare(
+      "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification, model_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification, model_id = excluded.model_id",
+    ).run(SEED_SCOPE, providerId, rev, capsJson, localOnly, region, qualification, prov.model);
+    if (inP !== null && outP !== null) setRoutePrice(db, SEED_SCOPE, providerId, rev, inP, outP);
+    audit(db, { actor: "admin", reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
+  });
+  // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
+  const profile = routeProfile(providerId, prov.model, rev);
+  if (b.qualified && settings.achlEnabled && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
+    seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, profile, thresholdProfile: settings.thresholdProfile });
+  }
+  return { providerId, qualification, routeRevision: rev, profile };
+}
+
 export function achlAdminRouter(deps: AdminDeps): Router {
   const { db, settings } = deps;
   const router = Router();
@@ -414,46 +456,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
   // edits in place. Several providers may be qualified: each pinned profile has its own cells.
   router.put("/routes/:providerId", (req, res) => {
     if (!gate(req, res, "configure", undefined)) return;
-    const providerId = String(req.params.providerId);
-    const prov = db.prepare("SELECT model FROM providers WHERE id = ?").get(providerId) as { model: string } | undefined;
-    if (!prov) throw new ApiError(404, "provider_not_found");
-    const b = bodyOf(req);
-    if (typeof b.qualified !== "boolean") throw new ApiError(422, "invalid_qualified");
-    const isPrice = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 10_000;
-    if ((b.inputUsdPerMtok !== undefined && !isPrice(b.inputUsdPerMtok)) || (b.outputUsdPerMtok !== undefined && !isPrice(b.outputUsdPerMtok))) throw new ApiError(422, "invalid_price");
-    const cur = db
-      .prepare(
-        `SELECT r.route_revision AS rev, r.model_id, r.capabilities, r.local_only, r.region, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
-           FROM achl_route r LEFT JOIN achl_route_price p ON p.scope = r.scope AND p.provider_id = r.provider_id AND p.route_revision = r.route_revision
-          WHERE r.scope = ? AND r.provider_id = ? ORDER BY r.route_revision DESC LIMIT 1`,
-      )
-      .get(SEED_SCOPE, providerId) as { rev: number; model_id: string | null; capabilities: string | null; local_only: number; region: string | null; i: number | null; o: number | null } | undefined;
-    const inP = (b.inputUsdPerMtok as number | undefined) ?? cur?.i ?? null;
-    const outP = (b.outputUsdPerMtok as number | undefined) ?? cur?.o ?? null;
-    if (b.qualified && (inP === null || outP === null)) throw new ApiError(422, "invalid_price");
-    const caps = b.capabilities ?? (cur ? (JSON.parse(cur.capabilities ?? "[]") as unknown) : []);
-    if (!Array.isArray(caps) || caps.length > 32 || !caps.every((c) => typeof c === "string" && c.length <= 40)) throw new ApiError(422, "invalid_capabilities");
-    const region = b.region ?? cur?.region ?? "local";
-    if (typeof region !== "string" || region.length === 0 || region.length > 40) throw new ApiError(422, "invalid_region");
-    if (b.localOnly !== undefined && typeof b.localOnly !== "boolean") throw new ApiError(422, "invalid_localOnly");
-    const localOnly = (b.localOnly === undefined ? cur?.local_only === 1 : b.localOnly === true) ? 1 : 0;
-    const qualification = b.qualified ? "live-qualified" : "unqualified";
-    const capsJson = JSON.stringify(caps);
-    const termsChanged = cur !== undefined && (capsJson !== (cur.capabilities ?? "[]") || region !== (cur.region ?? "local") || localOnly !== cur.local_only || inP !== cur.i || outP !== cur.o || (cur.model_id !== null && cur.model_id !== prov.model));
-    const rev = cur === undefined ? 1 : termsChanged ? cur.rev + 1 : cur.rev;
-    tx(db, () => {
-      db.prepare(
-        "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification, model_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification, model_id = excluded.model_id",
-      ).run(SEED_SCOPE, providerId, rev, capsJson, localOnly, region, qualification, prov.model);
-      if (inP !== null && outP !== null) setRoutePrice(db, SEED_SCOPE, providerId, rev, inP, outP);
-      audit(db, { actor: "admin", reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
-    });
-    // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
-    const profile = routeProfile(providerId, prov.model, rev);
-    if (b.qualified && settings.achlEnabled && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
-      seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, profile, thresholdProfile: settings.thresholdProfile });
-    }
-    res.json({ providerId, qualification, routeRevision: rev, profile });
+    res.json(applyRoute(db, settings, String(req.params.providerId), bodyOf(req)));
   });
 
   // Ceiling, spend and the studies whose unknown charges block paid work (ids and counts only).
