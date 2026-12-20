@@ -2,8 +2,10 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { tx } from "./db.js";
 import { unreconciledUnknowns } from "./budget.js";
-import { listFixtures } from "./fixtures.js";
-import { getDeployment } from "./releases.js";
+import type { Settings } from "../config.js";
+import { ApiError } from "../store.js";
+import { listFixtures, SEED_SCOPE } from "./fixtures.js";
+import { GENERAL_CELL, cellSolver, getCellIdentity, getDeployment } from "./releases.js";
 
 export const THRESHOLDS = {
   production: { days: 7, eligible: 100, failures: 10 },
@@ -204,4 +206,88 @@ export function admitStudy(
     throw err;
   }
   return { admitted: true, studyId };
+}
+
+// ---- study lease (the learner's study row: leased -> reproduced -> a closed status) -----------------------------------
+// Plain functions over the achl_study table; the internal API only parses requests and maps ApiError to HTTP.
+
+export const LEASE_MS = 30 * 60_000;
+export const STUDY_STATUSES = ["reproduced", "unreproduced", "failed", "done"] as const;
+export const LIVE = ["leased", "reproduced"];
+
+export interface StudyRow {
+  id: string;
+  cell: string;
+  parent_digest: string;
+  code: string;
+  status: string;
+  lease_expires_at: number | null;
+}
+
+export function getStudy(db: DatabaseSync, id: string): StudyRow | undefined {
+  return db.prepare("SELECT id, cell, parent_digest, code, status, lease_expires_at FROM achl_study WHERE scope = ? AND id = ?").get(SEED_SCOPE, id) as StudyRow | undefined;
+}
+
+export function touchStudy(db: DatabaseSync, now: number, id: string): void {
+  db.prepare("UPDATE achl_study SET lease_owner = 'learner', lease_expires_at = ? WHERE scope = ? AND id = ? AND status IN ('leased', 'reproduced')").run(now + LEASE_MS, SEED_SCOPE, id);
+}
+
+export const studyLapsed = (s: StudyRow, now: number): boolean => LIVE.includes(s.status) && (s.lease_expires_at ?? 0) <= now;
+
+export function naturalStudy(db: DatabaseSync, t: Trigger): StudyRow | undefined {
+  return db
+    .prepare("SELECT id, cell, parent_digest, code, status, lease_expires_at FROM achl_study WHERE scope = ? AND cell = ? AND parent_digest = ? AND code = ? AND window_end = ? AND fixture_revision = ?")
+    .get(SEED_SCOPE, t.cell, t.parent, t.code, t.window.split("..")[1] ?? "", t.fixtureRev) as StudyRow | undefined;
+}
+
+// What a study may be started for now: no canary, no other live study, and no recorded study unless its lease lapsed.
+export function startableStudy(db: DatabaseSync, now: number, t: Trigger): boolean {
+  if (getDeployment(db, t.cell)?.candidate_digest != null || !getCellIdentity(db, t.cell) || !cellSolver(db, t.cell)) return false;
+  const live = db.prepare("SELECT id, status, lease_expires_at FROM achl_study WHERE scope = ? AND cell = ? AND status IN ('leased', 'reproduced')").get(SEED_SCOPE, t.cell) as StudyRow | undefined;
+  const nat = naturalStudy(db, t);
+  if (live) return nat !== undefined && nat.id === live.id && studyLapsed(nat, now);
+  return nat === undefined;
+}
+
+// Leases a study for a trigger: admits a new one or takes over the lapsed one. Throws ApiError (409 / 402 / 412) when it cannot.
+export function leaseStudy(db: DatabaseSync, settings: Settings, now: number, t: Trigger): string {
+  const ident = getCellIdentity(db, t.cell);
+  if (!ident || t.cell === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
+  // The solver under study is the cell's pinned profile; a cell whose route was un-qualified, revised or re-modelled has none (FR-MDL-03).
+  if (!cellSolver(db, t.cell)) throw new ApiError(412, "solver_unpinned");
+  if ((getDeployment(db, t.cell)?.stable_digest ?? null) !== t.parent) throw new ApiError(409, "parent_not_live");
+  const nat = naturalStudy(db, t);
+  let studyId: string;
+  if (nat && studyLapsed(nat, now)) {
+    if (cellInCanary(db, SEED_SCOPE, t.cell)) throw new ApiError(409, "CELL_IN_CANARY");
+    studyId = nat.id; // the previous learner stopped heartbeating: the same study is leased again
+  } else {
+    const r = admitStudy(db, t, { inCanary: cellInCanary(db, SEED_SCOPE, t.cell), activeStudy: false, profile: settings.thresholdProfile });
+    if (!r.admitted) {
+      const paid = r.reason === "BUDGET_EXCEEDED" || r.reason === "NO_BUDGET_NO_PAID_WORK" || r.reason === "INVALID_BUDGET_VALUES";
+      throw new ApiError(paid ? 402 : 409, r.reason);
+    }
+    studyId = r.studyId;
+  }
+  touchStudy(db, now, studyId);
+  return studyId;
+}
+
+// PATCH: a heartbeat and/or a status change. `status` is already validated against STUDY_STATUSES.
+export function patchStudy(db: DatabaseSync, now: number, s: StudyRow, status: string | undefined, heartbeat: boolean): void {
+  if (heartbeat) touchStudy(db, now, s.id); // a heartbeat extends the lease even when the status is unchanged
+  if (status === s.status) return; // idempotent
+  if (!LIVE.includes(s.status)) throw new ApiError(409, "study_closed");
+  if (status === undefined) {
+    touchStudy(db, now, s.id); // heartbeat: a lapsed lease can be taken over by leaseStudy, a live one is simply extended
+    return;
+  }
+  if (status === "reproduced") {
+    if (s.status !== "leased") throw new ApiError(409, "study_closed");
+    // The learner's claim is not evidence: the BE must have recorded a parent-arm rollout of a fixture tagged with the study code that returned it.
+    const codes = new Map(listFixtures(db, { status: "approved" }).map((f) => [f.id, f.codes as string[]]));
+    const rows = db.prepare("SELECT fixture_id, pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = 'parent' AND accepted = 0").all(SEED_SCOPE, s.id) as { fixture_id: string; pinned_identities: string }[];
+    if (!rows.some((r) => codes.get(r.fixture_id)?.includes(s.code) && (JSON.parse(r.pinned_identities) as { code?: string }).code === s.code)) throw new ApiError(409, "reproduction_unverified");
+  }
+  db.prepare("UPDATE achl_study SET status = ?, lease_expires_at = ? WHERE scope = ? AND id = ? AND status IN ('leased', 'reproduced')").run(status, now + LEASE_MS, SEED_SCOPE, s.id);
 }
