@@ -524,7 +524,8 @@ const WEB_INIT_SCRIPT = `(() => {
     if (!u || !/^https?:$/.test(u.protocol) || u.origin !== window.origin) bad("SharedWorker with a non-same-origin script");
     try { window.__achlSharedWorker(u.href); } catch {}
     // the browser reports no response for a shared worker's script request: tell the checker so it is not counted as in flight
-    return Reflect.construct(t, a, nt);
+    // construct from the URL that was checked: a[0] may be an object whose toString answers differently on a second read
+    return Reflect.construct(t, [u.href, ...Array.prototype.slice.call(a, 1)], nt);
   } }));
   const ice = (cfg) => {
     const c = cfg == null ? {} : { ...cfg }; // one read of every property: no getter can answer differently later
