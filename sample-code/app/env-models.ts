@@ -34,16 +34,17 @@ export function isPrivateHost(hostname: string): boolean {
   return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-/** Hosts a frontier endpoint must never be: private, loopback, link-local (cloud metadata), 0.0.0.0/8, ::, IPv4-mapped / link-local / unique-local IPv6. */
+/** Hosts a frontier endpoint must never be: private, loopback, link-local (cloud metadata), 0.0.0.0/8, multicast/reserved, 198.18/15, *.localhost, and IPv6 ::/8-prefixed (unspecified, mapped, IPv4-compatible), NAT64, 6to4, link/site/unique-local and multicast. */
 export function isNonPublicHost(hostname: string): boolean {
   if (isPrivateHost(hostname)) return true;
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h.endsWith(".")) return true;
+  if (h.endsWith(".") || h.endsWith(".localhost")) return true;
   if (isIP(h) === 4) {
     const [a, b] = h.split(".").map(Number) as [number, number];
-    return a === 0 || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+    return a === 0 || a >= 224 || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b & 0xfe) === 18); // >= 224: multicast, reserved, broadcast
   }
-  return h.includes(":") && (h === "::" || h.startsWith("::ffff:") || /^(fe[89ab]|f[cd])/.test(h));
+  // "::" prefix = unspecified, mapped and IPv4-compatible; 64:ff9b: NAT64; 2002: 6to4; fe8-ff: link/site-local and multicast (ff); fc/fd unique-local
+  return h.includes(":") && (h.startsWith("::") || /^(64:ff9b:|2002:|fe[89a-f]|f[cd]|ff)/.test(h));
 }
 
 const NUM = /^\d+(\.\d+)?$/;

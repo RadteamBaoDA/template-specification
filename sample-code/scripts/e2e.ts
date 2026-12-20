@@ -16,7 +16,7 @@ import { GrantStore } from "../app/proxy.js";
 import { ProviderStore } from "../app/store.js";
 import type { EnvModel } from "../app/env-models.js";
 import { client, waitSession } from "./achl-lib.js";
-import { parseModelArgs, selectModels } from "./model-args.js";
+import { parseModelArgs, playwrightEnv, selectModels } from "./model-args.js";
 import { existsSync } from "node:fs";
 import { verifyEvidence, type SessionEvidence } from "./evidence.js";
 import { runPreflight } from "./preflight.js";
@@ -238,7 +238,10 @@ async function main(): Promise<number> {
             AGENT_DB_PATH: join(dataDir, "agent.sqlite"),
             AGENT_PROXY_PORT: String(proxyPort),
             AGENT_MGMT_PORT: String(mgmtPort),
+            AGENT_MODELS: "", // the scripted live run never reads the operator's model env
           }),
+          achlEnabled: false,
+          learnerToken: null,
           allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
           trustedLocalUrls: [provider.baseUrl],
           envModels: undefined, // the scripted live run never loads AGENT_MODELS (only --model / --all-models do)
@@ -310,7 +313,7 @@ async function main(): Promise<number> {
 
     const reportJson = join(runDir, "playwright.json");
     code = await runPlaywright({
-      ...process.env,
+      ...playwrightEnv(process.env),
       BASE_URL: baseUrl,
       E2E_OPERATOR_TOKEN: settings.operatorToken,
       E2E_ALLOWED_URL: EXTERNAL_FIXTURE_URL,

@@ -10,7 +10,7 @@ import { roleProvider, setRole } from "../app/achl/model-roles.js";
 import { applyRoute } from "../app/achl/admin.js";
 import { setBudget } from "../app/achl/budget.js";
 import { ProviderStore } from "../app/store.js";
-import { parseModelArgs, selectModels } from "../scripts/model-args.js";
+import { parseModelArgs, playwrightEnv, selectModels } from "../scripts/model-args.js";
 
 const KEY = "sk-placeholder-not-a-real-key";
 const base = {
@@ -112,8 +112,8 @@ describe("hosts and URL forms", () => {
     for (const h of ["2130706433", "0177.0.0.1"]) expect(isPrivateHost(new URL(`http://${h}/`).hostname)).toBe(true); // WHATWG normalises to 127.0.0.1
   });
   it("isNonPublicHost covers metadata, 0/8, CGNAT, mapped, link-local and unique-local", () => {
-    for (const h of ["169.254.169.254", "0.0.0.0", "100.64.0.1", "127.0.0.1", "10.0.0.1", "[::ffff:7f00:1]", "[fe80::1]", "[fc00::1]", "[::]", "[::1]", "localhost", "x."]) expect(isNonPublicHost(h)).toBe(true);
-    for (const h of ["api.frontier.example", "8.8.8.8", "[2606:4700::1111]"]) expect(isNonPublicHost(h)).toBe(false);
+    for (const h of ["169.254.169.254", "0.0.0.0", "100.64.0.1", "127.0.0.1", "10.0.0.1", "[::ffff:7f00:1]", "[fe80::1]", "[fc00::1]", "[::]", "[::1]", "localhost", "x.", "[::7f00:1]", "[::a9fe:a9fe]", "[64:ff9b::a9fe:a9fe]", "[2002:a9fe:a9fe::1]", "[fec0::1]", "[ff02::1]", "foo.localhost", "224.0.0.1", "255.255.255.255", "198.18.0.1", "198.19.255.255", "240.0.0.1"]) expect(isNonPublicHost(h)).toBe(true);
+    for (const h of ["api.frontier.example", "8.8.8.8", "[2606:4700::1111]", "198.17.0.1", "198.20.0.1", "223.255.255.254"]) expect(isNonPublicHost(h)).toBe(false);
   });
   it("stores a normalised URL (origin + path, no trailing slash)", () => {
     const c = parseEnvModels({ ...three, AGENT_MODEL_FRONTIER_BASE_URL: "https://API.Frontier.example:443/v1/", AGENT_MODEL_LOCAL_BASE_URL: "http://0177.0.0.1:8000/v1" });
@@ -284,4 +284,9 @@ describe("model arguments", () => {
     expect(() => selectModels(cfg, { model: "x", allModels: false })).toThrow(/unknown model x.*frontier, open-weight, local/);
     expect(() => selectModels(undefined, { model: "x", allModels: false })).toThrow(/AGENT_MODELS/);
   });
+});
+
+it("playwrightEnv strips operator credentials and model keys, keeps the rest", () => {
+  const out = playwrightEnv({ AGENT_MASTER_KEY_B64: "a", AGENT_OPERATOR_TOKEN: "b", AGENT_LEARNER_TOKEN: "c", AGENT_MODEL_FRONTIER_API_KEY: "d", AGENT_MODEL_MY_LOCAL_API_KEY: "e", AGENT_MODEL_FRONTIER_MODEL: "m", PATH: "p" });
+  expect(out).toEqual({ AGENT_MODEL_FRONTIER_MODEL: "m", PATH: "p" });
 });

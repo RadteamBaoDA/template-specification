@@ -33,3 +33,10 @@ export function selectModels(cfg: EnvModelConfig | undefined, args: ModelArgs): 
   if (!m) throw new Error(`unknown model ${args.model}; AGENT_MODELS has: ${all.map((x) => x.name).join(", ")}`);
   return [m];
 }
+
+/** Env for the Playwright child of the scripted live run: no operator credentials or model keys (its backend uses fresh ones). */
+export function playwrightEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const k of Object.keys(out)) if (/^AGENT_MODEL_.*_API_KEY$/.test(k) || ["AGENT_MASTER_KEY_B64", "AGENT_OPERATOR_TOKEN", "AGENT_LEARNER_TOKEN"].includes(k)) delete out[k];
+  return out;
+}
