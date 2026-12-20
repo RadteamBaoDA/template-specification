@@ -168,59 +168,26 @@ export function startServers(
   deps: StartDeps = {},
 ): { close: () => Promise<void>; servers: Server[]; achl: { db: DatabaseSync; oneshot: OneShot } | null } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
-  try {
-    store.assertEnvNamesFree(settings.envModels?.models.map((m) => m.name) ?? []);
-  } catch (e) {
-    store.close();
-    throw e;
-  }
   let lifecycle!: RunLifecycle;
   let oneshot: OneShot | null = null;
   let stopRollout: () => void = () => undefined;
   let stopProjector: () => void = () => undefined;
   let stopRetention: () => void = () => undefined;
-  // ACHL_ENABLED=0 at boot: an existing ACHL database is still opened, so receipts and audit stay readable through the
-  // read-only admin router. No writer (seed, rollout, one-shot, learner API) starts.
-  const envEnabled = settings.achlEnabled;
-  const achlDb = envEnabled || hasAchlSchema(settings.dbPath) ? openAchlDb(settings.dbPath) : null;
-  // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
-  if (achlDb) applyPersistedEmergency(achlDb, settings);
-  let envSeeded = false; // AGENT_MODELS: with ACHL on, seeded after the catalog (routes, editor role, budget need it); otherwise providers only
-  const app = createApp(settings, store, {
-    startRun: (id) => lifecycle.startRun(id),
-    // Verified runs are driven by the one-shot, not by RunLifecycle.
-    stopRun: (id) => (store.getSession(id)?.profile === "achl" && oneshot ? oneshot.stop(id) : lifecycle.stop(id)),
-    achl: achlDb
-      ? {
-          db: achlDb,
-          start: (input) => (oneshot ? oneshot.startUserRun(input) : Promise.resolve()),
-          grants,
-          // Default production fence: revoke the grant, then kill the attempt.
-          fence: { revoke: (id) => grants.revoke(id), stop: (id) => { if (oneshot?.isLive(id)) oneshot.stop(id, "killed"); } },
-          readOnly: !envEnabled,
-        }
-      : undefined,
-  });
-  const sandbox = deps.sandbox ?? createSandboxClient(sandboxClientConfig(settings));
-  lifecycle = new RunLifecycle({
-    store,
-    runs: app.locals.runs as RunService,
-    grants,
-    sandbox,
-    proxyBaseUrl: settings.proxyPublicUrl,
-    socketFactory: deps.socketFactory,
-    clock: deps.clock,
-    retryMs: deps.retryMs,
-    startupMs: deps.startupMs,
-    totalMs: deps.totalMs,
-  });
-  // Interrupted runs are settled and admission stays closed for their slots before anything listens.
-  void lifecycle.recover().catch(() => undefined);
-  const mgmt = app.listen(settings.mgmtPort, "127.0.0.1");
-  if (achlDb && envEnabled) {
+  let achlDb: DatabaseSync | null = null;
+  const servers: Server[] = [];
+  try {
+    store.assertEnvNamesFree(settings.envModels?.models.map((m) => m.name) ?? []);
+    // ACHL_ENABLED=0 at boot: an existing ACHL database is still opened, so receipts and audit stay readable through the
+    // read-only admin router. No writer (seed, rollout, one-shot, learner API) starts.
+    const envEnabled = settings.achlEnabled;
+    achlDb = envEnabled || hasAchlSchema(settings.dbPath) ? openAchlDb(settings.dbPath) : null;
+    // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
+    if (achlDb) applyPersistedEmergency(achlDb, settings);
+    let envSeeded = false; // AGENT_MODELS: with ACHL on, seeded after the catalog (routes, editor role, budget need it); otherwise providers only
+    // Seeds run before anything listens, so a throw here leaves no port bound.
     // A persisted emergency (set from the admin UI before this restart) stops the boot-time writers too: the seeds already
     // exist from the earlier boot that set the switch, and the timers below idle until an approver turns ACHL back on.
-    if (settings.achlEnabled) {
+    if (achlDb && envEnabled && settings.achlEnabled) {
       seedAchl(achlDb, SEED_ROOT);
       // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
       seedEnvModels(store, achlDb, settings);
@@ -228,51 +195,97 @@ export function startServers(
       seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
       achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     }
-    const active = (): boolean => settings.achlEnabled;
-    stopRollout = startRollout(achlDb, undefined, active);
-    stopProjector = startProjector(achlDb, undefined, active); // the 5 s catch-up pass behind commitReceipt's inline projection
-    const sweepRetention = (): void => {
-      if (!settings.achlEnabled) return; // runtime emergency switch (persisted or set by the admin): no writes
-      try {
-        enforceRetention(achlDb, Date.now(), settings.dataDir);
-      } catch {
-        // retried next hour; never throws into the timer
-      }
-    };
-    sweepRetention();
-    const retentionTimer = setInterval(sweepRetention, RETENTION_MS);
-    retentionTimer.unref();
-    stopRetention = () => clearInterval(retentionTimer);
-    wireGrantUsage(achlDb, grants); // proxy usage of study grants becomes study spend
-    let realChecker: CheckerSandbox | null = null;
-    const base = sandboxClientConfig(settings);
-    // The checker must not reach the management plane, the proxy or the gateway; built on first use.
-    const checker: CheckerSandbox = deps.checker ?? {
-      run: (input, signal) =>
-        (realChecker ??= createCheckerSandbox({
-          domain: settings.openSandboxDomain,
-          apiKey: settings.openSandboxApiKey,
-          protocol: settings.openSandboxProtocol,
-          image: settings.checkerImage,
-          networkPolicy: settings.checkerNetworkPolicy ?? true,
-          isolation: settings.checkerIsolation ?? true,
-          probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
-        })).run(input, signal),
-    };
-    // Verified runs start the TLS bridge, which only the ACHL image carries (live-verified: the plain agent image has no /opt/achl).
-    const achlSandbox = deps.sandbox ?? createSandboxClient({ ...base, image: settings.achlImage });
-    oneshot = new OneShot({
-      db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox: achlSandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
-      clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
+    const app = createApp(settings, store, {
+      startRun: (id) => lifecycle.startRun(id),
+      // Verified runs are driven by the one-shot, not by RunLifecycle.
+      stopRun: (id) => (store.getSession(id)?.profile === "achl" && oneshot ? oneshot.stop(id) : lifecycle.stop(id)),
+      achl: achlDb
+        ? {
+            db: achlDb,
+            start: (input) => (oneshot ? oneshot.startUserRun(input) : Promise.resolve()),
+            grants,
+            // Default production fence: revoke the grant, then kill the attempt.
+            fence: { revoke: (id) => grants.revoke(id), stop: (id) => { if (oneshot?.isLive(id)) oneshot.stop(id, "killed"); } },
+            readOnly: !envEnabled,
+          }
+        : undefined,
     });
-  }
-  if (!envSeeded) seedEnvModels(store, null, settings);
-  const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
-  const proxy = createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb, settings) }).listen(settings.proxyPort, settings.proxyHost);
-  const servers = [mgmt, proxy];
-  // The learner's API: loopback only, and only when ACHL is on and a learner token is configured.
-  if (achlDb && oneshot && settings.learnerToken) {
-    servers.push(createInternalApi({ db: achlDb, settings, oneshot, clock: deps.clock }).listen(settings.learnerPort, "127.0.0.1"));
+    const sandbox = deps.sandbox ?? createSandboxClient(sandboxClientConfig(settings));
+    lifecycle = new RunLifecycle({
+      store,
+      runs: app.locals.runs as RunService,
+      grants,
+      sandbox,
+      proxyBaseUrl: settings.proxyPublicUrl,
+      socketFactory: deps.socketFactory,
+      clock: deps.clock,
+      retryMs: deps.retryMs,
+      startupMs: deps.startupMs,
+      totalMs: deps.totalMs,
+    });
+    // Interrupted runs are settled and admission stays closed for their slots before anything listens.
+    void lifecycle.recover().catch(() => undefined);
+    servers.push(app.listen(settings.mgmtPort, "127.0.0.1"));
+    if (achlDb && envEnabled) {
+      const db = achlDb; // a const for the closures below
+      const active = (): boolean => settings.achlEnabled;
+      stopRollout = startRollout(db, undefined, active);
+      stopProjector = startProjector(db, undefined, active); // the 5 s catch-up pass behind commitReceipt's inline projection
+      const sweepRetention = (): void => {
+        if (!settings.achlEnabled) return; // runtime emergency switch (persisted or set by the admin): no writes
+        try {
+          enforceRetention(db, Date.now(), settings.dataDir);
+        } catch {
+          // retried next hour; never throws into the timer
+        }
+      };
+      sweepRetention();
+      const retentionTimer = setInterval(sweepRetention, RETENTION_MS);
+      retentionTimer.unref();
+      stopRetention = () => clearInterval(retentionTimer);
+      wireGrantUsage(db, grants); // proxy usage of study grants becomes study spend
+      let realChecker: CheckerSandbox | null = null;
+      const base = sandboxClientConfig(settings);
+      // The checker must not reach the management plane, the proxy or the gateway; built on first use.
+      const checker: CheckerSandbox = deps.checker ?? {
+        run: (input, signal) =>
+          (realChecker ??= createCheckerSandbox({
+            domain: settings.openSandboxDomain,
+            apiKey: settings.openSandboxApiKey,
+            protocol: settings.openSandboxProtocol,
+            image: settings.checkerImage,
+            networkPolicy: settings.checkerNetworkPolicy ?? true,
+            isolation: settings.checkerIsolation ?? true,
+            probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
+          })).run(input, signal),
+      };
+      // Verified runs start the TLS bridge, which only the ACHL image carries (live-verified: the plain agent image has no /opt/achl).
+      const achlSandbox = deps.sandbox ?? createSandboxClient({ ...base, image: settings.achlImage });
+      oneshot = new OneShot({
+        db, store, hub: app.locals.hub as EventHub, grants, sandbox: achlSandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
+        clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
+      });
+    }
+    if (!envSeeded) seedEnvModels(store, null, settings);
+    const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
+    servers.push(createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb, settings) }).listen(settings.proxyPort, settings.proxyHost));
+    // The learner's API: loopback only, and only when ACHL is on and a learner token is configured.
+    if (achlDb && oneshot && settings.learnerToken) {
+      servers.push(createInternalApi({ db: achlDb, settings, oneshot, clock: deps.clock }).listen(settings.learnerPort, "127.0.0.1"));
+    }
+  } catch (e) {
+    // Boot failed part-way: release whatever was bound or opened, then surface the original error.
+    for (const s of servers) {
+      s.closeAllConnections();
+      s.close();
+    }
+    lifecycle?.dispose();
+    stopRollout();
+    stopProjector();
+    stopRetention();
+    achlDb?.close();
+    store.close();
+    throw e;
   }
   const close = async () => {
     lifecycle.dispose();

@@ -20,6 +20,7 @@ export interface PublicProvider {
   baseUrl: string;
   model: string;
   hasKey: boolean;
+  envManaged: boolean; // seeded from AGENT_MODELS: the UI must not edit or delete it
 }
 
 // Internal use only (proxy). Never returned by any management route.
@@ -46,6 +47,7 @@ interface ProviderRow {
   api_key_iv: Uint8Array | null;
   api_key_tag: Uint8Array | null;
   api_key_ct: Uint8Array | null;
+  env_managed: number;
 }
 
 const SCHEMA = `
@@ -584,5 +586,6 @@ function toPublic(row: ProviderRow): PublicProvider {
     baseUrl: row.base_url,
     model: row.model,
     hasKey: row.api_key_ct !== null,
+    envManaged: row.env_managed === 1,
   };
 }

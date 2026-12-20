@@ -49,6 +49,7 @@ describe("provider settings", () => {
       baseUrl: ALLOWED_URL,
       model: "model-a",
       hasKey: true,
+      envManaged: false,
     });
 
     const list = await client.get("/api/providers");

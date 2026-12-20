@@ -158,29 +158,34 @@ CREATE TABLE IF NOT EXISTS achl_meta (
 // Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and records schema_version=1.
 export function openAchlDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  // busy_timeout first: switching to WAL needs a lock that another connection may briefly hold.
-  db.exec("PRAGMA busy_timeout=5000");
-  // SQLite does not invoke the busy handler when switching journal mode, so retry "database is locked" ourselves.
-  let mode = "";
-  for (let i = 0; ; i++) {
-    try {
-      mode = (db.prepare("PRAGMA journal_mode=WAL").get() as { journal_mode: string }).journal_mode;
-      break;
-    } catch (err) {
-      if (i >= 50 || !/locked|busy/i.test(String(err))) throw err;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  try {
+    // busy_timeout first: switching to WAL needs a lock that another connection may briefly hold.
+    db.exec("PRAGMA busy_timeout=5000");
+    // SQLite does not invoke the busy handler when switching journal mode, so retry "database is locked" ourselves.
+    let mode = "";
+    for (let i = 0; ; i++) {
+      try {
+        mode = (db.prepare("PRAGMA journal_mode=WAL").get() as { journal_mode: string }).journal_mode;
+        break;
+      } catch (err) {
+        if (i >= 50 || !/locked|busy/i.test(String(err))) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      }
     }
+    if (mode !== "wal" && mode !== "memory") throw new Error("achl_wal_unavailable");
+    db.exec(ACHL_SCHEMA);
+    // Task 10 (additive): a database created before achl_file.name existed gets the column.
+    const cols = db.prepare("PRAGMA table_info(achl_file)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "name")) db.exec("ALTER TABLE achl_file ADD COLUMN name TEXT");
+    // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
+    const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
+    if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
+    db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
+    return db;
+  } catch (e) {
+    db.close();
+    throw e;
   }
-  if (mode !== "wal" && mode !== "memory") throw new Error("achl_wal_unavailable");
-  db.exec(ACHL_SCHEMA);
-  // Task 10 (additive): a database created before achl_file.name existed gets the column.
-  const cols = db.prepare("PRAGMA table_info(achl_file)").all() as { name: string }[];
-  if (!cols.some((c) => c.name === "name")) db.exec("ALTER TABLE achl_file ADD COLUMN name TEXT");
-  // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
-  const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
-  if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
-  db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
-  return db;
 }
 
 // Runs fn inside BEGIN IMMEDIATE ... COMMIT; any throw rolls back and rethrows.
