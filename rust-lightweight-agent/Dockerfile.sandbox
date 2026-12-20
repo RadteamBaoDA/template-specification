@@ -29,14 +29,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /work/target/release/rust-lightweight-agent /usr/local/bin/rust-lightweight-agent
 COPY --from=builder /work/third_party/earendil/LICENSE /usr/share/licenses/earendil/LICENSE
-# Tool-command network wrapper (wss-serve --client-wrapper, see sample-code/app/sandbox.ts). One shared source file, passed as the named
+# Tool-command wrapper (wss-serve --client-wrapper, see sample-code/app/sandbox.ts): tool-exec.sh (shared tool namespace per sandbox) runs commands through netns-exec.sh (filter). Shared source files, passed as the named
 # build context "netns": docker build --build-context netns=<repo>/sample-code/deploy/checker (scripts/build-image.sh, compose agent-base).
 COPY --from=netns --chown=root:root --chmod=555 netns-exec.sh /opt/sandbox/netns-exec.sh
+COPY --from=netns --chown=root:root --chmod=555 tool-exec.sh /opt/sandbox/tool-exec.sh
 
 # Smoke check (the wrapper needs python3 ctypes/fcntl, setpriv, unshare) + no setuid/setgid binaries: nothing here needs them.
 RUN python3 -c "import ctypes, fcntl" \
     && /usr/bin/setpriv --version >/dev/null \
     && /usr/bin/unshare --version >/dev/null \
+    && /usr/bin/nsenter --version >/dev/null \
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
 USER agent

@@ -87,8 +87,8 @@ RUN useradd -m -u 1000 -s /bin/bash agent \
 COPY --from=agent /usr/local/bin/rust-lightweight-agent /usr/local/bin/rust-lightweight-agent
 COPY --from=agent /usr/share/licenses/earendil/LICENSE /usr/share/licenses/earendil/LICENSE
 # Agent tool commands run through this (wss-serve --client-wrapper, see app/sandbox.ts): own user+network namespace, so execd on
-# 127.0.0.1:44772 is unreachable from them. Needs /usr/bin/python3, setpriv and unshare (checked below).
-COPY --chown=root:root --chmod=555 checker/netns-exec.sh /opt/sandbox/netns-exec.sh
+# 127.0.0.1:44772 is unreachable from them (tool-exec.sh = one shared tool namespace). Needs /usr/bin/python3, setpriv, unshare, nsenter (checked below).
+COPY --chown=root:root --chmod=555 checker/netns-exec.sh checker/tool-exec.sh /opt/sandbox/
 
 # Smoke check (last root step): fails the build if the toolchain is broken.
 RUN rust-lightweight-agent --help >/dev/null \
@@ -98,6 +98,7 @@ RUN rust-lightweight-agent --help >/dev/null \
     && rg --version >/dev/null \
     && /usr/bin/python3 -c "import ctypes, fcntl" \
     && /usr/bin/setpriv --version >/dev/null \
+    && /usr/bin/nsenter --version >/dev/null \
     && /usr/bin/unshare --version >/dev/null \
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
