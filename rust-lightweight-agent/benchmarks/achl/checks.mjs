@@ -930,8 +930,8 @@ function testHostHooks(cfg) {
       return o;
     }
     const why = `unsupported export ${p.join(".")}: ${typeof d.reason === "string" ? d.reason : "shape"}`;
-    note(why);
     return function () {
+      note(why);
       throw new TypeError(`achl: ${why}`);
     };
   };
@@ -999,13 +999,16 @@ async function* testHostReporter(source) {
 
 const dataUrl = (s) => "data:text/javascript;base64," + Buffer.from(s).toString("base64");
 
-function chownTree(dir, uid) {
-  fs.lchownSync(dir, uid, uid);
+// Children first, the top directory LAST: while the top is still root-owned and 0700 nobody of the target uid can enter it to swap a
+// subdirectory for a link between readdir and lchown. Links are never followed (readdir types are lstat-based) and never chowned.
+export function chownTree(dir, uid) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) throw new Error("link in staged tree");
     if (e.isDirectory()) chownTree(p, uid);
     else fs.lchownSync(p, uid, uid);
   }
+  fs.lchownSync(dir, uid, uid);
 }
 
 function writeTree(dir, entries, uid) {
@@ -1030,15 +1033,19 @@ function writeTree(dir, entries, uid) {
 // run-checks.mjs as root.
 // RESIDUAL (by design): the code under test can read the public test and hard-code its expected outputs; arguments and results
 // cross by value (in-place mutation, live bindings, callbacks, classes and instances with methods are not carried: unsupported).
-// D1 (author's call; owner may switch to fail): in code.tests_workspace only, a failing run that hit an unsupported shape is
-// `unavailable`; the pinned code.tests always fails in that case.
-async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
+// Unsupported shapes: a call that crosses an unsupported shape always fails (CODE_REGRESSION), in both checks, even when the tests pass.
+// It is never unavailable, because the proxy's synthetic TypeError or dropped mutation could otherwise make wrong code pass or turn a
+// fail into unavailable.
+// RESIDUAL: the test host runs v8.deserialize on bytes from the code host, so the V8 ValueDeserializer is part of the boundary
+// (crafted input only throws today; a deserializer memory bug would be RCE in the test host).
+async function runIsolatedNodeTests(stage, iso) {
   const { entries, trusted, tests, minTests, own } = stage;
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "achl-code-"));
   let code = null;
   let host = null;
   let callTimer = null;
   let overall = null;
+  let spawned = false; // from here on agent code may have run: an error is a fail, never unavailable
   const kill = (c) => {
     if (!c || !c.pid) return;
     try {
@@ -1058,9 +1065,9 @@ async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
     }
     const Tr = fs.realpathSync.native(T);
     const Cr = fs.realpathSync.native(C);
-    const spawnHost = (uid, nodeArgs, stdio, cwd) => {
+    const spawnHost = (prefix, uid, nodeArgs, stdio, cwd) => {
       const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
-      const wrap = iso.prefix && uid !== undefined ? iso.prefix(uid) : null;
+      const wrap = prefix && uid !== undefined ? prefix(uid) : null;
       const [cmd, args] = wrap ? [wrap[0], [...wrap.slice(1), process.execPath, ...nodeArgs]] : [process.execPath, nodeArgs];
       return spawn(cmd, args, { cwd, env, stdio, detached: process.platform !== "win32", windowsHide: true, ...(uid !== undefined && !wrap ? { uid, gid: uid } : {}) });
     };
@@ -1079,7 +1086,9 @@ async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
       } catch {}
     };
 
+    spawned = true;
     code = spawnHost(
+      iso.codePrefix ?? iso.prefix,
       iso.codeUid,
       ["--disable-sigusr1", `--max-old-space-size=${CODE_HOST_HEAP_MB}`, "--input-type=module", "-e", `await (${codeHostMain})(${JSON.stringify(Cr)}, ${CODE_FRAME_MAX_BYTES});`],
       ["ignore", "ignore", "ignore", "pipe"],
@@ -1087,6 +1096,7 @@ async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
     );
     const cfg = { root: Tr, trusted: [...trusted], maxFrame: CODE_FRAME_MAX_BYTES, maxExports: CODE_MAX_EXPORTS };
     host = spawnHost(
+      iso.prefix,
       iso.testUid,
       [
         "--disable-sigusr1",
@@ -1160,6 +1170,7 @@ async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
     if (death === "exited") return codeFail("the code under test exited during the run", "CODE_TESTS_FILE_LEVEL_ONLY");
     const summary = events.find((e) => e.type === "test:summary" && e.file === null && e.counts && typeof e.counts === "object");
     if (!summary) return codeFail("test run ended without a complete summary", "CODE_TESTS_FILE_LEVEL_ONLY");
+    if (unsupported.size) return codeFail(`the code under test used a shape the isolated runner cannot carry: ${why}`);
     const real = (f) => {
       try {
         return fs.realpathSync.native(f).toLowerCase();
@@ -1173,36 +1184,44 @@ async function runIsolatedNodeTests(stage, iso, unsupportedIsUnavailable) {
     const failing =
       result.exitCode !== 0 || summary.success !== true || summary.counts.failed !== 0 || summary.counts.cancelled !== 0 || events.some((e) => e.type === "test:fail") || death !== null;
     if (failing || passed < minTests) {
-      if (unsupported.size && unsupportedIsUnavailable) {
-        return { verdict: "unavailable", errorCode: null, detail: `the isolated runner cannot carry this across processes: ${why}` };
-      }
-      return codeFail(`public tests did not all pass (pass=${passed}, minTests=${minTests}${death ? `, code host ${death}` : ""}${why ? `, unsupported: ${why}` : ""})`);
+      return codeFail(`public tests did not all pass (pass=${passed}, minTests=${minTests}${death ? `, code host ${death}` : ""})`);
     }
     return { verdict: "pass", errorCode: null, detail: `isolated public tests passed (${passed} tests)` };
+  } catch (err) {
+    if (!spawned) throw err; // staging / spawn-setup fault of the checker itself: the caller reports unavailable
+    return codeFail("the isolated code-test run aborted");
   } finally {
+    // Every cleanup step is guarded: a cleanup error must never replace the verdict computed above.
+    const step = (f) => {
+      try {
+        return f();
+      } catch {
+        return undefined;
+      }
+    };
     clearTimeout(callTimer);
     clearTimeout(overall);
-    kill(host);
-    kill(code);
-    try {
-      iso.afterRun?.();
-    } catch {}
+    step(() => kill(host));
+    step(() => kill(code));
+    const swept = step(() => iso.afterRun?.()) !== false; // false = a process of the code/test uid survived the sweeps
     if (code && code.exitCode === null && code.signalCode === null) {
       await new Promise((resolve) => {
         code.once("exit", resolve);
         setTimeout(resolve, 2000).unref();
       });
     }
-    for (const s of [host?.stdio?.[3], host?.stdio?.[4], code?.stdio?.[3]]) s?.destroy();
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 });
+    for (const s of [host?.stdio?.[3], host?.stdio?.[4], code?.stdio?.[3]]) step(() => s?.destroy());
+    step(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }));
+    // return in finally on purpose: a survivor may still write into the trees the verdict was read from.
+    if (spawned && !swept) return codeFail("a process of the code under test survived the run");
   }
 }
 
-/** iso (all optional; absent = dev mode): { prefix?: (uid) => string[] (netnsPrefix), testUid?: number, codeUid?: number,
- *  timeoutMs?: number, afterRun?: () => void (root: sweep both uids) } */
+/** iso (all optional; absent = dev mode): { prefix?: (uid) => string[] (netnsPrefix), codePrefix?: (uid) => string[] (own PID namespace, falls back to prefix), testUid?: number, codeUid?: number,
+ *  timeoutMs?: number, afterRun?: () => boolean|void (root: sweep both uids; false = a survivor) } */
 export async function runCodeCheck(checkId, template, snapshotDir, iso = {}) {
   const st = checkId === "code.tests" ? stageCodeTests(template, snapshotDir) : stageCodeTestsWorkspace(template, snapshotDir);
-  return st.outcome ?? runIsolatedNodeTests(st, iso, checkId === "code.tests_workspace");
+  return st.outcome ?? runIsolatedNodeTests(st, iso);
 }
 
 

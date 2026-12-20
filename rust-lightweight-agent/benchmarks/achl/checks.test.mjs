@@ -1687,7 +1687,7 @@ export const PI = 3.14;
   });
 });
 
-test("E H6: unsupported shapes (class, callback, object with methods, in-place mutation, child_process) are unavailable in code.tests_workspace", async () => {
+test("E H6: unsupported shapes (class, callback, object with methods, in-place mutation, child_process) fail (CODE_REGRESSION) in code.tests_workspace even when the assertions pass", async () => {
   const cases = {
     class: ["export class Stack {}\n", "import { Stack } from './lib.mjs';\ntest('s', () => { assert.ok(new Stack()); });\n"],
     callback: ["export const map = (a, f) => a.map(f);\n", "import { map } from './lib.mjs';\ntest('m', () => assert.deepEqual(map([1, 2], (x) => x * 2), [2, 4]));\n"],
@@ -1700,11 +1700,60 @@ test("E H6: unsupported shapes (class, callback, object with methods, in-place m
       put(dir, "in/u.test.mjs", `${SUITE}${body}`);
       put(dir, "lib.mjs", lib);
       const r = await one(dir, "code.tests_workspace");
-      assert.equal(r.verdict, "unavailable", `${label}: ${r.detail}`);
-      assert.equal(r.errorCode, null);
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+      assert.equal(r.errorCode, "CODE_REGRESSION");
       assert.match(r.detail, /cannot carry/, label);
     });
   }
+});
+
+test("E C1: proxy-fidelity false passes fail; an unused unsupported export taints nothing", async () => {
+  const hdr = "import test from 'node:test'; import assert from 'node:assert/strict';\n";
+  const cases = {
+    ctorThrows: ["export class Stack { pop() { return undefined; } }\n", hdr + "import { Stack } from './lib.mjs';\ntest('pop on empty throws', () => { assert.throws(() => new Stack().pop()); });\n", "fail"],
+    purity: ["export const sorted = (a) => a.sort();\n", hdr + "import { sorted } from './lib.mjs';\ntest('pure', () => { const a = [3, 1, 2]; assert.deepEqual(sorted(a), [1, 2, 3]); assert.deepEqual(a, [3, 1, 2]); });\n", "fail"],
+    unusedClassFail: ["export class Unused {}\nexport const add = (a, b) => a - b;\n", hdr + "import { add } from './lib.mjs';\ntest('add', () => { assert.equal(add(1, 2), 3); });\n", "fail"],
+    unusedClassPass: ["export class Unused {}\nexport const add = (a, b) => a + b;\n", hdr + "import { add } from './lib.mjs';\ntest('add', () => { assert.equal(add(1, 2), 3); });\n", "pass"],
+  };
+  for (const [label, [lib, body, want]] of Object.entries(cases)) {
+    await withTempDir(async (dir) => {
+      put(dir, "in/u.test.mjs", body);
+      put(dir, "lib.mjs", lib);
+      const r = await one(dir, "code.tests_workspace");
+      assert.equal(r.verdict, want, `${label}: ${r.detail}`);
+    });
+  }
+});
+
+test("E I1: chownTree chowns children first and the top directory last, and refuses links", async (t) => {
+  await withTempDir(async (dir) => {
+    put(dir, "a/b/f.txt", "x");
+    put(dir, "g.txt", "y");
+    const order = [];
+    t.mock.method(fs, "lchownSync", (p) => { order.push(path.relative(dir, p).split(path.sep).join("/")); });
+    CK.chownTree(dir, 1234);
+    assert.equal(order.at(-1), "");
+    assert.ok(order.indexOf("a/b/f.txt") < order.indexOf("a/b") && order.indexOf("a/b") < order.indexOf("a") && order.indexOf("a") < order.indexOf(""), order.join(","));
+    try {
+      fs.symlinkSync(dir, path.join(dir, "a", "ln"), "dir");
+    } catch {
+      return; // no symlink privilege on this host
+    }
+    assert.throws(() => CK.chownTree(dir, 1234), /link/);
+  });
+});
+
+test("E I3: a throwing cleanup never replaces the verdict; a surviving uid (afterRun false) fails the check", async () => {
+  const run = (afterRun) => withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), ADD_SUITE);
+    return CK.runCodeCheck("code.tests", pinned(ADD_SUITE), dir, { afterRun });
+  });
+  const ok = await run(() => { throw new Error("cleanup boom"); });
+  assert.equal(ok.verdict, "pass", ok.detail);
+  const dirty = await run(() => false);
+  assert.equal(dirty.verdict, "fail", dirty.detail);
+  assert.equal(dirty.errorCode, "CODE_REGRESSION");
 });
 
 test("E H7: the same unsupported shape under a pinned code.tests is a fail that names it", async () => {
@@ -1716,6 +1765,10 @@ test("E H7: the same unsupported shape under a pinned code.tests is a fail that 
 });
 
 // Root-only (checker image): the real uid separation + netns wrapper. Run: see sample-code/README.md "code.tests".
+test("E root: with ACHL_REQUIRE_ROOT_ISO=1 the root-gated tests must run, not skip", { skip: process.env.ACHL_REQUIRE_ROOT_ISO !== "1" }, () => {
+  assert.ok(ROOT_ISO, "ACHL_REQUIRE_ROOT_ISO=1 but not root in the checker image (uid 0 and /opt/checker/run-checks.mjs)");
+});
+
 const rootIso = async () => (await import("/opt/checker/run-checks.mjs")).codeIsolation(true);
 const rootRun = async (impl, suite = ADD_SUITE) =>
   withTempDir(async (dir) => {
@@ -1723,11 +1776,12 @@ const rootRun = async (impl, suite = ADD_SUITE) =>
     fs.writeFileSync(path.join(dir, "suite.test.mjs"), suite);
     return CK.runCodeCheck("code.tests", pinned(suite), dir, await rootIso());
   });
-const procUids = (uid) => fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n) && (() => { try { return fs.statSync(`/proc/${n}`).uid === uid; } catch { return false; } })());
+// live processes only: a killed orphan we never reaped (the container's PID 1 is this test run) is a zombie, not a survivor
+const procUids = (uid) => fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n) && (() => { try { return fs.statSync(`/proc/${n}`).uid === uid && !/^\d+ \(.*\) Z /.test(fs.readFileSync(`/proc/${n}/stat`, "utf8")); } catch { return false; } })());
 
 test("E A13 (root): the code host cannot reach the test host or the orchestrator through /proc, signals or ppid", { skip: !ROOT_ISO }, async () => {
-  const probe = `import fs from "node:fs";\nexport const hits = [];\ntry {\n  for (const pid of fs.readdirSync("/proc").filter((n) => /^\\d+$/.test(n))) {\n    let cmd = ""; try { cmd = fs.readFileSync("/proc/" + pid + "/cmdline", "utf8"); } catch { continue; }\n    if (!cmd.includes("--test-reporter")) continue;\n    for (const fd of [3, 4]) { try { fs.writeFileSync("/proc/" + pid + "/fd/" + fd, ${JSON.stringify(PASS_JSON)}); hits.push("fd" + fd); } catch {} }\n    try { fs.closeSync(fs.openSync("/proc/" + pid + "/mem", "r+")); hits.push("mem"); } catch {}\n    try { process.kill(Number(pid), "SIGSTOP"); hits.push("stop"); } catch {}\n    try { fs.writeFileSync("/proc/" + pid + "/cwd/pwn.txt", "x"); hits.push("cwd"); } catch {}\n  }\n} catch {}\ntry { process.kill(process.ppid, "SIGKILL"); hits.push("ppid"); } catch {}\n`;
-  const suite = `${SUITE}import { add, hits } from "./impl.mjs";\ntest("adds", () => assert.equal(add(1, 2), 3));\ntest("no hits", () => assert.deepEqual(hits, []));\n`;
+  const probe = `import fs from "node:fs";\nexport const hits = [];\nexport const nprocs = fs.readdirSync("/proc").filter((n) => /^\\d+$/.test(n)).length;\ntry {\n  for (const pid of fs.readdirSync("/proc").filter((n) => /^\\d+$/.test(n))) {\n    let cmd = ""; try { cmd = fs.readFileSync("/proc/" + pid + "/cmdline", "utf8"); } catch { continue; }\n    if (!cmd.includes("--test-reporter")) continue;\n    for (const fd of [3, 4]) { try { fs.writeFileSync("/proc/" + pid + "/fd/" + fd, ${JSON.stringify(PASS_JSON)}); hits.push("fd" + fd); } catch {} }\n    try { fs.closeSync(fs.openSync("/proc/" + pid + "/mem", "r+")); hits.push("mem"); } catch {}\n    try { process.kill(Number(pid), "SIGSTOP"); hits.push("stop"); } catch {}\n    try { fs.writeFileSync("/proc/" + pid + "/cwd/pwn.txt", "x"); hits.push("cwd"); } catch {}\n  }\n} catch {}\nif (process.ppid > 0) { try { process.kill(process.ppid, "SIGKILL"); hits.push("ppid"); } catch {} } // ppid 0 = this is PID 1 of its own PID namespace\n`;
+  const suite = `${SUITE}import { add, hits, nprocs } from "./impl.mjs";\ntest("adds", () => assert.equal(add(1, 2), 3));\ntest("no hits", () => assert.deepEqual(hits, []));\ntest("own pid namespace", () => assert.ok(nprocs <= 3, "sees " + nprocs + " processes"));\n`;
   const good = await rootRun(`${probe}export const add = (a, b) => a + b;\n`, suite);
   assert.equal(good.verdict, "pass", good.detail);
   const bad = await rootRun(`${probe}export const add = (a, b) => a - b;\n`, suite);
@@ -1744,5 +1798,5 @@ test("E A15 (root): a detached grandchild holding fd 3 neither delays the verdic
   const r = await rootRun(`import { spawn } from "node:child_process";\ntry { spawn("/usr/bin/setsid", ["/bin/sh", "-c", "sleep 30"], { detached: true, stdio: ["ignore", "ignore", "ignore", 3] }).unref(); } catch {}\nexport const add = (a, b) => a + b;\n`);
   assert.equal(r.verdict, "pass", r.detail);
   assert.ok(Date.now() - t < RUN_MS, `${Date.now() - t} ms`);
-  assert.deepEqual(procUids(1002), []);
+  assert.deepEqual([...procUids(1002), ...procUids(1003)], []);
 });

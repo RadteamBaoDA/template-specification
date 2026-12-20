@@ -33,14 +33,19 @@ const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNE
 const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
 const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
 export const UNPRIVILEGED = 1000;
+export const TEST_UID = 1003; // trusted test host of code.tests*: never runs untrusted code (UNPRIVILEGED runs web.action / the browser)
 // The one wrapper argv (tests pin app/sandbox.ts NETNS_PREFIX to it): uid N in its own user+network namespace, then netns-exec.sh
 // (lo up, no nested userns, no capabilities). Absolute paths: nothing here may be found through a PATH or cwd the untrusted code can write.
 export const netnsPrefix = (uid) => ["/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "/usr/bin/unshare", "-Urn", "--", "/bin/sh", `${CHECKER_DIR}/netns-exec.sh`];
 // The scan reads untrusted files, so it runs as its own uid: it cannot signal or ptrace the root run-checks or the
 // uid-1000 runner, and cannot write the root-owned /check.
 export const SCAN_UID = 1001;
+// The code host additionally gets its own PID namespace (same flags as the agent tool wrapper, app/sandbox.ts TOOL_NETNS_WRAPPER): its
+// whole tree dies with it, nothing survives into the next check, and /proc no longer shows the test host.
+export const codeNetnsPrefix = (uid) => ["/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "/usr/bin/unshare", "-Urnpf", "--kill-child", "--mount-proc", "--", "/bin/sh", `${CHECKER_DIR}/netns-exec.sh`];
+// afterRun returns false when a process of either uid survived the sweeps (runIsolatedNodeTests then fails the check).
 export function codeIsolation(netns) {
-  return { prefix: netns ? netnsPrefix : undefined, testUid: UNPRIVILEGED, codeUid: CODE_UID, afterRun: () => { sweepUid(CODE_UID); sweepUid(UNPRIVILEGED); } };
+  return { prefix: netns ? netnsPrefix : undefined, codePrefix: netns ? codeNetnsPrefix : undefined, testUid: TEST_UID, codeUid: CODE_UID, afterRun: () => [sweepUid(CODE_UID), sweepUid(TEST_UID)].every(Boolean) };
 }
 const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
 const VERDICTS = ["pass", "fail", "unavailable"];
@@ -156,30 +161,35 @@ function runScan(outDir, netns = false) {
   }
 }
 
+// Children first, the top last (see chownTree in checks.mjs): while the top is root-owned nobody of that uid can swap a directory for a link.
 function chownTree(dir) {
-  fs.lchownSync(dir, UNPRIVILEGED, UNPRIVILEGED);
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) chownTree(p);
     else fs.lchownSync(p, UNPRIVILEGED, UNPRIVILEGED);
   }
+  fs.lchownSync(dir, UNPRIVILEGED, UNPRIVILEGED);
 }
 
-// Kills every remaining process of `uid` (setsid escapees included). Needs root and /proc.
-function sweepUid(uid) {
-  if (!isRoot || !fs.existsSync("/proc")) return;
-  for (let round = 0; round < 5; round++) {
+// Kills every remaining process of `uid` (setsid escapees included). Needs root and /proc. Returns false when a process of the uid
+// was still found after the last round (or the sweep could not run as root), true when the uid is clear.
+export function sweepUid(uid) {
+  if (!isRoot || !fs.existsSync("/proc")) return !isRoot; // non-root dev: nothing to sweep
+  for (let round = 0; round < 10; round++) {
+    if (round > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); // a SIGKILLed tree needs a moment to be torn down by the kernel
     let found = false;
     for (const name of fs.readdirSync("/proc")) {
       if (!/^\d+$/.test(name)) continue;
       try {
         if (fs.statSync(`/proc/${name}`).uid !== uid) continue;
-        found = true;
         process.kill(Number(name), "SIGKILL");
+        // A killed child we have not reaped yet (this sweep is synchronous) is a zombie: dead, not a survivor.
+        if (!/^\d+ \(.*\) Z /.test(fs.readFileSync(`/proc/${name}/stat`, "utf8"))) found = true;
       } catch {}
     }
-    if (!found) return;
+    if (!found) return true;
   }
+  return false;
 }
 
 // Kills the runner's process group, then sweeps every remaining uid-1000 process.
@@ -270,31 +280,44 @@ function validRunnerResult(line) {
 }
 
 // Fills the deferred code.tests / code.tests_workspace results of `ok` (see header). null = results do not line up: all unavailable.
-// First occurrence of an id only (a duplicate keeps the runner's DUPLICATE_CHECK_ID); a throw makes every code check unavailable.
+// A duplicate id is a fail here (not the runner's word: the runner is uid 1000). unavailable is only for faults of the checker itself
+// BEFORE any agent code ran (staging/extract, a uid that cannot be cleared up front); once a code check ran, an error is a fail.
 export async function runCodePhase(ok, input, netns, checksDir = CHECKER_DIR, checkDir = CHECK_DIR, timeoutMs = CODE_PHASE_TIMEOUT_MS) {
   const required = input.requiredChecks;
   if (ok.results.length !== required.length || ok.results.some((r, i) => r.checkId !== required[i])) return null;
   const checks = await import(pathToFileURL(path.join(checksDir, "checks.mjs")).href);
   if (typeof checks.runCodeCheck !== "function") return ok; // fake checkers in tests
+  const deadline = Date.now() + timeoutMs; // covers the extract too
+  const set = (i, verdict, errorCode = null) => { ok.results[i] = { checkId: required[i], verdict, errorCode }; };
+  const isCode = (i) => checks.CODE_CHECK_IDS.has(required[i]);
   const dir = path.join(checkDir, "code");
   try {
+    for (let i = 0; i < required.length; i++) if (isCode(i) && required.indexOf(required[i]) !== i) set(i, "fail", "DUPLICATE_CHECK_ID");
+    const iso = codeIsolation(netns);
+    if (isRoot && !iso.afterRun()) throw new Error("test/code uid not clear before the code phase"); // checker fault: nothing of the agent runs here
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { mode: 0o700 });
     extractTar(path.join(checkDir, "snapshot.tar"), dir); // pristine: /check/out was writable by uid 1000
-    const deadline = Date.now() + timeoutMs;
+    let poisoned = false;
     for (let i = 0; i < required.length; i++) {
-      const id = required[i];
-      if (!checks.CODE_CHECK_IDS.has(id) || required.indexOf(id) !== i) continue;
-      const remaining = deadline - Date.now();
-      const v = remaining <= 0 ? { verdict: "unavailable", errorCode: null } : await checks.runCodeCheck(id, input.template ?? {}, dir, { ...codeIsolation(netns), timeoutMs: remaining });
-      ok.results[i] = { checkId: id, verdict: VERDICTS.includes(v?.verdict) ? v.verdict : "unavailable", errorCode: typeof v?.errorCode === "string" ? v.errorCode : null };
+      if (!isCode(i) || required.indexOf(required[i]) !== i) continue;
+      const remaining = deadline - Date.now() - 4000; // headroom for the exit wait, sweeps and rmSync
+      if (poisoned) { set(i, "fail", "CODE_REGRESSION"); continue; }
+      let v;
+      try {
+        v = remaining <= 0 ? { verdict: "unavailable", errorCode: null } : await checks.runCodeCheck(required[i], input.template ?? {}, dir, { ...iso, timeoutMs: remaining });
+      } catch {
+        v = { verdict: "unavailable", errorCode: null }; // runCodeCheck throws only before the code host spawned (its own staging)
+      }
+      if (v?.verdict === "fail" && v.errorCode === "CODE_REGRESSION" && /survived|aborted/.test(String(v.detail))) poisoned = true;
+      set(i, VERDICTS.includes(v?.verdict) ? v.verdict : "unavailable", typeof v?.errorCode === "string" ? v.errorCode : null);
     }
   } catch {
-    required.forEach((id, i) => {
-      if (checks.CODE_CHECK_IDS.has(id) && required.indexOf(id) === i) ok.results[i] = { checkId: id, verdict: "unavailable", errorCode: null };
-    });
+    required.forEach((id, i) => { if (isCode(i) && required.indexOf(id) === i) set(i, "unavailable"); });
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
   }
   return ok;
 }
@@ -322,6 +345,14 @@ async function main() {
   const line = await runUntrusted(outDir, process.execPath, netns, defer);
   let ok = line === null ? null : validRunnerResult(line);
   if (ok && defer) ok = await runCodePhase(ok, input, netns);
+  else if (ok && process.env.ACHL_ALLOW_SAME_UID !== "1") {
+    // Not root: the runner ran the code checks with the test and code hosts in ONE uid, which is forgeable. Fail closed (dev: ACHL_ALLOW_SAME_UID=1).
+    const ids = (await import(pathToFileURL(path.join(CHECKER_DIR, "checks.mjs")).href)).CODE_CHECK_IDS;
+    if (ids) {
+      ok.results = ok.results.map((r) => (ids.has(r.checkId) ? { checkId: r.checkId, verdict: "unavailable", errorCode: null } : r));
+      ok.limitations.push("code-tests-need-root");
+    }
+  }
   const { results, limitations } = ok ?? {
     results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
     limitations: ["checks runner did not produce a trusted result"],

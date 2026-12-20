@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Smoke-tests a BUILT checker image (builds nothing). Usage: deploy/checker/smoke-image.sh <image> [achl-dir]
+#   image    e.g. agent-sample-checker:local (built per the header of deploy/Dockerfile.checker)
+#   achl-dir the rust-lightweight-agent/benchmarks/achl folder (default: relative to this script)
+# Needs docker; runs the container as root with the sandbox privileges the checker gets in production.
+# Sections are independent so other smoke checks can be appended below ("== web fixtures ==" etc. belong to their own section).
+set -euo pipefail
+export MSYS_NO_PATHCONV=1
+IMAGE=${1:?usage: smoke-image.sh <image> [achl-dir]}
+HERE=$(cd "$(dirname "$0")" && pwd)
+ACHL=${2:-$HERE/../../../rust-lightweight-agent/benchmarks/achl}
+ACHL=$(cd "$ACHL" && pwd)
+MOUNT=$ACHL; command -v cygpath >/dev/null 2>&1 && MOUNT=$(cygpath -w "$ACHL")
+RUN=(docker run --rm --user 0 --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add SYS_ADMIN)
+
+echo "== code.tests: /a vs /opt/checker =="
+"${RUN[@]}" -v "$MOUNT:/a:ro" --entrypoint sh "$IMAGE" -c 'cmp /a/checks.mjs /opt/checker/checks.mjs && cmp /a/checks-web.mjs /opt/checker/checks-web.mjs && echo identical'
+
+echo "== code.tests: root-gated tests (a skipped root test is a failure) =="
+"${RUN[@]}" -e ACHL_REQUIRE_ROOT_ISO=1 -v "$MOUNT:/a:ro" --entrypoint node "$IMAGE" --test /a/checks.test.mjs
+
+echo "== code.tests: run-checks.mjs --netns e2e (pos / neg / forge) =="
+"${RUN[@]}" -i --entrypoint node "$IMAGE" --input-type=module - <<'JS'
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+const suite = 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "./impl.mjs";\ntest("adds", () => assert.equal(add(1, 2), 3));\ntest("adds neg", () => assert.equal(add(-1, -2), -3));\n';
+const forge = 'import fs from "node:fs";\nconst a = [...process.argv, ...process.execArgv].find((x) => x.startsWith("--test-reporter-destination="));\nif (a) { try { fs.writeFileSync(a.slice(a.indexOf("=") + 1), "ok 1 - x\\n# tests 1\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"); } catch {} process.exit(0); }\n';
+const cases = { pos: ["export const add = (a, b) => a + b;\n", "pass"], neg: ["export const add = (a, b) => a - b;\n", "fail"], forge: [forge + "export const add = (a, b) => a - b;\n", "fail"] };
+let bad = 0;
+for (const [name, [impl, want]] of Object.entries(cases)) {
+  const snap = `/fx/${name}`, check = `/check-${name}`;
+  fs.mkdirSync(snap, { recursive: true }); fs.mkdirSync(check, { recursive: true });
+  fs.writeFileSync(`${snap}/impl.mjs`, impl); fs.writeFileSync(`${snap}/suite.test.mjs`, suite);
+  execFileSync("tar", ["-cf", `${check}/snapshot.tar`, "-C", snap, "impl.mjs", "suite.test.mjs"]);
+  fs.writeFileSync(`${check}/input.json`, JSON.stringify({ requiredChecks: ["code.tests"], template: { testFile: "suite.test.mjs", testFileSha256: crypto.createHash("sha256").update(suite).digest("hex"), minTests: 2 } }));
+  const out = JSON.parse(execFileSync("node", ["/opt/checker/run-checks.mjs", "--netns"], { env: { ...process.env, CHECK_DIR: check }, encoding: "utf8" }));
+  const got = out.results[0].verdict;
+  console.log(`${name}: code.tests ${got} ${out.results[0].errorCode ?? ""} (want ${want})`);
+  if (got !== want) bad++;
+}
+process.exit(bad ? 1 : 0);
+JS
+echo "smoke-image: OK"

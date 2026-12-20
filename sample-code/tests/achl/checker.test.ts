@@ -597,6 +597,25 @@ describe("round 2 hardening", () => {
     expect(expired.results[1]).toEqual({ checkId: "code.tests", verdict: "unavailable", errorCode: null });
   });
 
+  it("E I2/I3: test host has its own uid, code host its own PID namespace; one failing check does not poison the others; duplicates fail", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    expect(m.TEST_UID).toBe(1003);
+    expect(new Set([m.TEST_UID, m.UNPRIVILEGED, m.CODE_UID, m.SCAN_UID]).size).toBe(4);
+    const iso = m.codeIsolation(true);
+    expect(iso.testUid).toBe(m.TEST_UID);
+    expect(iso.codePrefix(m.CODE_UID).join(" ")).toMatch(/unshare -Urnpf --kill-child --mount-proc -- \/bin\/sh .*netns-exec\.sh$/);
+    expect(iso.prefix(1).join(" ")).not.toContain("-Urnpf");
+    const dir = tempDir();
+    writeFileSync(join(dir, "checks.mjs"), 'export const CODE_CHECK_IDS = new Set(["code.tests", "code.tests_workspace"]);\nexport const runCodeCheck = async (id) => { if (id === "code.tests") throw new Error("boom"); return { verdict: "pass", errorCode: null }; };\n');
+    const checkDir = tempDir();
+    writeFileSync(join(checkDir, "snapshot.tar"), snapshotOf({ "a.txt": "x" }));
+    const input = { requiredChecks: ["code.tests", "code.tests_workspace", "code.tests"], template: {} };
+    const r = (id: string, verdict = "unavailable") => ({ checkId: id, verdict, errorCode: null });
+    const out = await m.runCodePhase({ results: [r("code.tests"), r("code.tests_workspace"), r("code.tests")], limitations: [] }, input, false, dir, checkDir);
+    expect(out.results.map((x: { verdict: string }) => x.verdict)).toEqual(["unavailable", "pass", "fail"]);
+    expect(out.results[2].errorCode).toBe("DUPLICATE_CHECK_ID");
+  });
+
   it("H-4: readiness wait uses the budget", async () => {
     const { sdk, calls } = fakeSdk();
     await createCheckerSandbox(cfgOf(sdk)).run(emptyInput, new AbortController().signal);
