@@ -190,6 +190,11 @@ export class ProviderStore {
       this.addColumnIfMissing("sessions", "achl_run_id", "TEXT");
       this.db.exec("PRAGMA user_version = 4");
     }
+    // v5: providers seeded from AGENT_MODELS are env-managed; a UI-created provider with the same name is never overwritten.
+    if (version < 5) {
+      this.addColumnIfMissing("providers", "env_managed", "INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("PRAGMA user_version = 5");
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -226,9 +231,46 @@ export class ProviderStore {
     });
   }
 
+  /** Boot seeding of an AGENT_MODELS entry: insert, or refresh a provider that an earlier boot created. Refuses a provider made any other way. */
+  upsertEnvProvider(input: { name: string; baseUrl: string; model: string; apiKey: string | null }): string {
+    return this.tx(() => {
+      const cur = this.db.prepare("SELECT id, env_managed FROM providers WHERE name = ?").get(input.name) as { id: string; env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${input.name}: a provider with this name already exists and is not env-managed; rename one of them`);
+      const id = cur?.id ?? randomUUID();
+      const enc = input.apiKey === null ? null : this.encrypt(input.apiKey, id, input.baseUrl);
+      if (cur) {
+        this.db
+          .prepare("UPDATE providers SET base_url = ?, model = ?, api_key_iv = ?, api_key_tag = ?, api_key_ct = ? WHERE id = ?")
+          .run(input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null, id);
+      } else {
+        this.db
+          .prepare("INSERT INTO providers (id, name, base_url, model, api_key_iv, api_key_tag, api_key_ct, env_managed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)")
+          .run(id, input.name, input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null);
+      }
+      return id;
+    });
+  }
+
+  envManagedNames(): string[] {
+    return (this.db.prepare("SELECT name FROM providers WHERE env_managed = 1 ORDER BY rowid").all() as { name: string }[]).map((r) => r.name);
+  }
+
+  /** Boot check, before anything listens: an env model name must not collide with a provider made another way. */
+  assertEnvNamesFree(names: string[]): void {
+    for (const name of names) {
+      const cur = this.db.prepare("SELECT env_managed FROM providers WHERE name = ?").get(name) as { env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${name}: a provider with this name already exists and is not env-managed; rename one of them`);
+    }
+  }
+
+  private assertNotEnvManaged(id: string): void {
+    if ((this.db.prepare("SELECT env_managed FROM providers WHERE id = ?").get(id) as { env_managed: number } | undefined)?.env_managed === 1) throw new ApiError(409, "env_managed");
+  }
+
   update(id: string, patch: ProviderPatch): PublicProvider {
     return this.tx(() => {
       const current = this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       const baseUrlChanged = patch.baseUrl !== undefined && patch.baseUrl !== current.base_url;
       // A changed URL must never keep the previous credential: the caller decides explicitly.
@@ -265,6 +307,7 @@ export class ProviderStore {
   delete(id: string): void {
     this.tx(() => {
       this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       this.db.prepare("DELETE FROM providers WHERE id = ?").run(id);
     });

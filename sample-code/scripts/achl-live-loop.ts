@@ -3,6 +3,8 @@
 //   npm run achl:live
 // Prints one PASS/FAIL line per step and exits non-zero on the first failure. Never run in CI without those; an unmet
 // precondition is reported as "blocked on Q-1", never as a pass.
+//   npm run achl:live -- --model <name>   solver = that AGENT_MODELS model (its qualified, priced route in the database), editor = the editor role
+//   (ACHL_EDITOR_MODEL). The app must already be running with the same AGENT_MODELS so the database holds the model. Exit 2 when something is missing.
 //   npm run achl:live -- --local   seeds the scripted local provider (tests/scripted-provider.ts, no real model) as the qualified,
 //   priced solver route, assigns it the editor role and sets a small learning budget, then runs every step. Local profile only.
 import { existsSync } from "node:fs";
@@ -16,6 +18,7 @@ import { cellKey, qualifiedRoutes, seedCellIdentity } from "../app/achl/releases
 import { loadTemplates } from "../app/achl/suggest.js";
 import { FAMILIES } from "../app/achl/templates.js";
 import { findTriggers } from "../app/achl/triggers.js";
+import { parseModelArgs, selectModels } from "./model-args.js";
 import { approvedDevFixtures, client, postFixtureRun, waitSession, type Api } from "./achl-lib.js";
 
 const DAY = 86_400_000;
@@ -211,6 +214,19 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] 
   const settings = loadSettings(env);
   const local = argv.includes("--local");
   let pinned: string | undefined;
+  let modelName: string | undefined;
+  try {
+    const picked = selectModels(settings.envModels, parseModelArgs(argv));
+    if (picked.length > 1) throw new Error("achl:live runs one model; use --model <name>");
+    modelName = picked[0]?.name;
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : "invalid arguments");
+    return 1;
+  }
+  if (modelName && local) {
+    console.error("--model and --local are mutually exclusive");
+    return 1;
+  }
   // Check before opening: openAchlDb creates the file and the ACHL schema, which a BLOCKED run must not leave behind.
   if (!settings.achlEnabled || !existsSync(settings.dbPath)) {
     console.error(`BLOCKED on Q-1: missing ${!settings.achlEnabled ? "ACHL_ENABLED=1" : "the app database (start the app once)"}`);
@@ -240,8 +256,13 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     const blocked: string[] = [];
     if (!settings.achlEnabled) blocked.push("ACHL_ENABLED=1");
     if (!settings.learnerToken) blocked.push("AGENT_LEARNER_TOKEN (learner service)");
-    if (pricedRoutes(db, pinned).length === 0) blocked.push("a priced provider with a qualified route");
+    if (modelName) {
+      pinned = one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ? AND env_managed = 1", modelName)?.id;
+      if (!pinned) blocked.push(`model ${modelName} in the database (start the app with AGENT_MODELS containing it)`);
+    }
+    if (pricedRoutes(db, pinned).length === 0 && !(modelName && !pinned)) blocked.push(`a priced provider with a qualified route${modelName ? ` for model ${modelName}` : ""} (PUT /api/achl/admin/routes/<id> with inputUsdPerMtok and outputUsdPerMtok)`);
     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
+    else if (env.ACHL_EDITOR_MODEL && roleProvider(db, "editor") !== one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ? AND env_managed = 1", env.ACHL_EDITOR_MODEL)?.id) blocked.push("the editor role to be ACHL_EDITOR_MODEL (restart the app with it set, or clear ACHL_EDITOR_MODEL)");
     if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
     if (blocked.length) {
       console.error(`BLOCKED on Q-1: missing ${blocked.join("; ")}`);

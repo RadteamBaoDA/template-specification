@@ -113,6 +113,10 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.e2e
     network_mode: host
+    env_file:
+      # deploy/.env: forwards AGENT_MODELS / AGENT_MODEL_<NAME>_* / ACHL_EDITOR_MODEL / ACHL_BUDGET_USD (dynamic names, so a file, not a list). Values in environment: below win.
+      - path: .env
+        required: false
     depends_on:
       opensandbox-server:
         condition: service_healthy
@@ -145,6 +149,10 @@ services:
     command: ["npm", "run", "dev"]
     network_mode: host
     restart: "no"
+    env_file:
+      # deploy/.env: forwards AGENT_MODELS / AGENT_MODEL_<NAME>_* / ACHL_EDITOR_MODEL / ACHL_BUDGET_USD (dynamic names, so a file, not a list). Values in environment: below win.
+      - path: .env
+        required: false
     depends_on:
       opensandbox-server:
         condition: service_healthy

@@ -314,3 +314,36 @@ The checker scans every output for secrets (detect-secrets, pinned entropy limit
 - The proxy adds `stream_options.include_usage` to streamed requests so cost can be reconciled. A strict provider may answer `400` to that field; no usage then means an unknown charge, which holds promotion. Do not use such a provider as the solver without a route fix.
 - Live OpenSandbox, a funded provider with a qualified, priced route (step 2), the editor role and a budget are required for the live loop; this repository's `docs/achl-ac-map.md` records it as blocked until they exist.
 - Run the learner tests in its container: `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests` (the image entrypoint is the worker).
+
+## 12. Env-seeded models (3 models: frontier and local) and per-model e2e
+
+Env only **seeds** the database at boot (`app/env-models.ts`, `app/env-seed.ts`); at runtime every model call reads the `providers` row. Put the variables from `.env.example` in `.env`:
+
+| Variable (`<NAME>` = upper-cased name, `-` becomes `_`) | Rule |
+|---|---|
+| `AGENT_MODELS` | comma list, order = e2e order, `[a-z0-9_-]`, at most 8 |
+| `AGENT_MODEL_<NAME>_KIND` | `frontier` or `local` |
+| `AGENT_MODEL_<NAME>_BASE_URL` | frontier: `https` (added to the provider allowlist automatically). local: `http` or `https` on a loopback or private host only (127/8, 10/8, 172.16/12, 192.168/16, `::1`, `localhost`, `host.docker.internal`; hostnames are not resolved), added to the trusted local URLs |
+| `AGENT_MODEL_<NAME>_MODEL`, `_API_KEY` | model id; key required for frontier, optional for local |
+| `AGENT_MODEL_<NAME>_PRICE_IN_USD_PER_MTOK`, `_OUT_` | required for frontier; local defaults to 0 |
+| `ACHL_EDITOR_MODEL` | name that takes the editor role |
+| `ACHL_BUDGET_USD` | total learning spend ceiling in USD (not a daily budget; spend is summed over all time), 0 to 1000000 |
+
+A bad value stops the boot with a message naming the variable (never the value). Seeding is idempotent: the provider is upserted by name (key encrypted with the master key), and its route goes through the same code as `PUT /api/achl/admin/routes/:providerId` (frontier: region `remote`, `localOnly` 0; local: region `local`, `localOnly` 1), so a changed price opens a new route revision. A model removed from env stays in the database (one log line says it is no longer env-managed). A provider created in the UI under the same name is never overwritten: the boot fails with a clear error until one of them is renamed. Routes, the editor role and the budget are seeded only with `ACHL_ENABLED=1`. **Seed rule:** env seeds a value only when the database has none or when the env value changed since the last seed (a non-secret hash in `achl_meta`); a restart never undoes an admin's un-qualification, budget cut or role change. Seeds are audited with actor `env-seed`. Env-managed providers are read-only in the UI/API (`409 env_managed` on PATCH/DELETE): change them in env. Frontier URLs must be public hosts; URLs are stored in normalised form (origin + path, no trailing slash). Compose forwards `deploy/.env` (`env_file`, long `path`/`required` syntax: **Docker Compose >= 2.24.0** required) to the `app` and `e2e` services, so the variables above reach them:
+
+```bash
+# from deploy/
+docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --model frontier
+docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --all-models
+docker compose --profile app exec app npx tsx scripts/achl-live-loop.ts --model frontier
+```
+
+Each per-model e2e passes only when the run completed, sandbox cleanup is confirmed and the proxy recorded token usage for the run; it writes `reports/e2e-models-<ts>/models.json` (name, kind, status, error; no URL or key).
+
+Per-model runs (the owner runs them; nothing here starts a model call by itself):
+
+- `npm run e2e -- --live-sandbox --model <name>`: an isolated instance seeded with that one model, one real chat run on its provider row, then the sandbox cleanup check. The scripted Playwright scenarios are not run (they assert scripted-provider output).
+- `npm run e2e -- --live-sandbox --all-models`: the same for every model in `AGENT_MODELS` order; prints `PASS|FAIL <name> (<kind>)` per model and a summary; exit 1 if any fails.
+- `npm run achl:live -- --model <name>`: the live loop with that model's priced route as the solver and `ACHL_EDITOR_MODEL` as editor; run it in the environment of the running app (same `AGENT_MODELS`). A missing precondition is `BLOCKED on Q-1: ...`, exit 2.
+- `npm run e2e` without flags is unchanged (test doubles).
+
