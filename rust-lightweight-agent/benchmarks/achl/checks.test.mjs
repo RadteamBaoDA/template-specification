@@ -1286,3 +1286,79 @@ test("R5: CDATA openers are linear; foreign title entities ok; data: sub-resourc
   });
   assert.equal((await runWeb(B3('<meta charset="utf-8"><p>x</p>'))).verdict, "pass");
 });
+
+// ---- TD web.load: SMIL, presentation url(), local sub-documents and stylesheets ----
+const PG = (body) => '<!doctype html><html><body><div id="a"></div>' + body + '<script>document.getElementById("a").textContent="ok";</script></body></html>';
+const loadV = async (files) => withTempDir(async (dir) => { for (const [k, v] of Object.entries(files)) put(dir, k, v); return (await one(dir, "web.load")).verdict; });
+
+test("web.load TD1: SMIL set/animate on href/src or with external/url( values fail; honest SMIL passes", async () => {
+  const bad = [
+    '<svg><a><set attributeName="href" to="#x"/></a></svg>',
+    '<svg><ANIMATE AttributeName="xlink:href" to="x"/></svg>',
+    '<svg><animate attributeName=" SRC " values="a;b"/></svg>',
+    '<svg><set attributeName="fill" to="https://e.com/x"/></svg>',
+    '<svg><animate attributeName="x" from="0" to="//e.com/y"/></svg>',
+    '<svg><animateColor attributeName="fill" values="red;url(#m)"/></svg>',
+    '<svg><animateMotion by="url(x)"/></svg>',
+    '<svg><animateTransform attributeName="transform" values="a; https://e.com"/></svg>',
+  ];
+  for (const b of bad) assert.equal(await loadV({ "index.html": PG(b) }), "fail", b);
+  assert.equal(await loadV({ "index.html": PG('<svg><circle r="1"><animate attributeName="r" from="1" to="5" dur="1s"/><set attributeName="fill" to="red"/></circle></svg>') }), "pass");
+});
+
+test("web.load TD2: url() in any attribute is scanned; local fragments pass", async () => {
+  for (const a of ['fill="url(https://e.com/p)"', 'mask="url(//e.com/m)"', 'cursor="u\\72l(http://e.com/c)"', 'data-x="url( &quot;https://e.com/i&quot;)"', 'filter="url(HTTP://e.com/f)"'])
+    assert.equal(await loadV({ "index.html": PG("<svg><rect " + a + "/></svg>") }), "fail", a);
+  assert.equal(await loadV({ "index.html": PG('<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)" stroke="url(data:image/png;base64,AA)"/></svg>') }), "pass");
+});
+
+test("web.load TD3: local sub-documents are read and scanned recursively", async () => {
+  for (const [tag, k] of [['<iframe src="sub.html"></iframe>', "src"], ['<frame src="sub.html">', "src"], ['<object data="sub.html"></object>', "d"], ['<embed src="sub.html">', "e"]]) {
+    assert.equal(await loadV({ "index.html": PG(tag), "sub.html": '<p>ok</p>' }), "pass", tag);
+    assert.equal(await loadV({ "index.html": PG(tag), "sub.html": '<img src="https://e.com/x.png">' }), "fail", tag);
+    assert.equal(await loadV({ "index.html": PG(tag) }), "fail", tag + " missing");
+  }
+  // nested + subdirectory-relative + local script inside the sub-document + srcdoc holding an iframe
+  assert.equal(await loadV({ "index.html": PG('<iframe src="d/a.html"></iframe>'), "d/a.html": '<iframe src="b.html"></iframe>', "d/b.html": "<p>ok</p>" }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="d/a.html"></iframe>'), "d/a.html": '<iframe src="b.html"></iframe>', "d/b.html": '<link rel=stylesheet href="//e.com/x.css">' }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="a.html"></iframe>'), "a.html": '<script src="s.js"></script>', "s.js": 'fetch("x");import("https://e.com/m.js")' }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe srcdoc="&lt;iframe src=sub.html&gt;&lt;/iframe&gt;"></iframe>'), "sub.html": '<img src="//e.com/x">' }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="sub.html?x=1#h"></iframe>'), "sub.html": "<p>ok</p>" }), "pass");
+  // cycle and depth >= 3 fail closed; path escape and symlink-less traversal fail
+  assert.equal(await loadV({ "index.html": PG('<iframe src="a.html"></iframe>'), "a.html": '<iframe src="a.html"></iframe>' }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="1.html"></iframe>'), "1.html": '<iframe src="2.html"></iframe>', "2.html": '<iframe src="3.html"></iframe>', "3.html": '<iframe src="4.html"></iframe>', "4.html": "<p>x</p>" }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<iframe src="../x.html"></iframe>') }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<base href="sub/"><p>x</p>') }), "fail");
+});
+
+test("web.load TD4: local stylesheets and @import chains are scanned", async () => {
+  const L = '<link rel="stylesheet" href="s.css">';
+  assert.equal(await loadV({ "index.html": PG(L), "s.css": "p{color:red}" }), "pass");
+  assert.equal(await loadV({ "index.html": PG(L), "s.css": "p{background:url(https://e.com/i.png)}" }), "fail");
+  assert.equal(await loadV({ "index.html": PG(L) }), "fail"); // missing
+  assert.equal(await loadV({ "index.html": PG('<link rel="preload stylesheet" href="d/s.css">'), "d/s.css": '@import "t.css";', "d/t.css": "@import url(u.css);", "d/u.css": "p{background:url(//e.com/x)}" }), "fail");
+  assert.equal(await loadV({ "index.html": PG("<style>@import 'x.css';</style>"), "x.css": "@import url('https://e.com/y.css')" }), "fail");
+  assert.equal(await loadV({ "index.html": PG("<style>@import 'x.css';</style>"), "x.css": "p{margin:0}" }), "pass");
+  assert.equal(await loadV({ "index.html": PG("<style>@import 'gone.css';</style>") }), "fail");
+  assert.equal(await loadV({ "index.html": PG(L), "s.css": '@import "s.css";' }), "fail"); // cycle: depth cap
+});
+
+test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s", async () => {
+  const MB = 2_000_000;
+  const cases = {
+    smil: { "index.html": PG("<svg>" + '<set attributeName="fill" to="a;b"/>'.repeat(Math.floor(MB / 36)) + "</svg>") },
+    presUrl: { "index.html": PG("<svg><rect " + 'fill="' + "url(".repeat(Math.floor(MB / 4)) + '"/></svg>') },
+    presSpaces: { "index.html": PG('<svg><rect fill="url(' + " ".repeat(MB) + '"/></svg>') },
+    subdocs: { "index.html": PG('<iframe src="a.html"></iframe>'), "a.html": "<p>" + "<iframe src=a.html>".repeat(Math.floor(MB / 20)) + "</p>" },
+    css: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "@import ".repeat(Math.floor(MB / 8)) },
+    cssUrl: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "url(".repeat(Math.floor(MB / 4)) },
+  };
+  for (const [k, files] of Object.entries(cases)) {
+    await withTempDir(async (dir) => {
+      for (const [f, v] of Object.entries(files)) put(dir, f, v);
+      const t0 = Date.now();
+      await one(dir, "web.load");
+      assert.ok(Date.now() - t0 < 1000, k + " took " + (Date.now() - t0) + " ms");
+    });
+  }
+});
