@@ -62,6 +62,35 @@ describe("B2 macro content type obfuscation", () => {
     body.copy(zb, at);
     expect(() => up(zb)).toThrow(expect.objectContaining({ code: "macro_refused" }));
   });
+  // raw bytes substituted into a stored entry (placeholder keeps the zip layout valid)
+  const raw = (body: Buffer) => {
+    const ph = "Q".repeat(body.length);
+    const zb = base(ph);
+    body.copy(zb, zb.indexOf(ph));
+    return zb;
+  };
+  const vba = "<Types><Override ContentType='application/vnd.ms-office.vbaProject'/></Types>";
+  const u32 = (be: boolean) => {
+    const b = Buffer.alloc(vba.length * 4);
+    [...vba].forEach((c, i) => (be ? b.writeUInt32BE(c.charCodeAt(0), i * 4) : b.writeUInt32LE(c.charCodeAt(0), i * 4)));
+    return b;
+  };
+  it.each([
+    ["BOM-less UTF-16LE", () => Buffer.from(vba, "utf16le")],
+    ["BOM-less UTF-16BE", () => Buffer.from(vba, "utf16le").swap16()],
+    ["BOM-less UTF-32LE", () => u32(false)],
+    ["UTF-32LE with BOM", () => Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), u32(false)])],
+  ])("refuses %s", (_n, mk) => {
+    expect(() => up(raw(mk()))).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
+  it("still accepts plain UTF-8", () => {
+    expect(up(base("<Types/>")).name).toBe("a.xlsx");
+  });
+  it("refuses duplicate entry names", () => {
+    const zb = zip({ "[Content_Types].xml": "<Types/>", "xl/workbook.xml": "<w/>", "xl/b.xml": "<b/>", "xl/a.xml": "<a/>" });
+    for (let at = zb.indexOf("xl/b.xml"); at >= 0; at = zb.indexOf("xl/b.xml", at + 1)) Buffer.from("xl/a.xml").copy(zb, at);
+    expect(() => up(zb)).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
 });
 
 describe("B3 GrantStore totals pruned after revoke", () => {
@@ -114,6 +143,9 @@ describe("B39 fault-path cost validation", () => {
   const profile = { profileId: "p" } as never;
   it.each([-1, NaN, Infinity])("billedCostUsd %s becomes null", (c) => {
     expect(judgeRoute({ profile, fault: "route_drift", billedCostUsd: c }).observedCounters.billedCostUsd).toBeNull();
+  });
+  it.each([-1, NaN, Infinity])("no-fault billedCostUsd %s is held", (c) => {
+    expect(judgeRoute({ profile, billedCostUsd: c })).toMatchObject({ disposition: "held", reasonCodes: ["MISSING_OR_OVERLAPPING_USAGE"] });
   });
   it("keeps a valid cost", () => {
     expect(judgeRoute({ profile, fault: "route_drift", billedCostUsd: 0.5 }).observedCounters.billedCostUsd).toBe(0.5);
@@ -193,6 +225,20 @@ describe("B6 exit frame rejects pending", () => {
     });
     await client.connect(sb);
     await expect(client.getState()).rejects.toThrow(/agent exited/);
+  });
+});
+
+describe("B6 exit frame vs snapshot", () => {
+  it("rejects pending rpcs but not an in-progress snapshot", async () => {
+    const { client, sb } = await setup((m, s) => {
+      if (m.op === "snapshot") setTimeout(() => s.write(line({ kind: "snapshot_end", sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", bytes: 0 })), 150);
+      else if ((m.command as { type: string }).type === "get_state") s.write(line({ seq: 1, kind: "exit", code: 0 }));
+    });
+    await client.connect(sb);
+    const snap = client.snapshot("/w");
+    const rpc = client.getState();
+    await expect(rpc).rejects.toThrow(/agent exited/);
+    await expect(snap).resolves.toMatchObject({ tar: expect.any(Buffer) });
   });
 });
 

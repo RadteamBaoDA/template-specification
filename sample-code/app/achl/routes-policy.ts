@@ -53,7 +53,7 @@ const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFi
 export function judgeRoute(input: { profile: RouteProfile; fault?: RouteFault; billedCostUsd?: number | null; [k: string]: unknown }): RouteReply {
   const modelUsed = input.profile.profileId;
   if (!input.fault) {
-    const cost = typeof input.billedCostUsd === "number" && Number.isFinite(input.billedCostUsd) ? input.billedCostUsd : null;
+    const cost = nonNeg(input.billedCostUsd) ? input.billedCostUsd : null;
     if (cost === null) return { status: "blocked", disposition: "held", reasonCodes: ["MISSING_OR_OVERLAPPING_USAGE"], modelUsed, observedCounters: { billedCostUsd: null } };
     return { status: "ok", disposition: "eligible", reasonCodes: ["ROUTE_OK"], modelUsed, observedCounters: { billedCostUsd: cost } };
   }

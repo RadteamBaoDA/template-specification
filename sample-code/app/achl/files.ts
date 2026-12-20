@@ -97,6 +97,7 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
     uncompressed += b.readUInt32LE(off + 24);
     if (off + 46 + nameLen > b.length) throw new Error("bad central directory");
     const name = b.subarray(off + 46, off + 46 + nameLen).toString("utf8");
+    if (at.has(name)) throw new Error("duplicate entry");
     names.push(name);
     at.set(name, { local: b.readUInt32LE(off + 42), method: b.readUInt16LE(off + 10), csize: b.readUInt32LE(off + 20), size: b.readUInt32LE(off + 24) });
     off += 46 + nameLen + extraLen + commentLen;
@@ -111,9 +112,12 @@ const MACRO_TYPES = /macroEnabled|vbaProject|activeX/i;
 // UTF-16 (BOM) and numeric character references would otherwise hide a macro type from MACRO_TYPES.
 function decodeXml(b: Buffer): string {
   let t: string;
+  // UTF-32 BOMs (FF FE 00 00 / 00 00 FE FF): not decodable here, fail closed
+  if ((b[0] === 0xff && b[1] === 0xfe && b[2] === 0 && b[3] === 0) || (b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff)) throw new Error("utf32");
   if (b[0] === 0xff && b[1] === 0xfe) t = b.subarray(2).toString("utf16le");
   else if (b[0] === 0xfe && b[1] === 0xff) t = Buffer.from(b.subarray(2)).swap16().toString("utf16le");
   else t = b.toString("utf8");
+  if (t.includes("\0")) throw new Error("bom-less utf16/utf32"); // NULs between letters would hide MACRO_TYPES
   const ch = (n: number) => (n <= 0x10ffff ? String.fromCodePoint(n) : "");
   return t.replace(/&#x([0-9a-f]+);/gi, (_, h) => ch(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => ch(Number(d)));
 }

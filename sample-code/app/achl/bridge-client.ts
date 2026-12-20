@@ -149,11 +149,11 @@ export class BridgeClient {
     this.sock?.destroy();
   }
 
-  private failPending(e: Error) {
+  private failPending(e: Error, snapToo = true) {
     const p = this.pending;
     this.pending = [];
     p.forEach((x) => x.reject(e));
-    if (this.snap) {
+    if (snapToo && this.snap) {
       this.snap.reject(e);
       this.snap = null;
     }
@@ -182,7 +182,7 @@ export class BridgeClient {
         this.ackedSeq = seq;
         if (f.kind === "exit") {
           this.exited = true;
-          this.failPending(new Error("agent exited"));
+          this.failPending(new Error("agent exited"), false); // a workspace snapshot does not depend on the child
           return this.push({ kind: "exit", code: (f.code as number | null) ?? null });
         }
         return this.onChildLine(String(f.line));
