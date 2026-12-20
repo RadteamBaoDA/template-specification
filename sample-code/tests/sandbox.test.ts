@@ -129,6 +129,12 @@ describe("SandboxClient.create", () => {
     expect(log.closedHandles).toBe(1);
   });
 
+  it("requests bootstrap.execd.isolation so uid 1000 can create the tool network namespace", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).create("run-1", new AbortController().signal);
+    expect(log.created[0].extensions).toEqual({ "bootstrap.execd.isolation": "enable" });
+  });
+
   it("maps a timeout after the request was sent to AmbiguousCreateError", async () => {
     const { sdk } = fakeSdk({ createError: new Error("socket timeout") });
     await expect(makeClient(sdk).create("run-1", new AbortController().signal)).rejects.toBeInstanceOf(
@@ -218,6 +224,15 @@ describe("SandboxClient.provision", () => {
     await makeClient(sdk).provision("sbx-1", provisionOpts(ac.signal));
     const serve = log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent");
     expect(serve?.signal).toBe(ac.signal);
+  });
+
+  it("runs every agent tool command in its own empty network namespace (execd unreachable)", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).provision("sbx-1", provisionOpts());
+    const serve = log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent");
+    const i = serve?.cmd.indexOf("--client-wrapper") ?? -1;
+    expect(i).toBeGreaterThan(0);
+    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh");
   });
 
   it("starts wss-serve as uid 1000 with the bearer only in envs, never in the command", async () => {

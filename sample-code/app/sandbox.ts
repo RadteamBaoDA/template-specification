@@ -276,6 +276,11 @@ const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
+// Agent tool subprocesses (bash, hooks, stdio MCP) run as `<wrapper> <program> <args>`: own user+network namespace, only a fresh
+// loopback, so execd (127.0.0.1:44772, unauthenticated, same uid) is unreachable from them. The agent process itself keeps the network.
+// netns-exec.sh (same file as the checker's) fails closed: if the namespace or the seccomp filter cannot be set up the command never runs.
+// Split on whitespace by wss-serve, so no argument may contain a space.
+const TOOL_NETNS_WRAPPER = "/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh";
 const ACHL_DIR = "/achl";
 const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
 const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside /achl (agent-owned, created at image build time)
@@ -317,6 +322,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
           timeoutSeconds: TTL_SECONDS,
           signal,
           skipHealthCheck: true,
+          extensions: { "bootstrap.execd.isolation": "enable" }, // lets uid 1000 create the tool netns below (see TOOL_NETNS_WRAPPER)
         });
       } catch (e) {
         if (isClientRejection(e)) throw new Error(`sandbox create rejected: ${(e as Error).message}`);
@@ -354,6 +360,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
               "--tls-key", paths.key,
               "--token-file", paths.token,
               "--cwd", WORKSPACE,
+              "--client-wrapper", TOOL_NETNS_WRAPPER,
               "--adaptive", "auto",
               "--tools", [
                 "read", "write", "edit", "grep", "find", "ls", "bash", "shell_output", "shell_kill",
