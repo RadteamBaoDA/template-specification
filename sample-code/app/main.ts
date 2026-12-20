@@ -184,7 +184,7 @@ export function startServers(
     // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
     if (achlDb) applyPersistedEmergency(achlDb, settings);
     let envSeeded = false; // AGENT_MODELS: with ACHL on, seeded after the catalog (routes, editor role, budget need it); otherwise providers only
-    // Seeds run before anything listens, so a throw here leaves no port bound.
+    // Every seed runs before anything listens, so a throw here leaves no port bound.
     // A persisted emergency (set from the admin UI before this restart) stops the boot-time writers too: the seeds already
     // exist from the earlier boot that set the switch, and the timers below idle until an approver turns ACHL back on.
     if (achlDb && envEnabled && settings.achlEnabled) {
@@ -195,6 +195,8 @@ export function startServers(
       seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
       achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     }
+    // Providers-only seed (ACHL off, or a persisted emergency): still before anything listens.
+    if (!envSeeded) seedEnvModels(store, null, settings);
     const app = createApp(settings, store, {
       startRun: (id) => lifecycle.startRun(id),
       // Verified runs are driven by the one-shot, not by RunLifecycle.
@@ -266,7 +268,6 @@ export function startServers(
         clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
       });
     }
-    if (!envSeeded) seedEnvModels(store, null, settings);
     const live = isLive ?? ((runId: string) => isLiveRun(store, runId) || (oneshot?.isLive(runId) ?? false));
     servers.push(createProxy({ store, grants, isLive: live, fetch, policy: achlPolicy(achlDb, settings) }).listen(settings.proxyPort, settings.proxyHost));
     // The learner's API: loopback only, and only when ACHL is on and a learner token is configured.

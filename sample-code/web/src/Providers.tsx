@@ -69,7 +69,7 @@ export function Providers({ providers, loading, loadError, onReload, onSaved }: 
       <ul className="list">
         {providers.map((p) => {
           // Seeded from AGENT_MODELS: the server refuses edits and deletes, so the controls are not offered.
-          const envManaged = (p as Provider & { envManaged?: boolean }).envManaged === true;
+          const envManaged = p.envManaged;
           return (
           <li key={p.id} className="card">
             <div>

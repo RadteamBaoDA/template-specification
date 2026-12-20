@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
+import { Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +37,14 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
+async function freePort(): Promise<number> {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await new Promise<void>((r) => probe.once("listening", () => r()));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((r) => probe.close(() => r()));
+  return port;
+}
+
 // ---- B19: a failing schema setup must not leak the open handle ------------------------------------------------------
 describe("B19 openAchlDb closes the handle when setup throws", () => {
   it("closes the connection once and rethrows", () => {
@@ -67,6 +76,33 @@ describe("B20 startServers cleans up on a boot throw", () => {
       thresholdProfile: "local", achlImage: "agent-sample-achl:local", checkerImage: "chk", dataDir,
     };
     expect(() => startServers(settings, new GrantStore(), undefined, { sandbox: fakeSandbox() })).toThrow();
+    const again = createServer();
+    await new Promise<void>((resolve, reject) => {
+      again.once("error", reject);
+      again.listen(mgmtPort, "127.0.0.1", () => resolve());
+    });
+    await new Promise<void>((r) => again.close(() => r()));
+  });
+});
+
+describe("B20 startServers cleans up when a step after listen throws", () => {
+  it("closes the bound management listener and the store, leaving the port free", async () => {
+    const dir = tempDir();
+    const mgmtPort = await freePort();
+    const settings: Settings = {
+      operatorToken: randomBytes(32).toString("hex"), masterKey: randomBytes(32), dbPath: join(dir, "t.sqlite"), allowedBaseUrls: [ALLOWED_URL], trustedLocalUrls: [],
+      proxyHost: "127.0.0.1", proxyPort: 0, mgmtPort, mgmtProbeExtra: [], openSandboxDomain: "127.0.0.1:8080", openSandboxProtocol: "http",
+      sandboxImage: "img", proxyPublicUrl: "http://host.docker.internal:8788/v1", achlEnabled: true, learnerPort: 0, learnerToken: null,
+      thresholdProfile: "local", achlImage: "agent-sample-achl:local", checkerImage: "chk", dataDir: dir,
+    };
+    // wireGrantUsage assigns grants.onUsage after the management listener is bound: make that assignment throw.
+    const grants = new GrantStore();
+    Object.defineProperty(grants, "onUsage", { set() { throw new Error("boom after listen"); } });
+    const serverClose = vi.spyOn(HttpServer.prototype, "close");
+    const storeClose = vi.spyOn(ProviderStore.prototype, "close");
+    expect(() => startServers(settings, grants, undefined, { sandbox: fakeSandbox() })).toThrow("boom after listen");
+    expect(serverClose).toHaveBeenCalled();
+    expect(storeClose).toHaveBeenCalledTimes(1);
     const again = createServer();
     await new Promise<void>((resolve, reject) => {
       again.once("error", reject);
@@ -126,6 +162,20 @@ describe("B21 one-shot deliverables", () => {
     const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
     const big = Buffer.alloc(2 * 1024 * 1024, 0xff); // binary, over the 1 MiB deliverable cap
     const bridge = new ScriptedBridge([{ lines: [END], files: { "a.bin": big, "b.txt": "hello\n" } }]);
+    const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({
+      fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1",
+    });
+    expect(Object.keys(r.deliverables)).toEqual(["b.txt"]);
+    expect(r.omittedDeliverables).toBe(1);
+  });
+});
+
+describe("B21 over-cap deliverable", () => {
+  it("a text file over the cap is counted as omitted and later files are still delivered", async () => {
+    const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+    const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+    const huge = Buffer.from("x".repeat(1024 * 1024 + 1), "utf8"); // valid UTF-8, one byte over the 1 MiB cap
+    const bridge = new ScriptedBridge([{ lines: [END], files: { "a.txt": huge, "b.txt": "hello\n" } }]);
     const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({
       fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1",
     });

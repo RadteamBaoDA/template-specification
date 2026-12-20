@@ -16,6 +16,8 @@ export interface Provider {
   baseUrl: string;
   model: string;
   hasKey: boolean;
+  /** True when the row is seeded from AGENT_MODELS: the server refuses edit and delete. */
+  envManaged: boolean;
 }
 
 export interface ProviderInput {

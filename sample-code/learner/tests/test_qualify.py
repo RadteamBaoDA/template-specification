@@ -296,6 +296,51 @@ class InputShapeTests(unittest.TestCase):
         self.assertEqual(out["decision"], "hold")
         self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
 
+    def test_non_dict_input_holds_as_invalid_input(self):
+        for bad in (None, ["policy"], "policy", 7):
+            with self.subTest(inp=bad):
+                out = decide_evidence(bad)
+                self.assertEqual(out["decision"], "hold")
+                self.assertFalse(out["policyValid"])
+                self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+
+    def test_non_iterable_or_unhashable_group_lists_hold_as_invalid_input(self):
+        for over in ({"devGroups": 5},
+                     {"holdoutGroups": [["h1"]]},
+                     {"policy": {"version": "d5-v1", "allowedFallbackReasons": [{"x": 1}]}}):
+            with self.subTest(over=over):
+                out = decide_evidence(_base(**over))
+                self.assertEqual(out["decision"], "hold")
+                self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+
+    def test_non_finite_retry_values_hold_as_invalid_input(self):
+        inf, nan = float("inf"), float("nan")
+        cases = (
+            _base(externalHistory=[{"status": "INFRA_ERROR", "retryCount": inf}]),
+            _base(externalHistory=[{"status": "INFRA_ERROR", "retryCount": nan}]),
+            _base(policy={"version": "d5-v1", "retryLimit": inf},
+                  externalHistory=[{"status": "INFRA_ERROR", "retryCount": 0}]),
+        )
+        for inp in cases:
+            with self.subTest(inp=inp):
+                out = decide_evidence(inp)
+                self.assertEqual(out["decision"], "hold")
+                self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+
+    def test_malformed_bootstrap_holds_without_crash(self):
+        out = decide_evidence(_base(internal={"L0": "PASS", "L1": "PASS", "L2": "PASS",
+                                              "L2Bootstrap": "x"}))
+        self.assertEqual(out["reasonCodes"], ["INVALID_INPUT"])
+        p = _example()
+        p["tasks"][0] = 1  # non-dict task
+        self.assertEqual(paired_bootstrap(p)["reason"], "INVALID_PARAMETERS")
+        p = _example()
+        p["tasks"][0]["domain"] = ["web"]  # unhashable domain
+        self.assertEqual(paired_bootstrap(p)["reason"], "INVALID_PARAMETERS")
+        p = _example()
+        p["registeredDomains"] = [["web"]]
+        self.assertEqual(paired_bootstrap(p)["reason"], "INVALID_PARAMETERS")
+
     def test_empty_external_status_is_missing_not_unknown(self):
         out = decide_evidence(_base(externalHistory=[{"status": ""}]))
         self.assertEqual(out["reasonCodes"], ["MISSING_EXTERNAL_STATE"])
