@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import type { Settings } from "../config.js";
 import { ApiError } from "../store.js";
-import { remaining } from "./budget.js";
+import { MICRO, remaining } from "./budget.js";
 import { nowMs } from "./db.js";
 import { FAMILIES, SEED_CATALOG } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
@@ -37,7 +37,6 @@ export interface InternalApiDeps {
   clock?: () => number;
 }
 
-const MICRO = 1_000_000;
 const MAX_ITEMS = 20;
 const MAX_ITEM_CHARS = 64 * 1024;
 const MAX_MISSION_CHARS = 200_000;

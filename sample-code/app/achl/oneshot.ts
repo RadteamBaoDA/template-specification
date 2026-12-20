@@ -8,6 +8,7 @@ import type { GrantPurpose, GrantStore } from "../proxy.js";
 import { STARTUP_MS, TOTAL_MS } from "../runs.js";
 import { AmbiguousCreateError, type RunSandbox, type SandboxClient } from "../sandbox.js";
 import type { CleanupReason, ProviderStore } from "../store.js";
+import { usdFor } from "./budget.js";
 import { BridgeClient, type AchlMetrics, type BridgeEvent } from "./bridge-client.js";
 import { evaluate, type CheckerOutput, type CheckerSandbox, type ScanResult, type Verdict } from "./checker.js";
 import { nowMs, tx } from "./db.js";
@@ -652,11 +653,7 @@ export class OneShot {
   }
 
   private chargeOf(providerId: string, revision: string, u: Usage): number | null {
-    if (!u.known) return null;
-    const p = this.deps.db
-      .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ? LIMIT 1")
-      .get(SEED_SCOPE, providerId, Number(revision)) as { i: number; o: number } | undefined;
-    return p ? (u.input * p.i + u.output * p.o) / 1_000_000 : null;
+    return usdFor(this.deps.db, SEED_SCOPE, providerId, Number(revision), u);
   }
 
   // Package directory -> files to upload and catalog entries (the assignment's trust anchor).

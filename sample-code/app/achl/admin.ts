@@ -6,7 +6,7 @@ import { ApiError } from "../store.js";
 import { nowMs, tx } from "./db.js";
 import { FAMILIES, CHECK_CODES, type Family, type FixtureTask } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
-import { setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
+import { MICRO, setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
 import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
@@ -459,7 +459,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const unreconciled = db
       .prepare("SELECT study_id AS studyId, COUNT(*) AS n FROM achl_charge_unknown u WHERE u.scope = ? AND NOT EXISTS (SELECT 1 FROM achl_charge_reconcile r WHERE r.unknown_id = u.id) GROUP BY study_id ORDER BY study_id")
       .all(SEED_SCOPE);
-    res.json({ limitUsd: ceil ? ceil.ceiling_micro / 1_000_000 : null, spentUsd: spent / 1_000_000, unreconciled });
+    res.json({ limitUsd: ceil ? ceil.ceiling_micro / MICRO : null, spentUsd: spent / MICRO, unreconciled });
   });
 
   // Reconciles a study's unknown charges: `usd` is the real cost, or null to write them off without a charge.
