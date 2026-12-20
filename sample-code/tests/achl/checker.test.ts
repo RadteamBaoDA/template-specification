@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -571,10 +571,30 @@ describe("round 2 hardening", () => {
     expect(m.SCAN_TIMEOUT_MS).toBeLessThanOrEqual(20_000);
     expect(m.RUNNER_TIMEOUT_MS_DEFAULT).toBeLessThanOrEqual(30_000);
     expect(m.SCAN_TIMEOUT_MS).toBeLessThanOrEqual(CHECKER_BUDGET.scan);
+    expect(m.CODE_PHASE_TIMEOUT_MS).toBeLessThanOrEqual(CHECKER_BUDGET.code);
     expect(m.RUNNER_TIMEOUT_MS_DEFAULT).toBeLessThanOrEqual(CHECKER_BUDGET.run);
-    const worst = CHECKER_BUDGET.create + CHECKER_BUDGET.ready + CHECKER_BUDGET.probe + CHECKER_BUDGET.io + CHECKER_BUDGET.scan + CHECKER_BUDGET.run;
+    const worst = CHECKER_BUDGET.create + CHECKER_BUDGET.ready + CHECKER_BUDGET.probe + CHECKER_BUDGET.io + CHECKER_BUDGET.scan + CHECKER_BUDGET.run + CHECKER_BUDGET.code;
     expect(worst + 10_000).toBeLessThanOrEqual(CHECKER_BUDGET.total);
     expect(CHECKER_BUDGET.total).toBe(120_000);
+  });
+
+  it("E: runCodePhase fills the first occurrence of each code check, keeps a duplicate, and refuses misaligned results", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    const dir = tempDir();
+    writeFileSync(join(dir, "checks.mjs"), 'export const CODE_CHECK_IDS = new Set(["code.tests"]);\nexport const runCodeCheck = async () => ({ verdict: "pass", errorCode: null });\n');
+    const checkDir = tempDir();
+    writeFileSync(join(checkDir, "snapshot.tar"), snapshotOf({ "a.txt": "x" }));
+    const input = { requiredChecks: ["code.boundary", "code.tests", "code.tests"], template: { t: 1 } };
+    const base = () => ({ results: [{ checkId: "code.boundary", verdict: "pass", errorCode: null }, { checkId: "code.tests", verdict: "unavailable", errorCode: null }, { checkId: "code.tests", verdict: "fail", errorCode: "DUPLICATE_CHECK_ID" }], limitations: [] });
+    const out = await m.runCodePhase(base(), input, false, dir, checkDir);
+    expect(out.results.map((r: { verdict: string }) => r.verdict)).toEqual(["pass", "pass", "fail"]);
+    expect(out.results[2].errorCode).toBe("DUPLICATE_CHECK_ID");
+    expect(existsSync(join(checkDir, "code"))).toBe(false);
+    const bad = base();
+    bad.results[1]!.checkId = "code.other";
+    expect(await m.runCodePhase(bad, input, false, dir, checkDir)).toBeNull();
+    const expired = await m.runCodePhase(base(), input, false, dir, checkDir, -1);
+    expect(expired.results[1]).toEqual({ checkId: "code.tests", verdict: "unavailable", errorCode: null });
   });
 
   it("H-4: readiness wait uses the budget", async () => {

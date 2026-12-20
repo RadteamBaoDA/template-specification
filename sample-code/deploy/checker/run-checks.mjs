@@ -2,6 +2,10 @@
 // snapshot with no links, runs the scan FIRST (before any untrusted code runs), then runs the pinned checks in
 // checks-runner.mjs as uid 1000 in its own process group, and prints ONE JSON line on stdout. The runner's result
 // is accepted only on exit code 0 with exactly one valid line; anything else makes every required check unavailable.
+// As root the runner DEFERS code.tests / code.tests_workspace (ACHL_DEFER_CODE_TESTS=1: placeholder verdicts); after the runner exits
+// and uid 1000 is swept, runCodePhase re-extracts a pristine tree from the root-owned snapshot.tar and runs each code check in this
+// (root) process via checks.runCodeCheck: a trusted test host (uid 1000) and a separate code host (CODE_UID), each in its own
+// user+network namespace, so the code under test can never write the verdict (see runIsolatedNodeTests in checks.mjs).
 // Env overrides (CHECK_DIR, CHECKER_DIR, CHECKER_SCAN_PY, CHECKER_PYTHON, CHECKER_RUNNER_TIMEOUT_MS) exist only for
 // local fake-sandbox tests; without root the uid drop is skipped.
 import { spawn, spawnSync } from "node:child_process";
@@ -15,7 +19,7 @@ const CHECK_DIR = process.env.CHECK_DIR || "/check";
 const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
 const SCAN_PY = process.env.CHECKER_SCAN_PY || path.join(CHECKER_DIR, "scan.py");
 const PYTHON = process.env.CHECKER_PYTHON || "python3";
-// Budget: the host allows 120 s for the whole run (see CHECKER_BUDGET in app/sandbox.ts); scan 15 s + runner 30 s here.
+// Budget: the host allows 120 s for the whole run (see CHECKER_BUDGET in app/sandbox.ts); scan 15 s + runner 30 s + code phase 10 s here.
 // Same rule as assertNodeMajor in app/config.ts (the checker image is node:24; a different node must not run the checks).
 export function assertNodeMajor(version = process.versions.node, min = 24) {
   if (!(Number(version.split(".")[0]) >= min)) throw new Error(`Node ${min} or newer is required (running ${version})`);
@@ -23,6 +27,8 @@ export function assertNodeMajor(version = process.versions.node, min = 24) {
 
 export const SCAN_TIMEOUT_MS = 15_000;
 export const RUNNER_TIMEOUT_MS_DEFAULT = 30_000;
+export const CODE_PHASE_TIMEOUT_MS = 10_000; // every code check of one run together; <= CHECKER_BUDGET.code
+export const CODE_UID = 1002; // code under test (code.tests*): its own uid, distinct from UNPRIVILEGED (test host) and SCAN_UID
 const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNER_TIMEOUT_MS_DEFAULT;
 const RUNNER_MAX_STDOUT = 4 * 1024 * 1024;
 const RUNNER_PATH = fileURLToPath(new URL("./checks-runner.mjs", import.meta.url));
@@ -33,6 +39,9 @@ export const netnsPrefix = (uid) => ["/usr/bin/setpriv", `--reuid=${uid}`, `--re
 // The scan reads untrusted files, so it runs as its own uid: it cannot signal or ptrace the root run-checks or the
 // uid-1000 runner, and cannot write the root-owned /check.
 export const SCAN_UID = 1001;
+export function codeIsolation(netns) {
+  return { prefix: netns ? netnsPrefix : undefined, testUid: UNPRIVILEGED, codeUid: CODE_UID, afterRun: () => { sweepUid(CODE_UID); sweepUid(UNPRIVILEGED); } };
+}
 const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
 const VERDICTS = ["pass", "fail", "unavailable"];
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -193,7 +202,7 @@ function killUntrusted(pid) {
 // requests a seccomp/apparmor-unconfined sandbox at creation so that is allowed), so the in-sandbox execd on 127.0.0.1 is
 // unreachable. netns-exec.sh brings lo up and drops all capabilities; if that fails the runner never runs and every check is
 // unavailable (fail closed).
-export function runUntrusted(outDir, execPath = process.execPath, netns = false) {
+export function runUntrusted(outDir, execPath = process.execPath, netns = false, defer = false) {
   return new Promise((resolve) => {
     const useNetns = netns && isRoot;
     const drop = isRoot && !useNetns ? { uid: UNPRIVILEGED, gid: UNPRIVILEGED } : {};
@@ -205,7 +214,7 @@ export function runUntrusted(outDir, execPath = process.execPath, netns = false)
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
       cwd: outDir,
-      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs") },
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs"), ...(defer ? { ACHL_DEFER_CODE_TESTS: "1" } : {}) },
     });
     const chunks = [];
     let size = 0;
@@ -260,6 +269,36 @@ function validRunnerResult(line) {
   }
 }
 
+// Fills the deferred code.tests / code.tests_workspace results of `ok` (see header). null = results do not line up: all unavailable.
+// First occurrence of an id only (a duplicate keeps the runner's DUPLICATE_CHECK_ID); a throw makes every code check unavailable.
+export async function runCodePhase(ok, input, netns, checksDir = CHECKER_DIR, checkDir = CHECK_DIR, timeoutMs = CODE_PHASE_TIMEOUT_MS) {
+  const required = input.requiredChecks;
+  if (ok.results.length !== required.length || ok.results.some((r, i) => r.checkId !== required[i])) return null;
+  const checks = await import(pathToFileURL(path.join(checksDir, "checks.mjs")).href);
+  if (typeof checks.runCodeCheck !== "function") return ok; // fake checkers in tests
+  const dir = path.join(checkDir, "code");
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { mode: 0o700 });
+    extractTar(path.join(checkDir, "snapshot.tar"), dir); // pristine: /check/out was writable by uid 1000
+    const deadline = Date.now() + timeoutMs;
+    for (let i = 0; i < required.length; i++) {
+      const id = required[i];
+      if (!checks.CODE_CHECK_IDS.has(id) || required.indexOf(id) !== i) continue;
+      const remaining = deadline - Date.now();
+      const v = remaining <= 0 ? { verdict: "unavailable", errorCode: null } : await checks.runCodeCheck(id, input.template ?? {}, dir, { ...codeIsolation(netns), timeoutMs: remaining });
+      ok.results[i] = { checkId: id, verdict: VERDICTS.includes(v?.verdict) ? v.verdict : "unavailable", errorCode: typeof v?.errorCode === "string" ? v.errorCode : null };
+    }
+  } catch {
+    required.forEach((id, i) => {
+      if (checks.CODE_CHECK_IDS.has(id) && required.indexOf(id) === i) ok.results[i] = { checkId: id, verdict: "unavailable", errorCode: null };
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return ok;
+}
+
 async function main() {
   assertNodeMajor();
   const input = JSON.parse(fs.readFileSync(path.join(CHECK_DIR, "input.json"), "utf8"));
@@ -279,8 +318,10 @@ async function main() {
   // checks.mjs imports checks-web.mjs from the same directory: the digest covers both files.
   const webPath = path.join(CHECKER_DIR, "checks-web.mjs");
   const checksBytes = Buffer.concat([fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs")), ...(fs.existsSync(webPath) ? [fs.readFileSync(webPath)] : [])]);
-  const line = await runUntrusted(outDir, process.execPath, netns);
-  const ok = line === null ? null : validRunnerResult(line);
+  const defer = isRoot; // only root can give the code host its own uid
+  const line = await runUntrusted(outDir, process.execPath, netns, defer);
+  let ok = line === null ? null : validRunnerResult(line);
+  if (ok && defer) ok = await runCodePhase(ok, input, netns);
   const { results, limitations } = ok ?? {
     results: input.requiredChecks.map((checkId) => ({ checkId, verdict: "unavailable", errorCode: null })),
     limitations: ["checks runner did not produce a trusted result"],
