@@ -4038,8 +4038,15 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                             && !exhausted
                             && problem.repairable()
                             && stats.verification_calls < limit
-                            && draft.is_empty()
+                            && (draft.is_empty()
+                                || !self
+                                    .config
+                                    .max_turns
+                                    .is_some_and(|m| self.turn_count_this_run + 3 > m))
                         {
+                            if !draft.is_empty() {
+                                self.activity.draft = Some(draft);
+                            }
                             self.repair_pending = Some(problem.hint());
                             self.emit(plan.progress("repair"))?;
                             return Ok(Decision::Default);

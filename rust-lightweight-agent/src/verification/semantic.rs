@@ -220,18 +220,21 @@ impl Review {
                 return Err(Failure::at(code, id));
             }
         }
-        if stats.verification_calls >= limit {
-            return Err(Failure::global("VERIFICATION_BUDGET"));
+        // Bounded groups: each review call sees at most 16 claims; every group must pass.
+        for (n, group) in claims.chunks(16).enumerate() {
+            if stats.verification_calls >= limit {
+                return Err(Failure::global("VERIFICATION_BUDGET"));
+            }
+            stats.verification_calls += 1;
+            let report=aux.ask::<Report>(REVIEW,serde_json::json!({"requirements":requirements,"sources":self.sources,"claims":group}),stats).await.map_err(Failure::global)?;
+            assess(report, &self.sources, group.len(), requirements.len(), stats).map_err(|mut f| {
+                if f.code != "MISSING_REQUIREMENT" {
+                    f.index = f.index.map(|i| i + n * 16);
+                }
+                f
+            })?;
         }
-        stats.verification_calls += 1;
-        let report=aux.ask::<Report>(REVIEW,serde_json::json!({"requirements":requirements,"sources":self.sources,"claims":claims}),stats).await.map_err(Failure::global)?;
-        assess(
-            report,
-            &self.sources,
-            claims.len(),
-            requirements.len(),
-            stats,
-        )
+        Ok(())
     }
 }
 
