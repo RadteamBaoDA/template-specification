@@ -185,7 +185,13 @@ const CHILD_WALL: std::time::Duration = std::time::Duration::from_secs(30);
 /// timeout (kill on expiry). Any non-zero exit, signal, timeout, cap overrun or missing magic is an error, never
 /// partial text.
 #[cfg(unix)]
-fn run_bounded(mut cmd: std::process::Command, data: &[u8], cap: u64, wall: std::time::Duration) -> Result<String, String> {
+fn run_bounded(
+    mut cmd: std::process::Command,
+    data: &[u8],
+    cap: u64,
+    wall: std::time::Duration,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Instant;
@@ -221,11 +227,18 @@ fn run_bounded(mut cmd: std::process::Command, data: &[u8], cap: u64, wall: std:
     });
     let start = Instant::now();
     let status = loop {
-        if over.load(SeqCst) || start.elapsed() > wall {
+        if over.load(SeqCst) || cancel.is_cancelled() || start.elapsed() > wall {
             let _ = child.kill();
             let _ = child.wait();
             // Reader threads are detached: a grandchild could still hold the pipes open.
-            return Err(if over.load(SeqCst) { PDF_LIMIT_MSG } else { "PDF extraction timed out" }.into());
+            return Err(if over.load(SeqCst) {
+                PDF_LIMIT_MSG
+            } else if cancel.is_cancelled() {
+                "Operation aborted"
+            } else {
+                "PDF extraction timed out"
+            }
+            .into());
         }
         match child.try_wait().map_err(err)? {
             Some(s) => break s,
@@ -249,15 +262,23 @@ fn run_bounded(mut cmd: std::process::Command, data: &[u8], cap: u64, wall: std:
 }
 
 /// Extracts PDF text in a re-exec'd child of this binary with RLIMIT_AS / RLIMIT_CPU, a wall timeout and a capped
-/// stdout. `ACHL_PDF_EXE` overrides the helper binary in debug builds only (integration tests, where current_exe is
-/// the test harness); release builds always re-exec current_exe.
+/// stdout. Cancelling `cancel` kills the child.
 #[cfg(unix)]
-fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
+fn pdf_text_sandboxed(data: &[u8], cancel: &CancellationToken) -> Result<String, String> {
     use std::os::unix::process::CommandExt;
-    let exe = match std::env::var_os("ACHL_PDF_EXE") {
-        Some(p) if cfg!(debug_assertions) => p.into(),
-        _ => std::env::current_exe().map_err(err)?,
-    };
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut exe = std::env::current_exe().map_err(err)?;
+    // Debug builds only (no env mutation): under `cargo test` current_exe is `target/<profile>/deps/<harness>`, so
+    // use the agent binary cargo builds next to it. Release builds always re-exec current_exe.
+    #[cfg(debug_assertions)]
+    if exe.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "deps") {
+        let bin = exe.parent().and_then(|p| p.parent()).map(|p| {
+            p.join(format!("{}{}", env!("CARGO_PKG_NAME"), std::env::consts::EXE_SUFFIX))
+        });
+        if let Some(bin) = bin.filter(|b| b.is_file()) {
+            exe = bin;
+        }
+    }
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(CHILD_ARG).env_clear();
     // SAFETY: the closure only calls async-signal-safe setrlimit.
@@ -272,13 +293,13 @@ fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
             set(libc::RLIMIT_CPU, CHILD_CPU_SECS)
         });
     }
-    run_bounded(cmd, data, EXPANDED_LIMIT, CHILD_WALL)
+    run_bounded(cmd, data, EXPANDED_LIMIT, CHILD_WALL, cancel)
 }
 
 // ponytail: Windows dev builds keep the in-process (round-1 lopdf guard only) path, so xref-stream bombs and Form
 // XObject amplification are bounded only by the 8 MiB input cap. Upgrade: Job Object (see winjob.rs) child.
 #[cfg(not(unix))]
-fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
+fn pdf_text_sandboxed(data: &[u8], _cancel: &CancellationToken) -> Result<String, String> {
     pdf_text(data, EXPANDED_LIMIT)
 }
 
@@ -398,7 +419,7 @@ pub(super) fn execute(
     }
     match name {
         "pdf_extract" => {
-            let text = pdf_text_sandboxed(&load(ws, path)?)?;
+            let text = pdf_text_sandboxed(&load(ws, path)?, cancel)?;
             if text.trim().is_empty() {
                 return Err("No embedded PDF text found".into());
             }
@@ -547,10 +568,11 @@ mod tests {
     #[test]
     fn child_output_over_cap_is_killed() {
         let w = std::time::Duration::from_secs(10);
-        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; yes | head -c 5000000"), b"x", 1000, w).unwrap_err();
+        let c = CancellationToken::new();
+        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; yes | head -c 5000000"), b"x", 1000, w, &c).unwrap_err();
         assert_eq!(e, PDF_LIMIT_MSG);
         // Endless producer: must be killed, not drained.
-        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; exec yes"), b"x", 1000, w).unwrap_err();
+        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; exec yes"), b"x", 1000, w, &c).unwrap_err();
         assert_eq!(e, PDF_LIMIT_MSG);
     }
 
@@ -558,12 +580,24 @@ mod tests {
     #[test]
     fn child_ok_failure_timeout_and_bad_magic() {
         let w = std::time::Duration::from_secs(10);
-        assert_eq!(run_bounded(sh("printf 'ACHL-PDF-OK\\nhello'"), b"x", 1000, w).unwrap(), "hello");
-        assert_eq!(run_bounded(sh("echo nope >&2; exit 1"), b"x", 1000, w).unwrap_err(), "nope");
-        assert!(run_bounded(sh("printf 'ACHL-PDF-OK\\npartial'; kill -9 $$"), b"x", 1000, w).is_err());
-        assert!(run_bounded(sh("printf garbage"), b"x", 1000, w).is_err());
+        let c = CancellationToken::new();
+        assert_eq!(run_bounded(sh("printf 'ACHL-PDF-OK\\nhello'"), b"x", 1000, w, &c).unwrap(), "hello");
+        assert_eq!(run_bounded(sh("echo nope >&2; exit 1"), b"x", 1000, w, &c).unwrap_err(), "nope");
+        assert!(run_bounded(sh("printf 'ACHL-PDF-OK\\npartial'; kill -9 $$"), b"x", 1000, w, &c).is_err());
+        assert!(run_bounded(sh("printf garbage"), b"x", 1000, w, &c).is_err());
         let t = std::time::Instant::now();
-        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_millis(300)).unwrap_err();
+        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_millis(300), &c).unwrap_err();
         assert!(e.contains("timed out") && t.elapsed().as_secs() < 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_token_kills_the_child_promptly() {
+        let c = CancellationToken::new();
+        c.cancel();
+        let t = std::time::Instant::now();
+        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_secs(30), &c).unwrap_err();
+        assert_eq!(e, "Operation aborted");
+        assert!(t.elapsed().as_millis() < 200);
     }
 }
