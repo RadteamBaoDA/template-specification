@@ -84,6 +84,13 @@ describe("live-sandbox launcher boundary", () => {
     }
   }, 90_000);
 
+  it("AGENT_E2E_LOCAL_MODEL is gone: the default mode ignores it", async () => {
+    const missing = join(tmpdir(), `e2e-no-dist-${Date.now()}`);
+    const result = await runLauncher([], { AGENT_E2E_LOCAL_MODEL: "x", AGENT_E2E_WEB_DIST: missing }, 30_000);
+    expect(result.stderr).toMatch(/dist/i);
+    expect(result.stderr).not.toMatch(/local model/i);
+  }, 60_000);
+
   it("--model needs --live-sandbox, and an unknown model is refused before anything starts", async () => {
     const env = {
       AGENT_MODELS: "local",

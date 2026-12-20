@@ -4,7 +4,8 @@ export const OPERATOR_TOKEN = process.env.E2E_OPERATOR_TOKEN ?? "";
 export const PROVIDER_URL = process.env.E2E_PROVIDER_URL ?? "";
 export const ALLOWED_URL = process.env.E2E_ALLOWED_URL ?? "";
 
-if (!OPERATOR_TOKEN || !PROVIDER_URL || !ALLOWED_URL) {
+// Model mode runs against an env-seeded provider: no scripted provider or allowlisted fixture URL exists there.
+if (!OPERATOR_TOKEN || (process.env.E2E_RUN_MODE !== "model" && (!PROVIDER_URL || !ALLOWED_URL))) {
   throw new Error("Run these specs through scripts/e2e.ts; the E2E_* variables are missing.");
 }
 
