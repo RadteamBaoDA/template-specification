@@ -66,11 +66,12 @@ export interface LedgerCounts {
   assigned: number;
   verified: number;
   cancelled: number;
-  // Receipt-less runs whose lease lapsed or ended (killed, fenced, lost lease): operational, never a quality failure.
+  // Operational, never a quality failure: receipt-less runs whose lease lapsed or ended (killed, fenced, lost lease),
+  // and receipted launch/infra failures or timeouts.
   interrupted: number;
   failed: number;
   absent: number;
-  // Runs with a receipt (hence a projected bucket run), whatever their outcome. Defaults to verified + cancelled + failed.
+  // Runs with a receipt (hence a projected bucket run), whatever their outcome. tick reads it as `?? 0`.
   receipted?: number;
 }
 
@@ -404,8 +405,10 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
         tokenRatio: sig.tokenRatio,
         missingCheckDelta: sig.missingCheckDelta + (c.absent > 0 ? 1 : 0),
         monitoringMissing: sig.monitoringMissing,
-        candidateOpRate: c.assigned > 0 ? c.verified / c.assigned : 0,
-        stableOpRate: s.assigned > 0 ? s.verified / s.assigned : 0,
+        // In-flight (absent) runs are excluded from both arms: the candidate's freezes via missingCheckDelta, and a
+        // stable in-flight run must not lower the bar the candidate is measured against.
+        candidateOpRate: c.assigned - c.absent > 0 ? c.verified / (c.assigned - c.absent) : 0,
+        stableOpRate: s.assigned - s.absent > 0 ? s.verified / (s.assigned - s.absent) : 0,
       },
       profile,
     );

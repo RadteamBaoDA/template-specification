@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp, startServers, type Settings } from "../../app/main.js";
 import { GrantStore } from "../../app/proxy.js";
 import { ProviderStore } from "../../app/store.js";
-import { openAchlDb } from "../../app/achl/db.js";
+import { openAchlDb, tx } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { acquire, cancelHolder, release as releaseSlot } from "../../app/achl/learning-slot.js";
 import { resolveRelease, recordAssignment } from "../../app/achl/resolve.js";
@@ -275,6 +275,23 @@ describe("OW2 rollout quality gates (N-1, O-1, O-3)", () => {
     tick(db, NOW);
     expect(statusOf(db, cand)).toBe("canary");
   });
+  it("N-1: a stable in-flight (absent) run does not lower stable's operational rate", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    // Candidate 10 verified + 1 interrupted: op 10/11. Stable 10 verified + 1 in flight: 10/11 if absent counts in
+    // the denominator (candidate passes), 1.0 if it does not (candidate holds on the operational gate).
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, cand, "candidate", 1, null, NOW - HOUR, "dead");
+    withRun(db, "dead-0");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    runs(db, stable, "stable", 1, null, NOW - HOUR, "inflight");
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', 'inflight-0', 1, 1, 1, 'oneshot', ?, NULL)").run(NOW + HOUR);
+    bucket(db, cand, { ok: 10, at: NOW - HOUR });
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
   const withCode = (db: DatabaseSync, runId: string, outcome: string, code: string): void => {
     db.prepare("UPDATE achl_receipt SET outcome = ?, code = ? WHERE scope = 'local' AND run_id = ?").run(outcome, code, runId);
   };
@@ -315,21 +332,24 @@ describe("OW2 rollout quality gates (N-1, O-1, O-3)", () => {
     expect(evaluateStage(stageLive({ ...op, hoursAtStage: 168 }), "production")).toEqual({ disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" });
     expect(evaluateStage(stageLive({ candidateOpRate: 1, stableOpRate: 1 }), "production").disposition).toBe("stage_advance_eligible");
   });
-  it("I-2: 100 verified + 400 interrupted does not advance although its quality rate is 1.0", () => {
+  it("I-2: 100 verified + 100 interrupted does not advance although its quality rate is 1.0", () => {
     const db = openDb();
     const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
-    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
-    for (let i = 0; i < 400; i++) {
-      runs(db, cand, "candidate", 1, null, NOW - 20 * HOUR, `d${i}`);
-      withRun(db, `d${i}-0`);
-    }
-    runs(db, stable, "stable", 1000, "verified", NOW - 20 * HOUR, "s");
+    // One transaction for the seeding: ~1,200 autocommit inserts are fsync-bound and exceed the default timeout under load.
+    tx(db, () => {
+      runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+      for (let i = 0; i < 100; i++) {
+        runs(db, cand, "candidate", 1, null, NOW - 20 * HOUR, `d${i}`);
+        withRun(db, `d${i}-0`);
+      }
+      runs(db, stable, "stable", 1000, "verified", NOW - 20 * HOUR, "s");
+    });
     bucket(db, cand, { ok: 100 });
     bucket(db, stable, { ok: 1000 });
     tick(db, NOW);
     expect(dep(db).percent).toBe(5);
     expect(statusOf(db, cand)).toBe("canary");
-  }, 30_000);
+  });
   it("O-1: a candidate with no runs yet is not reverted against one stable run", () => {
     const db = openDb();
     const { stable, cand } = local(db);
