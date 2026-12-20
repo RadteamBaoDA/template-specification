@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { classify } from "./projector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -433,7 +434,13 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         touch(id); // heartbeat: a lapsed lease can be taken over by POST /studies, a live one is simply extended
         return { body: { ok: true } };
       }
-      if (status === "reproduced" && s.status !== "leased") throw new ApiError(409, "study_closed");
+      if (status === "reproduced") {
+        if (s.status !== "leased") throw new ApiError(409, "study_closed");
+        // The learner's claim is not evidence: the BE must have recorded a parent-arm rollout of a fixture tagged with the study code that returned it.
+        const codes = new Map(listFixtures(db, { status: "approved" }).map((f) => [f.id, f.codes as string[]]));
+        const rows = db.prepare("SELECT fixture_id, pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = 'parent' AND accepted = 0").all(SEED_SCOPE, id) as { fixture_id: string; pinned_identities: string }[];
+        if (!rows.some((r) => codes.get(r.fixture_id)?.includes(s.code) && (JSON.parse(r.pinned_identities) as { code?: string }).code === s.code)) throw new ApiError(409, "reproduction_unverified");
+      }
       db.prepare("UPDATE achl_study SET status = ?, lease_expires_at = ? WHERE scope = ? AND id = ? AND status IN ('leased', 'reproduced')").run(
         status as string,
         clock() + LEASE_MS,
@@ -479,6 +486,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       fixture_not_found: [404, "fixture_not_found"],
       template_not_found: [404, "template_not_found"],
       editor_failed: [502, "editor_failed"],
+      shutting_down: [503, "shutting_down"],
     };
     const k = known[m];
     throw k ? new ApiError(k[0], k[1]) : new ApiError(502, "run_failed");
@@ -517,10 +525,17 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   const holdoutVerdicts = (study: StudyRow, family: string, digest: string): { fixtureId: string; baseline: boolean; candidate: boolean }[] | null => {
     const ids = fixtureLists(family).holdout.map((f) => f.id);
     if (ids.length === 0 || digest === study.parent_digest) return null;
-    const latest = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0 ORDER BY attempt DESC LIMIT 1");
+    // Every attempt counts, never just the latest: the baseline passes if any attempt did, the candidate only if all did.
+    // A candidate that failed once where the baseline ever passed is a regression, however often it was retried.
+    const all = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0");
     const ok = (arm: string, fixtureId: string): boolean | null => {
-      const row = latest.get(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string } | undefined;
-      return row ? (JSON.parse(row.pinned_identities) as { code?: string }).code === "OK" : null;
+      const rows = all.all(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string }[];
+      if (rows.length === 0) return null;
+      // Only quality verdicts count: an attempt that ended in an infrastructure code (CAPACITY, TIMEOUT, ...) says nothing about the package.
+      const codes = rows.map((r) => (JSON.parse(r.pinned_identities) as { code?: string }).code ?? "UNKNOWN").filter((c) => c === "OK" || classify("failed", c).outcome === "failed");
+      if (codes.length === 0) return null;
+      const passed = codes.map((c) => c === "OK");
+      return arm === "parent" ? passed.some(Boolean) : passed.every(Boolean);
     };
     const out: { fixtureId: string; baseline: boolean; candidate: boolean }[] = [];
     for (const fixtureId of ids) {
@@ -711,7 +726,10 @@ export function createInternalApi(deps: InternalApiDeps): Express {
           if (pin.parentDigest !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
           if (pin.packageDigest !== digest) reasons.push("EVALUATION_MISMATCH");
         }
-        if (!holdoutVerdicts(study, ident.family, digest)) reasons.push("EVIDENCE_INCOMPLETE");
+        const served = holdoutVerdicts(study, ident.family, digest);
+        if (!served) reasons.push("EVIDENCE_INCOMPLETE");
+        // The learner's evidence block is not the authority: a pair the BE recorded as baseline-pass / candidate-fail is a regression.
+        else if (evidence.decision === "eligible" && served.some((v) => v.baseline && !v.candidate)) throw new ApiError(409, "server_regression");
       }
       if (parent.manifest.policy !== ident.policy) reasons.push("POLICY_MISMATCH");
       const gates = ["L0", "L1", "L2"].map((k) => suites[k]);

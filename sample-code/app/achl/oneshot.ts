@@ -221,11 +221,18 @@ export class OneShot {
     return this.active.has(runId);
   }
 
-  /** Process shutdown: halts every live run and waits (bounded) for each to release, so the database can close cleanly. */
+  private closing = false;
+
+  /** Process shutdown: halts every live run and waits (bounded) for each to release, so the database can close cleanly.
+   *  Work that was queued behind the learning slot starts halted or is refused, so nothing outlives the wait. */
   async shutdown(waitMs = 5_000): Promise<void> {
-    for (const id of [...this.active.keys()]) this.stop(id, "killed");
+    this.closing = true;
     const until = Date.now() + waitMs;
-    while (this.active.size > 0 && Date.now() < until) await new Promise<void>((r) => setTimeout(r, 25));
+    do {
+      for (const id of [...this.active.keys()]) this.stop(id, "killed");
+      if (this.active.size === 0) break;
+      await new Promise<void>((r) => setTimeout(r, 25));
+    } while (Date.now() < until);
   }
 
   /** Idempotent. Revokes the grant and aborts the agent now; the run's own flow deletes the sandbox, with no upload. */
@@ -553,6 +560,7 @@ export class OneShot {
   private serial<T>(fn: () => Promise<T>, guard?: () => void): Promise<T> {
     const { db } = this.deps;
     return queue(async () => {
+      if (this.closing) throw new Error("shutting_down");
       const holder = `oneshot-${randomUUID()}`;
       if (!acquire(db, holder, SLOT_LEASE_MS)) throw new Error("learning_slot_busy");
       try {
@@ -582,7 +590,7 @@ export class OneShot {
   private newCtx(runId: string): Ctx {
     const ctx = new Ctx(runId);
     this.active.set(runId, ctx);
-    const pre = this.stopBeforeStart.get(runId);
+    const pre = this.closing ? "killed" : this.stopBeforeStart.get(runId);
     if (pre) {
       this.stopBeforeStart.delete(runId);
       this.halt(ctx, { outcome: pre, code: pre === "killed" ? "KILLED" : "CANCELLED" });

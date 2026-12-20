@@ -93,6 +93,13 @@ export function achlAdminRouter(deps: AdminDeps): Router {
       else res.status(503).json({ error: "achl_disabled" });
     });
   }
+  // Under the runtime/persisted emergency switch nothing writes ("no writers") except the way back (re-enable), the
+  // rollback of a cell and the revocation of a catalog item.
+  router.use((req, res, next) => {
+    if (req.method === "GET" || !isEmergencyOff(db)) return next();
+    if (req.method === "POST" && /^\/(emergency|cells\/[^/]+\/rollback|items\/[^/]+\/revoke)$/.test(req.path)) return next();
+    res.status(423).json({ error: "emergency_off" });
+  });
   const now = (): number => nowMs();
 
   const revisionOf = (cell: string): number =>
@@ -465,15 +472,18 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (!gate(req, res, "configure", undefined)) return;
     const id = String(req.params.id);
     const usd = bodyOf(req).usd;
-    if (usd !== null && (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0)) throw new ApiError(422, "invalid_usd");
+    if (usd !== null && (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0 || usd > 10_000)) throw new ApiError(422, "invalid_usd");
     let n: number;
     try {
-      n = reconcileUnknown(db, id, usd);
+      n = tx(db, () => {
+        const done = reconcileUnknown(db, id, usd);
+        audit(db, { actor: "admin", reasons: ["CHARGE_RECONCILED"], digests: [id] });
+        return done;
+      });
     } catch (e) {
       if (e instanceof Error && e.message === "achl_unknown_study") throw new ApiError(404, "not_found");
       throw e;
     }
-    audit(db, { actor: "admin", reasons: ["CHARGE_RECONCILED"], digests: [id] });
     res.json({ id, reconciled: n });
   });
 
@@ -486,6 +496,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     tx(db, () => {
       revokeItem(db, id);
       revertDeployments(db);
+      audit(db, { actor: "admin", reasons: ["ITEM_REVOKED"], digests: [id] });
     });
     res.json({ id, status: "revoked" });
   });

@@ -72,3 +72,16 @@ def test_worker_reproduced_submits_candidate_and_evaluation(tmp_path):
         assert body["suiteResults"]["L3"] == "UNSUPPORTED_DOMAIN"
     finally:
         fake.stop()
+
+
+def test_worker_untagged_reproduction_is_unreproduced_not_failed(tmp_path):
+    untagged = [{k: v for k, v in f.items() if k != "codes"} for f in FIXTURES]
+    fake = FakeBE(token=TOKEN, study=STUDY, fixtures=untagged, fail_codes={"d1": "BAD_BOUNDARY"},
+                  triggers=[{"studyKey": "k1", "cellRef": "cell/1", "code": "BAD_BOUNDARY",
+                             "fixtureIds": ["d1"]}])
+    client = BeClient(fake.start(), TOKEN)
+    try:
+        assert worker.run_cycle(client, tmp_path) == "unreproduced"
+        assert fake.patches == ["unreproduced"]
+    finally:
+        fake.stop()
