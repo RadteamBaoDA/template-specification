@@ -384,13 +384,18 @@ async function checkWebAction(template, snapshotDir, env) {
 // constructors are stubs that record a violation, WebRTC is pinned to no UDP. Speculation-rules prefetch is NOT covered by the
 // CSP ('unsafe-inline' permits inline rules, prefetch is a browser-process navigation fetch): a CDP Preload session counts
 // every rule set the browser registers (light DOM, closed shadow roots, declarative shadow DOM, any frame) as a violation.
-// Time is virtual (page.clock): after load the clock runs WEB_VIRTUAL_MS forward, so timers, intervals and rAF callbacks
-// scheduled up to that horizon fire at once (their requests and errors are observed); idle = no request in flight for
-// WEB_SETTLE_MS of real time. KNOWN LIMIT: timers the fake clock does not own run in real time and are only seen inside the
-// real quiet window: worker timers, scheduler.postTask delays and CSS animation/transition events.
+// Time is virtual (page.clock): after load the clock runs WEB_VIRTUAL_MS forward (fine ticks for the first WEB_FINE_MS, then
+// fastForward steps that fire every due timer once), so timers, intervals and rAF callbacks scheduled up to that horizon fire
+// (their requests and errors are observed); idle = no request in flight for WEB_SETTLE_MS of real time. performance.now() and
+// Date advance a small epsilon per read, so a time-budget loop ends. KNOWN LIMIT: timers the fake clock does not own run in
+// real time and are only seen inside the real quiet window: worker timers, scheduler.postTask delays and CSS animation events.
 export const WEB_SETTLE_MS = 500;
 export const WEB_CAP_MS = 5000; // real wall-clock cap for load + settle (a blocked main thread fails by it)
-export const WEB_VIRTUAL_MS = 30000; // virtual-time horizon: a 25 s poll or a 10 s delayed call is seen (60 s measured: a 10k-particle rAF canvas then misses the wall cap)
+export const WEB_VIRTUAL_MS = 120000; // virtual-time horizon: work first scheduled up to 2 minutes out is seen
+const WEB_FINE_MS = 3000; // virtual ms run tick by tick (every rAF frame, short timer chains); the rest is fastForward
+const WEB_STEP_MS = 1000; // fastForward step: fires every due timer / rAF once, so cost does not grow with the frame count
+const WEB_HOVER_MAX = 25; // elements hovered for :hover rules
+const WEB_POPUP_MAX = 5; // same-origin popups allowed; more is a violation (window.open loop)
 export const WEB_LAUNCH_TIMEOUT_MS = 8000; // launch 8 + cap 6 + close 3 stays well inside the runner's 30 s
 const WEB_CLOSE_TIMEOUT_MS = 3000;
 const WEB_ROUNDS = 3; // clock rounds: a round that issued new requests lets their continuations (timers set in .then) run too
@@ -398,6 +403,12 @@ const CSP_PATH = "/__achl_csp";
 // Network origin control only (inline script/style/eval stay allowed: agent pages are normal pages). Does NOT stop
 // speculation rules ('unsafe-inline' allows them): those are caught through CDP Preload events (see checkWebLoad).
 const CSP = `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' data: blob:; frame-src 'self' data: blob: about:; report-uri ${CSP_PATH}`;
+// Documents: Blink checks font-src when an @font-face rule is PARSED, so a declared-but-unused external font would be reported
+// though nothing is fetched. A document's own network is fully routed (a used external font is an aborted routed request), so
+// documents leave font-src open. Worker scripts (Sec-Fetch-Dest: worker/sharedworker) keep the strict CSP: shared workers are not
+// routed, the CSP is their network control.
+const CSP_DOC = CSP.replace("connect-src", "font-src * data: blob:; connect-src");
+const cspFor = (req) => (/worker/i.test(String(req.headers["sec-fetch-dest"] ?? "")) ? CSP : CSP_DOC);
 // Launch flags. --no-sandbox: the checker runs Chromium inside deploy/checker/netns-exec.sh (fresh user+net namespace whose
 // seccomp filter forbids new user namespaces), so Chromium's own sandbox cannot start; the checker sandbox (container +
 // netns + seccomp + dropped caps) is the security boundary, not the browser. RESIDUAL: a Chromium renderer exploit would run
@@ -437,7 +448,7 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [], csp
   log.csp ??= [];
   const server = http.createServer((req, res) => {
     const end = (code, msg, extra = {}) => {
-      res.writeHead(code, { "Content-Type": "text/plain", "Cache-Control": "no-store", "Content-Security-Policy": CSP, ...extra });
+      res.writeHead(code, { "Content-Type": "text/plain", "Cache-Control": "no-store", "Content-Security-Policy": cspFor(req), ...extra });
       res.end(msg);
     };
     if (req.method === "POST" && String(req.url) === CSP_PATH) {
@@ -482,7 +493,7 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [], csp
       log.missing.push(rel.slice(0, 120));
       return end(404, "not found");
     }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(full).toLowerCase()] ?? "application/octet-stream", "Content-Length": st.size, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CSP });
+    res.writeHead(200, { "Content-Type": MIME[path.extname(full).toLowerCase()] ?? "application/octet-stream", "Content-Length": st.size, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": cspFor(req) });
     if (req.method === "HEAD") return res.end();
     fs.createReadStream(full).on("error", () => res.destroy()).pipe(res);
   });
@@ -498,10 +509,40 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [], csp
 // eager (a load-time resource on a real screen); popups are recorded by the checker (context "page" event).
 const WEB_INIT_SCRIPT = `(() => {
   const bad = (what) => { try { window.__achlViolation(what); } catch {} throw new Error(what + " is not available"); };
+  // A popup's initial about:blank window is reused by its first navigation: the init script then runs again in the same global.
+  const first = !Object.prototype.hasOwnProperty.call(window, "__achlInit");
+  if (first) Object.defineProperty(window, "__achlInit", { value: 1 });
   const sw = window.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
-  if (sw) sw.register = function () { try { window.__achlViolation("service worker registration"); } catch {} return Promise.reject(new Error("service workers are not available")); };
-  for (const name of ["SharedWorker", "RTCPeerConnection", "webkitRTCPeerConnection", "WebTransport"]) {
-    if (name in window) Object.defineProperty(window, name, { value: function () { bad(name); }, writable: false, configurable: false });
+  if (first && sw) sw.register = function () { try { window.__achlViolation("service worker registration"); } catch {} return Promise.reject(new Error("service workers are not available")); };
+  const lock = (name, value) => Object.defineProperty(window, name, { value, writable: false, configurable: false });
+  // WebTransport is always network. SharedWorker is allowed for a same-origin http(s) script URL only (its script response then
+  // carries the strict CSP, whose violation reports reach the checker; blob:/data: and foreign URLs are violations).
+  // RTCPeerConnection is allowed without iceServers (no STUN/TURN: nothing to reach; the browser is pinned to no UDP).
+  if (first && "WebTransport" in window) lock("WebTransport", function () { bad("WebTransport"); });
+  const URL_ = URL, String_ = String, construct_ = Reflect.construct, origin_ = window.origin; // captured before page code runs (CSP worker-src 'self' is the enforcement; this records the violation)
+  if (first && "SharedWorker" in window) lock("SharedWorker", new Proxy(SharedWorker, { construct(t, a, nt) {
+    let u; try { u = new URL_(String_(a[0]), document.baseURI); } catch { u = null; }
+    if (!u || !/^https?:$/.test(u.protocol) || u.origin !== origin_) bad("SharedWorker with a non-same-origin script");
+    try { window.__achlSharedWorker(u.href); } catch {}
+    // the browser reports no response for a shared worker's script request: tell the checker so it is not counted as in flight
+    // construct from the URL that was checked: a[0] may be an object whose toString answers differently on a second read
+    return construct_(t, a.length > 1 ? [u.href, a[1]] : [u.href], nt); // SharedWorker(url, options)
+  } }));
+  const ice = (cfg) => {
+    const c = cfg == null ? {} : { ...cfg }; // one read of every property: no getter can answer differently later
+    const servers = c.iceServers == null ? [] : Array.from(c.iceServers);
+    if (servers.length) bad("RTCPeerConnection with iceServers");
+    c.iceServers = [];
+    return c;
+  };
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
+    if (!first || !(name in window)) continue;
+    lock(name, new Proxy(window[name], { construct(t, a, nt) {
+      const pc = Reflect.construct(t, [ice(a[0]), ...a.slice(1)], nt);
+      const set = pc.setConfiguration;
+      pc.setConfiguration = function (cfg) { return set.call(this, ice(cfg)); };
+      return pc;
+    } }));
   }
   const fix = (e) => {
     if (e.localName === "script" && String(e.type).toLowerCase() === "speculationrules") { try { window.__achlViolation("speculation rules"); } catch {} e.remove(); }
@@ -510,6 +551,28 @@ const WEB_INIT_SCRIPT = `(() => {
   const eager = (n) => { if (n.nodeType === 1) { fix(n); n.querySelectorAll("img,iframe,script").forEach(fix); } };
   new MutationObserver((ms) => { for (const m of ms) { if (m.type === "attributes") eager(m.target); else m.addedNodes.forEach(eager); } })
     .observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["loading"] });
+})();`;
+
+// Registered AFTER page.clock.install (it wraps the fake clock). Under the frozen virtual clock a time-budget loop
+// (while (performance.now() - s < 8) work()) would never end, so every read returns at least EPS more than the previous read; when
+// the checker advances the clock past that, the page simply sees the virtual time (the skew is absorbed, time stays monotone and
+// never runs ahead of the clock by more than the reads made since the last advance). Timers fire only when the checker advances
+// the clock, so a delayed request cannot be skipped by reading the clock. Date and performance.now share the same offset.
+const WEB_TIME_SCRIPT = `(() => {
+  if (Object.prototype.hasOwnProperty.call(window, "__achlTime")) return;
+  Object.defineProperty(window, "__achlTime", { value: 1 });
+  const EPS = 0.05;
+  const pn = performance.now.bind(performance);
+  let last = 0;
+  const tick = () => { const r = pn(); last = Math.max(r, last + EPS); return last - r; }; // returns the skew over the virtual time
+  performance.now = function now() { tick(); return last; };
+  const D = Date;
+  const dn = D.now.bind(D);
+  const read = () => dn() + Math.floor(tick());
+  window.Date = new Proxy(D, {
+    construct(t, a, nt) { return a.length ? Reflect.construct(t, a, nt) : Reflect.construct(t, [read()], nt); },
+    get(t, k) { return k === "now" ? function now() { return read(); } : Reflect.get(t, k, t); },
+  });
 })();`;
 
 const IDLE_FAIL = `page did not reach idle within ${WEB_CAP_MS} ms`;
@@ -541,13 +604,20 @@ async function checkWebLoad(template, snapshotDir, env) {
     const errors = [];
     let crashed = false;
     const pending = new Set();
-    let requests = 0;
+    let activity = 0; // request / response / finish / failure events: any change since a round began means the page was busy
     let page;
+    let context;
     try {
       browser = await chromium.launch({ headless: true, args: CHROMIUM_ARGS, timeout: WEB_LAUNCH_TIMEOUT_MS });
       browser.on("disconnected", () => { if (!closing) lost = true; });
-      const context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, viewport: { width: 1280, height: 800 } });
+      context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, viewport: { width: 1280, height: 800 } });
       await context.exposeFunction("__achlViolation", (what) => { external.push(short(what)); });
+      // A shared worker's script request gets no response/finish event (the worker target is not attached): never "in flight".
+      const sharedScripts = new Set();
+      await context.exposeFunction("__achlSharedWorker", (url) => {
+        sharedScripts.add(String(url));
+        for (const r of pending) if (sharedScripts.has(r.url())) pending.delete(r);
+      });
       await context.addInitScript(WEB_INIT_SCRIPT);
       await context.route("**/*", (route) => {
         const url = route.request().url();
@@ -561,30 +631,41 @@ async function checkWebLoad(template, snapshotDir, env) {
         return ws.close();
       });
       // In flight = request sent, no response headers/finish/failure yet (an unread same-origin fetch body never "finishes").
-      context.on("request", (r) => { pending.add(r); requests++; });
-      context.on("response", (r) => { pending.delete(r.request()); });
-      for (const ev of ["requestfinished", "requestfailed"]) context.on(ev, (r) => { pending.delete(r); });
+      context.on("request", (r) => { if (!sharedScripts.has(r.url())) pending.add(r); activity++; });
+      context.on("response", (r) => { pending.delete(r.request()); activity++; });
+      for (const ev of ["requestfinished", "requestfailed"]) context.on(ev, (r) => { pending.delete(r); activity++; });
+      // Per page (the page and every popup): errors, crash, refused local resources, dialogs, and speculation-rules prefetch
+      // (it bypasses routing and CSP: count every rule set the browser registers, any frame/shadow root).
+      const watch = async (p) => {
+        p.on("pageerror", (e) => errors.push(short(e?.message ?? e)));
+        p.on("crash", () => { crashed = true; });
+        // Chromium itself refuses file:, chrome: and similar from an http page (no request is made, even for frames and
+        // location changes) and logs this fixed message; that is the only signal there is, so it fails the verdict.
+        p.on("console", (m) => { if (m.type() === "error" && /^Not allowed to load local resource: /.test(m.text())) external.push(short(m.text().slice(36))); });
+        p.on("dialog", (d) => d.dismiss().catch(() => {}));
+        const cdp = await context.newCDPSession(p);
+        cdp.on("Preload.ruleSetUpdated", () => { external.push("speculation rules"); });
+        await cdp.send("Preload.enable");
+      };
+      // Same-origin popups are fine: their requests are routed like the page's (context level) and their errors count. A
+      // popup loop is bounded.
+      let popups = 0;
+      context.on("page", (p) => {
+        if (p === page) return;
+        if (++popups > WEB_POPUP_MAX) external.push("too many popup windows");
+        watch(p).catch(() => {});
+      });
       page = await context.newPage();
-      // Speculation-rules prefetch bypasses routing and CSP: count every rule set the browser registers (any frame/shadow root).
-      const cdp = await context.newCDPSession(page);
-      cdp.on("Preload.ruleSetUpdated", () => { external.push("speculation rules"); });
-      await cdp.send("Preload.enable");
-      // Popups are not supported: any extra window is a violation and is closed (its requests are routed like the page's).
-      context.on("page", (p) => { if (p !== page) { external.push("popup window"); p.close().catch(() => {}); } });
-      page.on("pageerror", (e) => errors.push(short(e?.message ?? e)));
-      page.on("crash", () => { crashed = true; });
-      // Chromium itself refuses file:, chrome: and similar from an http page (no request is made, even for frames and
-      // location changes) and logs this fixed message; that is the only signal there is, so it fails the verdict.
-      page.on("console", (m) => { if (m.type() === "error" && /^Not allowed to load local resource: /.test(m.text())) external.push(short(m.text().slice(36))); });
-      page.on("dialog", (d) => d.dismiss().catch(() => {}));
+      await watch(page);
       await page.clock.install();
+      await context.addInitScript(WEB_TIME_SCRIPT);
     } catch (e) {
       return unavailable(e);
     }
 
     started = true;
     const deadline = Date.now() + WEB_CAP_MS;
-    const bad = () => crashed || external.length || log.refused.length || log.csp.length;
+    const bad = () => crashed || lost || external.length || log.refused.length || log.csp.length;
     const quiet = async () => {
       for (let q = null; ; ) {
         if (bad()) return;
@@ -593,6 +674,28 @@ async function checkWebLoad(template, snapshotDir, env) {
         if (Date.now() > deadline) throw new Error(IDLE_FAIL);
         await sleep(50);
       }
+    };
+    // :hover rules are only exercised by a pointer: move the mouse over every element a :hover rule can apply to (bounded,
+    // no click: clicks belong to web.action) so a hover-only external url() is requested and fails. The element is the part of
+    // the selector before its last ":hover" (".card:hover .img" -> ".card": hovering a child hovers its ancestors).
+    const hoverAll = async () => {
+      const n = await page.evaluate((max) => {
+        const sels = new Set();
+        const walk = (rules) => { for (const r of rules) { if (r.selectorText) for (const s of r.selectorText.split(",")) { const i = s.lastIndexOf(":hover"); if (i >= 0) sels.add(s.slice(0, i).replace(/[\s>+~]*$/, " ").trim() || "*"); } if (r.cssRules) walk(r.cssRules); } };
+        for (const sh of document.styleSheets) { try { walk(sh.cssRules); } catch {} }
+        const els = new Set();
+        for (const s of sels) { try { for (const e of document.querySelectorAll(s)) { if (els.size >= max) break; els.add(e); } } catch {} }
+        window.__achlHover = [...els];
+        return els.size;
+      }, WEB_HOVER_MAX).catch(() => 0);
+      for (let i = 0; i < n; i++) {
+        if (bad()) return;
+        const at = await page.evaluate((i) => { const e = window.__achlHover[i]; e.scrollIntoView({ block: "center", inline: "center" }); const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 ? [b.x + b.width / 2, b.y + b.height / 2] : null; }, i).catch(() => null);
+        if (!at) continue;
+        await page.mouse.move(at[0], at[1]);
+        await page.evaluate(() => document.documentElement.offsetHeight).catch(() => {}); // style + layout now: the hovered style's images are requested
+      }
+      if (n) { await page.mouse.move(0, 0); await quiet(); }
     };
     let outcome = null; // set only when the page failed to load or settle
     const run = async () => {
@@ -603,15 +706,22 @@ async function checkWebLoad(template, snapshotDir, env) {
         throw new Error(/Timeout/.test(e?.message) ? IDLE_FAIL : "navigation failed: " + short(String(e?.message).split("\n")[0]));
       }
       if (!resp || resp.status() !== 200) throw new Error("navigation failed: HTTP " + resp?.status());
-      // Virtual time: fire every timer, interval and animation frame scheduled up to the cap, then wait for the network to go
-      // quiet; a round that issued new requests runs again so continuations (timers set in a fetch callback) are seen too.
+      // Requests the load itself started (and the callbacks they run) finish before the clock moves, so a timer set in such a
+      // callback is already on the clock: the first round does not depend on how fast the network answered.
+      while (pending.size > 0 && !bad()) { if (Date.now() > deadline) throw new Error(IDLE_FAIL); await sleep(20); }
+      // Virtual time: fire every timer, interval and animation frame scheduled up to the horizon, then wait for the network to
+      // go quiet; a round during which anything happened on the network runs again so continuations (timers set in a fetch
+      // callback) are seen too.
+      // an error thrown by a timer callback comes back as the rejection of the clock call: it is the page's uncaught error
+      const swallow = (e) => { if (!crashed && !lost) errors.push(short(String(e?.message).replace(/^clock\.\w+: (Error: )?/, ""))); };
       for (let round = 0; round < WEB_ROUNDS && !bad(); round++) {
-        const before = requests;
-        // an error thrown by a timer callback comes back as the rejection of runFor: it is the page's uncaught error
-        await page.clock.runFor(WEB_VIRTUAL_MS).catch((e) => { if (!crashed && !lost) errors.push(short(String(e?.message).replace(/^clock\.runFor: (Error: )?/, ""))); });
+        const before = activity;
+        await page.clock.runFor(WEB_FINE_MS).catch(swallow);
+        for (let t = WEB_FINE_MS; t < WEB_VIRTUAL_MS && !bad(); t += WEB_STEP_MS) await page.clock.fastForward(WEB_STEP_MS).catch(swallow);
         await quiet();
-        if (requests === before) break;
+        if (activity === before) break;
       }
+      if (!bad()) await hoverAll();
     };
     const body = run().catch((e) => { outcome = short(e?.message ?? e); });
     let timer;
@@ -621,7 +731,7 @@ async function checkWebLoad(template, snapshotDir, env) {
     await sleep(100); // CSP reports and late page errors are delivered asynchronously
 
     await env.afterRun?.(browser); // test seam (in-process callers only)
-    const frames = (() => { try { return page.frames().map((f) => f.url()); } catch { return []; } })();
+    const frames = (() => { try { return context.pages().flatMap((p) => p.frames().map((f) => f.url())); } catch { return []; } })();
     for (const u of frames) if (!(u.startsWith(origin + "/") || /^(?:data|blob|about):/i.test(u))) external.push(short(u) || "blocked navigation");
     if (external.length) return fail("page references a network or external resource: " + external[0]);
     if (log.csp.length) return fail("page references a network or external resource: blocked by CSP: " + log.csp[0]);

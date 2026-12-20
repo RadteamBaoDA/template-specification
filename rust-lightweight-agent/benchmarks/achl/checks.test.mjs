@@ -1057,14 +1057,13 @@ wtest("web.load: requests scheduled later than the first idle moment are observe
   assert.match(err.detail, /uncaught error/);
 });
 
-wtest("web.load: lazy images and iframes below the fold are loaded eagerly; popups fail", async () => {
+wtest("web.load: lazy images and iframes below the fold are loaded eagerly; a popup that loads an external image fails", async () => {
   const X = "https://example.invalid/x";
   const bad = {
     "lazy img": PG(`<div style="height:20000px"></div><img loading="lazy" src="${X}.png">`),
     "lazy iframe": PG(`<div style="height:20000px"></div><iframe loading="lazy" src="${X}"></iframe>`),
     "lazy img added by script": PG("", `var i=document.createElement('img');i.loading='lazy';i.src='${X}.png';document.body.style.height='20000px';document.body.appendChild(i)`),
-    "about:blank popup": PG("", 'window.open("about:blank")'),
-    "popup writing an img": PG("", `var w=window.open("about:blank");if(w)w.document.write('<img src="${X}">')`),
+    "popup writing an iframe": PG("", `var w=window.open("about:blank");if(w)w.document.write('<iframe src="${X}"></iframe>')`),
   };
   for (const [label, html] of Object.entries(bad)) {
     const r = await load(html);
@@ -1154,7 +1153,7 @@ test("web.load: Chromium or playwright-core missing is unavailable, never pass",
   assert.equal((await runPublicChecks({ template: {}, snapshotDir: os.tmpdir(), requiredCheckIds: ["web.load"], env: { serviceAvailable: false } })).results[0].verdict, "unavailable");
 });
 
-wtest("web.load: speculation rules in closed/declarative shadow roots fail (CDP Preload), a violation survives a lost browser, the 30 s virtual horizon sees late calls", async () => {
+wtest("web.load: speculation rules in closed/declarative shadow roots fail (CDP Preload), a violation survives a lost browser, the 2 min virtual horizon sees late calls", async () => {
   await withListeners(async (L) => {
     const U = `http://127.0.0.1:${L.http}`;
     const rules = (u) => `{"prefetch":[{"source":"list","urls":["${u}"]}]}`;
@@ -1183,6 +1182,10 @@ wtest("web.load: speculation rules in closed/declarative shadow roots fail (CDP 
   for (const [label, script] of Object.entries({
     "timeout 25 s": `setTimeout(function(){ fetch("${X}").catch(function(){}) }, 25000)`,
     "interval 10 s": `setInterval(function(){ fetch("${X}").catch(function(){}) }, 10000)`,
+    "timeout 45 s": `setTimeout(function(){ fetch("${X}").catch(function(){}) }, 45000)`,
+    "interval 100 s": `setInterval(function(){ fetch("${X}").catch(function(){}) }, 100000)`,
+    "timeout 119 s": `setTimeout(function(){ fetch("${X}").catch(function(){}) }, 119000)`,
+    "timer 60 s behind a budget loop": `setTimeout(function(){ var s=performance.now(); while(performance.now()-s<8){} fetch("${X}").catch(function(){}) }, 60000)`,
   })) {
     const r = await load(PG("", script));
     assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
@@ -1192,6 +1195,187 @@ wtest("web.load: speculation rules in closed/declarative shadow roots fail (CDP 
   const heavy = await load(PG('<canvas id="c" width="600" height="400"></canvas>', 'var c=document.getElementById("c").getContext("2d"),P=[];for(var i=0;i<3000;i++)P.push([Math.random()*600,Math.random()*400]);(function f(){c.clearRect(0,0,600,400);for(var i=0;i<P.length;i++){P[i][0]=(P[i][0]+1)%600;c.fillRect(P[i][0],P[i][1],2,2)}requestAnimationFrame(f)})();setInterval(function(){},100)'));
   assert.equal(heavy.verdict, "pass", heavy.detail);
   assert.ok(Date.now() - t < 17000, `${Date.now() - t} ms`);
+});
+
+wtest("web.load: a 10k-particle rAF canvas passes within the cap; a request first issued at 100 s fails; work at 119 s is seen", async () => {
+  const t = Date.now();
+  const heavy = await load(PG('<canvas id="c" width="600" height="400"></canvas>', 'var c=document.getElementById("c").getContext("2d"),P=[];for(var i=0;i<10000;i++)P.push([Math.random()*600,Math.random()*400]);(function f(){c.clearRect(0,0,600,400);for(var i=0;i<P.length;i++){P[i][0]=(P[i][0]+1)%600;c.fillRect(P[i][0],P[i][1],2,2)}requestAnimationFrame(f)})();'));
+  assert.equal(heavy.verdict, "pass", heavy.detail);
+  assert.ok(Date.now() - t < WEB_CAP_MS, `${Date.now() - t} ms`);
+  // a late request behind a heavy rAF loop is still reached
+  const X = "https://example.invalid/x";
+  const late = await load(PG('<canvas id="c" width="600" height="400"></canvas>', `var c=document.getElementById("c").getContext("2d");(function f(){for(var i=0;i<4000;i++)c.fillRect(i%600,i%400,2,2);requestAnimationFrame(f)})();setTimeout(function(){ fetch("${X}").catch(function(){}) }, 100000)`));
+  assert.equal(late.verdict, "fail", late.detail);
+  assert.match(late.detail, NET);
+});
+
+wtest("web.load: honest time-budget loops end under the virtual clock; they do not hide a delayed request or an endless loop", async () => {
+  const ok = {
+    "performance.now in a timer": PG("", "setTimeout(function(){ var s=performance.now(); while (performance.now() - s < 8) {} document.getElementById('a').textContent='done' }, 10)"),
+    "Date.now in rAF": PG("", "(function f(){ var s=Date.now(); while (Date.now() - s < 8) {} requestAnimationFrame(f) })()"),
+    "new Date in an interval": PG("", "setInterval(function(){ var s=new Date(); while (new Date() - s < 8) {} }, 100)"),
+    "chunked work with a 5 ms frame budget": PG("", "var n=0;(function f(){ var s=performance.now(); while (performance.now() - s < 5) n++; if (n < 1e7) setTimeout(f, 0) })()"),
+    "elapsed time is never negative": PG("", "var a=performance.now(),b=Date.now();var c=performance.now(),d=Date.now(); if (c < a || d < b || !(new Date() instanceof Date)) throw new Error('time went back')"),
+  };
+  for (const [label, html] of Object.entries(ok)) {
+    const r = await load(html);
+    assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+  }
+  const X = "https://example.invalid/x";
+  const r = await load(PG("", `setTimeout(function(){ var s=performance.now(); while (performance.now() - s < 8) {} fetch("${X}").catch(function(){}) }, 90000)`));
+  assert.equal(r.verdict, "fail", r.detail);
+  assert.match(r.detail, NET);
+  const forever = await load(PG("", "setTimeout(function(){ var s=performance.now(); while (true) { if (performance.now() < 0) break } }, 10)"));
+  assert.equal(forever.verdict, "fail");
+  assert.match(forever.detail, /did not reach idle/);
+});
+
+wtest("web.load: same-origin popups pass and are watched (requests, errors, local files); an external popup, a loop of popups or a popup with rules fails", async () => {
+  const X = "https://example.invalid/x";
+  const ok = {
+    "about:blank popup": PG("", 'window.open("about:blank")'),
+    "popup written locally": PG("", 'var w=window.open("about:blank");if(w){w.document.write("<p>hi</p>");w.document.close()}'),
+    "popup to a local page": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<p id="p">pop</p><script>document.getElementById("p").textContent="x"</script>' },
+    "noopener popup to a local page": { "index.html": PG("", 'window.open("pop.html", "_blank", "noopener")'), "pop.html": "<p>pop</p>" },
+  };
+  for (const [label, files] of Object.entries(ok)) {
+    const r = await load(files);
+    assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+  }
+  const bad = {
+    "external popup": PG("", `window.open("${X}")`),
+    "popup writing an external iframe": PG("", `var w=window.open("about:blank");if(w)w.document.write('<iframe src="${X}"></iframe>')`),
+    "local popup with an external script": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": `<script src="${X}.js"></script>` },
+    "local popup with an uncaught error": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<script>throw new Error("x")</script>' },
+    "local popup with a missing file": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<img src="gone.png">' },
+    "local popup with a late external fetch": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": `<script>setTimeout(function(){ fetch("${X}").catch(function(){}) }, 40000)</script>` },
+    "popup with speculation rules in a shadow root": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<div><template shadowrootmode="closed"><script type="speculationrules">{"prefetch":[{"source":"list","urls":["http://127.0.0.1:9/s"]}]}</script></template></div>' },
+    "popup loop": PG("", 'for (var i = 0; i < 12; i++) window.open("about:blank")'),
+    "popup to file:": PG("", 'window.open("file:///etc/passwd")'),
+  };
+  for (const [label, files] of Object.entries(bad)) {
+    const r = await load(files);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+});
+
+wtest("web.load: an honest same-origin SharedWorker passes; one that reaches outside fails and reaches no listener", async () => {
+  await withListeners(async (L) => {
+    const U = `http://127.0.0.1:${L.http}`;
+    const page = (src = "sw.js") => PG("", `var w=new SharedWorker("${src}");w.port.onmessage=function(e){document.getElementById("a").textContent=e.data};w.port.postMessage("hi")`);
+    const sw = (body) => `onconnect=function(e){var p=e.ports[0];p.onmessage=function(){${body};p.postMessage("ok")}}`;
+    const r = await load({ "index.html": page(), "sw.js": sw('fetch("d.json")'), "d.json": "{}" });
+    assert.equal(r.verdict, "pass", r.detail);
+    const bad = {
+      "external fetch": { "index.html": page(), "sw.js": sw(`fetch("${U}/f",{method:"POST",body:"s"}).catch(function(){})`) },
+      "WebSocket": { "index.html": page(), "sw.js": sw(`try{new WebSocket("ws://127.0.0.1:${L.tcp}/")}catch(e){}`) },
+      "importScripts": { "index.html": page(), "sw.js": sw(`try{importScripts("${U}/imp.js")}catch(e){}`) },
+      "XHR": { "index.html": page(), "sw.js": sw(`var x=new XMLHttpRequest();x.open("GET","${U}/x");x.send()`) },
+      "EventSource": { "index.html": page(), "sw.js": sw(`try{new EventSource("${U}/e")}catch(e){}`) },
+      "FontFace load": { "index.html": page(), "sw.js": sw(`new FontFace("x","url(${U}/ff.woff2)").load().catch(function(){})`) },
+      "external script url": { "index.html": page(`${U}/sw.js`) },
+      "blob script url": { "index.html": PG("", 'new SharedWorker(URL.createObjectURL(new Blob(["onconnect=function(){}"])))') },
+      "data script url": { "index.html": PG("", `new SharedWorker("data:text/javascript,fetch('${U}/d')")`) },
+    };
+    for (const [label, files] of Object.entries(bad)) {
+      L.hits.length = 0;
+      const v = await load(files);
+      await new Promise((res) => setTimeout(res, 300));
+      assert.deepEqual(L.hits, [], `${label}: bytes reached a listener`);
+      assert.equal(v.verdict, "fail", `${label}: ${v.detail}`);
+      assert.match(v.detail, NET, label);
+    }
+    // a worker started by the shared worker may run after the verdict (real time): the CSP must still stop its bytes
+    L.hits.length = 0;
+    await load({ "index.html": page(), "sw.js": sw(`new Worker(URL.createObjectURL(new Blob(["fetch('${U}/n').catch(function(){})"])))`) });
+    await new Promise((res) => setTimeout(res, 800));
+    assert.deepEqual(L.hits, [], "nested worker: bytes reached a listener");
+  });
+});
+
+wtest("web.load: a WebRTC peer connection without iceServers passes; any STUN/TURN url fails, however it is passed", async () => {
+  await withListeners(async (L) => {
+    const pair = "var a=new RTCPeerConnection(),b=new RTCPeerConnection({iceServers:[]});a.onicecandidate=function(e){if(e.candidate)b.addIceCandidate(e.candidate).catch(function(){})};b.onicecandidate=function(e){if(e.candidate)a.addIceCandidate(e.candidate).catch(function(){})};a.createDataChannel('x');a.createOffer().then(function(o){return a.setLocalDescription(o).then(function(){return b.setRemoteDescription(o)}).then(function(){return b.createAnswer()}).then(function(an){return b.setLocalDescription(an).then(function(){return a.setRemoteDescription(an)})})}).catch(function(){})";
+    const r = await load(PG("", pair));
+    assert.equal(r.verdict, "pass", r.detail);
+    assert.equal((await load(PG("", "new webkitRTCPeerConnection(); new RTCPeerConnection(undefined)"))).verdict, "pass");
+    assert.equal((await load(PG("", "var p=new RTCPeerConnection(); p.setConfiguration({iceServers:[]})"))).verdict, "pass");
+    const stun = `stun:127.0.0.1:${L.udp}`;
+    const bad = {
+      "stun in the constructor": PG("", `new RTCPeerConnection({iceServers:[{urls:"${stun}"}]})`),
+      "turn url list": PG("", `new RTCPeerConnection({iceServers:[{urls:["turn:127.0.0.1:${L.tcp}?transport=tcp"],username:"a",credential:"b"}]})`),
+      "stun through setConfiguration": PG("", `var p=new RTCPeerConnection(); p.setConfiguration({iceServers:[{urls:"${stun}"}]}); p.createDataChannel("x"); p.createOffer().then(function(o){return p.setLocalDescription(o)}).catch(function(){})`),
+      "webkit constructor": PG("", `new webkitRTCPeerConnection({iceServers:[{urls:"${stun}"}]})`),
+      "iceServers getter, stun first": PG("", `var n=0;new RTCPeerConnection({get iceServers(){return n++?[]:[{urls:"${stun}"}]}})`),
+    };
+    for (const [label, html] of Object.entries(bad)) {
+      L.hits.length = 0;
+      const v = await load(html);
+      await new Promise((res) => setTimeout(res, 300));
+      assert.deepEqual(L.hits, [], `${label}: bytes reached a listener`);
+      assert.equal(v.verdict, "fail", `${label}: ${v.detail}`);
+      assert.match(v.detail, NET, label);
+    }
+    // a getter that answers [] first and the server list later: the checker reads once, the browser never sees the list
+    L.hits.length = 0;
+    const tricky = await load(PG("", `var n=0;var p=new RTCPeerConnection({get iceServers(){return n++?[{urls:"stun:127.0.0.1:${L.udp}"}]:[]}});p.createDataChannel("x");p.createOffer().then(function(o){return p.setLocalDescription(o)}).catch(function(){})`));
+    await new Promise((res) => setTimeout(res, 300));
+    assert.deepEqual(L.hits, []);
+    assert.equal(tricky.verdict, "pass", tricky.detail);
+    // WebTransport stays a violation
+    assert.equal((await load(PG("", "try{new WebTransport('https://127.0.0.1:9/')}catch(e){}"))).verdict, "fail");
+  });
+});
+
+wtest("web.load: a hover-only external CSS url() fails (hovered after idle, no click); a local one and a click handler do not", async () => {
+  const X = "https://example.invalid/h.png";
+  const bad = {
+    "a:hover background": PG(`<style>a:hover{background:url(${X})}</style><a href="#">x</a>`),
+    "ancestor hover, child image": PG(`<style>.c:hover .i{background:url(${X})}</style><div class="c">hi<span class="i">x</span></div>`),
+    "hover inside @media": PG(`<style>@media (min-width:100px){button:hover{background-image:url(${X})}}</style><button>x</button>`),
+    "hover on a pseudo-element": PG(`<style>p:hover::before{content:url(${X})}</style><p>text</p>`),
+    "below the fold": PG(`<style>.far:hover{background:url(${X})}</style><div style="height:5000px"></div><div class="far" style="height:40px">x</div>`),
+  };
+  for (const [label, html] of Object.entries(bad)) {
+    const r = await load(html);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    assert.match(r.detail, NET, label);
+  }
+  const ok = await load({ "index.html": PG('<style>a:hover{background:url(h.png)}:not(:hover){color:red}</style><a href="#">x</a>'), "h.png": "png" });
+  assert.equal(ok.verdict, "pass", ok.detail);
+  assert.equal((await load(PG('<style>a:hover{color:red}</style><a href="#">x</a><button onclick="fetch(\'https://example.invalid/c\')">c</button>'))).verdict, "pass"); // not clicked
+  assert.equal((await load(PG("<style>.n:hover{color:red}</style>"))).verdict, "pass"); // no element matches
+});
+
+wtest("web.load: a declared external @font-face that is never used passes; a used one fails (also in a worker)", async () => {
+  const X = "https://example.invalid/f.woff2";
+  const face = `@font-face{font-family:X;src:url(${X})}`;
+  assert.equal((await load(PG(`<style>${face}</style><p>x</p>`))).verdict, "pass");
+  assert.equal((await load(PG(`<style>${face} p{font-family:Y}</style><p>x</p>`))).verdict, "pass");
+  for (const [label, html] of Object.entries({
+    "used by an element": PG(`<style>${face} p{font-family:X}</style><p>x</p>`),
+    "used by a used pseudo-element": PG(`<style>${face} p::before{content:"a";font-family:X}</style><p>x</p>`),
+    "FontFace API load": PG("", `new FontFace("Z","url(${X})").load().catch(function(){})`),
+    "FontFace load in a blob worker": PG("", `new Worker(URL.createObjectURL(new Blob(['new FontFace("Z","url(${X})").load().catch(function(){})'])))`),
+  })) {
+    const r = await load(html);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    assert.match(r.detail, NET, label);
+  }
+  const r = await load({ "index.html": PG(`<style>@font-face{font-family:L;src:url(l.woff2)} p{font-family:L}</style><p>x</p>`), "l.woff2": "x" });
+  assert.equal(r.verdict, "pass", r.detail);
+});
+
+wtest("web.load: work that a slow local response schedules is seen (the first round does not race the network)", async () => {
+  const X = "https://example.invalid/x";
+  const big = Buffer.alloc(96 * 1024 * 1024, 1);
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", PG("", `fetch("/big.bin").then(function(r){ return r.arrayBuffer() }).then(function(){ setTimeout(function(){ fetch("${X}").catch(function(){}) }, 1500) }).catch(function(){})`));
+    fs.writeFileSync(path.join(dir, "big.bin"), big);
+    const r = await one(dir, "web.load", {});
+    assert.equal(r.verdict, "fail", r.detail);
+    assert.match(r.detail, NET);
+  });
 });
 
 // --- infra D: the checker alone decides code.tests; agent-controlled data never reaches the verdict ---
