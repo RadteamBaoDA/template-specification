@@ -174,12 +174,25 @@ services:
       ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
       ACHL_SANDBOX_IMAGE: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
       ACHL_CHECKER_IMAGE: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
+      # Checker isolation (README section 11): on a docker user-defined network the server rejects a sandbox networkPolicy, so set
+      # ACHL_CHECKER_NETWORK_POLICY=off there (the sandbox firewall and the isolation probe still apply). ACHL_CHECKER_ISOLATION=0 disables the empty namespace.
+      ACHL_CHECKER_NETWORK_POLICY: ${ACHL_CHECKER_NETWORK_POLICY:-deny}
+      ACHL_CHECKER_ISOLATION: ${ACHL_CHECKER_ISOLATION:-1}
     healthcheck:
       # Any HTTP answer counts; the guard accepts Host 127.0.0.1:8787.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(()=>process.exit(0),()=>process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 12
+
+  # Scripted local provider for `npm run achl:live -- --local` (TEST DOUBLE, not a model). Host network = the same namespace as the app,
+  # so the app's trusted local URL is http://127.0.0.1:8799/v1 (AGENT_TRUSTED_LOCAL_URLS). Sandboxes never reach it, only the proxy does.
+  scripted-provider:
+    profiles: ["local"]
+    image: ${APP_IMAGE:-agent-sample-app:local}
+    command: ["npx", "tsx", "scripts/scripted-provider-serve.ts"]
+    network_mode: host
+    restart: "no"
 
   # ACHL learner (Harness² pinned at 6868817 as a library). Talks only to the app's loopback learner API on the shared host
   # network; no app data volume, no docker socket, no provider keys (its preflight refuses to start with one).

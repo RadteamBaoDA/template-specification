@@ -4,4 +4,6 @@
 FROM agent-base
 USER root
 COPY --chown=root:root --chmod=555 achl-bridge.py /opt/achl/achl-bridge.py
-USER agent
+# Stays root: OpenSandbox runs execd as the image user, and provisioning needs it to create root-owned /achl and to switch to uid/gid 1000
+# for the bridge (verified live: with `USER agent`, createDirectories fails with "mkdir /achl: permission denied"). The agent itself
+# always runs as uid 1000 (commands.run uid/gid), never as root.

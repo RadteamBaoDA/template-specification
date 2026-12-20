@@ -235,8 +235,8 @@ describe("applySafety", () => {
     const grants = new GrantStore();
     const { cand } = canaryCell(db, { percent: 100 });
     recordAssignment(db, { runId: "run-iso", cell: CELL, digest: cand, arm: "candidate", bucket: 1, origin: "user" });
-    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', 'run-iso', 1, 1, 1, 'x', ?, NULL)").run(NOW + HOUR);
-    const bearer = grants.issue("run-iso", "sb", "prov", "m", NOW + HOUR, { purpose: "run" });
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', 'run-iso', 1, 1, 1, 'x', ?, NULL)").run(Date.now() + HOUR);
+    const bearer = grants.issue("run-iso", "sb", "prov", "m", Date.now() + HOUR, { purpose: "run" });
     expect(grants.lookup(bearer)).toBeDefined();
     const stopped: string[] = [];
     const out = applySafety(db, CELL, { isolationViolation: true }, { revoke: (id) => grants.revoke(id), stop: (id) => stopped.push(id) });
