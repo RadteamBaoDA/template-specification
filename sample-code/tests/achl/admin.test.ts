@@ -68,11 +68,28 @@ describe("A-I3 / B-I4: qualify, price and reconcile without SQL", () => {
     const ok = await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2 });
     expect(ok.status).toBe(200);
     const list = await request(app).get("/api/achl/admin/routes").set(AUTH);
-    expect(list.body).toEqual([{ providerId, routeRevision: 1, qualification: "live-qualified", capabilities: [], localOnly: false, region: "local", inputUsdPerMtok: 1, outputUsdPerMtok: 2 }]);
+    expect(list.body).toEqual([{ providerId, routeRevision: 1, qualification: "live-qualified", capabilities: [], localOnly: false, region: "local", inputUsdPerMtok: 1, outputUsdPerMtok: 2, contextWindow: null, maxOutputTokens: null }]);
     const grant = { providerId, model: "m1", achl: { routeRevision: "1" } } as never;
     expect(achlPolicy(db)(grant, { model: "m1" })).toEqual({ ok: true });
     await put(`/routes/${providerId}`, { qualified: false });
     expect(achlPolicy(db)(grant, { model: "m1" })).toMatchObject({ ok: false, code: "route_not_qualified" });
+  });
+
+  it("per-route contextWindow / maxOutputTokens: stored, merged, validated; a change opens a new revision; null clears", async () => {
+    const route = async () => ((await request(app).get("/api/achl/admin/routes").set(AUTH)).body as Record<string, unknown>[])[0];
+    const base = { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2 };
+    for (const bad of [{ contextWindow: 0 }, { contextWindow: -5 }, { contextWindow: 1.5 }, { contextWindow: "big" }, { maxOutputTokens: 0 }, { maxOutputTokens: 200_000 }, { contextWindow: 4096, maxOutputTokens: 4096 }, { contextWindow: 4096, maxOutputTokens: 8000 }]) {
+      expect((await put(`/routes/${providerId}`, { ...base, ...bad })).status, JSON.stringify(bad)).toBe(422);
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_route WHERE provider_id = ?").get(providerId)).toEqual({ n: 0 }); // nothing written by the refused calls
+    expect((await put(`/routes/${providerId}`, { ...base, contextWindow: 32_768, maxOutputTokens: 2048 })).body).toMatchObject({ routeRevision: 1 });
+    expect(await route()).toMatchObject({ contextWindow: 32_768, maxOutputTokens: 2048 });
+    expect((await put(`/routes/${providerId}`, { qualified: true })).body).toMatchObject({ routeRevision: 1 }); // omitted: merged
+    expect((await put(`/routes/${providerId}`, { qualified: true, contextWindow: 65_536 })).body).toMatchObject({ routeRevision: 2 });
+    expect(await route()).toMatchObject({ routeRevision: 2, contextWindow: 65_536, maxOutputTokens: 2048 });
+    expect((await put(`/routes/${providerId}`, { qualified: true, maxOutputTokens: 65_536 })).status).toBe(422); // must stay below the stored window
+    expect((await put(`/routes/${providerId}`, { qualified: true, contextWindow: null, maxOutputTokens: null })).body).toMatchObject({ routeRevision: 3 });
+    expect(await route()).toMatchObject({ contextWindow: null, maxOutputTokens: null });
   });
 
   it("N-5: omitted fields merge, term changes open a new revision, a qualification toggle edits in place, several providers qualify, bad input is 422", async () => {

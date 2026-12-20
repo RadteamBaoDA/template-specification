@@ -50,7 +50,8 @@ describe("openAchlDb", () => {
     const db = openAchlDb(path);
     expect(db.prepare("SELECT value FROM achl_meta WHERE key = 'keep'").get()).toEqual({ value: "me" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_check_code").get()).toEqual({ n: 1 });
-    expect(db.prepare("SELECT provider_id, model_id FROM achl_route").get()).toEqual({ provider_id: "p", model_id: null });
+    expect(db.prepare("SELECT provider_id, model_id, context_window, max_output_tokens FROM achl_route").get()).toEqual({ provider_id: "p", model_id: null, context_window: null, max_output_tokens: null });
+    openAchlDb(path).close(); // the ALTERs are idempotent
     for (const t of ACHL_TABLES) expect((db.prepare("SELECT name FROM sqlite_master WHERE name = ?").get(t) as unknown)).toBeTruthy();
     db.close();
   });

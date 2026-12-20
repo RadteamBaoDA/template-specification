@@ -96,6 +96,15 @@ const outputs = (id: string) =>
   Object.fromEntries((h.db.prepare("SELECT name, scan_status FROM achl_file WHERE run_id = ? AND role = 'output' ORDER BY name").all(id) as { name: string; scan_status: string }[]).map((r) => [r.name, r.scan_status]));
 
 describe("OneShot user run", () => {
+  it("the route's stored context_window / max_output_tokens reach the launch RouteBinding", async () => {
+    h.db.prepare("UPDATE achl_route SET context_window = 32768, max_output_tokens = 2048").run();
+    const bridge = new ScriptedBridge([turn(OUT_V1)], { inputs: { "in/ledger.csv": "quarter,amount\nq1,1\n" } });
+    const checker = new FakeChecker([checkerOut(PASS, { scan: cleanScan(["report.md", "appendix.csv", "in/ledger.csv"]) })]);
+    await h.run(h.oneshot(bridge, checker));
+    const asg = JSON.parse(String(h.sandbox.provisioned[0]!.files.find((f) => f.path === "/achl/assignment.json")!.data));
+    expect(asg.route).toMatchObject({ contextWindow: 32_768, maxTokens: 2048 });
+  });
+
   it("verified run writes one receipt and releases the slot", async () => {
     let grantSeen: { purpose: string; achl?: { routeRevision: string } } | undefined;
     let seededBeforeDispatch = false;
@@ -132,7 +141,7 @@ describe("OneShot user run", () => {
     expect(paths).not.toContain("/achl/env.json");
     expect(paths).toEqual(expect.arrayContaining(["/achl/package/manifest.json", "/achl/assignment.json", "/workspace/in/ledger.csv"]));
     const asg = JSON.parse(String(h.sandbox.provisioned[0]!.files.find((f) => f.path === "/achl/assignment.json")!.data));
-    expect(asg.route).toMatchObject({ profileId: routeProfile(h.providerId, "m1", 1), policy: ACHL_POLICY, scopedGrantEnv: "ACHL_GRANT" });
+    expect(asg.route).toMatchObject({ profileId: routeProfile(h.providerId, "m1", 1), policy: ACHL_POLICY, scopedGrantEnv: "ACHL_GRANT", contextWindow: 128_000, maxTokens: 8192 }); // no stored window: the named defaults
     expect(asg.image).toBe("agent-sample-achl:local");
     expect(asg.limits).toMatchObject({ maxRepairs: 1, maxDelegates: 0 });
     expect(bridge.launched?.mode).toBe("achl");

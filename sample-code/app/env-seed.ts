@@ -32,11 +32,11 @@ export function seedEnvModels(store: ProviderStore, achlDb: DatabaseSync | null,
     ids.set(m.name, id);
     if (achlDb) {
       const key = `env-seed:route:${m.name}`;
-      const h = hash(id, m.model, m.kind, m.priceInUsdPerMtok, m.priceOutUsdPerMtok);
+      const h = hash(id, m.model, m.kind, m.priceInUsdPerMtok, m.priceOutUsdPerMtok, m.contextWindow, m.maxOutputTokens);
       const hasRoute = achlDb.prepare("SELECT 1 FROM achl_route WHERE scope = ? AND provider_id = ?").get(SEED_SCOPE, id) !== undefined;
       // Same code path as PUT /api/achl/admin/routes/:providerId, so revision bumps and cell seeding apply.
       if (!hasRoute || changed(achlDb, key, h)) {
-        applyRoute(achlDb, settings, id, { qualified: true, localOnly: m.kind === "local", region: m.kind === "local" ? "local" : "remote", inputUsdPerMtok: m.priceInUsdPerMtok, outputUsdPerMtok: m.priceOutUsdPerMtok }, ACTOR);
+        applyRoute(achlDb, settings, id, { qualified: true, localOnly: m.kind === "local", region: m.kind === "local" ? "local" : "remote", inputUsdPerMtok: m.priceInUsdPerMtok, outputUsdPerMtok: m.priceOutUsdPerMtok, contextWindow: m.contextWindow, maxOutputTokens: m.maxOutputTokens }, ACTOR);
         remember(achlDb, key, h);
       }
     }

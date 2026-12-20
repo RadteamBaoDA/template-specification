@@ -12,7 +12,7 @@ import { usdFor } from "./budget.js";
 import { achlOn } from "./rollout.js";
 import { BridgeClient, type AchlMetrics, type BridgeEvent } from "./bridge-client.js";
 import { SCAN_STATUSES, evaluate, type CheckerOutput, type CheckerSandbox, type ScanResult, type Verdict } from "./checker.js";
-import { nowMs, tx } from "./db.js";
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, nowMs, tx } from "./db.js";
 import { getFile, readFileBytes, storeOutput, type ScanStatus } from "./files.js";
 import { SEED_SCOPE } from "./fixtures.js";
 import { acquire, onCancel, queue, release as releaseSlot, SLOT_LEASE_MS } from "./learning-slot.js";
@@ -133,6 +133,15 @@ interface PackageData {
   entries: CatalogEntry[];
 }
 
+/** The latest route row; contextWindow / maxTokens are the stored limits or the named defaults. */
+interface RouteInfo {
+  revision: string;
+  region: string | null;
+  localOnly: boolean;
+  contextWindow: number;
+  maxTokens: number;
+}
+
 interface Plan {
   runId: string;
   origin: "user" | "eval" | "sweep" | "synthetic_traffic";
@@ -143,7 +152,7 @@ interface Plan {
   revisionStill?: () => boolean;
   pkg: PackageData;
   provider: { id: string; model: string };
-  route: { revision: string; region: string | null; localOnly: boolean };
+  route: RouteInfo;
   inputs: { path: string; data: Buffer }[]; // relative to /workspace
   message: string;
   requiredChecks: string[];
@@ -645,11 +654,15 @@ export class OneShot {
     return getDeployment(this.deps.db, cell)?.revision ?? 0;
   }
 
-  private routeOf(providerId: string): { revision: string; region: string | null; localOnly: boolean } | null {
+  private routeOf(providerId: string): RouteInfo | null {
     const r = this.deps.db
-      .prepare("SELECT route_revision, region, local_only FROM achl_route WHERE scope = ? AND provider_id = ? ORDER BY route_revision DESC LIMIT 1")
-      .get(SEED_SCOPE, providerId) as { route_revision: number; region: string | null; local_only: number } | undefined;
-    return r ? { revision: String(r.route_revision), region: r.region, localOnly: r.local_only === 1 } : null;
+      .prepare("SELECT route_revision, region, local_only, context_window, max_output_tokens FROM achl_route WHERE scope = ? AND provider_id = ? ORDER BY route_revision DESC LIMIT 1")
+      .get(SEED_SCOPE, providerId) as { route_revision: number; region: string | null; local_only: number; context_window: number | null; max_output_tokens: number | null } | undefined;
+    if (!r) return null;
+    const contextWindow = r.context_window ?? DEFAULT_CONTEXT_WINDOW;
+    // A stored window below the default output cap would otherwise ask for more output than the window holds.
+    const maxTokens = r.max_output_tokens ?? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, contextWindow - 1);
+    return { revision: String(r.route_revision), region: r.region, localOnly: r.local_only === 1, contextWindow, maxTokens };
   }
 
   private chargeOf(providerId: string, revision: string, u: Usage): number | null {
@@ -1002,8 +1015,8 @@ export class OneShot {
       region: plan.route.region ?? "local",
       language: plan.template.language,
       policy: m.policy, // Rust: route.policy == manifest.policy (== ACHL_POLICY)
-      contextWindow: 128_000, // ponytail: no per-route window source yet
-      maxTokens: 8192,
+      contextWindow: plan.route.contextWindow, // achl_route.context_window, else DEFAULT_CONTEXT_WINDOW
+      maxTokens: plan.route.maxTokens,
       localOnly: plan.route.localOnly,
       scopedGrantEnv: "ACHL_GRANT",
     };
