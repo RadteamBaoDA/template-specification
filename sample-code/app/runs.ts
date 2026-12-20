@@ -445,7 +445,7 @@ export class RunLifecycle {
     store.setCreateRequestedAt(sessionId, this.clock());
     let created: { id: string };
     try {
-      created = await sandbox.create(sessionId, ctx.controller.signal);
+      created = await sandbox.create(sessionId, ctx.controller.signal, { toolNetns: true });
     } catch (err) {
       // Never repeated: when the outcome is unknown the persisted fact keeps the slot waiting for reconciliation.
       if (err instanceof AmbiguousCreateError) return ctx.halt ?? { outcome: "failed", errorCode: AMBIGUOUS_CREATE };

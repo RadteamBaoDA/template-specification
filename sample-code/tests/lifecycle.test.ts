@@ -67,6 +67,7 @@ class FakeSandbox implements SandboxClient {
   // Server-side inventory: sandbox id -> run label.
   readonly live = new Map<string, string>();
   readonly creates: string[] = [];
+  readonly createOpts: ({ toolNetns?: boolean } | undefined)[] = [];
   readonly provisions: { id: string; opts: ProvisionOptions }[] = [];
   readonly destroyCalls: string[] = [];
   readonly findCalls: string[] = [];
@@ -89,8 +90,9 @@ class FakeSandbox implements SandboxClient {
       });
     });
 
-  create(runId: string, signal: AbortSignal): Promise<{ id: string }> {
+  create(runId: string, signal: AbortSignal, opts?: { toolNetns?: boolean }): Promise<{ id: string }> {
     this.creates.push(runId);
+    this.createOpts.push(opts);
     return this.createImpl(runId, signal);
   }
 
@@ -195,6 +197,15 @@ describe("run lifecycle, cleanup and recovery", () => {
   }
 
   const statusOf = (store: ProviderStore, sid: string) => store.getSession(sid)!;
+
+  it("I1: the agent run creates its sandbox with toolNetns (the wss-serve tool wrapper needs the isolation extension)", async () => {
+    const { runs, lifecycle, store } = boot();
+    const sid = runs.reserve(providerId, "make hello");
+    await until(() => sandbox.creates.length === 1);
+    expect(sandbox.createOpts[0]).toEqual({ toolNetns: true });
+    lifecycle.stop(sid);
+    await until(() => statusOf(store, sid).finishedAt !== null);
+  });
 
   it("cleans up a sandbox created after stop", async () => {
     let finishCreate!: (id: string) => void;

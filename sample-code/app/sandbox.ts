@@ -34,7 +34,8 @@ export interface AchlProvisionOptions {
 }
 
 export interface SandboxClient {
-  create(runId: string, signal: AbortSignal): Promise<{ id: string }>;
+  /** toolNetns: the sandbox will run wss-serve with the tool-command network wrapper (needs bootstrap.execd.isolation). ACHL solver sandboxes leave it off and keep the default confinement. */
+  create(runId: string, signal: AbortSignal, opts?: { toolNetns?: boolean }): Promise<{ id: string }>;
   provision(id: string, opts: ProvisionOptions): Promise<RunSandbox>;
   /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is read-only to the agent by mode only (dirs 755, files 444, owned by the execd user = uid 1000: the agent can still chmod/replace them, owner open point); grant files go under /home/agent/.achl-secret (agent 700). */
   provisionAchl(id: string, opts: AchlProvisionOptions): Promise<RunSandbox>;
@@ -276,6 +277,25 @@ const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
+// Agent tool subprocesses (bash, hooks, stdio MCP) run as `<wrapper> <program> <args>`: own user+network namespace, only a fresh
+// loopback, so execd (127.0.0.1:44772, unauthenticated, same uid) is unreachable from them. The agent process itself keeps the network.
+// netns-exec.sh (same file as the checker's) fails closed: if the namespace or the seccomp filter cannot be set up the command never runs.
+// Split on whitespace by wss-serve, so no argument may contain a space.
+// --keep-cwd: the command runs in the cwd wss-serve gave it (/workspace or the bash workdir), not in /.
+const TOOL_NETNS_WRAPPER = "/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd";
+// Run once as uid 1000 from /workspace BEFORE wss-serve starts ($@ = the wrapper argv): the wrapper must start and keep the cwd, execd
+// (127.0.0.1:44772) must be reachable unwrapped (positive control) and refused through the wrapper, and nested unshare must fail.
+export const WRAPPER_PROBE_SCRIPT = String.raw`
+set -u
+wrapper="$*" # no argument contains a space
+w() { $wrapper "$@"; }
+[ "$(w pwd 2>&1)" = /workspace ] || { echo "wrapper=does_not_start_or_lost_cwd"; exit 6; }
+dial() { timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; }
+dial || { echo "execd_positive_control=unreachable"; exit 6; }
+if w timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; then echo "execd_through_wrapper=reachable"; exit 6; fi
+if w unshare -U true 2>/dev/null; then echo "nested_userns=allowed"; exit 6; fi
+echo "wrapper_probe=ok"
+`;
 const ACHL_DIR = "/achl";
 const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
 const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside /achl (agent-owned, created at image build time)
@@ -306,7 +326,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
   const owner = { owner: AGENT_USER, group: AGENT_USER };
 
   return {
-    async create(runId, signal) {
+    async create(runId, signal, createOpts) {
       if (signal.aborted) throw new Error("sandbox create aborted before request");
       let handle: SdkHandle;
       try {
@@ -317,6 +337,8 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
           timeoutSeconds: TTL_SECONDS,
           signal,
           skipHealthCheck: true,
+          // lets uid 1000 create the tool netns (see TOOL_NETNS_WRAPPER); only the wss-serve agent path asks for it
+          ...(createOpts?.toolNetns ? { extensions: { "bootstrap.execd.isolation": "enable" } } : {}),
         });
       } catch (e) {
         if (isClientRejection(e)) throw new Error(`sandbox create rejected: ${(e as Error).message}`);
@@ -346,6 +368,13 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
             { path: paths.key, data: tlsMaterial.key, mode: 600, ...owner },
             { path: paths.token, data: agentToken, mode: 600, ...owner },
           ]);
+          // Fail closed: a missing or broken wrapper fails provisioning here, never every tool call later and never unwrapped.
+          const wrapperCheck = await handle.run(
+            ["bash", "-c", WRAPPER_PROBE_SCRIPT, "wprobe", ...TOOL_NETNS_WRAPPER.split(" ")],
+            { uid: AGENT_UID, gid: AGENT_UID, workingDirectory: WORKSPACE },
+            opts.signal,
+          );
+          if (wrapperCheck.exitCode !== 0) throw new Error(`tool wrapper self-check failed: ${wrapperCheck.stdout.trim()}`);
           await handle.run(
             [
               "rust-lightweight-agent", "wss-serve",
@@ -354,6 +383,8 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
               "--tls-key", paths.key,
               "--token-file", paths.token,
               "--cwd", WORKSPACE,
+              "--client-wrapper", TOOL_NETNS_WRAPPER,
+              "--no-mcp", // the sample uses no MCP; an MCP server's env would reach the wrapper program itself (LD_PRELOAD before the namespace)
               "--adaptive", "auto",
               "--tools", [
                 "read", "write", "edit", "grep", "find", "ls", "bash", "shell_output", "shell_kill",

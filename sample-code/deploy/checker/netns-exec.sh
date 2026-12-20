@@ -15,11 +15,21 @@
 # No other interface exists in this namespace, so execd (127.0.0.1:44772 in the sandbox's own namespace) and the network are unreachable.
 # Every step fails closed (exit 1). Absolute paths, cwd / and python -I -S: the caller's cwd holds the untrusted snapshot, so a planted
 # socket.py/struct.py must never be importable here (this code still has every capability of the namespace).
+# Optional first argument --keep-cwd (agent tool commands): remember the caller's cwd and chdir back to it right before the final exec,
+# after python has done all its work from /. The checker passes no flag and keeps running from /.
+KEEP=
+if [ "${1:-}" = --keep-cwd ]; then
+  KEEP=$(pwd -P) || exit 1
+  shift
+fi
+NETNS_KEEP_CWD=$KEEP
+export NETNS_KEEP_CWD
 cd / || exit 1
 PY=$(cat <<'PY'
 import os, sys, socket, fcntl, struct, ctypes, signal
 if not sys.argv[1:]:
     raise SystemExit(1)
+keep_cwd = os.environ.pop("NETNS_KEEP_CWD", "")  # set by this script only; removed so the command never sees it
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 f = struct.unpack("16sH14x", fcntl.ioctl(s, 0x8913, struct.pack("16sH14x", b"lo", 0)))[1]
 fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", f | 1))
@@ -69,6 +79,8 @@ if libc.unshare(0x10000000) != -1:
     raise SystemExit(1)
 for sg in (signal.SIGPIPE, signal.SIGXFSZ):  # python ignores these; the ignore would leak into the check
     signal.signal(sg, signal.SIG_DFL)
+if keep_cwd:
+    os.chdir(keep_cwd)  # failure raises -> non-zero exit, the command never runs in the wrong directory
 os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--", *sys.argv[1:]])
 PY
 ) || exit 1

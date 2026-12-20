@@ -69,6 +69,8 @@ services:
     build:
       context: ../../rust-lightweight-agent
       dockerfile: Dockerfile.sandbox
+      additional_contexts:
+        netns: ./checker   # netns-exec.sh, shared with the checker
 
   agent-bench:
     profiles: ["build"]
