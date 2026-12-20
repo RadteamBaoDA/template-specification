@@ -9,6 +9,7 @@ import { STARTUP_MS, TOTAL_MS } from "../runs.js";
 import { AmbiguousCreateError, type RunSandbox, type SandboxClient } from "../sandbox.js";
 import type { CleanupReason, ProviderStore } from "../store.js";
 import { usdFor } from "./budget.js";
+import { achlOn } from "./rollout.js";
 import { BridgeClient, type AchlMetrics, type BridgeEvent } from "./bridge-client.js";
 import { evaluate, type CheckerOutput, type CheckerSandbox, type ScanResult, type Verdict } from "./checker.js";
 import { nowMs, tx } from "./db.js";
@@ -312,7 +313,7 @@ export class OneShot {
     const { db, store, settings } = this.deps;
     const runId = input.sessionId;
     const early = (code: string): void => this.finishSession(runId, { outcome: "failed", errorCode: code }, { ok: true, reason: null });
-    if (!settings.achlEnabled) return early("achl_disabled");
+    if (!achlOn(this.deps.db, settings)) return early("achl_disabled");
     store.setDeadline(runId, this.clock() + this.totalMs);
     const template = loadTemplate(db, input.templateId);
     if (!template) return early("template_not_found");
@@ -448,7 +449,7 @@ export class OneShot {
   }): Promise<RolloutResult> {
     return this.serial(async () => {
       const { db, store, settings } = this.deps;
-      if (!settings.achlEnabled) throw new Error("achl_disabled");
+      if (!achlOn(db, settings)) throw new Error("achl_disabled");
       const row = db.prepare("SELECT body FROM achl_fixture WHERE scope = ? AND id = ? ORDER BY revision DESC LIMIT 1").get(SEED_SCOPE, input.fixtureId) as { body: string } | undefined;
       if (!row) throw new Error("fixture_not_found");
       const fixture = JSON.parse(row.body) as FixtureTask;
@@ -519,7 +520,7 @@ export class OneShot {
   runEditor(input: { studyId: string; contextTar: Buffer; mission: string; guard?: () => void }): Promise<{ tree: Buffer; text: string; chargeUsd: number | null }> {
     return this.serial(async () => {
       const { db, store, settings, grants } = this.deps;
-      if (!settings.achlEnabled) throw new Error("achl_disabled");
+      if (!achlOn(db, settings)) throw new Error("achl_disabled");
       const providerId = roleProvider(db, "editor");
       if (!providerId) throw new Error("editor_role_unset");
       const provider = store.resolve(providerId);

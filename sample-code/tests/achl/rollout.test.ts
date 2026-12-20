@@ -20,7 +20,7 @@ import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { onCancel } from "../../app/achl/learning-slot.js";
 import { enforce } from "../../app/achl/retention.js";
 import { erase } from "../../app/achl/retention.js";
-import { admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
+import { EMERGENCY_KEY, achlOn, admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
 import { authorize, roleOf, ROLE_ACTIONS } from "../../app/achl/admin.js";
 import { OFFICE, OFFICE_CELL, addItem, create, mkDraft, registerOffice } from "./release-helpers.js";
@@ -904,6 +904,17 @@ describe("R1-7 emergency switch", () => {
     expect(achlPolicy(db, { achlEnabled: true } as Settings)(g, {})).not.toEqual({ ok: false, status: 403, code: "achl_disabled" });
     const legacy = grants.lookup(grants.issue("run-l", "sb", "prov", "m", Date.now() + HOUR))!;
     expect(achlPolicy(db, { achlEnabled: false } as Settings)(legacy, {})).toEqual({ ok: true });
+  });
+
+  it("achlOn reads the persisted switch, so a copy of settings sees it", () => {
+    const db = openDb();
+    const settings = { achlEnabled: true };
+    const copy = { ...settings };
+    expect(achlOn(db, copy)).toBe(true);
+    db.prepare("INSERT INTO achl_meta(key, value) VALUES (?, '1')").run(EMERGENCY_KEY);
+    expect(achlOn(db, copy)).toBe(false);
+    expect(settings.achlEnabled).toBe(true);
+    expect(achlOn(db, { achlEnabled: false })).toBe(false);
   });
 });
 

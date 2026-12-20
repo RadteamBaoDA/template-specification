@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Grant, PolicyResult } from "../proxy.js";
 import { SEED_SCOPE } from "./fixtures.js";
+import { achlOn } from "./rollout.js";
 
 // Single owner of route decisions. No cross-model fallback: modelUsed is always the profile under test.
 export type RouteFault =
@@ -113,7 +114,7 @@ export function enforce(db: DatabaseSync, grant: Grant, body: unknown): PolicyRe
 }
 
 // Production proxy policy. ACHL grants are checked against the route table; legacy chat grants pass untouched.
-// The emergency switch (settings.achlEnabled) is read on every call: a grant issued before it was thrown stops working at once.
+// The emergency switch (achlOn) is read on every call: a grant issued before it was thrown stops working at once.
 export function achlPolicy(db: DatabaseSync | null, settings?: { achlEnabled: boolean }): (g: Grant, body: unknown) => PolicyResult {
-  return (g, body) => (!g.achl ? { ok: true } : db && (settings?.achlEnabled ?? true) ? enforce(db, g, body) : { ok: false, status: 403, code: "achl_disabled" });
+  return (g, body) => (!g.achl ? { ok: true } : db && (settings ? achlOn(db, settings) : true) ? enforce(db, g, body) : { ok: false, status: 403, code: "achl_disabled" });
 }

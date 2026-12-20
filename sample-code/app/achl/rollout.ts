@@ -6,6 +6,8 @@ import { type DepRow, GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getDepl
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
 export const EMERGENCY_KEY = "emergency_off";
 export const isEmergencyOff = (db: DatabaseSync): boolean => db.prepare("SELECT 1 FROM achl_meta WHERE key = ?").get(EMERGENCY_KEY) !== undefined;
+// ACHL is on when the boot flag (settings, never mutated) allows it and no persisted emergency switch is thrown.
+export const achlOn = (db: DatabaseSync, settings: { achlEnabled: boolean }): boolean => settings.achlEnabled && !isEmergencyOff(db);
 
 // Canary stages (FR-REL-03). A stage advances only when its gates pass; the deployment moves by compare-and-swap.
 export const STAGES = [5, 20, 50, 100] as const;

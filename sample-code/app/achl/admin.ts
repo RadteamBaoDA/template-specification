@@ -9,7 +9,7 @@ import { listFixtures, SEED_SCOPE } from "./fixtures.js";
 import { MICRO, setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
-import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
+import { achlOn, checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
 import { getRelease, getDeployment, listDeployments, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent, revokeItem, routeProfile, seedBaselineReleases } from "./releases.js";
 import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
@@ -59,11 +59,6 @@ export function roleOf(req: Request): Role {
 }
 
 export { isEmergencyOff };
-
-// Startup: a switch thrown at runtime stays thrown until an approver turns it back on.
-export function applyPersistedEmergency(db: DatabaseSync, settings: Settings): void {
-  if (isEmergencyOff(db)) settings.achlEnabled = false;
-}
 
 export interface AdminDeps {
   db: DatabaseSync;
@@ -120,7 +115,7 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
   });
   // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
   const profile = routeProfile(providerId, prov.model, rev);
-  if (b.qualified && settings.achlEnabled && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
+  if (b.qualified && achlOn(db, settings) && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
     seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, profile, thresholdProfile: settings.thresholdProfile });
   }
   return { providerId, qualification, routeRevision: rev, profile };
@@ -166,7 +161,6 @@ export function achlAdminRouter(deps: AdminDeps): Router {
       }
       audit(db, { actor: "admin", reasons: [enabled ? "EMERGENCY_ENABLED" : "EMERGENCY_DISABLED"] });
     });
-    settings.achlEnabled = enabled;
     if (!enabled) {
       deps.grants?.revokeAchl();
       // Stop the learning slot holder, then end every live study: no new adaptive work until re-enabled.

@@ -6,6 +6,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import type { Settings } from "../config.js";
 import { ApiError } from "../store.js";
 import { MICRO, remaining } from "./budget.js";
+import { achlOn } from "./rollout.js";
 import { nowMs } from "./db.js";
 import { FAMILIES, SEED_CATALOG } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
@@ -124,7 +125,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   app.use(express.json({ limit: "8mb" }));
   // Emergency switch: while ACHL is off no study is leased, triggered or charged (receipts stay in the user API).
   app.use((_req: Request, res: Response, next: NextFunction) => {
-    if (!settings.achlEnabled) {
+    if (!achlOn(db, settings)) {
       res.status(503).json({ error: "achl_disabled" });
       return;
     }
