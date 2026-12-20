@@ -130,6 +130,13 @@ pub struct ProviderRequest {
 }
 
 pub trait ModelProvider: Send {
+    /// Only providers supporting independent concurrent streams opt in.
+    fn fork(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn stream(
         &mut self,
         request: ProviderRequest,
@@ -380,6 +387,9 @@ impl OpenAiCompatibleProvider {
 }
 
 impl ModelProvider for OpenAiCompatibleProvider {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
     async fn stream(
         &mut self,
         request: ProviderRequest,
@@ -1882,6 +1892,10 @@ fn normalize_openai_usage(raw: &Value, cost_rates: CostRates) -> Value {
     // D-29: OpenAI's prompt_tokens already includes the cached prompt tokens.
     let input = prompt.saturating_sub(cache_read);
     let mut val = build_usage_value(input, output, cache_read, 0, cost_rates);
+    if let Some(cost) = raw["cost"].as_f64().filter(|v| v.is_finite() && *v >= 0.) {
+        val["cost"]["total"] = json!(cost);
+        val["cost"]["totalFromProvider"] = json!(true);
+    }
     if incomplete {
         val["usageIncomplete"] = Value::Bool(true);
     }

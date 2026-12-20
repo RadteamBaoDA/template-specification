@@ -333,32 +333,32 @@ pub fn load_skills(
             }
         }
 
-        // 5. Project .claude/skills, ancestors like .agents (D-53). Loaded after every .agent/.agents
-        // root so those win a name clash; the skipped .claude copy is reported as a collision.
-        let user_claude_skills_dir = user_home_dir().map(|h| h.join(".claude").join("skills"));
-        for dir in collect_ancestor_dirs(cwd) {
-            let claude_skills = dir.join(".claude").join("skills");
-            if user_claude_skills_dir
-                .as_ref()
-                .is_some_and(|u| paths_equal(&claude_skills, u))
-            {
-                continue;
+        // Add provider roots last so existing agent and Claude precedence stays stable.
+        for provider in [".claude", ".codex"] {
+            let user_root = user_home_dir().map(|h| h.join(provider).join("skills"));
+            for dir in collect_ancestor_dirs(cwd) {
+                let root = dir.join(provider).join("skills");
+                if user_root
+                    .as_ref()
+                    .is_some_and(|home| paths_equal(&root, home))
+                {
+                    continue;
+                }
+                results.push(load_skills_from_dir_with_mode(
+                    &root,
+                    "project",
+                    SkillDiscoveryMode::Agents,
+                ));
             }
-            results.push(load_skills_from_dir_with_mode(
-                &claude_skills,
-                "project",
-                SkillDiscoveryMode::Agents,
-            ));
-        }
-        // 6. User ~/.claude/skills (only without an isolated agent_dir, like the user roots above)
-        if agent_dir.is_none()
-            && let Some(home) = user_home_dir()
-        {
-            results.push(load_skills_from_dir_with_mode(
-                &home.join(".claude").join("skills"),
-                "user",
-                SkillDiscoveryMode::Agents,
-            ));
+            if agent_dir.is_none()
+                && let Some(home) = user_root
+            {
+                results.push(load_skills_from_dir_with_mode(
+                    &home,
+                    "user",
+                    SkillDiscoveryMode::Agents,
+                ));
+            }
         }
     }
 

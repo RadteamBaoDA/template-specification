@@ -3,11 +3,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run import FAMILIES, fixture, grade
+from run import FAMILIES, execute, fixture, grade
 from study import RustAgentSubstrate, choose_candidate, promote_candidate, source_value
 
 
 class TestEvidence(unittest.TestCase):
+    def test_failed_hard_gate_rejected_even_if_exit_clean(self):
+        row = dict(exit=0, reads=1, route="legal", answer='{"answer":2}',
+                   metrics={"outcome": "completed", "semantic": {"hardGatesPassed": False}})
+        self.assertFalse(grade(row, 2, "legal"))
+
+    def test_required_review_cannot_be_missing(self):
+        row = dict(exit=0, reads=1, route="legal", answer='{"answer":2}', review_required=True,
+                   metrics={"outcome": "completed", "semantic": {}})
+        self.assertFalse(grade(row, 2, "legal"))
+
     def test_promotion_requires_a_verified_improvement(self):
         def improves(base, candidate, target, family):
             return promote_candidate([dict(seed=i, base=base, candidate=candidate, target=target)
@@ -19,6 +29,9 @@ class TestEvidence(unittest.TestCase):
         self.assertFalse(improves(correct, wrong, -5, "professional"))
         self.assertFalse(improves(correct, dict(correct, tokens=None), -5, "professional"))
         self.assertTrue(improves(wrong, correct, -5, "professional"))
+        reviewed = dict(correct, metrics={"outcome": "completed", "semantic": {
+            "semanticVerified": True, "learningEligible": False}})
+        self.assertFalse(improves(wrong, reviewed, -5, "professional"))
         self.assertTrue(improves(correct, dict(correct, tokens=90), -5, "professional"))
         self.assertFalse(improves(dict(wrong, exit=1), correct, -5, "professional"))
 
@@ -111,3 +124,30 @@ class TestEvidence(unittest.TestCase):
             self.assertTrue(trace.endswith("[OBSERVATION] unknown"))
             self.assertNotIn("SECRET", trace)
             self.assertEqual(len(substrate.read_trajectory(path, obs_trunc=3, max_chars=16)), 16)
+
+    def test_failed_semantic_check_blocks_promotion(self):
+        row = dict(exit=0, reads=1, route="legal", answer='{"answer":2}',
+                   metrics={"outcome": "completed", "formatPassed": True,
+                            "semantic": {"semanticVerified": False}})
+        self.assertFalse(grade(row, 2, "legal"))
+        row["metrics"]["semantic"]["semanticVerified"] = True
+        self.assertTrue(grade(row, 2, "legal"))
+
+    def test_auxiliary_usage_and_final_route_from_jsonl(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        args = SimpleNamespace(binary=Path("agent"), model="mock", business=True, api_url=None,
+                               max_tokens=256, timeout=5)
+        for incomplete in (False, True):
+            events = [
+                dict(type="adaptive_progress", stage="analyzing", family="general"),
+                dict(type="adaptive_progress", stage="selected", family="legal"),
+                dict(type="message_end", message=dict(role="assistant", content=[], usage={"totalTokens": 100})),
+                dict(type="adaptive_metrics", semantic=dict(auxiliaryTokens=70, usageIncomplete=incomplete)),
+            ]
+            proc = SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)).encode())
+            with patch("run.subprocess.run", return_value=proc):
+                result = execute(args, "http://localhost", "Review", "evidence", Path("catalog.json"))
+            self.assertEqual(result["route"], "legal")
+            self.assertEqual(result["tokens"], None if incomplete else 170)

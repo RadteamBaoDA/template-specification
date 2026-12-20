@@ -55,6 +55,19 @@ def scripted_answer(content):
     return 3*a-b
 
 
+def scripted_calculation(source):
+    if "sale=" in source:
+        return "+".join(re.findall(r"sale=(-?\d+)", source))
+    if "detail=" in source:
+        return "+".join(re.findall(r"detail=(\d+)", source))
+    if "cart=" in source:
+        before, after = re.findall(r"cart=(\d+)", source)
+        return f"{after}-{before}"
+    if "return " in source:
+        return source.split("return ")[1].replace("x", "3")
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -64,7 +77,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         tools = [m for m in request["messages"] if m["role"] == "tool"]
-        if tools:
+        system = request["messages"][0]["content"]
+        if system.startswith("Independently check"):
+            payload = json.loads(request["messages"][-1]["content"])
+            source = payload["sources"][1]
+            requirements = list(range(len(payload["requirements"])))
+            answer = json.loads(payload["claims"][0])
+            ok = answer == {"answer": scripted_answer(source)}
+            claim = dict(id=0, status="supported" if ok else "contradicted", source=1,
+                         quote=source, requirements=requirements, calculation=scripted_calculation(source))
+            delta = {"content": json.dumps(dict(claims=[claim], covered=requirements))}
+            stop = "stop"
+        elif system.startswith("Classify the request"):
+            prompt = json.loads(request["messages"][-1]["content"])["request"]
+            family = next(f for f in FAMILIES if prompt == fixture(f, 0)[0])
+            delta = {"content": json.dumps(dict(primaryDomain=family, secondaryDomains=[],
+                     intent="analyze", complexity="low", inputs=["txt"], deliverables=["json"],
+                     requiredCapabilities=["read"], verification=["numeric"]))}
+            stop = "stop"
+        elif tools:
             delta = {"content": json.dumps({"answer": scripted_answer(str(tools[-1]["content"]))})}
             stop = "stop"
         else:
@@ -93,6 +124,17 @@ def provider(args):
             server.shutdown()
 
 
+def adaptive_flags(args):
+    flags = []
+    for key in ("task_analysis", "semantic_verification", "reviewer_model",
+                "max_analysis_calls", "max_verification_calls", "max_repair_attempts",
+                "max_auxiliary_tokens", "max_auxiliary_cost", "refinement", "max_candidates"):
+        value = getattr(args, key, None)
+        if value is not None:
+            flags.extend(["--" + key.replace("_", "-"), str(value)])
+    return flags
+
+
 def execute(args, url, prompt, source, catalog=None, timeout=None):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
@@ -110,7 +152,7 @@ def execute(args, url, prompt, source, catalog=None, timeout=None):
         if catalog:
             if args.business:
                 command.append("--adaptive-json")
-            command += ["--adaptive", "auto", "--adaptive-catalog", str(catalog.resolve())]
+            command += ["--adaptive", "auto", "--adaptive-catalog", str(catalog.resolve())] + adaptive_flags(args)
         start = time.monotonic()
         try:
             proc = subprocess.run(command + [prompt], cwd=work, env=env, capture_output=True,
@@ -125,26 +167,33 @@ def execute(args, url, prompt, source, catalog=None, timeout=None):
     complete = bool(usage) and all("totalTokens" in u and not u.get("usageIncomplete") for u in usage)
     answer = "".join(b.get("text", "") for b in messages[-1]["content"] if b["type"] == "text") if messages else ""
     reads = [e for e in events if e["type"] == "tool_execution_end" and e["toolName"] == "read" and not e["isError"]]
-    routes = [e["family"] for e in events if e["type"] == "adaptive_progress"]
+    routes = [e["family"] for e in events if e["type"] == "adaptive_progress" and e["stage"] == "selected"]
     metrics = next((e for e in events if e["type"]=="adaptive_metrics"), None)
+    semantic = (metrics or {}).get("semantic") or {}
+    complete = complete and not semantic.get("usageIncomplete", False)
     calculations = sum(e["type"]=="tool_execution_end" and e["toolName"]=="calculator" and not e["isError"] for e in events)
     # Only retain actions from the synthetic allowlist. No arguments, paths, IDs or tool outputs.
     trace = [{"tool": e["toolName"], "ok": not e["isError"]}
              for e in events if e["type"] == "tool_execution_end"
              and e.get("toolName") in ("read", "calculator")][:32]
-    return dict(calculations=calculations, metrics=metrics, trace=trace, exit=status, ms=duration, turns=len(messages), reads=len(reads),
+    return dict(review_required=bool(catalog and getattr(args, "semantic_verification", None) == "required"),
+                calculations=calculations, metrics=metrics, trace=trace, exit=status, ms=duration, turns=len(messages), reads=len(reads),
                 route=routes[0] if routes else None, answer=answer,
-                tokens=sum(u["totalTokens"] for u in usage) if complete else None)
+                tokens=sum(u["totalTokens"] for u in usage) + semantic.get("auxiliaryTokens", 0) + semantic.get("discardedTokens", 0) if complete else None)
 
 
 def completed(result):
     metrics = result.get("metrics")
+    if result.get("review_required") and ((metrics or {}).get("semantic") or {}).get("semanticVerified") is not True:
+        return False
     if result["exit"] != 0:
         return False
     if metrics is None:
         return result["route"] is None
     return (metrics.get("outcome") == "completed" and metrics.get("formatPassed", True) is True
-            and metrics.get("evidenceVerified", True) is True)
+            and metrics.get("evidenceVerified", True) is True
+            and (metrics.get("semantic") or {}).get("hardGatesPassed") is not False
+            and (metrics.get("semantic") or {}).get("semanticVerified") is not False)
 
 
 def grade(result, expected, route):
@@ -174,7 +223,7 @@ def evaluate(args, url):
     return dict(suite="synthetic-five-family-v1",business=args.business,official=False,provider="live" if args.api_url else "scripted", model=args.model, seed=args.seed,
                 binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                 catalog_sha256=hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
-                summary=summary, rows=rows)
+                adaptive_flags=adaptive_flags(args), summary=summary, rows=rows)
 
 
 def main():
@@ -189,6 +238,16 @@ def main():
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--business", action="store_true", help="Both arms get read and calculator, adaptive also enforces a JSON object")
+    parser.add_argument("--task-analysis", choices=("local", "hybrid"))
+    parser.add_argument("--semantic-verification", choices=("off", "auto", "required"))
+    parser.add_argument("--refinement", choices=("parallel","sequential"))
+    parser.add_argument("--max-candidates", type=int, choices=range(1,4))
+    parser.add_argument("--reviewer-model")
+    parser.add_argument("--max-analysis-calls", type=int, choices=range(2))
+    parser.add_argument("--max-verification-calls", type=int, choices=range(4))
+    parser.add_argument("--max-repair-attempts", type=int, choices=range(2))
+    parser.add_argument("--max-auxiliary-tokens", type=int)
+    parser.add_argument("--max-auxiliary-cost", type=float)
     parser.add_argument("--study", action="store_true")
     parser.add_argument("--k", type=int, choices=(1, 2), default=1)
     parser.add_argument("--mode", choices=("parallel", "sequential"), default="parallel")

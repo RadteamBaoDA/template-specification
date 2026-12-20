@@ -32,6 +32,7 @@ pub(crate) struct AdaptiveActivity {
     pub(crate) written: BTreeMap<String, String>,
     pub(crate) draft: Option<BTreeMap<String, Vec<u8>>>,
     pub(crate) attempted: bool,
+    pub(crate) repair_target: Option<String>,
 }
 
 impl AdaptiveActivity {
@@ -46,12 +47,18 @@ impl AdaptiveActivity {
         started: Instant,
     ) -> AgentEvent {
         AgentEvent::AdaptiveMetrics {
-            semantic: self.semantic_enabled.then(|| self.semantic.clone()),
+            semantic: self.semantic_enabled.then(|| {
+                let mut stats = self.semantic.clone();
+                stats.finish(outcome);
+                stats
+            }),
             outcome: outcome.to_owned(),
             format_passed: self.format_passed,
             evidence_verified: self.evidence_verified,
             milestones_completed: self.milestone,
             requests: self.requests
+                + usize::from(self.semantic.document_calls)
+                + usize::from(self.semantic.vision_calls)
                 + usize::from(self.semantic.analysis_calls)
                 + usize::from(self.semantic.verification_calls),
             tool_calls: self.tool_calls,

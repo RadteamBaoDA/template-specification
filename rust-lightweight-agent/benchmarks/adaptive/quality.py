@@ -13,6 +13,7 @@ def summarize(paths):
     for path in paths:
         report = json.loads(path.read_bytes())
         current = {k: report[k] for k in ("suite", "business", "model", "provider", "binary_sha256", "catalog_sha256")}
+        current["adaptive_flags"] = report.get("adaptive_flags", [])
         if (report["official"] is not False or current["suite"] != "synthetic-five-family-v1"
                 or (config is not None and config != current)):
             raise ValueError(f"Incompatible configuration in {path}")

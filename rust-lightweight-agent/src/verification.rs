@@ -1,6 +1,16 @@
 //! Pure local artifact checks. Never execute generated code or include artifact text in errors.
-mod facts;
+mod adjudication;
+mod adversarial;
+mod claims;
+mod consistency;
+mod coverage;
+pub(crate) mod dynamic_plan;
+pub(crate) mod evidence;
+mod numeric;
+mod repair;
+pub(crate) mod rules;
 pub(crate) mod semantic;
+mod temporal;
 use crate::achl::{read_regular_bounded, validate_relative_path};
 
 use serde::Deserialize;

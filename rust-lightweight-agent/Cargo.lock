@@ -1573,6 +1573,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "pdf-extract",
+ "quick-xml",
  "rcgen",
  "regex",
  "rust_decimal",

@@ -20,6 +20,15 @@ fn reply(s: &str) -> Vec<Block> {
 }
 const REQUEST: &str = r#"Python code. Read fn.py. Evaluate price(4). Reply with {"answer": N}."#;
 #[test]
+fn versioned_business_pack_loads_and_is_pinned() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("benchmarks/adaptive/business-v1.json");
+    let catalog = Adaptive::load("auto", &path, None, false).unwrap();
+    assert_eq!(catalog.revision(), "business-v1");
+    assert!(Adaptive::load("auto", &path, Some(catalog.digest()), false).is_ok());
+    assert!(Adaptive::load("auto", &path, Some("wrong"), false).is_err());
+}
+#[test]
 fn strict_answer_contract() {
     let p = plan(REQUEST);
     for bad in [
@@ -205,4 +214,79 @@ fn benchmark_instruction_binds_the_named_source() {
         assert!(p.check(&reply(bad), verified).is_err(), "{bad}");
     }
     assert!(p.check(&reply(r#"{"answer":1073}"#), verified).is_ok());
+}
+
+#[test]
+fn hybrid_composition_adds_only_selected_secondary_tools() {
+    let mut cfg = Adaptive::new("legal").unwrap();
+    cfg.options.hybrid = true;
+    let registry = ToolRegistry::coding(
+        WorkspaceRoot::new(".", true).unwrap(),
+        &["read".into(), "html_extract".into()],
+        false,
+    )
+    .unwrap();
+    let mut analysis = cfg.analyze("Legal review");
+    analysis.secondary = vec!["web".into()];
+    analysis.capabilities = vec!["html_extract".into(), "web_fetch".into()];
+    let plan = cfg
+        .compose("Legal review", "mock", 32000, &registry, analysis, vec![])
+        .unwrap();
+    assert!(plan.steps.contains(&"inspect".to_string()));
+    assert!(!plan.defer.contains(&"html_extract".to_string()));
+    assert!(
+        !registry
+            .for_task(&plan.defer)
+            .selected_names()
+            .contains(&"web_fetch".to_string())
+    );
+    assert!(
+        !plan
+            .spec
+            .unwrap()
+            .required_capabilities
+            .contains(&"web_fetch".to_string())
+    );
+}
+
+#[test]
+fn profile_can_only_reduce_explicit_candidate_budget() {
+    let raw = r#"{"schema":1,"revision":"test","profiles":{"mock":{"maxCandidates":2}},"workflows":{"legal":{"signals":["legal"],"workflow":"review","tools":["read"],"lessons":[]}}}"#;
+    let mut adaptive = Adaptive::parse("auto", raw).unwrap();
+    let registry = ToolRegistry::coding(
+        WorkspaceRoot::new(".", true).unwrap(),
+        &["read".into()],
+        false,
+    )
+    .unwrap();
+    for (requested, expected) in [(1, 1), (3, 2)] {
+        adaptive.options.candidates = requested;
+        assert_eq!(
+            adaptive
+                .select("legal", "mock", 32000, &registry)
+                .unwrap()
+                .options
+                .candidates,
+            expected
+        );
+    }
+}
+#[test]
+fn telemetry_separates_failure_category_and_repair_effort() {
+    let mut stats = semantic::Metrics {
+        semantic_verified: Some(true),
+        supported: 1,
+        total_claims: 1,
+        candidates: 2,
+        ..Default::default()
+    };
+    stats.code("NUMERIC_CONTRADICTION");
+    stats.finish("completed");
+    let data = serde_json::to_value(stats).unwrap();
+    assert_eq!(data["failureCategories"], serde_json::json!(["numeric"]));
+    assert!(
+        data["qualityScore"]
+            .as_u64()
+            .is_some_and(|v| v < 100 && v >= 90)
+    );
 }

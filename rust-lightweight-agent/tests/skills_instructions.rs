@@ -1228,3 +1228,26 @@ fn skill_allowed_tools_parsing_table() {
     ));
     assert_eq!(diags.len(), 6);
 }
+
+#[test]
+fn codex_project_skills_are_discovered_after_claude() {
+    let tmp = TempDir::new("codex-compat");
+    let project = tmp.path.join("repo");
+    let agent = tmp.path.join("agent");
+    write_dot_claude_skill(&project.join(".codex/skills"), "docx", "codex body");
+    write_dot_claude_skill(&project.join(".codex/skills"), "xlsx", "codex spreadsheet");
+    write_dot_claude_skill(&project.join(".claude/skills"), "docx", "claude body");
+    let loaded = load_skills(&project, Some(&agent), &[], true);
+    assert!(
+        loaded
+            .skills
+            .iter()
+            .any(|s| s.name == "xlsx" && s.source == "project")
+    );
+    assert!(
+        loaded
+            .skills
+            .iter()
+            .any(|s| s.name == "docx" && s.base_dir.starts_with(project.join(".claude")))
+    );
+}

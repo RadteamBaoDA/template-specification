@@ -1,9 +1,9 @@
 //! Code inspection, editing, planning, MCP resource, and shell execution tools.
 
 pub mod ask_user;
-mod business;
+pub(crate) mod business;
 #[cfg(feature = "documents")]
-mod documents;
+pub(crate) mod documents;
 #[cfg(feature = "documents")]
 pub use documents::pdf_child_main;
 pub mod edit;
@@ -51,6 +51,14 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
 ];
 pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "update_plan", "ask_user"];
 pub const ALL_TOOL_NAMES: &[&str] = &[
+    "skill_search",
+    "skill_load",
+    "skill_list_resources",
+    "skill_read_reference",
+    "skill_copy_template",
+    "skill_check_dependencies",
+    "skill_run_script",
+    "skill_validate_output",
     "calculator",
     "csv_aggregate",
     "json_schema",
@@ -61,9 +69,25 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     #[cfg(feature = "documents")]
     "xlsx_write",
     #[cfg(feature = "documents")]
+    "docx_read",
+    #[cfg(feature = "documents")]
     "docx_write",
     #[cfg(feature = "documents")]
     "pdf_extract",
+    #[cfg(feature = "documents")]
+    "document_inspect",
+    #[cfg(feature = "documents")]
+    "document_render",
+    #[cfg(feature = "documents")]
+    "vision_extract",
+    #[cfg(feature = "documents")]
+    "vision_analyze",
+    #[cfg(feature = "documents")]
+    "chart_extract",
+    #[cfg(feature = "documents")]
+    "spreadsheet_recalculate",
+    #[cfg(feature = "documents")]
+    "spreadsheet_validate",
     "read",
     "bash",
     "powershell",
@@ -176,7 +200,7 @@ impl AchlToolPolicy {
                 ));
             }
             let lower = trimmed.to_ascii_lowercase();
-            if FORBIDDEN_ACHL_TOOLS.contains(&lower.as_str()) {
+            if lower.starts_with("skill_") || FORBIDDEN_ACHL_TOOLS.contains(&lower.as_str()) {
                 return Err(format!("ACHL tool policy forbids tool/alias {name:?}"));
             }
             if trimmed.starts_with("mcp__") {
@@ -242,6 +266,7 @@ impl AchlToolPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ToolRegistry {
+    pub(crate) skills: Arc<Vec<crate::agent::skills::Skill>>,
     workspace: WorkspaceRoot,
     tools: BTreeMap<String, ToolMetadata>,
     order: Vec<String>,
@@ -308,6 +333,7 @@ impl ToolRegistry {
         }
 
         Ok(Self {
+            skills: Default::default(),
             workspace,
             tools,
             order,
@@ -608,7 +634,18 @@ impl ToolRegistry {
     pub fn tool_is_sequential(&self, name: &str) -> bool {
         matches!(
             name,
-            "bash" | "powershell" | "update_plan" | "ask_user" | "tool_search" | "delegate_agent"
+            "skill_validate_output"
+                | "skill_run_script"
+                | "skill_copy_template"
+                | "vision_analyze"
+                | "vision_extract"
+                | "chart_extract"
+                | "bash"
+                | "powershell"
+                | "update_plan"
+                | "ask_user"
+                | "tool_search"
+                | "delegate_agent"
         )
     }
 
@@ -828,7 +865,9 @@ impl ToolRegistry {
                         return Err("read_mcp_resource requires non-empty uri".into());
                     }
                 }
-                other if business::supports(other) => business::validate(meta, &val)?,
+                other if other.starts_with("skill_") || business::supports(other) => {
+                    business::validate(meta, &val)?
+                }
                 other if self.mcp_remote.contains_key(other) => {}
                 other => return Err(format!("Unknown tool {other}")),
             }
@@ -880,7 +919,7 @@ impl ToolRegistry {
             return Err(format!("Tool {} is disabled in read-only mode", call.name));
         }
         match call.name.as_str() {
-            name if business::supports(name) => {
+            name if name.starts_with("skill_") || business::supports(name) => {
                 let target = (!meta.read_only)
                     .then(|| {
                         let path = args
@@ -894,8 +933,16 @@ impl ToolRegistry {
                 let meta = meta.clone();
                 let args = Value::Object(args.clone());
                 let cancel = cancel.clone();
-                let execute =
-                    move || run_blocking(move || business::execute(&ws, &meta, args, &cancel));
+                let skills = self.skills.clone();
+                let execute = move || {
+                    run_blocking(move || {
+                        if meta.name.starts_with("skill_") {
+                            crate::skills::runtime::execute(&ws, &skills, &meta, args, &cancel)
+                        } else {
+                            business::execute(&ws, &meta, args, &cancel)
+                        }
+                    })
+                };
                 if let Some(target) = target {
                     self.mutation_queue
                         .with_file_mutation_queue(&target, execute)
@@ -1557,7 +1604,7 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
             read_only: true,
             origin: ToolOrigin::System,
         }),
-        other => business::metadata(other).ok_or_else(|| format!("Unknown built-in tool: {other}")),
+        other => business::metadata(other).or_else(||crate::skills::manifest::metadata(other)).ok_or_else(|| format!("Unknown built-in tool: {other}")),
     }
 }
 

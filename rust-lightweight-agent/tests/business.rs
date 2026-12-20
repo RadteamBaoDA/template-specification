@@ -153,7 +153,7 @@ async fn local_source_and_offline_validation() {
 async fn office_round_trip_create_only() {
     use std::io::Read;
     let fixture = Fixture::new("office");
-    let names = ["xlsx_read", "xlsx_write", "docx_write"];
+    let names = ["xlsx_read", "xlsx_write", "docx_write", "docx_read"];
     let readonly = fixture.registry(&names, true);
     assert!(!readonly.has_tool("xlsx_write") && !readonly.has_tool("docx_write"));
     let reg = fixture.registry(&names, false);
@@ -186,6 +186,12 @@ async fn office_round_trip_create_only() {
     )
     .await
     .unwrap();
+    let doc = run(&readonly, "docx_read", json!({"path":"report.docx"}))
+        .await
+        .unwrap();
+    assert_eq!(doc["paragraphs"][0]["text"], "A & <B>");
+    assert_eq!(doc["paragraphs"][0]["paragraph"], 1);
+    assert_eq!(sheet["sheetsMetadata"][0]["hidden"], false);
     let mut archive =
         zip::ZipArchive::new(fs::File::open(fixture.0.join("ws/report.docx")).unwrap()).unwrap();
     let mut xml = String::new();
@@ -200,11 +206,18 @@ async fn office_round_trip_create_only() {
 #[cfg(feature = "documents")]
 fn test_pdf(page_stream: &str, form: Option<&str>) -> String {
     use std::fmt::Write;
-    let xobj = if form.is_some() { "/XObject << /Fm0 6 0 R >>" } else { "" };
+    let xobj = if form.is_some() {
+        "/XObject << /Fm0 6 0 R >>"
+    } else {
+        ""
+    };
     let page = format!(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> {xobj} >> /Contents 5 0 R >>"
     );
-    let content = format!("<< /Length {} >>\nstream\n{page_stream}\nendstream", page_stream.len());
+    let content = format!(
+        "<< /Length {} >>\nstream\n{page_stream}\nendstream",
+        page_stream.len()
+    );
     let form_obj = form.map(|f| {
         format!(
             "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n{f}\nendstream",
@@ -231,7 +244,11 @@ fn test_pdf(page_stream: &str, form: Option<&str>) -> String {
     for offset in offsets {
         writeln!(pdf, "{offset:010} 00000 n ").unwrap();
     }
-    writeln!(pdf, "trailer\n<< /Root 1 0 R /Size {n} >>\nstartxref\n{xref}\n%%EOF").unwrap();
+    writeln!(
+        pdf,
+        "trailer\n<< /Root 1 0 R /Size {n} >>\nstartxref\n{xref}\n%%EOF"
+    )
+    .unwrap();
     pdf
 }
 
@@ -245,7 +262,9 @@ async fn pdf_form_amplification_is_killed() {
     let form = format!("BT /F1 6 Tf 0 100 Td ({}) Tj ET", "A".repeat(2000));
     let page = "/Fm0 Do\n".repeat(60_000);
     fs::write(fixture.0.join("ws/bomb.pdf"), test_pdf(&page, Some(&form))).unwrap();
-    let err = run(&reg, "pdf_extract", json!({"path":"bomb.pdf"})).await.unwrap_err();
+    let err = run(&reg, "pdf_extract", json!({"path":"bomb.pdf"}))
+        .await
+        .unwrap_err();
     assert!(!err.is_empty());
 }
 
@@ -259,10 +278,87 @@ async fn embedded_pdf_text() {
     let result = run(&reg, "pdf_extract", json!({"path":"report.pdf"}))
         .await
         .unwrap();
+    assert_eq!(result["pages"][0]["page"], 1);
     assert!(
         result["text"]
             .as_str()
             .unwrap()
             .contains("Quarterly report")
     );
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn phase_inspector_and_spreadsheet_recompute() {
+    let f = Fixture::new("inspect-formula");
+    let r = f.registry(
+        &[
+            "document_inspect",
+            "spreadsheet_recalculate",
+            "spreadsheet_validate",
+        ],
+        true,
+    );
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet
+        .write_number(0, 0, 2)
+        .unwrap()
+        .write_number(1, 0, 3)
+        .unwrap()
+        .write_formula(2, 0, "=SUM(A1:A2)")
+        .unwrap();
+    book.save(f.0.join("ws/calc.xlsx")).unwrap();
+    let args = json!({"path":"calc.xlsx"});
+    assert_eq!(
+        run(&r, "document_inspect", args.clone()).await.unwrap()["format"],
+        "xlsx"
+    );
+    if std::env::var_os("RLA_DOCUMENT_IMAGE").is_none() {
+        assert!(
+            run(&r, "spreadsheet_recalculate", args)
+                .await
+                .unwrap_err()
+                .contains("RLA_DOCUMENT_IMAGE")
+        );
+        return;
+    }
+    let data = run(&r, "spreadsheet_recalculate", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(data["formulas"][0]["computed"], "5");
+    assert_eq!(
+        run(&r, "spreadsheet_validate", args).await.unwrap()["consistent"],
+        false
+    );
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn phase_render_pdf_isolated() {
+    if std::env::var_os("RLA_DOCUMENT_IMAGE").is_none() {
+        return;
+    }
+    let f = Fixture::new("isolated-render");
+    let r = f.registry(&["document_render"], true);
+    fs::write(
+        f.0.join("ws/x.pdf"),
+        test_pdf("BT /F1 12 Tf 20 100 Td (Hello) Tj ET", None),
+    )
+    .unwrap();
+    let call = ToolCall {
+        id: "page".into(),
+        name: "document_render".into(),
+        arguments: json!({"path":"x.pdf","page":1})
+            .as_object()
+            .unwrap()
+            .clone(),
+        metadata: Default::default(),
+    };
+    let args = r.validate_arguments(&call).unwrap();
+    let result = r
+        .execute(&call, &args, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(&result.content[0],Block::Image{data,..} if data.starts_with("iVBOR")));
 }

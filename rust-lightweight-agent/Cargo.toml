@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-documents = ["dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:pdf-extract", "dep:flate2"]
+documents = ["dep:quick-xml", "dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:pdf-extract", "dep:flate2"]
 
 [dependencies]
+quick-xml = { version="0.42", optional=true }
 rust_decimal = { version = "1.43", default-features = false, features = ["std"] }
 csv = "1.4"
 jsonschema = { version = "0.66", default-features = false }

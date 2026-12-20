@@ -634,6 +634,17 @@ impl Harness {
         let mut registry =
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
+        registry.skills = crate::skills::discovery::visible(&skill_res.skills).into();
+        if !config.command_wrapper.is_empty()
+            && registry.selected_names().iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "skill_run_script" | "skill_check_dependencies" | "skill_validate_output"
+                )
+            })
+        {
+            return Err("Skill workers require a standalone host without a command wrapper".into());
+        }
         if let Some(ref launch) = config.achl {
             if config.selected_tools.is_empty() {
                 registry.clear_builtin_tools();
@@ -1871,6 +1882,11 @@ impl Harness {
         let started_at = Instant::now();
         let mut activity = AdaptiveActivity::default();
         let adaptive = if let Some(cfg) = &self.config.adaptive {
+            cfg.options.validate()?;
+            activity
+                .semantic
+                .check_cost(&cfg.options, true)
+                .map_err(|e| format!("incomplete: {e}"))?;
             let prompts = match &entry {
                 LoopEntry::Prompt(messages) => messages,
                 LoopEntry::Continue => &self.messages,
@@ -1905,13 +1921,14 @@ impl Harness {
                 });
             }
             let mut aux = crate::adaptive::semantic::Auxiliary {
+                options: &cfg.options,
                 provider,
                 model: &self.config.model.id,
                 window: self.config.context_window,
                 usage: &mut self.usage,
                 cancel: &cancel,
             };
-            let (analysis, checks) = cfg
+            let (analysis, checks, program) = cfg
                 .analyze_task(
                     input,
                     &mut aux,
@@ -1919,10 +1936,28 @@ impl Harness {
                     &mut activity.semantic,
                 )
                 .await;
+            if cfg.options.force_llm && !activity.semantic.analysis_accepted {
+                return Err(format!(
+                    "incomplete: {}",
+                    activity
+                        .semantic
+                        .failure_codes
+                        .first()
+                        .map_or("INVALID_TASK_SPEC", String::as_str)
+                ));
+            }
+            if let Some(code) = activity.semantic.failure_codes.iter().find(|s| {
+                matches!(
+                    s.as_str(),
+                    "USAGE_UNAVAILABLE" | "TOKEN_BUDGET" | "COST_BUDGET" | "USAGE_OVERFLOW"
+                )
+            }) {
+                return Err(format!("incomplete: {code}"));
+            }
             if cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
-            let plan = cfg.compose(
+            let mut plan = cfg.compose(
                 input,
                 &self.config.model.id,
                 self.config.context_window,
@@ -1930,9 +1965,7 @@ impl Harness {
                 analysis,
                 checks,
             )?;
-            if plan.verify_semantics {
-                activity.review.set_task(input);
-            }
+            plan.prepare_contract(input, program, &mut activity);
             Some(plan)
         } else {
             None
@@ -2239,12 +2272,24 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                             saw_usage = true;
                         }
                         let _ = add_usage_to_totals(self.usage, &parsed);
+                        if self.adaptive.is_some() {
+                            self.activity.semantic.charge(Some(&parsed), true)
+                        }
                         let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
                         if total_prompt > 0 {
                             *self.last_reported_input_tokens = Some(total_prompt);
                             let delta_msgs = estimate_context_tokens(&self.messages_out);
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
+                    }
+                    if let Some(plan) = self.adaptive {
+                        if !saw_usage {
+                            self.activity.semantic.task_cost_incomplete = true
+                        }
+                        self.activity
+                            .semantic
+                            .check_cost(&plan.options, false)
+                            .map_err(|code| format!("incomplete: {code}"))?;
                     }
                     if !saw_usage && let Some(ref mut budget) = self.achl_budget {
                         budget.usage_known = false;
@@ -2291,9 +2336,10 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     }
 
     fn is_tool_sequential(&self, name: &str) -> bool {
-        self.adaptive
-            .is_some_and(|p| p.milestones.iter().any(|step| step == name))
-            || self.registry.tool_is_sequential(name)
+        self.adaptive.is_some_and(|p| {
+            p.milestones.iter().any(|step| step == name)
+                || (p.observes_sources() && crate::verification::evidence::source_tool(name))
+        }) || self.registry.tool_is_sequential(name)
     }
 
     fn canonical_tool_name(&self, name: &str) -> Option<String> {
@@ -2408,7 +2454,12 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 let content = args["content"].as_str().ok_or("missing repair data")?;
                 let root = self.registry.workspace().root();
                 let mut candidate = plan.snapshot(root)?;
-                if &candidate != draft
+                if self
+                    .activity
+                    .repair_target
+                    .as_deref()
+                    .is_some_and(|target| target != name)
+                    || &candidate != draft
                     || content.len() > 8 * 1024 * 1024
                     || !draft.get(name).is_some_and(|original| {
                         self.activity.written.get(name) == Some(&crate::achl::sha256_hex(original))
@@ -2504,30 +2555,28 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await;
         if let Some(plan) = self.adaptive {
             let is_error = is_error || patch.as_ref().and_then(|p| p.is_error).unwrap_or(false);
-            if plan.verify_semantics
-                && !is_error
-                && matches!(
-                    tool_call.name.as_str(),
-                    "read"
-                        | "xlsx_read"
-                        | "pdf_extract"
-                        | "html_extract"
-                        | "csv_aggregate"
-                        | "calculator"
-                        | "citation_check"
-                )
+            let unmodified = !is_error
                 && patch
                     .as_ref()
-                    .is_none_or(|p| p.content.is_none() && p.details.is_none())
+                    .is_none_or(|p| p.content.is_none() && p.details.is_none());
+            let own_output = args
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| self.activity.written.contains_key(path));
+            if plan.observes_sources()
+                && unmodified
+                && !own_output
+                && (crate::verification::evidence::source_tool(&tool_call.name)
+                    || tool_call.name == "calculator")
             {
-                self.activity.review.observe(result);
+                self.activity.review.observe(
+                    self.registry.workspace(),
+                    &tool_call.name,
+                    args,
+                    result,
+                );
             }
-            if !is_error
-                && tool_call.name == "read"
-                && patch
-                    .as_ref()
-                    .is_none_or(|p| p.content.is_none() && p.details.is_none())
-            {
+            if unmodified && !own_output && tool_call.name == "read" {
                 self.activity
                     .observe_read(plan, &tool_call.id, args, result);
             }
@@ -2586,6 +2635,11 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             .await;
         }
 
+        if self.adaptive.is_some_and(|plan| plan.observes_sources()) {
+            self.activity
+                .review
+                .begin(self.registry.workspace(), &tool_call.name, args);
+        }
         let registry = self.registry.clone();
         let cancel = self.cancel.clone();
         let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
@@ -2607,6 +2661,39 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
             }
         };
+        let visual_review =
+            tool_call.name == "skill_validate_output" && args.contains_key("visionPage");
+        if visual_review
+            || matches!(
+                tool_call.name.as_str(),
+                "vision_extract" | "vision_analyze" | "chart_extract"
+            )
+        {
+            let plan = self
+                .adaptive
+                .filter(|p| p.options.vision.is_some())
+                .ok_or("Vision requires --adaptive and --vision-model")?;
+            let raw = res?;
+            let mut aux = crate::adaptive::semantic::Auxiliary {
+                options: &plan.options,
+                provider: self.provider,
+                model: &self.config.model.id,
+                window: self.config.context_window,
+                usage: self.usage,
+                cancel: &self.cancel,
+            };
+            return crate::documents::vision::extract(
+                &tool_call.name,
+                &raw,
+                &mut aux,
+                &mut self.activity.semantic,
+            )
+            .await
+            .map_err(|code| {
+                self.activity.semantic.code(code);
+                code.to_owned()
+            });
+        }
         // Refresh declared tool schemas in case `tool_search` activated deferred tools
         // or ACHL strict pre-dispatch refresh dropped a drifted MCP tool.
         if self.config.achl.is_some() && self.mcp_manager.is_some() {
@@ -2878,7 +2965,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
         None => (parent_model.clone(), None),
         Some(m) if m.trim().eq_ignore_ascii_case("inherit") => (
             parent_model.clone(),
-            Some(format!("inherit → parent model '{parent_model}'")),
+            Some(format!("inherit â†’ parent model '{parent_model}'")),
         ),
         Some(m) if !catalog.is_empty() && !catalog.iter().any(|s| s.id == m) => (
             parent_model.clone(),
@@ -3706,6 +3793,10 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             self.repairing = true;
             let instruction = if self.activity.draft.is_some() {
                 "Use one write call to correct a declared text file you just created. Reuse existing evidence. Then provide the final answer."
+            } else if self.adaptive.is_some_and(|p| {
+                p.options.scope != crate::execution::Scope::Answer && p.options.candidates > 1
+            }) {
+                "Correct the answer. You may use declared private tools on existing evidence. Never modify the main workspace."
             } else {
                 "Correct the final answer only using existing evidence. No tool calls."
             };
@@ -3818,6 +3909,24 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 return Err("unsupported_capability: required adaptive tool unavailable".into());
             }
             plan.apply(&mut req.messages, self.repairing, self.activity.read_value)?;
+            if plan.options.documents {
+                let mut aux = crate::adaptive::semantic::Auxiliary {
+                    options: &plan.options,
+                    provider: self.provider,
+                    model: &self.config.model.id,
+                    window: self.config.context_window,
+                    usage: self.usage,
+                    cancel: &self.cancel,
+                };
+                self.activity
+                    .review
+                    .classify(&mut aux, &mut self.activity.semantic)
+                    .await
+                    .map_err(|code| format!("incomplete: {code}"))?;
+                if let Some(hint) = self.activity.review.role_hint() {
+                    req.messages.push(make_user_message(&hint));
+                }
+            }
             if self.repairing {
                 req.tools.retain(|t| {
                     self.activity.draft.is_some()
@@ -3825,6 +3934,12 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                         && (t["name"] == "write" || t["function"]["name"] == "write")
                 });
             }
+        }
+        if let Some(plan) = self.adaptive {
+            self.activity
+                .semantic
+                .check_cost(&plan.options, true)
+                .map_err(|code| format!("incomplete: {code}"))?;
         }
         let default_budget = self
             .config
@@ -3872,6 +3987,29 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if let Some(b) = self.achl_budget.as_mut() {
             b.reserve_request(&self.cancel, false)?;
         }
+        if let Some(plan) = self.adaptive
+            && self.repairing
+            && plan.options.candidates > 1
+            && ((self.activity.draft.is_none() && req.tools.is_empty())
+                || (self.activity.draft.is_some()
+                    && !self.activity.attempted
+                    && plan.options.scope == crate::execution::Scope::Isolated
+                    && !req.tools.is_empty()))
+            && let Some(budget) = default_budget.as_ref()
+        {
+            return crate::adaptive::refinement::select(
+                self.registry.workspace().root(),
+                self.registry.has_tool("calculator"),
+                plan,
+                &mut self.activity,
+                self.provider,
+                req,
+                self.usage,
+                &self.cancel,
+                budget,
+            )
+            .await;
+        }
         self.activity.requests += 1;
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
             Err(e)
@@ -3886,7 +4024,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             }
             other => return other,
         };
-        // D-24: an overflow rejected before the body started — compact the outgoing messages
+        // D-24: an overflow rejected before the body started â€” compact the outgoing messages
         // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
         // have `prepare_next_turn` compact the loop's own context the same way.
         let before_overflow_tokens = default_budget
@@ -4008,9 +4146,10 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 let failure = plan.check(content, self.activity.read_value).err();
                 self.activity.record_validation(plan, failure);
                 let failure = failure.map(|error| error.reason());
-                if failure.is_none() && plan.verify_semantics {
+                if failure.is_none() && plan.checks_response() {
                     self.emit(plan.progress("semantic_check"))?;
                     let mut aux = crate::adaptive::semantic::Auxiliary {
+                        options: &plan.options,
                         provider: self.provider,
                         model: &self.config.model.id,
                         window: self.config.context_window,
@@ -4018,30 +4157,52 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                         cancel: &self.cancel,
                     };
                     let stats = &mut self.activity.semantic;
-                    let limit = plan.options.verification_calls.min(3);
+                    let limit = plan.options.verification_calls;
                     let review = self
                         .activity
                         .review
                         .verify(
                             &mut aux,
                             stats,
-                            limit,
+                            self.registry.workspace(),
                             content,
                             &draft,
                             &self.activity.written,
                         )
                         .await;
-                    stats.semantic_verified = Some(review.is_ok());
+                    stats.semantic_verified = if plan.verify_semantics || review.is_err() {
+                        Some(review.is_ok())
+                    } else {
+                        None
+                    };
                     if let Err(problem) = review {
                         stats.code(problem.code);
                         if !self.repairing
                             && !exhausted
                             && problem.repairable()
-                            && stats.verification_calls < limit
-                            && draft.is_empty()
+                            && (!plan.verify_semantics
+                                || stats
+                                    .verification_calls
+                                    .saturating_add(1 + u8::from(plan.options.adversary.is_some()))
+                                    <= limit)
+                            && (problem.artifact.is_none()
+                                || (plan.repair
+                                    && self
+                                        .config
+                                        .max_turns
+                                        .is_none_or(|cap| self.turn_count_this_run + 3 <= cap)))
                         {
-                            self.repair_pending = Some(problem.hint());
-                            self.emit(plan.progress("repair"))?;
+                            let mut hint = problem.hint();
+                            let stage = if let Some(name) = problem.artifact {
+                                hint.push_str(&format!(" Correct only {name}."));
+                                self.activity.repair_target = Some(name);
+                                self.activity.draft = Some(draft);
+                                "artifact_repair"
+                            } else {
+                                "repair"
+                            };
+                            self.repair_pending = Some(hint);
+                            self.emit(plan.progress(stage))?;
                             return Ok(Decision::Default);
                         }
                         self.emit(plan.progress("incomplete"))?;

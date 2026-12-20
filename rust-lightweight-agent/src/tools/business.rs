@@ -15,11 +15,22 @@ pub(super) fn supports(name: &str) -> bool {
     ) || (cfg!(feature = "documents")
         && matches!(
             name,
-            "xlsx_read" | "xlsx_write" | "docx_write" | "pdf_extract"
+            "document_inspect"
+                | "document_render"
+                | "vision_extract"
+                | "vision_analyze"
+                | "chart_extract"
+                | "spreadsheet_recalculate"
+                | "spreadsheet_validate"
+                | "docx_read"
+                | "xlsx_read"
+                | "xlsx_write"
+                | "docx_write"
+                | "pdf_extract"
         ))
 }
 
-pub(super) fn metadata(name: &str) -> Option<ToolMetadata> {
+pub(crate) fn metadata(name: &str) -> Option<ToolMetadata> {
     let string = json!({"type":"string","minLength":1});
     let (description, properties, required) = match name {
         "calculator" => (
@@ -60,10 +71,34 @@ pub(super) fn metadata(name: &str) -> Option<ToolMetadata> {
             vec!["path", "rows"],
         ),
         #[cfg(feature = "documents")]
+        "docx_read" => (
+            "Read Word document body paragraphs with one-based paragraph and table coordinates. No external relationships.",
+            json!({"path":string}),
+            vec!["path"],
+        ),
+        #[cfg(feature = "documents")]
         "docx_write" => (
             "Create a new plain .docx with one paragraph per string.",
             json!({"path":string,"paragraphs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10000}}),
             vec!["path", "paragraphs"],
+        ),
+        #[cfg(feature = "documents")]
+        "document_inspect" => (
+            "Inspect local document signature and size. Does not establish evidence coverage.",
+            json!({"path":string}),
+            vec!["path"],
+        ),
+        #[cfg(feature = "documents")]
+        "spreadsheet_recalculate" | "spreadsheet_validate" => (
+            "Recalculate a private workbook copy. Compare computed and cached values by sheet and cell.",
+            json!({"path":string,"sheet":string}),
+            vec!["path"],
+        ),
+        #[cfg(feature = "documents")]
+        "document_render" | "vision_extract" | "vision_analyze" | "chart_extract" => (
+            "Render one page from PDF/Office or a PNG/JPEG. Use vision_extract for OCR, vision_analyze for layout and chart_extract for chart data. Start at page 1.",
+            json!({"path":string,"page":{"type":"integer","minimum":1,"maximum":256}}),
+            vec!["path"],
         ),
         #[cfg(feature = "documents")]
         "pdf_extract" => (
@@ -84,7 +119,7 @@ pub(super) fn metadata(name: &str) -> Option<ToolMetadata> {
     })
 }
 
-pub(super) fn validate(meta: &ToolMetadata, args: &Value) -> Result<(), String> {
+pub(crate) fn validate(meta: &ToolMetadata, args: &Value) -> Result<(), String> {
     if args.to_string().len() > 256 * 1024 {
         return Err("Business arguments exceed 256 KiB".into());
     }
@@ -120,7 +155,7 @@ fn parse_decimal(value: &str) -> Result<Decimal, String> {
     Decimal::from_str_exact(value.trim()).map_err(|_| "Invalid or unrepresentable decimal".into())
 }
 
-fn calculate(args: &Value) -> Result<Value, String> {
+pub(crate) fn calculate(args: &Value) -> Result<Value, String> {
     let a = parse_decimal(args["a"].as_str().unwrap())?;
     let b = parse_decimal(args["b"].as_str().unwrap())?;
     let result = match args["op"].as_str().unwrap() {
@@ -223,6 +258,36 @@ pub(super) fn execute(
             &String::from_utf8(load(ws, path)?).map_err(err)?,
             args["selector"].as_str().unwrap(),
         )?,
+        #[cfg(feature = "documents")]
+        name @ ("document_inspect"
+        | "document_render"
+        | "vision_extract"
+        | "vision_analyze"
+        | "chart_extract"
+        | "spreadsheet_recalculate"
+        | "spreadsheet_validate") => {
+            let data = load(ws, path)?;
+            let fmt = crate::documents::inspector::format(path, &data)?;
+            match name {
+                "document_inspect" => {
+                    json!({"format":fmt,"bytes":data.len(),"sha256":crate::achl::sha256_hex(&data)})
+                }
+                "spreadsheet_recalculate" | "spreadsheet_validate" if fmt == "xlsx" => {
+                    crate::documents::spreadsheet::calculate(&data, args["sheet"].as_str(), cancel)?
+                }
+                "spreadsheet_recalculate" | "spreadsheet_validate" => {
+                    return Err("Expected spreadsheet".into());
+                }
+                _ => {
+                    return crate::documents::renderer::render(
+                        &data,
+                        fmt,
+                        args["page"].as_u64().unwrap_or(1),
+                        cancel,
+                    );
+                }
+            }
+        }
         #[cfg(feature = "documents")]
         name => super::documents::execute(ws, name, path, &args, cancel)?,
         #[cfg(not(feature = "documents"))]
