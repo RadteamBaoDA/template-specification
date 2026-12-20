@@ -270,8 +270,6 @@ export function seedAchl(db: DatabaseSync, rootDir: string): void {
          WHEN json_extract(excluded.body, '$.userChecks') IS NULL THEN json_remove(achl_template.body, '$.userChecks')
          ELSE json_set(achl_template.body, '$.userChecks', json(json_extract(excluded.body, '$.userChecks'))) END`);
     for (const t of doc.templates) insTemplate.run(SEED_SCOPE, t.id, t.revision, JSON.stringify(t), nowMs());
-    const insCode = db.prepare("INSERT OR IGNORE INTO achl_check_code(check_id, error_code, position) VALUES (?, ?, ?)");
-    for (const c of CHECK_CODES) insCode.run(c.checkId, c.code, c.order);
     const insFixture = db.prepare(
       "INSERT OR IGNORE INTO achl_fixture(scope, id, revision, family, codes, grp, split, digest, generator_seed, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );

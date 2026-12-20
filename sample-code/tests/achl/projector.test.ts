@@ -286,11 +286,10 @@ describe("retention and erasure", () => {
     expect(db.prepare("SELECT reason_code FROM achl_gap").all()).toEqual([{ reason_code: "RAW_EXPIRED_UNPROJECTED_GAP" }]);
   });
 
-  it("erasing a fixture suspends the whole lineage, audits each suspension and scrubs lesson refs", () => {
+  it("erasing a fixture suspends the whole lineage and audits each suspension", () => {
     db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
     db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('local', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
     db.prepare("INSERT INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, status, origin_study) VALUES ('local', 'item1', 'lesson', 'x', 1, 'any', 'approved', 'st1')").run();
-    db.prepare("INSERT INTO achl_lesson(scope, item_ref, fixture_refs) VALUES ('local', 'item1', ?)").run(JSON.stringify(["f1", "f2"]));
     const rel = (d: string, parent: string | null, items: string[], study: string | null) =>
       db.prepare("INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('local', ?, ?, 'cell-a', '{}', ?, 'low', 'candidate', ?, 0)").run(d, parent, JSON.stringify(items), study);
     rel("r1", null, [], "st1");
@@ -306,7 +305,6 @@ describe("retention and erasure", () => {
     ]);
     expect(db.prepare("SELECT status FROM achl_catalog_item").get()).toEqual({ status: "suspended" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_audit").get()).toEqual({ n: 4 }); // 3 releases + 1 item
-    expect(db.prepare("SELECT fixture_refs FROM achl_lesson").get()).toEqual({ fixture_refs: '["f2"]' });
   });
 
   it("erasing a study removes its unknown-charge rows", () => {

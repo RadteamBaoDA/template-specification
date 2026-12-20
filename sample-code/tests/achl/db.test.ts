@@ -8,7 +8,7 @@ import { openAchlDb, tx } from "../../app/achl/db.js";
 import { ProviderStore } from "../../app/store.js";
 
 const ACHL_TABLES = [
-  "achl_template", "achl_check_code", "achl_fixture", "achl_catalog_item", "achl_lesson", "achl_release",
+  "achl_template", "achl_fixture", "achl_catalog_item", "achl_release",
   "achl_deployment", "achl_assignment", "achl_run", "achl_receipt", "achl_outbox", "achl_gap", "achl_bucket",
   "achl_study", "achl_budget", "achl_charge", "achl_evaluation", "achl_suite_result", "achl_audit", "achl_route",
   "achl_model_role", "learning_slot", "achl_file", "achl_feedback", "achl_feedback_daily", "achl_meta",
@@ -25,14 +25,32 @@ afterEach(() => {
 });
 
 describe("openAchlDb", () => {
-  it("creates every ACHL table idempotently and records the schema version", () => {
+  it("creates every ACHL table idempotently", () => {
     const path = join(tempDir(), "achl.sqlite");
     const db = openAchlDb(path);
     openAchlDb(path).close();
     const names = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name);
     for (const t of ACHL_TABLES) expect(names).toContain(t);
     expect(names).not.toContain("sessions");
-    expect(db.prepare("SELECT value FROM achl_meta WHERE key='schema_version'").get()).toEqual({ value: "1" });
+    db.close();
+  });
+
+  it("opens a database created by the previous schema (dead tables, schema_version row, missing columns) and keeps its data", () => {
+    const path = join(tempDir(), "old.sqlite");
+    const old = new DatabaseSync(path);
+    old.exec(`CREATE TABLE achl_check_code (check_id TEXT PRIMARY KEY, error_code TEXT NOT NULL, position INTEGER NOT NULL);
+      CREATE TABLE achl_lesson (scope TEXT NOT NULL, item_ref TEXT NOT NULL, fixture_refs TEXT, PRIMARY KEY (scope, item_ref));
+      CREATE TABLE achl_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE achl_route (scope TEXT NOT NULL, provider_id TEXT NOT NULL, route_revision INTEGER NOT NULL, capabilities TEXT NOT NULL, local_only INTEGER NOT NULL, region TEXT, token_bound INTEGER NOT NULL, qualification TEXT NOT NULL, PRIMARY KEY (scope, provider_id, route_revision));
+      INSERT INTO achl_meta(key, value) VALUES ('schema_version', '1'), ('keep', 'me');
+      INSERT INTO achl_check_code VALUES ('c', 'C', 1);
+      INSERT INTO achl_route VALUES ('local', 'p', 1, '[]', 0, 'local', 1, 'live-qualified');`);
+    old.close();
+    const db = openAchlDb(path);
+    expect(db.prepare("SELECT value FROM achl_meta WHERE key = 'keep'").get()).toEqual({ value: "me" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_check_code").get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT provider_id, model_id FROM achl_route").get()).toEqual({ provider_id: "p", model_id: null });
+    for (const t of ACHL_TABLES) expect((db.prepare("SELECT name FROM sqlite_master WHERE name = ?").get(t) as unknown)).toBeTruthy();
     db.close();
   });
 });
