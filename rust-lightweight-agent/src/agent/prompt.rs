@@ -413,9 +413,19 @@ fn git_branch(cwd: &Path) -> Option<String> {
 
 /// `git status --short --branch`, capped at 40 lines, 2 s timeout. Only call after an
 /// explicit trust decision: repo config can run programs (clean filters) during status.
-fn git_status_section(cwd: &Path) -> Option<String> {
+/// `wrapper` is the command wrapper tool subprocesses run under (`--client-wrapper`): status runs
+/// repo-configured programs, so it gets the same isolation as any tool command.
+fn git_status_section(cwd: &Path, wrapper: &[String]) -> Option<String> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new("git")
+    let mut cmd = match wrapper.split_first() {
+        Some((prog, rest)) => {
+            let mut c = Command::new(prog);
+            c.args(rest).arg("git");
+            c
+        }
+        None => Command::new("git"),
+    };
+    let mut child = cmd
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -470,7 +480,8 @@ fn git_status_section(cwd: &Path) -> Option<String> {
 
 /// Extra `<env>` lines: UTC date, git branch, and (trusted workspaces only) git status.
 /// Computed once per session so the system prompt stays stable for prompt caching.
-pub fn collect_env_extra(cwd: &Path, trusted: bool) -> Vec<String> {
+/// `wrapper`: the tool command wrapper (empty = none); git status runs under it.
+pub fn collect_env_extra(cwd: &Path, trusted: bool, wrapper: &[String]) -> Vec<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -478,7 +489,7 @@ pub fn collect_env_extra(cwd: &Path, trusted: bool) -> Vec<String> {
     if let Some(branch) = git_branch(cwd) {
         extra.push(format!("Git branch: {branch}"));
     }
-    if trusted && let Some(status) = git_status_section(cwd) {
+    if trusted && let Some(status) = git_status_section(cwd, wrapper) {
         extra.push(status);
     }
     extra
@@ -739,6 +750,17 @@ fn build_rules(
 #[cfg(test)]
 mod env_tests {
     use super::*;
+
+    #[test]
+    fn git_status_runs_under_the_command_wrapper() {
+        // The wrapper replaces the git binary: its output is what the section shows.
+        let wrapper: Vec<String> = ["sh", "-c", "echo '## wrapped:' \"$1\"", "sh"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let section = git_status_section(&std::env::temp_dir(), &wrapper).unwrap();
+        assert_eq!(section, "Git status:\n## wrapped: git");
+    }
 
     #[test]
     fn utc_date_known_days() {

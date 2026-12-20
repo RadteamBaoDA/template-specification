@@ -762,7 +762,11 @@ impl Harness {
         // Computed once: rebuilds must not rerun git, and the prompt stays cache-stable.
         // `git status` can run repo-configured programs (clean filters), so it needs an
         // explicit trust decision, not the default that trusts every workspace.
-        let env_extra = collect_env_extra(workspace.root(), project_trust.explicitly_trusted());
+        let env_extra = collect_env_extra(
+            workspace.root(),
+            project_trust.explicitly_trusted(),
+            &config.command_wrapper,
+        );
         let (prompt_state, system_prompt, system_sections) = if let Some(ref launch) = config.achl {
             let named =
                 crate::achl::trusted_named_sections(launch).map_err(|e| e.code().to_owned())?;
