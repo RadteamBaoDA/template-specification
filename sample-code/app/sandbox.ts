@@ -277,17 +277,18 @@ const AGENT_USER = "agent";
 const AGENT_UID = 1000;
 const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
-// Agent tool subprocesses (bash, hooks, stdio MCP) run as `<wrapper> <program> <args>`: own user+network namespace, only a fresh
-// loopback, so execd (127.0.0.1:44772, unauthenticated, same uid) is unreachable from them. The agent process itself keeps the network.
-// netns-exec.sh (same file as the checker's) fails closed: if the namespace or the seccomp filter cannot be set up the command never runs.
-// Split on whitespace by wss-serve, so no argument may contain a space.
-// --keep-cwd: the command runs in the cwd wss-serve gave it (/workspace or the bash workdir), not in /.
-// -pf --mount-proc: its own PID namespace with a fresh /proc, so wss-serve and execd (same uid) are invisible: no kill/pidfd/ptrace
-// target. --kill-child: unshare's death (timeout kill) takes the whole tree down; the command is PID 1 there.
-const TOOL_NETNS_WRAPPER = "/usr/bin/unshare -Urnpf --kill-child --mount-proc -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd";
+// Agent tool subprocesses (bash, hooks, stdio MCP) run as `<wrapper> <program> <args>`: tool-exec.sh puts them all into ONE long-lived user + network +
+// PID + mount namespace per sandbox (a holder process, PID 1 there, reaps orphans; only a fresh loopback, so execd on 127.0.0.1:44772,
+// unauthenticated and same uid, is unreachable). Servers and background jobs of one call are reachable/visible from the next; wss-serve and
+// execd are invisible and unsignalable. Each call then runs through netns-exec.sh (--keep-cwd --allow-ptrace --supervise): seccomp filter,
+// dropped capabilities, its own process group killed when the wrapper dies. Both fail closed: if the namespace, the holder check or the
+// filter cannot be set up the command never runs. Split on whitespace by wss-serve, so no argument may contain a space.
+const TOOL_NETNS_WRAPPER = "/bin/sh /opt/sandbox/tool-exec.sh";
 // Run once as uid 1000 from /workspace BEFORE wss-serve starts ($@ = the wrapper argv): the wrapper must start and keep the cwd, execd
 // (127.0.0.1:44772) must be reachable unwrapped (positive control) and refused through the wrapper, nested unshare must fail, the
-// command must be PID 1 of its own PID namespace that cannot see or signal this script, and ptrace must be denied by the filter.
+// provisioning shell must be invisible and unsignalable from a call, a listener started by one call must be reachable from the next, a
+// pidfile pointed at the provisioning shell must be refused (the command still runs only in the tool namespace), ptrace of an own child
+// must work and pidfd_getfd must be denied.
 export const WRAPPER_PROBE_SCRIPT = String.raw`
 set -u
 wrapper="$*" # no argument contains a space
@@ -297,9 +298,36 @@ dial() { timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; }
 dial || { echo "execd_positive_control=unreachable"; exit 6; }
 if w timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/44772' 2>/dev/null; then echo "execd_through_wrapper=reachable"; exit 6; fi
 if w unshare -U true 2>/dev/null; then echo "nested_userns=allowed"; exit 6; fi
-[ "$(w sh -c 'echo $$' 2>/dev/null)" = 1 ] || { echo "pidns=not_isolated"; exit 6; }
-if OUT=$$ w sh -c '[ -e /proc/$OUT ] || kill -0 $OUT' 2>/dev/null; then echo "pidns=outer_process_visible"; exit 6; fi
-w python3 -c 'import ctypes as c; l = c.CDLL(None, use_errno=True); raise SystemExit(0 if l.ptrace(0, 0, 0, 0) == -1 and c.get_errno() == 1 else 1)' 2>/dev/null || { echo "ptrace=allowed"; exit 6; }
+bash -c 'exec -a toolns-probe-marker sleep 60' & # an outer process of the same uid: must stay invisible (so also unsignalable) from a call
+trap 'kill $! 2>/dev/null' EXIT
+seen() { w sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" " " | grep -c "[t]oolns-probe-marker"'; }
+[ "$(seen)" = 0 ] || { echo "pidns=outer_process_visible"; exit 6; }
+w python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 18099)); s.listen(); s.settimeout(30); s.accept()' >/dev/null 2>&1 &
+w python3 -c 'import socket, time
+for _ in range(100):
+    try: socket.create_connection(("127.0.0.1", 18099), 1).close(); raise SystemExit(0)
+    except OSError: time.sleep(0.1)
+raise SystemExit(1)' || { echo "tool_namespace=not_shared_between_calls"; exit 6; }
+pf=/tmp/.toolns-$(id -u)/holder.pid
+good=$(cat "$pf" 2>/dev/null) || { echo "holder=no_pidfile"; exit 6; }
+echo $$ > "$pf"
+out=$(w sh -c 'echo ran' 2>/dev/null; seen)
+[ "$out" = "ran
+0" ] || { echo "pidfile=forged_pid_not_refused"; exit 6; }
+bad=$(cat "$pf"); [ "$bad" != "$$" ] && [ "$bad" != "$good" ] && kill -9 "$bad" 2>/dev/null
+echo "$good" > "$pf"
+w python3 -c 'import ctypes as c, os, signal
+l = c.CDLL(None, use_errno=True)
+pid = os.fork()
+if pid == 0:
+    if l.ptrace(0, 0, 0, 0) != 0: os._exit(3)
+    os.kill(os.getpid(), signal.SIGSTOP); os._exit(0)
+st = os.waitpid(pid, 0)[1]
+if not os.WIFSTOPPED(st): raise SystemExit(4)
+l.ptrace(7, pid, 0, 0)
+st = os.waitpid(pid, 0)[1]
+raise SystemExit(0 if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0 else 5)' 2>/dev/null || { echo "ptrace=blocked"; exit 6; }
+w python3 -c 'import ctypes as c; l = c.CDLL(None, use_errno=True); raise SystemExit(0 if l.syscall(438, 0, 0, 0) == -1 and c.get_errno() == 1 else 1)' 2>/dev/null || { echo "pidfd_getfd=allowed"; exit 6; }
 echo "wrapper_probe=ok"
 `;
 const ACHL_DIR = "/achl";

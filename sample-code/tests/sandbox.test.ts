@@ -243,7 +243,7 @@ describe("SandboxClient.provision", () => {
     const i = serve?.cmd.indexOf("--client-wrapper") ?? -1;
     expect(i).toBeGreaterThan(0);
     // C2: --keep-cwd, so commands run in /workspace (or the bash workdir) instead of /
-    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urnpf --kill-child --mount-proc -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd");
+    expect(serve?.cmd[i + 1]).toBe("/bin/sh /opt/sandbox/tool-exec.sh");
   });
 
   it("I3a: wss-serve is started with --no-mcp (no project MCP env can reach the wrapper program)", async () => {
@@ -260,9 +260,9 @@ describe("SandboxClient.provision", () => {
     expect(iProbe).toBeGreaterThanOrEqual(0);
     expect(iProbe).toBeLessThan(iServe);
     const probe = log.runs[iProbe];
-    expect(probe.cmd.slice(4)).toEqual(["/usr/bin/unshare", "-Urnpf", "--kill-child", "--mount-proc", "--", "/bin/sh", "/opt/sandbox/netns-exec.sh", "--keep-cwd"]);
+    expect(probe.cmd.slice(4)).toEqual(["/bin/sh", "/opt/sandbox/tool-exec.sh"]);
     expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000, workingDirectory: "/workspace" });
-    for (const needle of ["= /workspace", "44772", "unshare -U true", "pidns=not_isolated", "pidns=outer_process_visible", "ptrace=allowed"]) expect(probe.cmd[2]).toContain(needle);
+    for (const needle of ["= /workspace", "44772", "unshare -U true", "pidns=outer_process_visible", "tool_namespace=not_shared_between_calls", "holder.pid", "pidfile=forged_pid_not_refused", "ptrace=blocked", "pidfd_getfd=allowed"]) expect(probe.cmd[2]).toContain(needle);
   });
 
   it("C1: a broken or missing wrapper fails provisioning (fail closed): wss-serve never starts, TLS material is removed", async () => {
@@ -276,11 +276,11 @@ describe("SandboxClient.provision", () => {
     const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
     const code = sh.split("\n").filter((l) => !l.startsWith("#"));
     const at = (needle: string) => code.findIndex((l) => l.includes(needle));
-    expect(at('[ "${1:-}" = --keep-cwd ]')).toBeGreaterThanOrEqual(0);
-    expect(at("KEEP=$(pwd -P)")).toBeLessThan(at("cd / || exit 1")); // recorded before cd /
+    expect(at("--keep-cwd) KEEP=$(pwd -P)")).toBeGreaterThanOrEqual(0);
+    expect(at("--keep-cwd) KEEP=$(pwd -P)")).toBeLessThan(at("cd / || exit 1")); // recorded before cd /
     expect(at("os.chdir(keep_cwd)")).toBeGreaterThan(at("libc.unshare(0x10000000) != -1")); // after the filter and its self-check
     expect(at("os.chdir(keep_cwd)")).toBeLessThan(at('os.execv("/usr/bin/setpriv"'));
-    expect(at('os.environ.pop("NETNS_KEEP_CWD"')).toBeGreaterThanOrEqual(0); // never leaks into the command
+    expect(at('os.environ.pop(k, "") for k in ("NETNS_KEEP_CWD"')).toBeGreaterThanOrEqual(0); // never leaks into the command
     expect(sh).toContain('exec /usr/bin/python3 -I -S -c "$PY" "$@"'); // python still starts from / with -I -S
   });
 
@@ -292,9 +292,37 @@ describe("SandboxClient.provision", () => {
     expect(sh).toContain("117, 270, 271, 272)");
   });
 
+  it("the cross-process denies stay in the default filter; only --allow-ptrace removes ptrace/process_vm/kcmp, never pidfd_getfd", () => {
+    const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
+    expect(sh).toContain("([] if ptrace else list(XPROC[arch]))"); // checker passes no flag: filter unchanged
+    expect(sh).toMatch(/EXTRA = \{0xC000003E: \(248, 249, 250, 298, 321, 323\)/);
+    expect(sh).toMatch(/GENERIC = \([^)]*\b438\)/); // pidfd_getfd denied either way
+    for (const f of ["--keep-cwd", "--allow-ptrace", "--supervise", "--holder"]) expect(sh).toContain(f + ")");
+  });
+
+  it("the call supervisor arms PR_SET_PDEATHSIG, closes the getppid race and kills the process group", () => {
+    const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
+    expect(sh).toContain("libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent");
+    expect(sh).toContain("os.killpg(child, signal.SIGKILL)");
+    expect(sh).toContain("os.setpgid(0, 0)");
+  });
+
+  it("tool-exec.sh treats the pidfile as untrusted: all four namespaces must differ from ours, entered by verified fds, never un-isolated", () => {
+    const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/tool-exec.sh", import.meta.url)), "utf8");
+    expect(sh).toContain('NS = ("user", "net", "pid", "mnt")');
+    expect(sh).toContain("if (st.st_dev, st.st_ino) == own[n]:");
+    expect(sh).toContain('os.stat("/proc/%d" % pid).st_uid != uid');
+    expect(sh).toContain('"--%s=/proc/self/fd/%d"'); // nsenter enters the exact files that were checked
+    expect(sh).toContain('"--keep-cwd", "--allow-ptrace", "--supervise"');
+    expect(sh).toContain('exec /usr/bin/python3 -I -S -c "$PY" "$@"');
+    expect(sh.match(/os\.execv\(/g)).toHaveLength(1); // the command is only ever exec'd through nsenter: no fallback exec of the program itself
+  });
+
   it("C1: the default sandbox image installs the wrapper script from the shared source file", () => {
     const df = readFileSync(fileURLToPath(new URL("../../rust-lightweight-agent/Dockerfile.sandbox", import.meta.url)), "utf8");
     expect(df).toMatch(/COPY --from=netns [^\n]*netns-exec\.sh \/opt\/sandbox\/netns-exec\.sh/);
+    expect(df).toMatch(/COPY --from=netns [^\n]*tool-exec\.sh \/opt\/sandbox\/tool-exec\.sh/);
+    expect(df).toContain("/usr/bin/nsenter --version");
     expect(df).toContain("/usr/bin/setpriv --version");
     expect(df).toContain("/usr/bin/unshare --version");
     expect(df).toContain("-perm /6000");

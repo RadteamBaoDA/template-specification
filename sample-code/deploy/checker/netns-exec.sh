@@ -15,21 +15,39 @@
 # No other interface exists in this namespace, so execd (127.0.0.1:44772 in the sandbox's own namespace) and the network are unreachable.
 # Every step fails closed (exit 1). Absolute paths, cwd / and python -I -S: the caller's cwd holds the untrusted snapshot, so a planted
 # socket.py/struct.py must never be importable here (this code still has every capability of the namespace).
-# Optional first argument --keep-cwd (agent tool commands): remember the caller's cwd and chdir back to it right before the final exec,
-# after python has done all its work from /. The checker passes no flag and keeps running from /.
+# Optional leading flags (agent tool path only; the checker passes none and keeps today's filter and cwd):
+#   --keep-cwd     remember the caller's cwd and chdir back to it right before the final exec, after python has done all its work from /.
+#   --allow-ptrace ptrace, process_vm_readv/writev and kcmp are NOT denied (the tool namespace has its own PID namespace, so they can only
+#                  reach processes of the tool namespace; Yama still limits attach to descendants and every capability is dropped).
+#                  pidfd_getfd stays denied.
+#   --supervise    the command runs in its own process group under a small supervisor (this python process, before the filter) that has
+#                  PR_SET_PDEATHSIG: if the process that started us (nsenter of tool-exec.sh) dies, even by SIGKILL, the whole process
+#                  group of the command is SIGKILLed. A normal exit of the command only reaps it: its background jobs survive (the
+#                  namespace holder, PID 1, adopts and reaps them).
+#   --holder       (no command) become the long-lived PID 1 of the tool PID namespace: loopback up, same filter and caps drop, then a reaper
+#                  loop. Writes "ready" to stdout when /proc is the fresh one, then detaches its stdio. Used only by tool-exec.sh.
 KEEP=
-if [ "${1:-}" = --keep-cwd ]; then
-  KEEP=$(pwd -P) || exit 1
+PTRACE=
+SUPERVISE=
+HOLDER=
+while :; do
+  case "${1:-}" in
+    --keep-cwd) KEEP=$(pwd -P) || exit 1 ;;
+    --allow-ptrace) PTRACE=1 ;;
+    --supervise) SUPERVISE=1 ;;
+    --holder) HOLDER=1 ;;
+    *) break ;;
+  esac
   shift
-fi
-NETNS_KEEP_CWD=$KEEP
-export NETNS_KEEP_CWD
+done
+NETNS_KEEP_CWD=$KEEP NETNS_PTRACE=$PTRACE NETNS_SUPERVISE=$SUPERVISE NETNS_HOLDER=$HOLDER
+export NETNS_KEEP_CWD NETNS_PTRACE NETNS_SUPERVISE NETNS_HOLDER
 cd / || exit 1
 PY=$(cat <<'PY'
 import os, sys, socket, fcntl, struct, ctypes, signal
-if not sys.argv[1:]:
+keep_cwd, ptrace, supervise, holder = (os.environ.pop(k, "") for k in ("NETNS_KEEP_CWD", "NETNS_PTRACE", "NETNS_SUPERVISE", "NETNS_HOLDER"))  # set by this script only; removed so the command never sees them
+if bool(sys.argv[1:]) == bool(holder):
     raise SystemExit(1)
-keep_cwd = os.environ.pop("NETNS_KEEP_CWD", "")  # set by this script only; removed so the command never sees it
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 f = struct.unpack("16sH14x", fcntl.ioctl(s, 0x8913, struct.pack("16sH14x", b"lo", 0)))[1]
 fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", f | 1))
@@ -40,8 +58,10 @@ ARCHS = ((0xC000003E, 272, 308, 165, 155, 166, 56), (0xC00000B7, 97, 268, 40, 41
 GENERIC = (428, 429, 430, 431, 432, 433, 442, 467, 425, 426, 427, 438)  # + io_uring_setup/enter/register (libuv falls back), pidfd_getfd
 # Per-arch EPERM set (parity with Docker's default profile): add_key, request_key, keyctl, perf_event_open, bpf, userfaultfd;
 # plus the cross-process surface (ptrace, process_vm_readv/writev, kcmp) so a same-uid process outside this sandbox's PID namespace
-# can never be poked even on a host where Yama is off (pidfd_getfd is in GENERIC).
-EXTRA = {0xC000003E: (248, 249, 250, 298, 321, 323, 101, 310, 311, 312), 0xC00000B7: (217, 218, 219, 241, 280, 282, 117, 270, 271, 272)}
+# can never be poked even on a host where Yama is off (pidfd_getfd is in GENERIC). --allow-ptrace drops that last group (ptrace,
+# process_vm_readv/writev, kcmp) from the filter.
+EXTRA = {0xC000003E: (248, 249, 250, 298, 321, 323), 0xC00000B7: (217, 218, 219, 241, 280, 282)}
+XPROC = {0xC000003E: (101, 310, 311, 312), 0xC00000B7: (117, 270, 271, 272)}
 LD, JEQ, JGE, JSET, RET = 0x20, 0x15, 0x35, 0x45, 0x06
 prog, labels = [], {}
 def ins(c, k, jt=0, jf=0):
@@ -53,7 +73,7 @@ for n, (arch, *nrs) in enumerate(ARCHS):
     ins(LD, 0)
     if arch == 0xC000003E:
         ins(JGE, 0x40000000, "eperm", 0)
-    for nr in nrs[:-1] + list(GENERIC) + list(EXTRA[arch]):
+    for nr in nrs[:-1] + list(GENERIC) + list(EXTRA[arch]) + ([] if ptrace else list(XPROC[arch])):
         ins(JEQ, nr, "eperm", 0)
     ins(JEQ, 435, "enosys", 0)
     ins(JEQ, nrs[-1], 0, "allow")
@@ -68,11 +88,38 @@ for i, (c, jt, jf, k) in enumerate(prog):
     jf = labels[jf] - i - 1 if isinstance(jf, str) else jf
     raw += struct.pack("HBBI", c, jt, jf, k)
 buf = ctypes.create_string_buffer(raw)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+if supervise:
+    parent = os.getppid()
+    child = os.fork()
+    if child:
+        try:
+            os.setpgid(child, child)  # also done by the child: whoever runs first wins, so killpg below always has a group
+        except OSError:
+            pass
+        def die(*_):
+            try:
+                os.killpg(child, signal.SIGKILL)
+            finally:
+                os._exit(137)
+        signal.signal(signal.SIGTERM, die)
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:
+            die()  # PR_SET_PDEATHSIG failed or the parent died before it was armed
+        while True:
+            try:
+                st = os.waitpid(child, 0)[1]
+                break
+            except InterruptedError:
+                pass
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if os.WIFSIGNALED(st):
+            os.kill(os.getpid(), os.WTERMSIG(st))
+        os._exit(os.WEXITSTATUS(st))
+    os.setpgid(0, 0)
 class Fprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 fprog = Fprog(len(prog), ctypes.addressof(buf))
-libc = ctypes.CDLL(None, use_errno=True)
-libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 if libc.prctl(38, 1, 0, 0, 0) != 0:
     raise SystemExit(1)
 if libc.prctl(22, 2, ctypes.addressof(fprog), 0, 0) != 0:
@@ -83,7 +130,24 @@ for sg in (signal.SIGPIPE, signal.SIGXFSZ):  # python ignores these; the ignore 
     signal.signal(sg, signal.SIG_DFL)
 if keep_cwd:
     os.chdir(keep_cwd)  # failure raises -> non-zero exit, the command never runs in the wrong directory
-os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--", *sys.argv[1:]])
+REAPER = """import os, sys, signal
+if os.getpid() != 1 or not os.path.exists("/proc/1/stat"):
+    raise SystemExit(1)
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCHLD])
+os.write(1, b"ready\\n")
+fd = os.open("/dev/null", os.O_RDWR)
+for n in (0, 1, 2):
+    os.dup2(fd, n)
+while True:
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+    signal.sigtimedwait([signal.SIGCHLD], 5)
+"""
+cmd = ["/usr/bin/python3", "-I", "-S", "-c", REAPER] if holder else sys.argv[1:]
+os.execv("/usr/bin/setpriv", ["/usr/bin/setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--", *cmd])
 PY
 ) || exit 1
 exec /usr/bin/python3 -I -S -c "$PY" "$@"
