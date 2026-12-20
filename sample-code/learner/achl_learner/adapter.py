@@ -62,7 +62,7 @@ class AchlFixtureAdapter:
         # The lesson that rides in every candidate package rollout: the parent's own until an adopted candidate brings a new one,
         # so a promoted lesson is never dropped silently by the next candidate.
         parent_lesson = next((i["text"] for i in study["parentRelease"]["items"] if i.get("kind") == "lesson"), None)
-        found = convert.experience_to_lesson(parent_lesson)
+        found = convert.lesson_from_item_text(parent_lesson)
         self.lesson = {k: v for k, v in found.items() if v} if found else None
         self.parent_map = _parent_map(study["parentRelease"]["items"])
         # approved alternates keep their catalog id when an arm installs them (the BE sees an approved ref, not new text)

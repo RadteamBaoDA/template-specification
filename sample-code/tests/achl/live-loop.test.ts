@@ -38,14 +38,16 @@ it("--local seeds provider, priced route, editor role and budget through the ope
   const calls: string[] = [];
   const api = async (method: string, path: string, body?: unknown) => {
     calls.push(`${method} ${path} ${JSON.stringify(body ?? null)}`);
+    if (path.endsWith("/routes")) return { status: 200, json: [] };
+    if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
     if (method === "GET") return { status: 200, json: calls.filter((c) => c.startsWith("POST /api/providers")).length ? [{ id: "p1", name: LOCAL_PROVIDER_NAME }] : [] };
     if (method === "POST") return { status: 201, json: { id: "p1" } };
     return { status: 200, json: {} };
   };
   const lines: string[] = [];
   expect(await seedLocal(api, {} as NodeJS.ProcessEnv, (l) => lines.push(l))).toBe("p1");
-  expect(calls[1]).toContain(`"name":"${LOCAL_PROVIDER_NAME}"`);
-  expect(calls.slice(2)).toEqual([
+  expect(calls[3]).toContain(`"name":"${LOCAL_PROVIDER_NAME}"`);
+  expect(calls.slice(4)).toEqual([
     'PUT /api/achl/admin/routes/p1 {"qualified":true,"inputUsdPerMtok":3,"outputUsdPerMtok":15}',
     'PUT /api/achl/admin/roles/editor {"providerId":"p1"}',
     'PUT /api/achl/admin/budget {"limitUsd":1}',
@@ -57,8 +59,28 @@ it("--local seeds provider, priced route, editor role and budget through the ope
   expect(calls.slice(again).some((c) => c.startsWith("POST"))).toBe(false);
 });
 
+it("I-5: --local refuses with zero writes next to a real qualified route or a different budget", async () => {
+  const run = async (routes: unknown[], budget: number | null) => {
+    const writes: string[] = [];
+    const api = async (method: string, path: string) => {
+      if (method !== "GET") writes.push(`${method} ${path}`);
+      if (path.endsWith("/routes")) return { status: 200, json: routes };
+      if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: budget } };
+      return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME }] };
+    };
+    return { err: await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined).then(() => null, (e: Error) => e.message), writes };
+  };
+  const real = await run([{ providerId: "real", qualification: "live-qualified" }], null);
+  expect(real.err).toMatch(/qualified route other than the scripted provider/);
+  expect(real.writes).toEqual([]);
+  const budget = await run([{ providerId: "p1", qualification: "live-qualified" }], 25);
+  expect(budget.err).toMatch(/already set/);
+  expect(budget.writes).toEqual([]);
+  expect((await run([{ providerId: "p1", qualification: "live-qualified" }], 1)).err).toBeNull(); // own route and same budget: idempotent re-run
+});
+
 it("--local reports a refused call instead of continuing", async () => {
-  const api = async (method: string) => (method === "GET" ? { status: 200, json: [] } : { status: 400, json: { error: "url_not_allowed" } });
+  const api = async (method: string, path = "") => (method === "GET" ? { status: 200, json: path.endsWith("/budget") ? { limitUsd: null } : [] } : { status: 400, json: { error: "url_not_allowed" } });
   await expect(seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined)).rejects.toThrow(/AGENT_TRUSTED_LOCAL_URLS/);
 });
 
@@ -68,11 +90,13 @@ it("N-9b: a qualified route without a price is BLOCKED on Q-1 (exit 2) and names
   const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
   try {
     const db = openAchlDb(dbPath);
+    db.exec("CREATE TABLE IF NOT EXISTS providers (id TEXT PRIMARY KEY, name TEXT, base_url TEXT, model TEXT)"); // the app's own table, which the app creates first
+    db.prepare("INSERT INTO providers(id, name, base_url, model) VALUES ('p1', 'p', 'u', 'm')").run();
     db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', 'p1', 1, '[]', 0, 'local', 1, 'live-qualified')").run();
     db.close();
     const env = { AGENT_OPERATOR_TOKEN: "o".repeat(40), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"), AGENT_DB_PATH: dbPath, ACHL_ENABLED: "1", AGENT_LEARNER_TOKEN: "l".repeat(40) } as NodeJS.ProcessEnv;
     expect(await main(env, [])).toBe(2);
-    expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*a price on the qualified route/);
+    expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*a priced provider with a qualified route/);
   } finally {
     err.mockRestore();
     rmSync(dir, { recursive: true, force: true });

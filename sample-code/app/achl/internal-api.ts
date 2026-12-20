@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { classify } from "./projector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -14,6 +15,7 @@ import type { OneShot } from "./oneshot.js";
 import { buildPackage, type PackageInput, type PackageItem } from "./packages.js";
 import {
   audit,
+  cellSolver,
   classifyRisk,
   createRelease,
   finalDecision,
@@ -199,15 +201,12 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     return { stable: d?.stable_digest ?? null, candidate: d?.candidate_digest ?? null };
   };
 
-  // The solver under study: the single qualified provider. Several (or none) means the study has no pinned solver.
-  const solverProvider = (): string => {
-    const rows = db
-      .prepare(
-        "SELECT provider_id FROM achl_route r WHERE scope = ? AND qualification IN ('live-qualified', 'mocked', 'mocked_ok') AND route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)",
-      )
-      .all(SEED_SCOPE) as { provider_id: string }[];
-    if (rows.length !== 1) throw new ApiError(412, "solver_unpinned");
-    return rows[0]!.provider_id;
+  // The solver under study is the cell's pinned profile (provider, model, route revision). A cell whose route was
+  // un-qualified, revised or re-modelled has none: it gets no new studies and stays on its baseline (FR-MDL-03).
+  const solverProvider = (cell: string): string => {
+    const p = cellSolver(db, cell);
+    if (!p) throw new ApiError(412, "solver_unpinned");
+    return p;
   };
 
   const fixtureLists = (family: string) => ({
@@ -349,7 +348,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
 
   // What a study may be started for now: no canary, no other live study, and no recorded study unless its lease lapsed.
   const startable = (t: Trigger): boolean => {
-    if (stableOf(t.cell).candidate !== null || !getCellIdentity(db, t.cell)) return false;
+    if (stableOf(t.cell).candidate !== null || !getCellIdentity(db, t.cell) || !cellSolver(db, t.cell)) return false;
     const live = db.prepare("SELECT id, status, lease_expires_at FROM achl_study WHERE scope = ? AND cell = ? AND status IN ('leased', 'reproduced')").get(SEED_SCOPE, t.cell) as
       | StudyRow
       | undefined;
@@ -382,6 +381,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       if (!t) throw new ApiError(409, "no_such_trigger");
       const ident = getCellIdentity(db, t.cell);
       if (!ident || t.cell === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
+      solverProvider(t.cell); // 412 when the cell's pinned route is no longer qualified
       const dep = stableOf(t.cell);
       if (dep.stable !== t.parent) throw new ApiError(409, "parent_not_live");
 
@@ -434,7 +434,13 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         touch(id); // heartbeat: a lapsed lease can be taken over by POST /studies, a live one is simply extended
         return { body: { ok: true } };
       }
-      if (status === "reproduced" && s.status !== "leased") throw new ApiError(409, "study_closed");
+      if (status === "reproduced") {
+        if (s.status !== "leased") throw new ApiError(409, "study_closed");
+        // The learner's claim is not evidence: the BE must have recorded a parent-arm rollout of a fixture tagged with the study code that returned it.
+        const codes = new Map(listFixtures(db, { status: "approved" }).map((f) => [f.id, f.codes as string[]]));
+        const rows = db.prepare("SELECT fixture_id, pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = 'parent' AND accepted = 0").all(SEED_SCOPE, id) as { fixture_id: string; pinned_identities: string }[];
+        if (!rows.some((r) => codes.get(r.fixture_id)?.includes(s.code) && (JSON.parse(r.pinned_identities) as { code?: string }).code === s.code)) throw new ApiError(409, "reproduction_unverified");
+      }
       db.prepare("UPDATE achl_study SET status = ?, lease_expires_at = ? WHERE scope = ? AND id = ? AND status IN ('leased', 'reproduced')").run(
         status as string,
         clock() + LEASE_MS,
@@ -476,9 +482,11 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       learning_slot_busy: [503, "learning_slot_busy"],
       editor_role_unset: [412, "editor_role_unset"],
       route_not_qualified: [412, "route_not_qualified"],
+      solver_unpinned: [412, "solver_unpinned"],
       fixture_not_found: [404, "fixture_not_found"],
       template_not_found: [404, "template_not_found"],
       editor_failed: [502, "editor_failed"],
+      shutting_down: [503, "shutting_down"],
     };
     const k = known[m];
     throw k ? new ApiError(k[0], k[1]) : new ApiError(502, "run_failed");
@@ -517,10 +525,17 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   const holdoutVerdicts = (study: StudyRow, family: string, digest: string): { fixtureId: string; baseline: boolean; candidate: boolean }[] | null => {
     const ids = fixtureLists(family).holdout.map((f) => f.id);
     if (ids.length === 0 || digest === study.parent_digest) return null;
-    const latest = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0 ORDER BY attempt DESC LIMIT 1");
+    // Every attempt counts, never just the latest: the baseline passes if any attempt did, the candidate only if all did.
+    // A candidate that failed once where the baseline ever passed is a regression, however often it was retried.
+    const all = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0");
     const ok = (arm: string, fixtureId: string): boolean | null => {
-      const row = latest.get(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string } | undefined;
-      return row ? (JSON.parse(row.pinned_identities) as { code?: string }).code === "OK" : null;
+      const rows = all.all(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string }[];
+      if (rows.length === 0) return null;
+      // Only quality verdicts count: an attempt that ended in an infrastructure code (CAPACITY, TIMEOUT, ...) says nothing about the package.
+      const codes = rows.map((r) => (JSON.parse(r.pinned_identities) as { code?: string }).code ?? "UNKNOWN").filter((c) => c === "OK" || classify("failed", c).outcome === "failed");
+      if (codes.length === 0) return null;
+      const passed = codes.map((c) => c === "OK");
+      return arm === "parent" ? passed.some(Boolean) : passed.every(Boolean);
     };
     const out: { fixtureId: string; baseline: boolean; candidate: boolean }[] = [];
     for (const fixtureId of ids) {
@@ -558,7 +573,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         pkg = { packageDigest: rel.digest };
       }
       guardBudget(study.id);
-      const profile = { profileId: ident.profile, provider: solverProvider() };
+      const profile = { profileId: ident.profile, provider: solverProvider(study.cell) };
       try {
         const result = await queued(study.id, () => oneshot.runFixture({ fixtureId, ...pkg, profile, origin: "eval", studyId: study.id, guard: () => guardBudget(study.id) }));
         touch(study.id);
@@ -711,7 +726,10 @@ export function createInternalApi(deps: InternalApiDeps): Express {
           if (pin.parentDigest !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
           if (pin.packageDigest !== digest) reasons.push("EVALUATION_MISMATCH");
         }
-        if (!holdoutVerdicts(study, ident.family, digest)) reasons.push("EVIDENCE_INCOMPLETE");
+        const served = holdoutVerdicts(study, ident.family, digest);
+        if (!served) reasons.push("EVIDENCE_INCOMPLETE");
+        // The learner's evidence block is not the authority: a pair the BE recorded as baseline-pass / candidate-fail is a regression.
+        else if (evidence.decision === "eligible" && served.some((v) => v.baseline && !v.candidate)) throw new ApiError(409, "server_regression");
       }
       if (parent.manifest.policy !== ident.policy) reasons.push("POLICY_MISMATCH");
       const gates = ["L0", "L1", "L2"].map((k) => suites[k]);

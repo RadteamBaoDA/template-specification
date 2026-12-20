@@ -27,6 +27,7 @@ def _fixture(fid, split, group):
     if split == "dev":
         row["checkTemplate"] = {"kind": "dev-only"}
         row["requiredChecks"] = ["code.boundary"]
+        row["codes"] = ["BAD_BOUNDARY"]
     return row
 
 

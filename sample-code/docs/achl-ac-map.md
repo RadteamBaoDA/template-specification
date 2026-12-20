@@ -5,7 +5,7 @@ Spec: `specification/lightweight-agent/2026-12-19-automatic-continuous-harness-l
 Evidence classes are kept apart and never merged into a score:
 
 - **Mocked**: scripted bridge, fake sandbox, fake checker, scripted provider, FakeBE. Proves logic, not a live system.
-- **Local profile**: thresholds `10 / 3 / 5 %`, 10-minute canary stages (`ACHL_THRESHOLD_PROFILE=local`). No local-profile run has been executed live (see "Live gate").
+- **Local profile**: thresholds `10 / 3 / 5 %`, 10-minute canary stages (`ACHL_THRESHOLD_PROFILE=local`). The live loop ran once with the scripted provider only (see "Live gate"); no real-model run exists.
 - **Internal only**: every release is `internal_only` (D-8). No official L3 score exists or is claimed.
 
 Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise. "Learner" = `learner/tests/` (host run with `test_h2_demo.py` excluded and `PYTHONPATH=learner;harness2`: 81 passed, which includes the host-only `test_qualify.py` cited for AC-10, 11 and 19-22, and `test_study_arms.py`; the container run is a subset). "Rust" = `rust-lightweight-agent` suites listed under "Contract driver".
@@ -14,7 +14,7 @@ Test names below are in `tests/achl/<file>.test.ts` unless a path says otherwise
 
 | AC | Proof | Mocked | Local profile | Internal only | Status |
 |---|---|---|---|---|---|
-| AC-01 | `oneshot` "verified run writes one receipt and releases the slot" (grant revoked, sandbox destroyed, fresh session, pinned release); `resolve` "serves the canary only to buckets below percent..." | yes | – | – | live: `achl:live --local` steps 1 and 9 (scripted provider) |
+| AC-01 | `oneshot` "verified run writes one receipt and releases the slot" (grant revoked, sandbox destroyed, fresh session, pinned release); `resolve` "serves the canary only to buckets below percent..." | yes | – | – | live (scripted provider): a receipt per family (step 1) and charges on registered providers (step 9); grant revocation, sandbox destruction, fresh session and pinned release are mocked only |
 | AC-02 | `packages` "digest is sha256 of manifest bytes...", "rejects .py, .mjs and shebang items"; `releases` "G-2: the classified manifest must be the launching package; item hashes must match the catalog"; `deploy/test_achl_bridge.py` `test_achl_argv_is_exact_allowlist`, `test_bad_lease_refused_before_env_read` | yes | – | – | mocked |
 | AC-03 | Capacity and mandatory-tool behaviour belong to the Rust client (`capacity_exceeded`). Rust `checks`/`routes` suites; BE side: `releases` "seed tool lists and limits: narrowed within the template ceiling", tool-expansion diff classes | yes | – | – | contract suites; not re-proven in the BE |
 | AC-04 | `oneshot` "repair accepted only when v2 passes all checks", "failed repair returns v1 incomplete" | yes | – | – | mocked |
@@ -56,7 +56,7 @@ AC-29..31 (standalone client, resource override, local output contract) belong t
 | Single runtime (D-8) | Learner `test_preflight.py`; Dockerfile build check (no opencode/bun/claude/codex/gcloud); compose `learner` carries no provider key. The "proxy log" does not exist as a per-request log: a request is served only through a grant bound to a `providers` row (`proxy.ts` `store.resolve(grant.providerId)`), and live-loop step 9 checks sessions and metered charges against `providers` | mocked | partial; live process audit pending |
 | Privacy (AC-06) | `privacy.test.ts` | mocked | green; learner volume and editor inputs not scanned separately |
 | Output scan (D-12) | `deploy/checker/test_scan.py` (secret_blocked, pii_warn, scan_failed, clean; refusal with `FIRECRAWL_API_KEY`); `routes` "download refused while pending or blocked"; web `downloadState` (M-8) | mocked | green |
-| Chat UX (D-10) | `web/e2e/achl.spec.ts`: first test passes; the verified-run test is **skipped** in default E2E | mocked | partial |
+| Chat UX (D-10) | `web/e2e/achl.spec.ts`: first test passes; the verified-run test runs with `E2E_ACHL_SCRIPTED=1` (skipped in the plain default run) | mocked | partial |
 | Mapping | this file | – | done |
 
 ## Live gate: `npm run achl:live -- --local` (2026-12-20, Docker Desktop, OpenSandbox 1.3.1)
@@ -75,13 +75,13 @@ Run against a live stack (compose project with `opensandbox-server`, `app`, `lea
 | 8 audit shows every step | **PASS** |
 | 9 every model request maps to a `providers` row | **PASS** (91 metered charges) |
 
-Study spend 0.1443 USD of the 1 USD budget. Live defects found and fixed on the way (each one blocked every verified run): the ACHL sandbox image ran execd as `agent` (`mkdir /achl: permission denied`; `Dockerfile.achl` now ends `USER root`), and verified runs used `AGENT_SANDBOX_IMAGE` instead of `ACHL_SANDBOX_IMAGE` (no bridge in the plain image; `app/main.ts` now gives the one-shot its own ACHL client).
+Study spend 0.1443 USD of the 1 USD budget. Live defects found and fixed on the way (each one blocked every verified run): the ACHL sandbox image ran execd as `agent` (`mkdir /achl: permission denied`; `Dockerfile.achl` first ran execd as root; fix round 1 reverted to `USER agent` with `/achl` created at build time, because a root execd is reachable from the agent), and verified runs used `AGENT_SANDBOX_IMAGE` instead of `ACHL_SANDBOX_IMAGE` (no bridge in the plain image; `app/main.ts` now gives the one-shot its own ACHL client).
 
 Task 7 owner open points, now live:
 
-- **execd loopback probe (Q: is execd reachable from uid 1000?)** Yes. In a live checker sandbox, `127.0.0.1:44772` accepted a connection from uid 1000 (`scripts/checker-live.ts` step A: exit 4 `reachable:127.0.0.1:44772`), so the old fail-closed probe blocked every checker run. Mitigation: the checks and the probe run as uid 1000 in their own user + network namespace (`setpriv` + `unshare -Urn`, `deploy/checker/netns-exec.sh`), requested with the server extension `bootstrap.execd.isolation` (it unconfines seccomp/apparmor so uid 1000 may create the namespace). Step B: the same probe through the wrapper reports `blocked` (its own loopback control listener still works); step C: `createCheckerSandbox` with isolation returns a trusted result (`prof.artifacts` pass, scan clean). `unshare -n` as root and iptables were not usable (no `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`; the server only grants the latter through the isolation extension, and the image has no iptables). Trade-off: the checker container runs without seccomp/apparmor confinement; its root only runs our run-checks, the untrusted code runs as uid 1000 with no capabilities and `no_new_privs`.
+- **execd loopback probe (Q: is execd reachable from uid 1000?)** Yes. In a live checker sandbox, `127.0.0.1:44772` accepted a connection from uid 1000 (`scripts/checker-live.ts` step A: exit 4 `reachable:127.0.0.1:44772`), so the old fail-closed probe blocked every checker run. Mitigation: the checks and the probe run as uid 1000 in their own user + network namespace (`setpriv` + `unshare -Urn`, `deploy/checker/netns-exec.sh`), requested with the server extension `bootstrap.execd.isolation` (it removes seccomp/apparmor and adds SYS_ADMIN so uid 1000 may create the namespace; the wrapper then sets `max_user_namespaces=0` so untrusted code cannot nest another one, runs python with `-I -S` from `/`, and the scan runs through it too; proofs D0-D2 and the node:24 re-run are owner-run, see `ow-4-report.md` Fix round 1). Step B: the same probe through the wrapper reports `blocked` (its own loopback control listener still works); step C: `createCheckerSandbox` with isolation returns a trusted result (`prof.artifacts` pass, scan clean). `unshare -n` as root and iptables were not usable (no `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`; the server only grants the latter through the isolation extension, and the image has no iptables). Trade-off: the checker container runs without seccomp/apparmor confinement; its root only runs our run-checks, the untrusted code runs as uid 1000 with no capabilities and `no_new_privs`.
 - **`networkPolicy` on a docker user-defined network** is rejected by the server (`SANDBOX::INVALID_PARAMETER`), so the checker could not be created at all. `ACHL_CHECKER_NETWORK_POLICY=off` omits it (egress stays blocked by the host firewall, and by the empty namespace for the checks).
-- **`writeFiles` owner, `commands.run` uid/gid**: exercised by provisioning a live ACHL sandbox (root-owned `/achl`, agent-owned grant files, bridge started as uid 1000, `PROBE_SCRIPT` as uid 1000) and by the checker run (root-owned inputs). The `logs.stdout` newline join is exercised by the probe and checker outputs (single-line JSON parsed).
+- **`writeFiles` owner, `commands.run` uid/gid**: exercised by provisioning a live ACHL sandbox (verified with the earlier root-execd image; the agent-owned layout that replaced it is owner-run to re-verify: agent-owned `/achl` created at build time, agent-owned grant files, bridge started as uid 1000, `PROBE_SCRIPT` as uid 1000) and by the checker run (root-owned inputs). The `logs.stdout` newline join is exercised by the probe and checker outputs (single-line JSON parsed).
 - Not verified: execd on non-loopback interfaces of the checker, and the SDK `secureAccess` option (Kubernetes only).
 
 ## Spec deviations and rulings
@@ -96,7 +96,7 @@ Task 7 owner open points, now live:
 | Command | Result |
 |---|---|
 | `npm run typecheck` | pass (no output) |
-| `npx vitest run` | 35 of 35 files, 685 tests pass (OW4: +7 tests; `rollout` "isolation violation fences immediately" no longer depends on the calendar day) |
+| `npx vitest run` | 36 of 36 files, 719 tests pass (after merging feat and OW4 fix round 1; `rollout` "isolation violation fences immediately" no longer depends on the calendar day) |
 | `npm --prefix web test` | 3 files, 30 tests pass |
 | `npm run e2e` | 10 passed, 1 skipped (`achl.spec.ts` verified-run test is skipped in default mode); `E2E_ACHL_SCRIPTED=1 npm run e2e`: 10 passed, 1 skipped (the verified-run test runs, the ACHL-off test is skipped); live (`--live-sandbox`, compose `e2e` service): 10 passed, 1 skipped, 0 remaining sandboxes |
 | `python -m unittest deploy/test_achl_bridge.py deploy/checker/test_scan.py` | 37 tests OK, 18 skipped (the checker venv packages are not on the host Python) |

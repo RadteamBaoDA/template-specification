@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
 import { generateVariants } from "../../app/achl/fixtures.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
-import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
+import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const RUN_CHECKS = fileURLToPath(new URL("../../deploy/checker/run-checks.mjs", import.meta.url));
@@ -327,7 +327,7 @@ function fakeSdk(over: { run?: (command: string[], opts: unknown, signal?: Abort
   };
   return { sdk, calls };
 }
-const cfgOf = (sdk: SdkFacade, probeTargets = ["10.0.0.1:8080", "10.0.0.2:80"]) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets });
+const cfgOf = (sdk: SdkFacade, probeTargets = ["10.0.0.1:8080", "10.0.0.2:80"]) => ({ domain: "sandbox.test", protocol: "http" as const, image: "agent-sample-checker:local", sdk, probeTargets, isolation: false });
 const isProbe = (c: string[]) => c[0] === "node" && c[1] === "-e";
 const isRunChecks = (c: string[]) => c.includes("/opt/checker/run-checks.mjs");
 const emptyInput: CheckerRunInput = { snapshotTar: Buffer.from("tar"), template: {}, requiredChecks: ["prof.artifacts"], env: {} };
@@ -405,10 +405,49 @@ describe("round 2 hardening", () => {
     expect(calls.created[0]).toMatchObject({ extensions: { "bootstrap.execd.isolation": "enable" } });
     expect(calls.created[0]).not.toHaveProperty("networkPolicy");
     const probe = calls.runs.find((r) => r.command.includes("-e") && r.command.includes("-Urn"))!;
-    expect(probe.command.slice(0, 10)).toEqual(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh", "node"]);
+    expect(probe.command.slice(0, 10)).toEqual([...NETNS_PREFIX, "node"]);
     expect(probe.command.slice(-3)).toEqual(["127.0.0.1:44772", "10.0.0.1:8080", "10.0.0.2:80"]);
     expect(probe.opts).toMatchObject({ uid: 0, gid: 0 });
     expect(calls.runs.find((r) => isRunChecks(r.command))!.command).toContain("--netns");
+  });
+
+  it("I-4: with isolation the container netns is probed too (unwrapped, uid 1000, egress targets only) and a reachable target fails closed", async () => {
+    const { sdk, calls } = fakeSdk();
+    await createCheckerSandbox({ ...cfgOf(sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal);
+    const outer = calls.runs.find((r) => isProbe(r.command))!;
+    expect(outer.command.slice(3)).toEqual(["10.0.0.1:8080", "10.0.0.2:80"]);
+    expect(outer.opts).toMatchObject({ uid: 1000, gid: 1000 });
+    const f = fakeSdk({ run: async (c) => (isProbe(c) ? { exitCode: 4, stdout: "reachable:10.0.0.1:8080\n" } : { exitCode: 0, stdout: "blocked\n" }) });
+    await expect(createCheckerSandbox({ ...cfgOf(f.sdk), isolation: true, networkPolicy: false }).run(emptyInput, new AbortController().signal)).rejects.toThrow(/container egress probe/);
+    expect(f.calls.files).toHaveLength(0);
+  });
+
+  it("I-1/I-2: isolation is on by default; the wrapper pins nested userns, python -I -S from /, absolute paths; both argv copies agree", async () => {
+    const { sdk, calls } = fakeSdk();
+    const { isolation: _off, ...unset } = cfgOf(sdk);
+    await createCheckerSandbox(unset).run(emptyInput, new AbortController().signal);
+    expect(calls.created[0]).toMatchObject({ extensions: { "bootstrap.execd.isolation": "enable" } });
+    const sh = readFileSync(fileURLToPath(new URL("../../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
+    const lines = sh.split("\n").filter((l) => !l.startsWith("#"));
+    const iCd = lines.findIndex((l) => l === "cd / || exit 1");
+    const iPy = lines.findIndex((l) => l.startsWith("/usr/bin/python3 -I -S -c"));
+    const iUserns = lines.findIndex((l) => l === "echo 0 > /proc/sys/user/max_user_namespaces || exit 1");
+    const iExec = lines.findIndex((l) => l.startsWith("exec /usr/bin/setpriv "));
+    expect(iCd).toBeGreaterThanOrEqual(0);
+    expect([iCd, iPy, iUserns, iExec].every((x, i, a) => x >= 0 && (i === 0 || x > a[i - 1]))).toBe(true); // cd, python, userns limit, then the cap drop
+    expect(sh).not.toMatch(/^python3 /m);
+    const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
+    expect(m.netnsPrefix(1000)).toEqual(NETNS_PREFIX);
+    expect(NETNS_PREFIX.every((a, i) => i === 0 || a === "--" || !a.startsWith("/") || a.startsWith("/usr/bin/") || a.startsWith("/bin/") || a.startsWith("/opt/checker/"))).toBe(true);
+    expect(NETNS_PREFIX[0]).toBe("/usr/bin/setpriv");
+  });
+
+  it("I-3: with --netns the scan runs through the same wrapper as uid 1001; without it, directly", async () => {
+    const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
+    const [cmd, args] = m.scanCommand(true, "/check/out");
+    expect([cmd, ...args].slice(0, 9)).toEqual([...m.netnsPrefix(1001)]);
+    expect(args.slice(-3)).toEqual([expect.any(String), expect.stringMatching(/scan\.py$/), "/check/out"]);
+    expect(m.scanCommand(false, "/check/out")[0]).not.toContain("setpriv");
   });
 
   it("OW4: a reachable execd still fails closed in isolation mode", async () => {

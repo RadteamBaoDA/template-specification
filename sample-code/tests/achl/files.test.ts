@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,5 +146,19 @@ describe("A-I4 file retention", () => {
     expect(enforce(db, t, dir).files).toBe(2);
     expect(db.prepare("SELECT id FROM achl_file").all()).toEqual([{ id: b.id }]);
     expect(readdirSync(join(dir, "files"))).toEqual([b.sha256]);
+  });
+});
+
+describe("N-4 retention file system errors", () => {
+  it("a blob that cannot be unlinked does not roll back the retention pass", () => {
+    const a = up("a.csv", "x,y\n1,2\n");
+    const blob = join(dir, "files", a.sha256);
+    rmSync(blob, { force: true });
+    mkdirSync(blob);
+    writeFileSync(join(blob, "pin"), "x"); // a non-empty directory: rmSync without recursive throws
+    const t = Date.now();
+    db.prepare("UPDATE achl_file SET expires_at = ? WHERE id = ?").run(t - 1, a.id);
+    expect(enforce(db, t, dir).files).toBe(1);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM achl_file").get()).toEqual({ n: 0 });
   });
 });

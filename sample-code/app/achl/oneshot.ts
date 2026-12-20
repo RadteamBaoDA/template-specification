@@ -24,7 +24,7 @@ import {
   type RouteBinding,
 } from "./packages.js";
 import { commitReceipt, EventLedger, type AchlOutcome, type Lease } from "./receipt.js";
-import { cellKey, getRelease, seedCellIdentity } from "./releases.js";
+import { cellKey, getRelease, routeProfile, seedCellIdentity } from "./releases.js";
 import { cohortBucket, recordAssignment, resolveRelease, type Arm } from "./resolve.js";
 import type { RouteProfile } from "./routes-policy.js";
 import { loadTemplate, loadTemplates } from "./suggest.js";
@@ -221,11 +221,18 @@ export class OneShot {
     return this.active.has(runId);
   }
 
-  /** Process shutdown: halts every live run and waits (bounded) for each to release, so the database can close cleanly. */
+  private closing = false;
+
+  /** Process shutdown: halts every live run and waits (bounded) for each to release, so the database can close cleanly.
+   *  Work that was queued behind the learning slot starts halted or is refused, so nothing outlives the wait. */
   async shutdown(waitMs = 5_000): Promise<void> {
-    for (const id of [...this.active.keys()]) this.stop(id, "killed");
+    this.closing = true;
     const until = Date.now() + waitMs;
-    while (this.active.size > 0 && Date.now() < until) await new Promise<void>((r) => setTimeout(r, 25));
+    do {
+      for (const id of [...this.active.keys()]) this.stop(id, "killed");
+      if (this.active.size === 0) break;
+      await new Promise<void>((r) => setTimeout(r, 25));
+    } while (Date.now() < until);
   }
 
   /** Idempotent. Revokes the grant and aborts the agent now; the run's own flow deletes the sandbox, with no upload. */
@@ -302,7 +309,6 @@ export class OneShot {
     store.setDeadline(runId, this.clock() + this.totalMs);
     const template = loadTemplate(db, input.templateId);
     if (!template) return early("template_not_found");
-    const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage }));
 
     const inputs: Plan["inputs"] = [];
     const used = new Set<string>();
@@ -326,6 +332,8 @@ export class OneShot {
     }
     const route = this.routeOf(provider.id);
     if (!route) return early("route_not_qualified");
+    // The run belongs to the cell of the route it actually uses; a route that was never qualified has no cell (no learning).
+    const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage, profile: routeProfile(provider.id, provider.model, route.revision) }));
 
     // I4: a user run carries no fixture expected values, so checks that need them are not mandatory; they are listed as limitations.
     const skipped = template.requiredChecks.filter((c) => VALUE_CHECKS.has(c));
@@ -439,7 +447,7 @@ export class OneShot {
       const fixture = JSON.parse(row.body) as FixtureTask;
       const template = loadTemplates(db).find((t) => t.family === fixture.family);
       if (!template) throw new Error("template_not_found");
-      const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage }));
+      const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage, profile: input.profile.profileId }));
       let pkg: PackageData;
       if (input.packageDraft) {
         const b = buildPackage(settings.dataDir, input.packageDraft);
@@ -449,6 +457,9 @@ export class OneShot {
       const provider = store.resolve(input.profile.provider ?? "");
       const route = this.routeOf(provider.id);
       if (!route) throw new Error("route_not_qualified");
+      // The run must be on the route revision (and model) the cell and package are pinned to; the slot wait can outlast a route PUT.
+      const pinned = routeProfile(provider.id, provider.model, route.revision);
+      if (pinned !== input.profile.profileId || pkg.manifest.profile !== pinned) throw new Error("solver_unpinned");
       const runId = `fx-${randomUUID()}`;
       const ctx = this.newCtx(runId);
       this.slotRun = runId;
@@ -549,6 +560,7 @@ export class OneShot {
   private serial<T>(fn: () => Promise<T>, guard?: () => void): Promise<T> {
     const { db } = this.deps;
     return queue(async () => {
+      if (this.closing) throw new Error("shutting_down");
       const holder = `oneshot-${randomUUID()}`;
       if (!acquire(db, holder, SLOT_LEASE_MS)) throw new Error("learning_slot_busy");
       try {
@@ -578,7 +590,7 @@ export class OneShot {
   private newCtx(runId: string): Ctx {
     const ctx = new Ctx(runId);
     this.active.set(runId, ctx);
-    const pre = this.stopBeforeStart.get(runId);
+    const pre = this.closing ? "killed" : this.stopBeforeStart.get(runId);
     if (pre) {
       this.stopBeforeStart.delete(runId);
       this.halt(ctx, { outcome: pre, code: pre === "killed" ? "KILLED" : "CANCELLED" });
@@ -966,7 +978,7 @@ export class OneShot {
 
   private routeBinding(plan: Plan, m: PackageManifest): RouteBinding {
     return {
-      profileId: m.profile, // Rust: route.profile_id == manifest.profile (== ACHL_PROFILE)
+      profileId: m.profile, // Rust: route.profile_id == manifest.profile (== cell profile)
       provider: plan.provider.id,
       modelId: plan.provider.model,
       reportedRevision: plan.route.revision,

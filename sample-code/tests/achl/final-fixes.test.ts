@@ -11,7 +11,7 @@ import { ProviderStore } from "../../app/store.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { charge } from "../../app/achl/budget.js";
-import { cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { cellKey, qualifiedRoutes, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -38,10 +38,11 @@ beforeEach(() => {
   store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
   providerId = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY }).id;
+  const profile = routeProfile(providerId, "m1", 1);
+  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local", profile });
   const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage }));
+  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage, profile }));
   app = createApp(settings, store, { staticDir: false, achl: { db, start: async () => undefined } });
 });
 afterEach(() => {
@@ -72,6 +73,37 @@ describe("A-I3 / B-I4: qualify, price and reconcile without SQL", () => {
     expect(achlPolicy(db)(grant, { model: "m1" })).toEqual({ ok: true });
     await put(`/routes/${providerId}`, { qualified: false });
     expect(achlPolicy(db)(grant, { model: "m1" })).toMatchObject({ ok: false, code: "route_not_qualified" });
+  });
+
+  it("N-5: omitted fields merge, term changes open a new revision, a qualification toggle edits in place, several providers qualify, bad input is 422", async () => {
+    const rows = () => db.prepare("SELECT route_revision AS r, qualification AS q FROM achl_route WHERE provider_id = ? ORDER BY r").all(providerId);
+    const first = await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2, capabilities: ["json_object"], region: "eu", localOnly: true });
+    expect(first.body).toMatchObject({ routeRevision: 1, profile: `${providerId}/m1@1` });
+    const toggle = await put(`/routes/${providerId}`, { qualified: false });
+    expect(toggle.body).toMatchObject({ routeRevision: 1 }); // toggle: in place, nothing else reset
+    const list = (await request(app).get("/api/achl/admin/routes").set(AUTH)).body as Record<string, unknown>[];
+    expect(list[0]).toMatchObject({ capabilities: ["json_object"], region: "eu", localOnly: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2, qualification: "unqualified" });
+    const price = await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 3 }); // price change: new revision, other fields merged
+    expect(price.body).toMatchObject({ routeRevision: 2, profile: `${providerId}/m1@2` });
+    expect(((await request(app).get("/api/achl/admin/routes").set(AUTH)).body as Record<string, unknown>[])[0]).toMatchObject({ routeRevision: 2, capabilities: ["json_object"], region: "eu", localOnly: true, inputUsdPerMtok: 3, outputUsdPerMtok: 2 });
+    expect(rows()).toEqual([{ r: 1, q: "unqualified" }, { r: 2, q: "live-qualified" }]);
+    const cells = (profile: string) => (db.prepare("SELECT COUNT(*) AS n FROM achl_meta WHERE key LIKE 'cell:%' AND value LIKE ?").get(`%"profile":"${profile}"%`) as { n: number }).n;
+    expect(cells(`${providerId}/m1@2`)).toBeGreaterThan(0); // the new profile has its own cells
+    const other = store.create({ name: "q", baseUrl: ALLOWED_URL, model: "m2", apiKey: SYNTHETIC_KEY }).id;
+    expect((await put(`/routes/${other}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 1 })).status).toBe(200); // a second solver is allowed
+    expect(cells(`${other}/m2@1`)).toBeGreaterThan(0);
+    expect((await put(`/routes/${providerId}`, { qualified: false, inputUsdPerMtok: -1 })).status).toBe(422); // invalid price, even unqualified
+    expect((await put(`/routes/${providerId}`, { qualified: false, capabilities: Array.from({ length: 33 }, () => "x") })).status).toBe(422);
+  });
+
+  it("I-2: a provider model edit after qualification un-qualifies the profile until the next PUT opens a new revision", async () => {
+    await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2 });
+    expect(qualifiedRoutes(db).map((r) => r.profile)).toEqual([`${providerId}/m1@1`]);
+    db.prepare("UPDATE providers SET model = 'm9' WHERE id = ?").run(providerId);
+    expect(qualifiedRoutes(db)).toEqual([]); // the attested model no longer matches
+    const again = await put(`/routes/${providerId}`, { qualified: true });
+    expect(again.body).toMatchObject({ routeRevision: 2, profile: `${providerId}/m9@2` });
+    expect(qualifiedRoutes(db).map((r) => r.profile)).toEqual([`${providerId}/m9@2`]);
   });
 
   it("a priced route lets a study charge; an unknown charge is listed and POST /studies/:id/reconcile clears it", async () => {
@@ -111,5 +143,39 @@ describe("A-M2 / A-M3: revoke an item, resume a paused canary", () => {
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ percent: 5 });
     expect((await post(`/cells/${cell}/resume`, { expectedRevision: rev() })).body).toEqual({ error: "not_paused" });
+  });
+});
+
+describe("OW2: admin audit, reconcile bound and emergency write lock (N-6, N-7, O-2)", () => {
+  const audits = (reason: string) => db.prepare("SELECT actor, digests FROM achl_audit WHERE reasons = ?").all(JSON.stringify([reason])) as { actor: string; digests: string }[];
+  it("N-6: an item revocation leaves an admin audit row naming the item", async () => {
+    const stable = (db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = 'local' AND cell = ?").get(cell) as { stable_digest: string }).stable_digest;
+    const id = (JSON.parse((db.prepare("SELECT item_ids FROM achl_release WHERE digest = ?").get(stable) as { item_ids: string }).item_ids) as string[])[0]!;
+    expect((await post(`/items/${id}/revoke`, {})).status).toBe(200);
+    expect(audits("ITEM_REVOKED")).toContainEqual({ actor: "admin", digests: JSON.stringify([id]) });
+  });
+
+  it("N-7: reconcile caps usd and audits in the same transaction as the write", async () => {
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', ?, '', 'OFFICE_COVERAGE', '2026-12-19', 1, 'leased')").run(cell);
+    charge(db, "st1", "solver", null);
+    expect((await post("/studies/st1/reconcile", { usd: 10_001 })).status).toBe(422);
+    expect(audits("CHARGE_RECONCILED")).toHaveLength(0);
+    expect((await post("/studies/st1/reconcile", { usd: 10_000 })).status).toBe(200);
+    expect(audits("CHARGE_RECONCILED")).toEqual([{ actor: "admin", digests: JSON.stringify(["st1"]) }]);
+    expect((await post("/studies/missing/reconcile", { usd: 1 })).status).toBe(404);
+    expect(audits("CHARGE_RECONCILED")).toHaveLength(1);
+  });
+
+  it("O-2: under the emergency switch admin writes answer 423 except re-enable, rollback and revoke", async () => {
+    expect((await post("/emergency", { enabled: false })).status).toBe(200);
+    expect((await put("/budget", { limitUsd: 5 })).status).toBe(423);
+    expect((await put(`/routes/${providerId}`, { qualified: false })).status).toBe(423);
+    expect((await post(`/cells/${cell}/pause`, { expectedRevision: 0 })).status).toBe(423);
+    expect((await post("/studies/x/reconcile", { usd: 1 })).status).toBe(423);
+    expect((await request(app).get("/api/achl/admin/audit").set(AUTH)).status).toBe(200);
+    expect((await post(`/cells/${cell}/rollback`, { expectedRevision: 0 })).status).not.toBe(423);
+    expect((await post("/items/nope/revoke", {})).status).toBe(404);
+    expect((await post("/emergency", { enabled: true })).status).toBe(200);
+    expect((await put("/budget", { limitUsd: 5 })).status).toBe(200);
   });
 });

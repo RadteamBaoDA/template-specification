@@ -424,7 +424,7 @@ describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
 
 describe("SandboxClient.provisionAchl", () => {
   const sig = () => new AbortController().signal;
-  it("makes /achl root-owned read-only, keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
+  it("makes /achl read-only by mode (agent-owned: execd runs as the image user), keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
     const { sdk, log } = fakeSdk();
     const files = [
       { path: "/achl/assignment.json", data: "{}", mode: 600 },
@@ -434,10 +434,10 @@ describe("SandboxClient.provisionAchl", () => {
     ];
     const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: sig() });
     expect(sb.servername).toBe("203.0.113.7");
-    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "root" });
-    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "root" });
+    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "agent" });
+    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "agent" });
     expect(log.files.find((f) => f.path === "/home/agent/.achl-secret/env.json")).toMatchObject({ mode: 600, owner: "agent" });
-    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "root", mode: 755 });
+    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "agent", mode: 755 });
     expect(log.dirs.find((x) => x.path === "/home/agent/.achl-secret")).toMatchObject({ owner: "agent", mode: 700 });
     const start = log.runs.find((r) => r.cmd[0] === "python3")!;
     expect(start.cmd[1]).toBe("/opt/achl/achl-bridge.py");

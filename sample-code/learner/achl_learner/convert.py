@@ -78,6 +78,18 @@ def tree_to_draft(tree_dir, parent=None):
     return {"items": items, "manifest": manifest, "diff": diff}
 
 
+_LESSON_FIELD = re.compile(r"^(cue|lesson|evidence|confidence): (.*?)\n(?=(?:cue|lesson|evidence|confidence): |\Z)", re.M | re.S)
+
+
+def lesson_from_item_text(text):
+    """Inverse of the BE's lesson item rendering (`key: value\n` per field), multi-line values included; None unless
+    cue, lesson and evidence are all present."""
+    fields = {k: v for k, v in _LESSON_FIELD.findall(text or "")}
+    if not all(fields.get(k) for k in ("cue", "lesson", "evidence")):
+        return None
+    return {k: fields.get(k, "") for k in ("cue", "lesson", "evidence", "confidence")}
+
+
 def experience_to_lesson(experience_md):
     """cue/lesson/evidence/confidence from an [H] EXPERIENCE.md entry, or None (NO_ENTRY)."""
     if not experience_md or not experience_md.strip():

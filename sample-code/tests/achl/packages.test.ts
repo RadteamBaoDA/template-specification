@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -277,4 +277,15 @@ describe("seed templates launch with the real binary", () => {
       expect(res.stdout).toContain("achlMetrics");
     });
   }
+});
+
+describe("N-3 package reuse", () => {
+  it("rebuilding an existing digest refreshes its mtime so the draft prune keeps it", () => {
+    const dataDir = tempDir();
+    const first = buildPackage(dataDir, packageInput());
+    const old = new Date(Date.now() - 3 * 86_400_000);
+    utimesSync(first.dir, old, old);
+    buildPackage(dataDir, packageInput());
+    expect(Date.now() - statSync(first.dir).mtimeMs).toBeLessThan(60_000);
+  });
 });

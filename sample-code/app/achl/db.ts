@@ -176,6 +176,9 @@ export function openAchlDb(path: string): DatabaseSync {
   // Task 10 (additive): a database created before achl_file.name existed gets the column.
   const cols = db.prepare("PRAGMA table_info(achl_file)").all() as { name: string }[];
   if (!cols.some((c) => c.name === "name")) db.exec("ALTER TABLE achl_file ADD COLUMN name TEXT");
+  // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
+  const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
+  if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
   db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
   return db;
 }

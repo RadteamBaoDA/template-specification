@@ -18,7 +18,8 @@ export function enforce(
   const rawCutoff = now - RETENTION_DAYS.raw * DAY_MS;
   const aggregateCutoff = new Date(now - RETENTION_DAYS.aggregate * DAY_MS).toISOString().slice(0, 10);
   const auditCutoff = now - RETENTION_DAYS.decisionAudit * DAY_MS;
-  return tx(db, () => {
+  let gone: { sha256: string }[] = [];
+  const out = tx(db, () => {
     // FR-DAT-05: an unprocessed row whose raw projection expires now is a collection gap, never a usage-unknown projection.
     const stale = db
       .prepare(
@@ -54,17 +55,22 @@ export function enforce(
     const audit = Number(db.prepare("DELETE FROM achl_audit WHERE created_at <= ?").run(auditCutoff).changes);
     // User files past their expiry (held secret_blocked/pii_warn outputs included) go with their rows; a content-addressed
     // blob goes only when no remaining row names its sha.
-    const gone = db.prepare("SELECT DISTINCT sha256 FROM achl_file WHERE expires_at <= ?").all(now) as { sha256: string }[];
+    gone = db.prepare("SELECT DISTINCT sha256 FROM achl_file WHERE expires_at <= ?").all(now) as { sha256: string }[];
     const files = Number(db.prepare("DELETE FROM achl_file WHERE expires_at <= ?").run(now).changes);
-    const out = { rawProjections, rawAssignments, aggregate, audit, files };
-    if (dataDir !== undefined) {
-      for (const { sha256 } of gone) {
-        if (db.prepare("SELECT 1 FROM achl_file WHERE sha256 = ?").get(sha256) === undefined) rmSync(join(dataDir, "files", sha256), { force: true });
-      }
-      pruneDraftPackages(db, dataDir, now);
-    }
-    return out;
+    return { rawProjections, rawAssignments, aggregate, audit, files };
   });
+  // File system work runs after the commit and never fails the pass: a locked blob (EBUSY/EPERM on Windows) is retried next hour.
+  if (dataDir !== undefined) {
+    for (const { sha256 } of gone) {
+      try {
+        if (db.prepare("SELECT 1 FROM achl_file WHERE sha256 = ?").get(sha256) === undefined) rmSync(join(dataDir, "files", sha256), { force: true });
+      } catch {
+        // best effort
+      }
+    }
+    pruneDraftPackages(db, dataDir, now);
+  }
+  return out;
 }
 
 // Draft packages (built, never released) older than a day are dead weight: remove dirs no release names.

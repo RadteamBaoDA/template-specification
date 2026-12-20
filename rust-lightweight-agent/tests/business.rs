@@ -198,38 +198,69 @@ async fn office_round_trip_create_only() {
 }
 
 #[cfg(feature = "documents")]
-#[tokio::test]
-async fn embedded_pdf_text() {
+fn test_pdf(page_stream: &str, form: Option<&str>) -> String {
     use std::fmt::Write;
-    let fixture = Fixture::new("pdf");
-    let reg = fixture.registry(&["pdf_extract"], true);
-    let stream = "BT /F1 12 Tf 20 100 Td (Quarterly report) Tj ET";
+    // The PDF child re-execs the agent binary; under cargo test current_exe is this harness, so point at the real one.
+    #[cfg(unix)]
+    unsafe {
+        std::env::set_var("ACHL_PDF_EXE", env!("CARGO_BIN_EXE_rust-lightweight-agent"));
+    }
+    let xobj = if form.is_some() { "/XObject << /Fm0 6 0 R >>" } else { "" };
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> {xobj} >> /Contents 5 0 R >>"
+    );
+    let content = format!("<< /Length {} >>\nstream\n{page_stream}\nendstream", page_stream.len());
+    let form_obj = form.map(|f| {
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n{f}\nendstream",
+            f.len()
+        )
+    });
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+        page,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        content,
+    ];
+    objects.extend(form_obj);
     let mut pdf = "%PDF-1.4\n".to_owned();
     let mut offsets = vec![];
-    for object in [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        &format!(
-            "<< /Length {} >>\nstream\n{stream}\nendstream",
-            stream.len()
-        ),
-    ] {
+    for object in &objects {
         offsets.push(pdf.len());
         writeln!(pdf, "{} 0 obj\n{object}\nendobj", offsets.len()).unwrap();
     }
     let xref = pdf.len();
-    pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+    let n = objects.len() + 1;
+    write!(pdf, "xref\n0 {n}\n0000000000 65535 f \n").unwrap();
     for offset in offsets {
         writeln!(pdf, "{offset:010} 00000 n ").unwrap();
     }
-    writeln!(
-        pdf,
-        "trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{xref}\n%%EOF"
-    )
-    .unwrap();
-    fs::write(fixture.0.join("ws/report.pdf"), pdf).unwrap();
+    writeln!(pdf, "trailer\n<< /Root 1 0 R /Size {n} >>\nstartxref\n{xref}\n%%EOF").unwrap();
+    pdf
+}
+
+/// A small form drawn many times multiplies its text far past the 32 MiB output cap; the bounded child must turn
+/// that into an error (output cap, CPU or memory limit), never partial text.
+#[cfg(all(feature = "documents", unix))]
+#[tokio::test]
+async fn pdf_form_amplification_is_killed() {
+    let fixture = Fixture::new("pdfbomb");
+    let reg = fixture.registry(&["pdf_extract"], true);
+    let form = format!("BT /F1 6 Tf 0 100 Td ({}) Tj ET", "A".repeat(2000));
+    let page = "/Fm0 Do\n".repeat(60_000);
+    fs::write(fixture.0.join("ws/bomb.pdf"), test_pdf(&page, Some(&form))).unwrap();
+    let err = run(&reg, "pdf_extract", json!({"path":"bomb.pdf"})).await.unwrap_err();
+    assert!(!err.is_empty());
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn embedded_pdf_text() {
+    let fixture = Fixture::new("pdf");
+    let reg = fixture.registry(&["pdf_extract"], true);
+    let stream = "BT /F1 12 Tf 20 100 Td (Quarterly report) Tj ET";
+    fs::write(fixture.0.join("ws/report.pdf"), test_pdf(stream, None)).unwrap();
     let result = run(&reg, "pdf_extract", json!({"path":"report.pdf"}))
         .await
         .unwrap();

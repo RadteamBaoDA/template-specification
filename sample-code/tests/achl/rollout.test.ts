@@ -1,3 +1,4 @@
+import { HIST_BINS, binOf, normalizeHist } from "../../app/achl/projector.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp, startServers, type Settings } from "../../app/main.js";
 import { GrantStore } from "../../app/proxy.js";
 import { ProviderStore } from "../../app/store.js";
-import { openAchlDb } from "../../app/achl/db.js";
+import { openAchlDb, tx } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { acquire, cancelHolder, release as releaseSlot } from "../../app/achl/learning-slot.js";
 import { resolveRelease, recordAssignment } from "../../app/achl/resolve.js";
@@ -20,6 +21,7 @@ import { onCancel } from "../../app/achl/learning-slot.js";
 import { enforce } from "../../app/achl/retention.js";
 import { erase } from "../../app/achl/retention.js";
 import { admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
+import { CHECK_CODES } from "../../app/achl/templates.js";
 import { authorize, roleOf, ROLE_ACTIONS } from "../../app/achl/admin.js";
 import { OFFICE, OFFICE_CELL, addItem, create, mkDraft, registerOffice } from "./release-helpers.js";
 import type { PackageManifest } from "../../app/achl/packages.js";
@@ -107,12 +109,12 @@ const dep = (db: DatabaseSync) =>
 const statusOf = (db: DatabaseSync, digest: string) => getRelease(db, digest)?.status;
 
 // Day buckets of the stage window. `ok` verified runs and `missing` CHECK_UNAVAILABLE runs for one arm and origin.
-function bucket(db: DatabaseSync, digest: string, o: { ok?: number; missing?: number; origin?: string; at?: number; sum?: number }): void {
+function bucket(db: DatabaseSync, digest: string, o: { ok?: number; missing?: number; origin?: string; at?: number; sum?: number; hist?: number[] }): void {
   const day = new Date(o.at ?? NOW - 20 * HOUR).toISOString().slice(0, 10);
   const origin = o.origin ?? "user";
   const put = (code: string, outcome: string, n: number): void => {
     if (n === 0) return;
-    const hist = [0, n, 0, 0, 0];
+    const hist = o.hist ?? [0, n, 0, 0, 0];
     db.prepare(
       "INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram, revision) VALUES ('local', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
     ).run(CELL, digest, origin, day, code, outcome, n, n, o.sum ?? n * 1000, JSON.stringify(hist));
@@ -171,15 +173,15 @@ describe("evaluateStage", () => {
 
 describe("checkLedger", () => {
   it("ledger 90/100 exact denominator", () => {
-    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, failed: 6, absent: 0 })).toEqual({ ok: true, observedRate: "90/100", frozen: false });
+    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, interrupted: 0, failed: 6, absent: 0 })).toEqual({ ok: true, observedRate: "90/100", frozen: false });
   });
 
   it("sum mismatch rejected", () => {
-    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, failed: 5, absent: 0 }).ok).toBe(false);
+    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, interrupted: 0, failed: 5, absent: 0 }).ok).toBe(false);
   });
 
   it("absent runs freeze expansion", () => {
-    expect(checkLedger({ assigned: 10, verified: 8, cancelled: 0, failed: 1, absent: 1 })).toMatchObject({ ok: true, frozen: true });
+    expect(checkLedger({ assigned: 10, verified: 8, cancelled: 0, interrupted: 0, failed: 1, absent: 1 })).toMatchObject({ ok: true, frozen: true });
   });
 });
 
@@ -197,14 +199,14 @@ describe("final review A-I1/A-I2 ledger", () => {
   const withRun = (db: DatabaseSync, runId: string, lease: number, terminal: string | null = null): void => {
     db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', ?, 1, 1, 1, 'oneshot', ?, ?)").run(runId, lease, terminal);
   };
-  it("A-I1: a receipt-less run whose lease lapsed or ended counts as cancelled, a live lease stays absent", () => {
+  it("A-I1: a receipt-less run whose lease lapsed or ended counts as interrupted, a live lease stays absent", () => {
     const db = openDb();
     const { cand } = canaryCell(db);
     runs(db, cand, "candidate", 3, null, NOW - HOUR, "x");
     withRun(db, "x-0", NOW + HOUR); // live
     withRun(db, "x-1", NOW - 1); // expired
     withRun(db, "x-2", NOW + HOUR, "killed"); // ended
-    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 3, absent: 1, cancelled: 2 });
+    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 3, absent: 1, interrupted: 2, cancelled: 0 });
   });
   it("A-I1: a cancelled canary-arm run does not freeze the stage", () => {
     const db = openDb();
@@ -213,9 +215,36 @@ describe("final review A-I1/A-I2 ledger", () => {
     runs(db, cand, "candidate", 1, null, NOW - 20 * HOUR, "dead");
     withRun(db, "dead-0", NOW - 10 * HOUR);
     runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    runs(db, stable, "stable", 1, null, NOW - 20 * HOUR, "sdead"); // equal operational rate (FR-REL-03)
+    withRun(db, "sdead-0", NOW - 10 * HOUR);
     okBuckets(db, cand, stable);
     tick(db, NOW);
     expect(dep(db).percent).toBe(20);
+  });
+  // Geometric 5 % bins: the p95 gate (> 1.1) fires for a 1.12x candidate and not for a 1.05x one.
+  const p95Case = (factor: number): number => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    const at = (tokens: number): number[] => {
+      const h = new Array<number>(HIST_BINS).fill(0);
+      h[binOf(tokens)] = 100;
+      return h;
+    };
+    bucket(db, stable, { ok: 100, hist: at(10_000) });
+    bucket(db, cand, { ok: 100, hist: at(10_000 * factor) });
+    tick(db, NOW);
+    return dep(db).percent;
+  };
+  it("finer p95 bins: candidate p95 1.12x stable holds the stage, 1.05x advances it", () => {
+    expect(p95Case(1.12)).toBe(5);
+    expect(p95Case(1.05)).toBe(20);
+  });
+  it("a legacy 5-bin histogram row is read as coarse bins", () => {
+    expect(normalizeHist([0, 3, 0, 0, 2])).toHaveLength(HIST_BINS);
+    expect(normalizeHist([0, 3, 0, 0, 2]).reduce((a, b) => a + b, 0)).toBe(5);
+    expect(normalizeHist([0, 3, 0, 0, 0])[binOf(4_000)]).toBe(3);
   });
   it("A-I2: sweep and eval origins stay out of the ledger", () => {
     const db = openDb();
@@ -226,6 +255,120 @@ describe("final review A-I1/A-I2 ledger", () => {
       db.prepare("UPDATE achl_assignment SET assigned_at = ? WHERE scope = 'local' AND run_id = ?").run(NOW - HOUR, `o-${origin}`);
     }
     expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 2 });
+  });
+});
+
+describe("OW2 rollout quality gates (N-1, O-1, O-3)", () => {
+  const withRun = (db: DatabaseSync, runId: string): void => {
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', ?, 1, 1, 1, 'oneshot', ?, NULL)").run(runId, NOW - 1);
+  };
+  const local = (db: DatabaseSync) => canaryCell(db, { percent: 5, stageStartedAt: NOW - 2 * HOUR, profile: "local" });
+  it("N-1: one interrupted candidate run is not a quality failure", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, cand, "candidate", 1, null, NOW - HOUR, "dead");
+    withRun(db, "dead-0");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    bucket(db, cand, { ok: 10, at: NOW - HOUR });
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+  it("N-1: a stable in-flight (absent) run does not lower stable's operational rate", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    // Candidate 10 verified + 1 interrupted: op 10/11. Stable 10 verified + 1 in flight: 10/11 if absent counts in
+    // the denominator (candidate passes), 1.0 if it does not (candidate holds on the operational gate).
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, cand, "candidate", 1, null, NOW - HOUR, "dead");
+    withRun(db, "dead-0");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    runs(db, stable, "stable", 1, null, NOW - HOUR, "inflight");
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', 'inflight-0', 1, 1, 1, 'oneshot', ?, NULL)").run(NOW + HOUR);
+    bucket(db, cand, { ok: 10, at: NOW - HOUR });
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+  const withCode = (db: DatabaseSync, runId: string, outcome: string, code: string): void => {
+    db.prepare("UPDATE achl_receipt SET outcome = ?, code = ? WHERE scope = 'local' AND run_id = ?").run(outcome, code, runId);
+  };
+  const tenVsTen = (db: DatabaseSync, outcome: string, code: string) => {
+    const { stable, cand } = local(db);
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, cand, "candidate", 1, "failed", NOW - HOUR, "x");
+    withCode(db, "x-0", outcome, code);
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    bucket(db, cand, { ok: 10, missing: 0, at: NOW - HOUR });
+    db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram, revision) VALUES ('local', ?, ?, 0, 'user', ?, 'X', 'excluded', 1, 0, 0, NULL, 0)").run(CELL, cand, new Date(NOW - HOUR).toISOString().slice(0, 10));
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    return cand;
+  };
+  it("I-1: a launch/infrastructure failure (CAPACITY) is interrupted, not a quality failure", () => {
+    const db = openDb();
+    const cand = tenVsTen(db, "failed", "CAPACITY");
+    expect(ledgerFor(db, CELL, cand, NOW - 2 * HOUR, NOW)).toMatchObject({ verified: 10, failed: 0, interrupted: 1, receipted: 11 });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+    expect(dep(db).percent).toBe(5); // held by the operational gate, not advanced
+  });
+  it("I-1: an expired TIMEOUT is interrupted too", () => {
+    const db = openDb();
+    const cand = tenVsTen(db, "expired", "TIMEOUT");
+    expect(ledgerFor(db, CELL, cand, NOW - 2 * HOUR, NOW)).toMatchObject({ failed: 0, interrupted: 1 });
+  });
+  it("I-1: an incomplete run with a quality code is still a quality failure and reverts", () => {
+    const db = openDb();
+    const cand = tenVsTen(db, "incomplete", CHECK_CODES[0]!.code);
+    expect(ledgerFor(db, CELL, cand, NOW - 2 * HOUR, NOW)).toMatchObject({ failed: 1, interrupted: 0 });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).not.toBe("canary");
+  });
+  it("I-2: operational rate below stable holds; at 7 days it reverts", () => {
+    const op = { candidateOpRate: 0.2, stableOpRate: 1 };
+    expect(evaluateStage(stageLive(op), "production")).toEqual({ disposition: "hold", reason: "OPERATIONAL_RATE_BELOW_STABLE" });
+    expect(evaluateStage(stageLive({ ...op, hoursAtStage: 168 }), "production")).toEqual({ disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" });
+    expect(evaluateStage(stageLive({ candidateOpRate: 1, stableOpRate: 1 }), "production").disposition).toBe("stage_advance_eligible");
+  });
+  it("I-2: 100 verified + 100 interrupted does not advance although its quality rate is 1.0", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    // One transaction for the seeding: ~1,200 autocommit inserts are fsync-bound and exceed the default timeout under load.
+    tx(db, () => {
+      runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+      for (let i = 0; i < 100; i++) {
+        runs(db, cand, "candidate", 1, null, NOW - 20 * HOUR, `d${i}`);
+        withRun(db, `d${i}-0`);
+      }
+      runs(db, stable, "stable", 1000, "verified", NOW - 20 * HOUR, "s");
+    });
+    bucket(db, cand, { ok: 100 });
+    bucket(db, stable, { ok: 1000 });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+  it("O-1: a candidate with no runs yet is not reverted against one stable run", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, stable, "stable", 1, "verified", NOW - HOUR, "s");
+    bucket(db, stable, { ok: 1, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+    expect(dep(db).percent).toBe(5);
+  });
+  it("O-3: fewer bucket runs than completed ledger runs is monitoring missing (hold)", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    bucket(db, cand, { ok: 9, at: NOW - HOUR }); // one projection missing
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
   });
 });
 
@@ -339,6 +482,7 @@ describe("tick", () => {
     const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
     runs(db, cand, "candidate", 90, "verified", NOW - 20 * HOUR, "c");
     runs(db, cand, "candidate", 10, "failed", NOW - 20 * HOUR, "cf");
+    db.prepare("UPDATE achl_receipt SET code = ? WHERE scope = 'local' AND run_id LIKE 'cf-%'").run(CHECK_CODES[0]!.code);
     runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
     tick(db, NOW);
     expect(statusOf(db, cand)).toBe("suspended");

@@ -18,7 +18,7 @@ import { createInternalApi } from "../../app/achl/internal-api.js";
 import { acquire, cancelHolder, release, SLOT_LEASE_MS } from "../../app/achl/learning-slot.js";
 import { setRole } from "../../app/achl/model-roles.js";
 import { OneShot } from "../../app/achl/oneshot.js";
-import { casDeployment, cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { casDeployment, cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { readTar } from "../../app/achl/tarpack.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -72,11 +72,11 @@ beforeEach(() => {
   store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
   providerId = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY }).id;
   db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" }); // every qualified route's cells
   const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage }));
+  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage, profile: routeProfile(providerId, "m1", 1) }));
   sandbox = fakeSandbox();
   grants = new GrantStore();
   wireGrantUsage(db, grants);
@@ -131,8 +131,18 @@ const seedText = (file: string): string => readFileSync(join(SEED_ROOT, "catalog
 const ELIGIBLE = { decision: "eligible", policyValid: true, evidenceSource: "internal_only", reasonCodes: ["SCOPED_INTERNAL_ONLY_ELIGIBLE"] };
 const SUITES = { L0: "PASS", L1: "PASS", L2: "PASS", L3: "UNSUPPORTED_DOMAIN" };
 
-const reproduce = (s: StudyReply) => call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
 let bridgeTurn = 0;
+// A BE-run parent rollout on a dev fixture tagged with the study code that returns the code (the reproduction evidence).
+const parentFailure = async (s: StudyReply) => {
+  const fid = s.devFixtureIds.find((id) => (JSON.parse((db.prepare("SELECT codes FROM achl_fixture WHERE id = ?").get(id) as { codes: string }).codes) as string[]).includes(CODE))!;
+  bridges.push(new ScriptedBridge([turn({ "report.md": `r${bridgeTurn++}\n` })]));
+  pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+  return call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, releaseDigest: s.parentRelease.digest });
+};
+const reproduce = async (s: StudyReply) => {
+  if ((db.prepare("SELECT status FROM achl_study WHERE id = ?").get(s.studyId) as { status: string }).status === "leased") expect((await parentFailure(s)).status).toBe(200);
+  return call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+};
 const rollout = async (s: StudyReply, fid: string, pkg: object) => {
   bridges.push(new ScriptedBridge([turn({ "report.md": `x${bridgeTurn++}\n` })]));
   pushChecker(checkerOut(PASS));
@@ -278,7 +288,7 @@ describe("triggers and studies", () => {
     const s = await startStudy();
     const p = (status: string) => call("patch", `/internal/achl/studies/${s.studyId}`, { status });
     expect((await p("bogus")).status).toBe(400);
-    expect((await p("reproduced")).status).toBe(200);
+    expect((await reproduce(s)).status).toBe(200);
     expect((await p("done")).status).toBe(200);
     expect((await p("done")).status).toBe(200); // idempotent
     expect((await p("failed")).status).toBe(409);
@@ -641,24 +651,23 @@ describe("review round 1: evaluation binding, gates, atomic decisions", () => {
     // a new deployment row is seeded from the settings
     const fresh = openAchlDb(join(dir, "fresh.sqlite"));
     seedAchl(fresh, SEED_ROOT);
-    seedBaselineReleases(fresh, join(dir, "fresh-data"), { image: settings.achlImage, thresholdProfile: "local" });
+    seedBaselineReleases(fresh, join(dir, "fresh-data"), { image: settings.achlImage, thresholdProfile: "local", profile: routeProfile(providerId, "m1", 1) });
     expect((fresh.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE cell = ?").get(cell) as { p: string }).p).toBe("local");
     fresh.close();
   });
 
-  it("I-5: the solver is the one qualified route, otherwise 412 solver_unpinned", async () => {
+  it("I-5: the solver is the cell's pinned profile; several qualified providers are fine, an un-qualified or revised route pins nothing", async () => {
     const s = await startStudy();
     const other = store.create({ name: "q", baseUrl: ALLOWED_URL, model: "m2", apiKey: SYNTHETIC_KEY }).id;
     db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(other);
-    const two = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
-    expect(two.status).toBe(412);
-    expect(two.body).toEqual({ error: "solver_unpinned" });
-    expect(sandbox.created).toHaveLength(0);
-    db.prepare("DELETE FROM achl_route WHERE provider_id = ?").run(other);
-    db.prepare("UPDATE achl_route SET qualification = 'unqualified'").run();
-    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).body).toEqual({ error: "solver_unpinned" });
-    db.prepare("UPDATE achl_route SET qualification = 'live-qualified'").run();
-    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200); // a second solver does not unpin this cell
+    db.prepare("UPDATE achl_route SET qualification = 'unqualified' WHERE provider_id = ?").run(providerId);
+    const gone = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(gone.status).toBe(412);
+    expect(gone.body).toEqual({ error: "solver_unpinned" });
+    db.prepare("UPDATE achl_route SET qualification = 'live-qualified' WHERE provider_id = ?").run(providerId);
+    db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 2, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(412); // revised route: the cell's profile is the old revision
   });
 
   it("B: the budget is re-checked inside the slot, so a request queued behind the one that spent it never runs", async () => {
@@ -808,5 +817,117 @@ describe("listener", () => {
         await r.close();
       }
     }
+  });
+});
+
+describe("OW2 integrity: reproduction evidence and holdout aggregation", () => {
+  const reconcile = (s: StudyReply): Item[] => unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+  it("4a: the learner cannot claim reproduced without a BE-recorded parent failure carrying the study code", async () => {
+    const s = await startStudy();
+    const p = () => call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+    expect((await p()).body).toEqual({ error: "reproduction_unverified" });
+    // a parent rollout that passed (code OK) is not a reproduction either
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    expect((await p()).status).toBe(409);
+    expect((await parentFailure(s)).status).toBe(200);
+    expect((await p()).status).toBe(200);
+  });
+
+  describe("4a negatives (M-4)", () => {
+    const tagged = (s: StudyReply) => s.devFixtureIds.find((id) => (JSON.parse((db.prepare("SELECT codes FROM achl_fixture WHERE id = ?").get(id) as { codes: string }).codes) as string[]).includes(CODE))!;
+    const failRun = async (s: StudyReply, fid: string, pkg: object, checks: Record<string, string>) => {
+      bridges.push(new ScriptedBridge([turn({ "report.md": `r${bridgeTurn++}\n` })]));
+      pushChecker(checkerOut(checks as never));
+      return call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, ...pkg });
+    };
+    const refused = async (s: StudyReply) => {
+      const r = await call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+      expect(r.status).toBe(409);
+      expect(r.body).toEqual({ error: "reproduction_unverified" });
+    };
+    it("a candidate-arm failure that returns the study code is not a reproduction", async () => {
+      const s = await startStudy();
+      expect((await failRun(s, tagged(s), { packageDraft: { items: reconcile(s), manifest: {} } }, { "office.safety": "pass", "office.coverage": "fail" })).status).toBe(200);
+      await refused(s);
+    });
+    it("a parent failure on a fixture not tagged with the code is not a reproduction", async () => {
+      const s = await startStudy();
+      const fid = tagged(s);
+      const row = db.prepare("SELECT body FROM achl_fixture WHERE id = ?").get(fid) as { body: string };
+      db.prepare("UPDATE achl_fixture SET codes = '[]', body = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.body), codes: [] }), fid);
+      expect((await failRun(s, fid, { releaseDigest: s.parentRelease.digest }, { "office.safety": "pass", "office.coverage": "fail" })).status).toBe(200);
+      await refused(s);
+    });
+    it("a parent failure returning a different code is not a reproduction", async () => {
+      const s = await startStudy();
+      expect((await failRun(s, tagged(s), { releaseDigest: s.parentRelease.digest }, { "office.safety": "fail", "office.coverage": "pass" })).status).toBe(200);
+      await refused(s);
+    });
+  });
+
+  it("4b: a candidate failure in any attempt is a regression; eligible is refused with server_regression", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    await reproduce(s);
+    const fid = s.holdoutFixtureIds[0]!;
+    const digest = await runHoldouts(s, items);
+    // a second, failing candidate attempt on the same fixture: the latest attempt fails, an earlier one passed
+    bridges.push(new ScriptedBridge([turn({ "report.md": "again\n" })]));
+    pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+    expect((await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, packageDraft: { items, manifest: {} } })).status).toBe(200);
+    const ev = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-r", packageDigest: digest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: fixtureId !== fid })), costs: { usd: 0 },
+    });
+    expect(ev.status).toBe(200);
+    const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-r", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(r.status).toBe(409);
+    expect(r.body).toEqual({ error: "server_regression" });
+  });
+
+  it("4b: an earlier failing attempt cannot be hidden by a later passing one", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    await reproduce(s);
+    const fid = s.holdoutFixtureIds[0]!;
+    expect((await rollout(s, fid, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    bridges.push(new ScriptedBridge([turn({ "report.md": "f\n" })]));
+    pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+    const first = await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, packageDraft: { items, manifest: {} } });
+    const digest = first.body.packageDigest as string;
+    expect((await rollout(s, fid, { packageDraft: { items, manifest: {} } })).status).toBe(200); // later attempt passes
+    for (const other of s.holdoutFixtureIds.filter((f) => f !== fid)) {
+      await rollout(s, other, { releaseDigest: s.parentRelease.digest });
+      await rollout(s, other, { packageDraft: { items, manifest: {} } });
+    }
+    const ev = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-h", packageDigest: digest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: fixtureId !== fid })), costs: { usd: 0 },
+    });
+    expect(ev.status).toBe(200);
+  });
+
+  it("M-3: a candidate attempt that ended in an infrastructure error is not a quality failure", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    await reproduce(s);
+    const digest = await runHoldouts(s, items);
+    const fid = s.holdoutFixtureIds[0]!;
+    db.prepare(
+      "INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities, verdicts, cost_micro, score_status, accepted) VALUES ('local', 'ro-infra', ?, ?, ?, 0, 99, ?, '[]', 0, NULL, 0)",
+    ).run(s.studyId, `cand:${digest}`, fid, JSON.stringify({ code: "CAPACITY" }));
+    const ev = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-m3", packageDigest: digest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: true })), costs: { usd: 0 },
+    });
+    expect(ev.status).toBe(200);
+  });
+
+  it("M-1: a rollout refused during shutdown is a transient 503, not run_failed", async () => {
+    const s = await startStudy();
+    await oneshot.shutdown(50);
+    const r = await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: s.devFixtureIds[0]!, releaseDigest: s.parentRelease.digest });
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual({ error: "shutting_down" });
   });
 });
