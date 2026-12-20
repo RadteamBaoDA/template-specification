@@ -213,6 +213,7 @@ if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$3" "$4" 2>/dev/null; then ec
 token=$5
 shift 5
 for t in "$@"; do
+  case "$t" in *:*:*|\[*) echo "management_probe=unsupported_ipv6:$t"; exit 5 ;; esac
   IFS=: read -r h p <<<"$t"
   if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$p" 2>/dev/null; then echo "management_probe=reachable:$t"; exit 4; fi
 done
@@ -227,7 +228,8 @@ export function splitHostPort(value: string): { host: string; port: number } {
   if (i <= 0 || value.includes("/") || !Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error("unexpected sandbox endpoint form (expected host:port)");
   }
-  return { host: value.slice(0, i), port };
+  const host = value.slice(0, i);
+  return { host: host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host, port };
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -516,7 +518,7 @@ const connect = (host, port, ms) => new Promise((resolve) => {
   const done = (ok) => { s.destroy(); resolve(ok); };
   s.setTimeout(ms, () => done(false));
   s.once("connect", () => done(true));
-  s.once("error", () => done(false));
+  s.once("error", (e) => done(net.isIP(host) && (e.code === "ENOTFOUND" || e.code === "EAI_AGAIN") ? "bad" : false));
 });
 (async () => {
   const srv = net.createServer((c) => c.destroy());
@@ -527,8 +529,11 @@ const connect = (host, port, ms) => new Promise((resolve) => {
   const targets = process.argv.slice(1);
   const hits = (await Promise.all(targets.map(async (t) => {
     const i = t.lastIndexOf(":");
-    return (await connect(t.slice(0, i), Number(t.slice(i + 1)), 3000)) ? t : null;
+    const h = t.slice(0, i);
+    const r = await connect(h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h, Number(t.slice(i + 1)), 3000);
+    return r === "bad" ? "bad" : r ? t : null;
   }))).filter(Boolean);
+  if (hits.includes("bad")) { console.log("control_failed"); process.exit(5); }
   if (hits.length) { console.log("reachable:" + hits[0]); process.exit(4); }
   console.log("blocked");
 })().catch(() => { console.log("control_failed"); process.exit(5); });
