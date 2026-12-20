@@ -311,7 +311,34 @@ describe("OneShot user run", () => {
     const id = h.store.reserveSession(h.providerId, "Verified run: workbuddy_web");
     h.store.setAchlRun(id, id);
     await o.startUserRun({ sessionId: id, templateId: "workbuddy_web", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
-    expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).not.toBe("verified");
+    const result = h.events(id).find((e) => e.type === "achl.result")!.data;
+    expect(result.status).toBe("incomplete");
+    expect(receipt(id)).toMatchObject({ outcome: "incomplete", code: "WEB_ACTION" });
+  });
+
+  it("the checker only ever sees the original inputs under in/ (agent edits, deletions and additions are dropped)", async () => {
+    const bridge = new ScriptedBridge([turn({ "in/ledger.csv": "tampered\n", "in/extra.txt": "Clause 9 invented", "memo.json": "{}" })]);
+    const checker = new FakeChecker([checkerOut({ "legal.pinpoint_inputs": "pass" }, { scan: cleanScan(["memo.json"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: lab_legal");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "lab_legal", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    const sent = readTar(checker.calls[0]!.snapshotTar);
+    expect([...sent.keys()].filter((k) => k.startsWith("in/"))).toEqual(["in/ledger.csv"]);
+    expect(sent.get("in/ledger.csv")!.toString()).toBe("quarter,amount\nq1,1\n");
+    expect(sent.get("memo.json")!.toString()).toBe("{}");
+    expect(h.sandbox.provisioned.flatMap((p) => p.files).find((f) => f.path === "/workspace/in/ledger.csv")!.mode).toBe(444);
+  });
+
+  it("a code run whose inputs hold no test file ends incomplete with CODE_NO_TESTS, not a quality failure", async () => {
+    const bridge = new ScriptedBridge([turn({ "a.mjs": "1" })]);
+    const checker = new FakeChecker([checkerOut({}, { results: [{ checkId: "code.tests_workspace", verdict: "fail", errorCode: "CODE_NO_TESTS" }], scan: cleanScan(["a.mjs"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: workbuddy_code");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "workbuddy_code", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    expect(h.events(id).find((e) => e.type === "achl.result")!.data.status).toBe("incomplete");
+    expect(receipt(id)).toMatchObject({ code: "CODE_NO_TESTS" });
   });
 
   it("a file the scanner did not list is scan_failed, a pii_warn file stays pii_warn", async () => {

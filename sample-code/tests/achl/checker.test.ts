@@ -160,6 +160,13 @@ describe("checker verdicts", () => {
     expect(evaluate(output([]), [id])).toMatchObject({ verdict: "unavailable" });
   });
 
+  it("CODE_NO_TESTS from code.tests_workspace is incomplete with its own code, and a real failure still wins", () => {
+    const noTests = { checkId: "code.tests_workspace", verdict: "fail" as const, errorCode: "CODE_NO_TESTS" };
+    expect(evaluate(output([noTests]), ["code.tests_workspace"])).toMatchObject({ verdict: "unavailable", code: "CODE_NO_TESTS", failed: [] });
+    expect(evaluate(output([noTests, { checkId: "web.load", verdict: "unavailable", errorCode: null }]), ["code.tests_workspace", "web.load"])).toMatchObject({ code: "CHECK_UNAVAILABLE" });
+    expect(evaluate(output([noTests, { checkId: "web.load", verdict: "fail", errorCode: "WEB_ACTION" }]), ["code.tests_workspace", "web.load"])).toMatchObject({ verdict: "fail", code: "WEB_ACTION" });
+  });
+
   it("every CHECK_CODES entry maps a known check id", () => {
     expect(CHECK_CODES.map((c) => c.checkId)).toContain("office.coverage");
   });

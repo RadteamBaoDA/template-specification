@@ -113,6 +113,7 @@ export function evaluate(output: CheckerOutput, requiredChecks: string[]): Verdi
   for (const r of output.results) byId.set(r.checkId, [...(byId.get(r.checkId) ?? []), r]);
 
   let unavailable = required.length === 0;
+  let noTests = false; // a workspace with no user test files is incomplete, not a quality failure (own code)
   const failed: { checkId: string; errorCode: string; order: number }[] = [];
   for (const id of required) {
     const entry = ORDER.get(id);
@@ -120,6 +121,8 @@ export function evaluate(output: CheckerOutput, requiredChecks: string[]): Verdi
     const r = rs?.length === 1 ? rs[0] : undefined;
     if (!entry || !r || r.verdict === "unavailable") {
       unavailable = true;
+    } else if (r.verdict === "fail" && r.errorCode === "CODE_NO_TESTS") {
+      noTests = true;
     } else if (r.verdict === "fail") {
       failed.push({ checkId: id, errorCode: entry.code, order: entry.order });
     } else if (r.verdict !== "pass") {
@@ -131,6 +134,6 @@ export function evaluate(output: CheckerOutput, requiredChecks: string[]): Verdi
   const findings = failedOut.map((f) => `${f.checkId}: ${f.errorCode}`);
 
   if (failed.length > 0) return { verdict: "fail", code: failed[0]!.errorCode, failed: failedOut, findings };
-  if (unavailable) return { verdict: "unavailable", code: "CHECK_UNAVAILABLE", failed: [], findings: [] };
+  if (unavailable || noTests) return { verdict: "unavailable", code: noTests && !unavailable ? "CODE_NO_TESTS" : "CHECK_UNAVAILABLE", failed: [], findings: [] };
   return { verdict: "pass", code: "OK", failed: [], findings: [] };
 }

@@ -159,6 +159,24 @@ describe("seedAchl", () => {
     }
   });
 
+  it("reseeding adds userChecks to an older revision in place without touching requiredChecks", () => {
+    const db = openAchlDb(join(tempDir(), "achl.sqlite"));
+    try {
+      seedAchl(db, SEED_ROOT);
+      const row = () => JSON.parse((db.prepare("SELECT body FROM achl_template WHERE id = 'workbuddy_web'").get() as { body: string }).body);
+      const current = row();
+      const { userChecks, ...old } = current;
+      db.prepare("UPDATE achl_template SET body = ? WHERE id = 'workbuddy_web'").run(JSON.stringify({ ...old, requiredChecks: ["web.action", "legacy"] }));
+      expect(row().userChecks).toBeUndefined();
+      seedAchl(db, SEED_ROOT);
+      expect(row().userChecks).toEqual(userChecks);
+      expect(row().requiredChecks).toEqual(["web.action", "legacy"]); // immutable per revision
+      expect(row().revision).toBe(current.revision);
+    } finally {
+      db.close();
+    }
+  });
+
   it("seed catalog fragments are plain Markdown", () => {
     for (const entry of SEED_CATALOG) {
       const path = join(SEED_ROOT, "catalog", entry.family, entry.file);

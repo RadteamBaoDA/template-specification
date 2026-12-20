@@ -784,10 +784,18 @@ export class OneShot {
     return { files, tar: writeTar(files) };
   }
 
+  // OW5 I-1: whatever the agent did under in/ (edits, deletions, extra files) never reaches the checker; the originals are re-staged.
+  private restageInputs(plan: Plan, tar: Buffer): Buffer {
+    const files = readTar(tar);
+    for (const k of [...files.keys()]) if (k.startsWith("in/")) files.delete(k);
+    for (const i of plan.inputs) if (i.path.startsWith("in/")) files.set(i.path, i.data);
+    return writeTar(files);
+  }
+
   private async check(ctx: Ctx, plan: Plan, tar: Buffer): Promise<{ out: CheckerOutput | null; v: Verdict }> {
     let out: CheckerOutput | null = null;
     try {
-      out = await this.race(ctx, this.deps.checker.run({ snapshotTar: tar, template: plan.checkTemplate, requiredChecks: plan.requiredChecks }, ctx.controller.signal));
+      out = await this.race(ctx, this.deps.checker.run({ snapshotTar: this.restageInputs(plan, tar), template: plan.checkTemplate, requiredChecks: plan.requiredChecks }, ctx.controller.signal));
     } catch {
       if (ctx.halt) throw new Fail("HALTED");
     }
@@ -849,7 +857,7 @@ export class OneShot {
           ...plan.pkg.files.map(([p, data]) => ({ path: `/achl/package/${p}`, data, mode: 444 })),
           { path: "/achl/assignment.json", data: asg, mode: 444 },
           { path: SECRET_ENV, data: JSON.stringify({ ACHL_GRANT: bearer }), mode: 600 },
-          ...plan.inputs.map((i) => ({ path: `/workspace/${i.path}`, data: i.data, mode: 600 })),
+          ...plan.inputs.map((i) => ({ path: `/workspace/${i.path}`, data: i.data, mode: 444 })),
         ],
         onSandbox: (id) => {
           lease.allocation = id;

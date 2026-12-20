@@ -11,6 +11,7 @@ export const EXCLUDED_CODES: ReadonlySet<string> = new Set([
   "POLICY_DENIED",
   "PROVIDER_ERROR",
   "CHECK_UNAVAILABLE",
+  "CODE_NO_TESTS",
   "UNKNOWN",
 ]);
 

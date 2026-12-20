@@ -25,7 +25,7 @@ const DANGEROUS_FORMULA_RE =
 // Only primitives (strings/numbers) cross the boundary. Element text and listeners live in private closure arrays
 // (no Map/JSON/prototype methods are used after page code starts), intrinsics are captured first, the element
 // accessors are non-configurable, and the prototypes the page could poison are frozen before any page script runs.
-function webShim(list) {
+function webShim(list, wide) {
   const S = String;
   const defProp = Object.defineProperty;
   const freeze = Object.freeze;
@@ -43,9 +43,16 @@ function webShim(list) {
     for (let i = 0; i < n; i++) if (ids[i] === id) return i;
     return -1;
   };
-  for (let i = 0; i < n; i++) {
+  // wide (web.load only): inert DOM surface so honest pages do not fail on missing APIs. All of it is no-op or
+  // closure-held; nothing here reaches outside the context and nothing is read back into the verdict.
+  const def = (k, v) => defProp(globalThis, k, { value: v });
+  const noop = () => {};
+  const nul = () => null;
+  const none = () => [];
+  const PROPS = ["onclick", "onchange", "oninput", "onsubmit", "onkeydown", "onkeyup", "onload", "onerror", "innerHTML", "innerText", "className", "value", "hidden", "disabled", "checked", "src", "href", "title", "type", "name", "placeholder"];
+  const mk = (i, idv) => {
     const el = {};
-    defProp(el, "id", { value: ids[i], enumerable: true });
+    defProp(el, "id", { value: idv, enumerable: true });
     defProp(el, "textContent", {
       get: () => texts[i],
       set: (v) => {
@@ -58,16 +65,72 @@ function webShim(list) {
         if (type === "click" && typeof fn === "function") handlers[i][handlers[i].length] = fn;
       },
     });
-    els[i] = freeze(el);
-  }
-  const def = (k, v) => defProp(globalThis, k, { value: v });
+    if (wide) {
+      for (let p = 0; p < PROPS.length; p++) {
+        let v = "";
+        defProp(el, PROPS[p], { get: () => v, set: (x) => { v = x; }, enumerable: true });
+      }
+      const cl = freeze({ add: noop, remove: noop, toggle: () => false, contains: () => false, replace: () => false });
+      defProp(el, "classList", { value: cl });
+      defProp(el, "style", { value: {} });
+      defProp(el, "dataset", { value: {} });
+      defProp(el, "children", { value: freeze([]) });
+      defProp(el, "parentNode", { value: null });
+      for (const k of ["setAttribute", "removeAttribute", "removeEventListener", "click", "focus", "blur", "remove", "append", "prepend", "replaceChildren", "scrollIntoView"]) defProp(el, k, { value: noop });
+      for (const k of ["appendChild", "removeChild"]) defProp(el, k, { value: (c) => c });
+      defProp(el, "insertBefore", { value: (c) => c });
+      defProp(el, "getAttribute", { value: nul });
+      defProp(el, "closest", { value: nul });
+      defProp(el, "querySelector", { value: nul });
+      defProp(el, "querySelectorAll", { value: none });
+      defProp(el, "hasAttribute", { value: () => false });
+      defProp(el, "contains", { value: () => false });
+      defProp(el, "dispatchEvent", { value: () => false });
+    }
+    return freeze(el);
+  };
+  for (let i = 0; i < n; i++) els[i] = mk(i, ids[i]);
+  const inert = () => {
+    const i = ids.length;
+    ids[i] = "";
+    texts[i] = "";
+    handlers[i] = [];
+    return mk(i, "");
+  };
   const ready = [];
-  def("document", freeze({
+  const onWin = (type, fn) => {
+    if ((type === "DOMContentLoaded" || type === "load") && typeof fn === "function") ready[ready.length] = fn;
+  };
+  const docObj = {
     getElementById: (id) => { const i = find(S(id)); return i < 0 ? null : els[i]; },
-    addEventListener: (type, fn) => {
-      if ((type === "DOMContentLoaded" || type === "load") && typeof fn === "function") ready[ready.length] = fn;
-    },
-  }));
+    addEventListener: onWin,
+  };
+  if (wide) {
+    docObj.removeEventListener = noop;
+    docObj.querySelector = (sel) => {
+      const t = S(sel);
+      if (t.charAt(0) === "#") { const i = find(t.slice(1)); return i < 0 ? null : els[i]; }
+      return inert();
+    };
+    docObj.querySelectorAll = none;
+    docObj.createElement = inert;
+    docObj.createElementNS = inert;
+    docObj.createTextNode = inert;
+    docObj.createDocumentFragment = inert;
+    docObj.body = inert();
+    docObj.head = inert();
+    docObj.documentElement = inert();
+    docObj.readyState = "complete";
+    let title = "";
+    defProp(docObj, "title", { get: () => title, set: (x) => { title = x; }, enumerable: true });
+    def("addEventListener", onWin);
+    def("removeEventListener", noop);
+    def("alert", noop);
+    def("confirm", () => false);
+    def("getComputedStyle", () => ({}));
+    def("matchMedia", () => freeze({ matches: false, addEventListener: noop, removeEventListener: noop }));
+  }
+  def("document", freeze(docObj));
   def("__ready", () => {
     for (let j = 0; j < ready.length; j++) ready[j]();
   });
@@ -151,8 +214,13 @@ function webLoadShim() {
   def("clearTimeout", noop);
   def("clearInterval", noop);
   def("window", globalThis);
+  def("requestAnimationFrame", later);
+  // Run to idle: a queue that still has work after 1000 callbacks never settles, which is a failure (throws).
   def("__idle", () => {
-    for (let i = 0; i < q.length && i < 1000; i++) q[i]();
+    for (let i = 0; i < q.length; i++) {
+      if (i >= 1000) throw 0;
+      q[i]();
+    }
   });
 }
 
@@ -166,14 +234,16 @@ const done = (ok, detail) => {
   console.log(JSON.stringify({ ok, detail }));
   process.exit(0);
 };
+process.on("unhandledRejection", () => done(false, "unhandled rejection during load"));
+process.on("uncaughtException", () => done(false, "uncaught error during load"));
 if (!/<html[\\s>]|<body[\\s>]|<[a-z][a-z0-9]*[\\s>]/i.test(html)) done(false, "page has no markup");
 if (/<(?:script|img|link|iframe|source|video|audio|embed|object|form)\\b[^>]*\\b(?:src|href|action|data)\\s*=\\s*["']?\\s*(?!data:)(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i.test(html)) done(false, "page references a network or external resource");
 if (/<meta[^>]+http-equiv\\s*=\\s*["']?refresh/i.test(html)) done(false, "page redirects");
 const ids = new Set();
 const list = [];
 let m;
-const idRe = /<[a-z0-9]+\\b[^>]*?\\bid\\s*=\\s*["']([^"']+)["']/gi;
-while ((m = idRe.exec(html)) !== null) if (!ids.has(m[1])) { ids.add(m[1]); list.push({ id: m[1], text: "" }); }
+const idRe = /<[a-z0-9]+\\b[^>]*?(?<![\\w-])id\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s"'>]+))/gi;
+while ((m = idRe.exec(html)) !== null) { const v = m[1] ?? m[2] ?? m[3]; if (!ids.has(v)) { ids.add(v); list.push({ id: v, text: "" }); } }
 const scripts = [];
 const scriptRe = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi;
 while ((m = scriptRe.exec(html)) !== null) scripts.push(m[1]);
@@ -189,7 +259,7 @@ for (const code of [...scripts, ...handlers]) {
 const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
 const run = (code) => vm.runInContext(code, ctx, { timeout: 1000 });
 try {
-  run("(" + shimSource + ")(" + JSON.stringify(list) + ")");
+  run("(" + shimSource + ")(" + JSON.stringify(list) + ", true)");
   run("(" + loadShimSource + ")()");
   for (const code of scripts) run(code);
   run("__ready()");
@@ -197,7 +267,9 @@ try {
 } catch {
   done(false, "script error or timeout during load");
 }
-done(true, "page loaded to idle without errors");
+// Promise jobs queued by the page run before the verdict: two immediates let the microtask queue and the
+// unhandled-rejection pass drain; a microtask loop never reaches them and is killed by the parent timeout (= fail).
+setImmediate(() => setImmediate(() => done(true, "page loaded to idle without errors")));
 `;
 
 // Trusted preload for code.tests (passed as a data: URL, never read from the snapshot). Freezes node:assert and
@@ -919,12 +991,11 @@ function checkCodeTests(template, snapshotDir) {
     }
   }
   const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
-  return runNodeTests(snapshotDir, [testFile], minTests, null);
+  return runNodeTests(snapshotDir, [testFile], minTests);
 }
 
-// Shared node --test runner (hardened: see the comments below). `files` empty = node --test discovery in snapshotDir;
-// `noTestsCode` (workspace mode) turns "ran, found zero tests" into its own error code.
-function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
+// Shared node --test runner (hardened: see the comments below). `files` = explicit test files relative to snapshotDir.
+function runNodeTests(snapshotDir, files, minTests) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-tap-"));
   const tapFile = path.join(outDir, "report.tap");
   try {
@@ -959,7 +1030,6 @@ function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
     try {
       tap = fs.readFileSync(tapFile, "utf8");
     } catch {}
-    let passed = 0;
     let failed = 0;
     const summary = {};
     for (const line of tap.split(/\r?\n/)) {
@@ -968,7 +1038,6 @@ function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
       const t = /^\s*(not )?ok \d+ - (.*)$/.exec(line);
       if (!t) continue;
       if (t[1]) failed++;
-      else if (!/ # (?:SKIP|TODO)\b/i.test(t[2])) passed++;
     }
     for (const k of ["tests", "pass", "fail", "cancelled", "skipped", "todo"]) {
       if (summary[k] === undefined) {
@@ -979,9 +1048,8 @@ function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
         };
       }
     }
-    if (noTestsCode && summary.tests === 0) {
-      return { verdict: "fail", errorCode: noTestsCode, detail: "no tests found in the workspace" };
-    }
+    // `# pass` counts tests only: a suite's own "ok" line, skipped and todo tests are not passes.
+    const passed = summary.pass;
     if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
       return {
         verdict: "fail",
@@ -1028,13 +1096,85 @@ function checkLegalPinpointInputs(template, snapshotDir) {
     if (!rel) return fail("citation does not name an attached input file");
     const text = inputs.get(rel);
     const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
-    if (!clause) return fail("missing clause pinpoint");
-    if (!new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").test(text)) return fail(`clause ${clause} not found in ${rel}`);
+    if (!clause || clause.length > 64) return fail("missing or oversized clause pinpoint");
+    if (!new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").test(text)) return fail("cited clause not found in the input");
     const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
     // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
-    if (quote.length < 12 || !text.includes(quote)) return fail(`quote mismatch or too short for clause ${clause}`);
+    if (quote.length < 12 || !text.includes(quote)) return fail("quote mismatch or too short");
   }
   return { verdict: "pass", errorCode: null, detail: "every citation resolves to an attached input and a verbatim quote" };
+}
+
+// Linear single pass (no backtracking regex over attacker-sized input); total inlined bytes are capped.
+function inlineLocalScripts(html, snapshotDir, entryFile) {
+  const low = html.replace(/[A-Z]+/g, (x) => x.toLowerCase()); // ASCII only: indices stay aligned with html
+  const dir = path.posix.dirname(entryFile);
+  let out = "";
+  let pos = 0;
+  let total = 0;
+  for (;;) {
+    const i = low.indexOf("<script", pos);
+    if (i < 0) break;
+    const j = low.indexOf(">", i);
+    const k = j < 0 ? -1 : low.indexOf("</script", j + 1);
+    const e = k < 0 ? -1 : low.indexOf(">", k);
+    if (e < 0) break;
+    const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(html.slice(i, j + 1));
+    const src = sm ? (sm[1] ?? sm[2]) : null;
+    let rep = html.slice(i, e + 1);
+    if (src !== null && /^\s*$/.test(html.slice(j + 1, k)) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
+      const full = safeResolve(snapshotDir, path.posix.join(dir, src));
+      if (!full || !fs.existsSync(full)) throw new Error("script source missing");
+      const code = readBoundedUtf8(full);
+      total += code.length;
+      if (total > MAX_FILE_BYTES) throw new Error("inlined scripts exceed the size limit");
+      rep = `<script>${code.replaceAll("</script", "<\\/script")}</script>`;
+    }
+    out += html.slice(pos, i) + rep;
+    pos = e + 1;
+  }
+  return out + html.slice(pos);
+}
+
+// User-run code check. Mapping (documented in the OW5 fix report): the user's inputs live under in/ (re-staged by the
+// trusted side); the agent's deliverable tree is everything outside in/. The user's ORIGINAL test files (inputs that
+// match node's test-name patterns) are laid over the deliverable tree at their in/-stripped path and run there, so
+// `in/add.test.mjs` importing `./add.mjs` exercises the agent's `add.mjs`. Agent-added test files are never run, so
+// they cannot count toward minTests. A deliverable copy of a user test file that differs from the original = fail.
+const TEST_FILE_RE = /^(?:.*[.\-_]test|test-.*|test)\.[cm]?[jt]s$/;
+const isTestFile = (rel) => !/(?:^|\/)node_modules\//.test(rel) && (TEST_FILE_RE.test(rel.slice(rel.lastIndexOf("/") + 1)) || (/(?:^|\/)test\//.test(rel) && /\.[cm]?[jt]s$/.test(rel)));
+
+function checkCodeTestsWorkspace(template, snapshotDir) {
+  const fail = (detail) => ({ verdict: "fail", errorCode: "CODE_REGRESSION", detail });
+  let files;
+  try {
+    files = walkSnapshotFiles(snapshotDir);
+  } catch {
+    return fail("snapshot rejected");
+  }
+  const userTests = files.filter((f) => f.rel.startsWith("in/") && isTestFile(f.rel.slice(3)));
+  if (userTests.length === 0) return { verdict: "fail", errorCode: "CODE_NO_TESTS", detail: "no user test files among the inputs" };
+  const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "achl-ws-"));
+  try {
+    const put = (rel, buf) => {
+      const dest = path.join(work, ...rel.split("/"));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, buf);
+    };
+    const original = new Map(userTests.map((f) => [f.rel.slice(3), fs.readFileSync(f.full)]));
+    for (const f of files) {
+      if (f.rel.startsWith("in/")) continue;
+      const buf = fs.readFileSync(f.full);
+      const orig = original.get(f.rel);
+      if (orig && !orig.equals(buf)) return fail("a user test file was modified in the deliverable");
+      put(f.rel, buf);
+    }
+    for (const [rel, buf] of original) put(rel, buf);
+    return runNodeTests(work, [...original.keys()].map((r) => "./" + r), minTests);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
 }
 
 function checkWebLoad(template, snapshotDir, env) {
@@ -1047,13 +1187,8 @@ function checkWebLoad(template, snapshotDir, env) {
   let html;
   try {
     html = readBoundedUtf8(entry);
-    // Local <script src> is inlined (the child has no file access); network or unresolvable sources fail.
-    html = html.replace(/<script\b([^>]*?)\bsrc\s*=\s*["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (all, a, src, b) => {
-      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) return all;
-      const full = safeResolve(snapshotDir, path.posix.join(path.posix.dirname(String(template.entryFile ?? "index.html")), src));
-      if (!full || !fs.existsSync(full)) throw new Error("script source missing");
-      return `<script${a}${b}>${readBoundedUtf8(full).replaceAll("</script", "<\\/script")}</script>`;
-    });
+    // Local <script src> is inlined (the child has no file access); network or unresolvable sources are left for the child to reject.
+    html = inlineLocalScripts(html, snapshotDir, String(template.entryFile ?? "index.html"));
   } catch {
     return fail("entry HTML or a local script source unreadable");
   }
@@ -1106,6 +1241,7 @@ export async function runPublicChecks({
       continue;
     }
     let outcome;
+    try {
     switch (checkId) {
       case "prof.artifacts":
         outcome = checkProfArtifacts(template, snapshotDir);
@@ -1140,7 +1276,7 @@ export async function runPublicChecks({
         outcome = checkWebLoad(template, snapshotDir, env);
         break;
       case "code.tests_workspace":
-        outcome = runNodeTests(snapshotDir, [], Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1, "CODE_NO_TESTS");
+        outcome = checkCodeTestsWorkspace(template, snapshotDir);
         break;
       default:
         outcome = {
@@ -1148,6 +1284,10 @@ export async function runPublicChecks({
           errorCode: "UNKNOWN_CHECK_ID",
           detail: `unregistered checkId: ${checkId}`,
         };
+    }
+    } catch {
+      // One throwing check makes only that check unavailable; the others still run.
+      outcome = { verdict: "unavailable", errorCode: null, detail: "check raised an internal error" };
     }
     results[i] = { checkId, ...outcome };
   }
