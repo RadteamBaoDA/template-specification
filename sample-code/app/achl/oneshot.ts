@@ -24,7 +24,7 @@ import {
   type RouteBinding,
 } from "./packages.js";
 import { commitReceipt, EventLedger, type AchlOutcome, type Lease } from "./receipt.js";
-import { cellKey, getRelease, seedCellIdentity } from "./releases.js";
+import { cellKey, getRelease, routeProfile, seedCellIdentity } from "./releases.js";
 import { cohortBucket, recordAssignment, resolveRelease, type Arm } from "./resolve.js";
 import type { RouteProfile } from "./routes-policy.js";
 import { loadTemplate, loadTemplates } from "./suggest.js";
@@ -302,7 +302,6 @@ export class OneShot {
     store.setDeadline(runId, this.clock() + this.totalMs);
     const template = loadTemplate(db, input.templateId);
     if (!template) return early("template_not_found");
-    const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage }));
 
     const inputs: Plan["inputs"] = [];
     const used = new Set<string>();
@@ -326,6 +325,8 @@ export class OneShot {
     }
     const route = this.routeOf(provider.id);
     if (!route) return early("route_not_qualified");
+    // The run belongs to the cell of the route it actually uses; a route that was never qualified has no cell (no learning).
+    const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage, profile: routeProfile(provider.id, provider.model, route.revision) }));
 
     // I4: a user run carries no fixture expected values, so checks that need them are not mandatory; they are listed as limitations.
     const skipped = template.requiredChecks.filter((c) => VALUE_CHECKS.has(c));
@@ -439,7 +440,7 @@ export class OneShot {
       const fixture = JSON.parse(row.body) as FixtureTask;
       const template = loadTemplates(db).find((t) => t.family === fixture.family);
       if (!template) throw new Error("template_not_found");
-      const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage }));
+      const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage, profile: input.profile.profileId }));
       let pkg: PackageData;
       if (input.packageDraft) {
         const b = buildPackage(settings.dataDir, input.packageDraft);
@@ -449,6 +450,9 @@ export class OneShot {
       const provider = store.resolve(input.profile.provider ?? "");
       const route = this.routeOf(provider.id);
       if (!route) throw new Error("route_not_qualified");
+      // The run must be on the route revision (and model) the cell and package are pinned to; the slot wait can outlast a route PUT.
+      const pinned = routeProfile(provider.id, provider.model, route.revision);
+      if (pinned !== input.profile.profileId || pkg.manifest.profile !== pinned) throw new Error("solver_unpinned");
       const runId = `fx-${randomUUID()}`;
       const ctx = this.newCtx(runId);
       this.slotRun = runId;
@@ -966,7 +970,7 @@ export class OneShot {
 
   private routeBinding(plan: Plan, m: PackageManifest): RouteBinding {
     return {
-      profileId: m.profile, // Rust: route.profile_id == manifest.profile (== ACHL_PROFILE)
+      profileId: m.profile, // Rust: route.profile_id == manifest.profile (== cell profile)
       provider: plan.provider.id,
       modelId: plan.provider.model,
       reportedRevision: plan.route.revision,

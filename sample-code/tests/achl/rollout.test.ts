@@ -1,3 +1,4 @@
+import { HIST_BINS, binOf, normalizeHist } from "../../app/achl/projector.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -107,12 +108,12 @@ const dep = (db: DatabaseSync) =>
 const statusOf = (db: DatabaseSync, digest: string) => getRelease(db, digest)?.status;
 
 // Day buckets of the stage window. `ok` verified runs and `missing` CHECK_UNAVAILABLE runs for one arm and origin.
-function bucket(db: DatabaseSync, digest: string, o: { ok?: number; missing?: number; origin?: string; at?: number; sum?: number }): void {
+function bucket(db: DatabaseSync, digest: string, o: { ok?: number; missing?: number; origin?: string; at?: number; sum?: number; hist?: number[] }): void {
   const day = new Date(o.at ?? NOW - 20 * HOUR).toISOString().slice(0, 10);
   const origin = o.origin ?? "user";
   const put = (code: string, outcome: string, n: number): void => {
     if (n === 0) return;
-    const hist = [0, n, 0, 0, 0];
+    const hist = o.hist ?? [0, n, 0, 0, 0];
     db.prepare(
       "INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs, usage_known_runs, sum_value, histogram, revision) VALUES ('local', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
     ).run(CELL, digest, origin, day, code, outcome, n, n, o.sum ?? n * 1000, JSON.stringify(hist));
@@ -216,6 +217,31 @@ describe("final review A-I1/A-I2 ledger", () => {
     okBuckets(db, cand, stable);
     tick(db, NOW);
     expect(dep(db).percent).toBe(20);
+  });
+  // Geometric 5 % bins: the p95 gate (> 1.1) fires for a 1.12x candidate and not for a 1.05x one.
+  const p95Case = (factor: number): number => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    const at = (tokens: number): number[] => {
+      const h = new Array<number>(HIST_BINS).fill(0);
+      h[binOf(tokens)] = 100;
+      return h;
+    };
+    bucket(db, stable, { ok: 100, hist: at(10_000) });
+    bucket(db, cand, { ok: 100, hist: at(10_000 * factor) });
+    tick(db, NOW);
+    return dep(db).percent;
+  };
+  it("finer p95 bins: candidate p95 1.12x stable holds the stage, 1.05x advances it", () => {
+    expect(p95Case(1.12)).toBe(5);
+    expect(p95Case(1.05)).toBe(20);
+  });
+  it("a legacy 5-bin histogram row is read as coarse bins", () => {
+    expect(normalizeHist([0, 3, 0, 0, 2])).toHaveLength(HIST_BINS);
+    expect(normalizeHist([0, 3, 0, 0, 2]).reduce((a, b) => a + b, 0)).toBe(5);
+    expect(normalizeHist([0, 3, 0, 0, 0])[binOf(4_000)]).toBe(3);
   });
   it("A-I2: sweep and eval origins stay out of the ledger", () => {
     const db = openDb();

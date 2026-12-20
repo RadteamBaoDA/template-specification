@@ -18,7 +18,7 @@ import { setBudget, wireGrantUsage } from "../../app/achl/budget.js";
 import { createInternalApi } from "../../app/achl/internal-api.js";
 import { OneShot } from "../../app/achl/oneshot.js";
 import { drain } from "../../app/achl/projector.js";
-import { cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { enforce } from "../../app/achl/retention.js";
 import { findTriggers } from "../../app/achl/triggers.js";
@@ -72,9 +72,9 @@ describe("AC-06 privacy: the marker stays in the user's own transcript and file 
     store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
     db = openAchlDb(settings.dbPath);
     seedAchl(db, SEED_ROOT);
-    seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
     const provider = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY });
     db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(provider.id);
+    seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
     const grants = new GrantStore();
     wireGrantUsage(db, grants);
     const bridges: ScriptedBridge[] = [];
@@ -89,7 +89,7 @@ describe("AC-06 privacy: the marker stays in the user's own transcript and file 
     // 1. Scripted user runs on the STUDIED cell (workbuddy_office), carrying the marker in prompt, upload name, upload content,
     //    tool output, output content and an error string.
     const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-    const cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage }));
+    const cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage, profile: routeProfile(provider.id, "m1", 1) }));
     const toolOut = JSON.stringify({ type: "event", event: { type: "tool_execution_end", toolName: "bash", result: `${MARK} tool output` } });
     const upBytes = Buffer.from(`quarter,amount\n${MARK},1\n`);
     const file = storeUpload(db, dir, { name: `${MARK}-ledger.csv`, bytes: upBytes, templateId: "workbuddy_office" });

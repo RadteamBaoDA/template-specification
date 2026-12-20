@@ -14,6 +14,7 @@ import type { OneShot } from "./oneshot.js";
 import { buildPackage, type PackageInput, type PackageItem } from "./packages.js";
 import {
   audit,
+  cellSolver,
   classifyRisk,
   createRelease,
   finalDecision,
@@ -199,15 +200,12 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     return { stable: d?.stable_digest ?? null, candidate: d?.candidate_digest ?? null };
   };
 
-  // The solver under study: the single qualified provider. Several (or none) means the study has no pinned solver.
-  const solverProvider = (): string => {
-    const rows = db
-      .prepare(
-        "SELECT provider_id FROM achl_route r WHERE scope = ? AND qualification IN ('live-qualified', 'mocked', 'mocked_ok') AND route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)",
-      )
-      .all(SEED_SCOPE) as { provider_id: string }[];
-    if (rows.length !== 1) throw new ApiError(412, "solver_unpinned");
-    return rows[0]!.provider_id;
+  // The solver under study is the cell's pinned profile (provider, model, route revision). A cell whose route was
+  // un-qualified, revised or re-modelled has none: it gets no new studies and stays on its baseline (FR-MDL-03).
+  const solverProvider = (cell: string): string => {
+    const p = cellSolver(db, cell);
+    if (!p) throw new ApiError(412, "solver_unpinned");
+    return p;
   };
 
   const fixtureLists = (family: string) => ({
@@ -349,7 +347,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
 
   // What a study may be started for now: no canary, no other live study, and no recorded study unless its lease lapsed.
   const startable = (t: Trigger): boolean => {
-    if (stableOf(t.cell).candidate !== null || !getCellIdentity(db, t.cell)) return false;
+    if (stableOf(t.cell).candidate !== null || !getCellIdentity(db, t.cell) || !cellSolver(db, t.cell)) return false;
     const live = db.prepare("SELECT id, status, lease_expires_at FROM achl_study WHERE scope = ? AND cell = ? AND status IN ('leased', 'reproduced')").get(SEED_SCOPE, t.cell) as
       | StudyRow
       | undefined;
@@ -382,6 +380,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       if (!t) throw new ApiError(409, "no_such_trigger");
       const ident = getCellIdentity(db, t.cell);
       if (!ident || t.cell === GENERAL_CELL) throw new ApiError(409, "no_such_trigger");
+      solverProvider(t.cell); // 412 when the cell's pinned route is no longer qualified
       const dep = stableOf(t.cell);
       if (dep.stable !== t.parent) throw new ApiError(409, "parent_not_live");
 
@@ -476,6 +475,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       learning_slot_busy: [503, "learning_slot_busy"],
       editor_role_unset: [412, "editor_role_unset"],
       route_not_qualified: [412, "route_not_qualified"],
+      solver_unpinned: [412, "solver_unpinned"],
       fixture_not_found: [404, "fixture_not_found"],
       template_not_found: [404, "template_not_found"],
       editor_failed: [502, "editor_failed"],
@@ -558,7 +558,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         pkg = { packageDigest: rel.digest };
       }
       guardBudget(study.id);
-      const profile = { profileId: ident.profile, provider: solverProvider() };
+      const profile = { profileId: ident.profile, provider: solverProvider(study.cell) };
       try {
         const result = await queued(study.id, () => oneshot.runFixture({ fixtureId, ...pkg, profile, origin: "eval", studyId: study.id, guard: () => guardBudget(study.id) }));
         touch(study.id);

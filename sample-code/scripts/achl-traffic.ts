@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { loadSettings } from "../app/config.js";
 import { openAchlDb } from "../app/achl/db.js";
-import { soleSolverProvider } from "../app/achl/sweep.js";
+import { qualifiedRoutes } from "../app/achl/releases.js";
 import { approvedDevFixtures, client, postFixtureRun, waitSession } from "./achl-lib.js";
 
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
@@ -18,8 +18,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   }
   const db = openAchlDb(settings.dbPath);
   try {
-    const provider = arg("--provider") ?? soleSolverProvider(db);
-    if (!provider) throw new Error("solver_unpinned");
+    const provider = arg("--provider") ?? qualifiedRoutes(db)[0]?.providerId;
+    if (!provider) throw new Error("no_qualified_route");
     const fixtures = approvedDevFixtures(db, arg("--family"));
     if (fixtures.length === 0) throw new Error("no_fixtures");
     const count = Number(arg("--count") ?? 5);

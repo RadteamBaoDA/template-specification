@@ -10,11 +10,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { loadSettings } from "../app/config.js";
 import { openAchlDb } from "../app/achl/db.js";
 import { roleProvider } from "../app/achl/model-roles.js";
-import { cellKey, seedCellIdentity } from "../app/achl/releases.js";
+import { cellKey, qualifiedRoutes, seedCellIdentity } from "../app/achl/releases.js";
 import { loadTemplates } from "../app/achl/suggest.js";
 import { FAMILIES } from "../app/achl/templates.js";
 import { findTriggers } from "../app/achl/triggers.js";
-import { soleSolverProvider } from "../app/achl/sweep.js";
 import { approvedDevFixtures, client, postFixtureRun, waitSession, type Api } from "./achl-lib.js";
 
 const DAY = 86_400_000;
@@ -58,8 +57,9 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
   const settings = loadSettings(env);
   const started = Date.now();
   const office = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  const cell = cellKey(seedCellIdentity(office, { image: settings.achlImage }));
-  const provider = soleSolverProvider(db)!;
+  const route = qualifiedRoutes(db).find((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision))!; // the first priced qualified profile carries the loop
+  const cell = cellKey(seedCellIdentity(office, { image: settings.achlImage, profile: route.profile }));
+  const provider = route.providerId;
   const before = new Set((db.prepare("SELECT id FROM achl_study").all() as { id: string }[]).map((r) => r.id));
   let study = "";
   let release = "";
@@ -178,7 +178,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     const blocked: string[] = [];
     if (!settings.achlEnabled) blocked.push("ACHL_ENABLED=1");
     if (!settings.learnerToken) blocked.push("AGENT_LEARNER_TOKEN (learner service)");
-    if (!soleSolverProvider(db)) blocked.push("exactly one provider with a qualified route");
+    const priced = qualifiedRoutes(db).filter((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
+    if (priced.length === 0) blocked.push("a priced provider with a qualified route");
     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
     if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
     if (blocked.length) {

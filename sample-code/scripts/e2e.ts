@@ -11,6 +11,7 @@ import { DEFAULT_SANDBOX_IMAGE, loadSettings, proxyPortFor, sandboxClientConfig,
 import { startServers } from "../app/main.js";
 import { createSandboxClient, type CheckerSandbox, type SandboxClient } from "../app/sandbox.js";
 import { openAchlDb } from "../app/achl/db.js";
+import { seedBaselineReleases } from "../app/achl/releases.js";
 import { ProviderStore } from "../app/store.js";
 import { existsSync } from "node:fs";
 import { verifyEvidence, type SessionEvidence } from "./evidence.js";
@@ -217,6 +218,7 @@ async function main(): Promise<number> {
       const achlDb = openAchlDb(settings.dbPath);
       try {
         achlDb.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+        seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile }); // the qualified profile's cells
       } finally {
         achlDb.close();
       }
