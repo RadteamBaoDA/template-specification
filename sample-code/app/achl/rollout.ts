@@ -15,6 +15,8 @@ const MAX_STAGE_HOURS = 168;
 const QUALITY_DECLINE = 0.03;
 const RATIO_LIMIT = 1.1;
 const HOUR = 3_600_000;
+// FR-REL-04: a projection pending longer than one full window is missing data, not lag.
+const PENDING_MAX_MS = 24 * HOUR;
 export const TICK_MS = 60_000;
 // Representative token count per histogram bin (its upper bound); the open last bin is taken as the last edge.
 // ponytail: the ratio of bin upper bounds is exact only to +-1 bin (5 %); it errs toward holding. Log-interpolate within the bin if finer is needed.
@@ -29,11 +31,13 @@ export interface StageInput {
   p95Ratio: number;
   tokenRatio: number;
   missingCheckDelta: number;
-  // verified / assigned per arm (FR-REL-03 operational guard); interrupted, cancelled and absent runs count in assigned.
+  // verified / (assigned - absent) per arm (FR-REL-03 operational guard); interrupted and cancelled runs stay in the denominator, in-flight (absent) runs are excluded.
   candidateOpRate?: number;
   stableOpRate?: number;
   // No day-bucket rows for an arm that completed runs: the projector is down or lagging.
   monitoringMissing?: boolean;
+  // A receipt's projection is still pending (younger than one window): unknown monitoring data, freezes expansion, never reverts.
+  monitoringPending?: boolean;
 }
 export interface StageDecision {
   disposition: "reverted" | "hold" | "stage_advance_eligible";
@@ -54,6 +58,7 @@ export function evaluateStage(live: StageInput, profile: StageProfile): StageDec
   if (live.monitoringMissing) {
     return live.hoursAtStage >= MAX_STAGE_HOURS ? { disposition: "reverted", reason: "MONITORING_MISSING_7D" } : { disposition: "hold", reason: "MONITORING_MISSING" };
   }
+  if (live.monitoringPending) return { disposition: "hold", reason: "MONITORING_PENDING" };
   if (live.p95Ratio > RATIO_LIMIT || live.tokenRatio > RATIO_LIMIT || live.missingCheckDelta > 0) {
     return { disposition: "hold", reason: "RESOURCE_OR_MISSING_GUARDRAIL" };
   }
@@ -73,6 +78,8 @@ export interface LedgerCounts {
   absent: number;
   // Runs with a receipt whose outbox row is processed (hence a projected bucket run), whatever their outcome. tick reads it as `?? 0`.
   receipted?: number;
+  // Receipted runs whose projection has been pending for under one window (PENDING_MAX_MS); older pending rows count as receipted, i.e. missing.
+  pending?: number;
 }
 
 // Every assigned run is accounted for operationally; absent (no receipt yet) freezes expansion. Quality counts only verified + failed.
@@ -93,22 +100,23 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
   const rows = db
     .prepare(
       `SELECT r.outcome AS outcome, r.code AS code,
-              NOT EXISTS (SELECT 1 FROM achl_outbox o WHERE o.scope = a.scope AND o.receipt_run_id = a.run_id AND o.processed_at IS NULL) AS projected,
+              EXISTS (SELECT 1 FROM achl_outbox o WHERE o.scope = a.scope AND o.receipt_run_id = a.run_id AND o.processed_at IS NULL AND o.created_at > ?) AS pending,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id) AS has_run,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL AND u.lease_expires_at > ?) AS live
          FROM achl_assignment a
          LEFT JOIN achl_receipt r ON r.scope = a.scope AND r.run_id = a.run_id
         WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; projected: number; has_run: number; live: number }[];
-  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0, receipted: 0 };
+    .all(now - PENDING_MAX_MS, now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; pending: number; has_run: number; live: number }[];
+  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0, receipted: 0, pending: 0 };
   for (const r of rows) {
     if (r.outcome === null) {
       if (r.has_run && !r.live) c.interrupted++;
       else c.absent++;
       continue;
     }
-    if (r.projected) c.receipted!++; // a pending projection is lag, not a missing one
+    if (r.pending) c.pending!++; // a young pending projection is lag: it freezes expansion but is not a missing one
+    else c.receipted!++;
     if (r.outcome === "verified") c.verified++;
     else if (r.outcome === "cancelled") c.cancelled++;
     else if (classify(r.outcome, r.code).outcome === "failed") c.failed++;
@@ -406,6 +414,7 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
         tokenRatio: sig.tokenRatio,
         missingCheckDelta: sig.missingCheckDelta + (c.absent > 0 ? 1 : 0),
         monitoringMissing: sig.monitoringMissing,
+        monitoringPending: (c.pending ?? 0) > 0 || (s.pending ?? 0) > 0,
         // In-flight (absent) runs are excluded from both arms: the candidate's freezes via missingCheckDelta, and a
         // stable in-flight run must not lower the bar the candidate is measured against.
         candidateOpRate: c.assigned - c.absent > 0 ? c.verified / (c.assigned - c.absent) : 0,

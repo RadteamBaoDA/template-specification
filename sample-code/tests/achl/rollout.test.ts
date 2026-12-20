@@ -1269,3 +1269,40 @@ describe("SEC approval never serves revoked content", () => {
     expect(dep(db)).toMatchObject({ stable_digest: b, candidate_digest: c });
   });
 });
+
+describe("F-1 pending projection freezes, stale pending is missing", () => {
+  const pend = (db: DatabaseSync, runId: string, createdAt: number): void => {
+    db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at, processed_at) VALUES ('local', ?, ?, NULL)").run(runId, createdAt);
+  };
+  const setup = (db: DatabaseSync, createdAt: number) => {
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 169 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    bucket(db, cand, { ok: 99 }); // one projection still pending
+    bucket(db, stable, { ok: 100 });
+    pend(db, "c-0", createdAt);
+    return cand;
+  };
+  it("a fresh pending row at 169 h holds: neither advances nor reverts", () => {
+    const db = openDb();
+    const cand = setup(db, NOW - HOUR);
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+    expect(dep(db).percent).toBe(5);
+  });
+  it("a row pending for more than 24 h counts as missing (reverts at 7 d)", () => {
+    const db = openDb();
+    const cand = setup(db, NOW - 25 * HOUR);
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("suspended");
+  });
+  it("all processed: gates met advance as before", () => {
+    const db = openDb();
+    const { stable, cand } = canaryCell(db, { percent: 5, stageStartedAt: NOW - 25 * HOUR });
+    runs(db, cand, "candidate", 100, "verified", NOW - 20 * HOUR, "c");
+    runs(db, stable, "stable", 100, "verified", NOW - 20 * HOUR, "s");
+    okBuckets(db, cand, stable);
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(20);
+  });
+});

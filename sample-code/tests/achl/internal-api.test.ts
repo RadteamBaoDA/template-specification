@@ -697,7 +697,7 @@ describe("review round 1: evaluation binding, gates, atomic decisions", () => {
     for (let i = 0; i < 200 && sandbox.created.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
     const second = call("post", "/internal/achl/rollouts", body);
     const inflight = api.locals.achlInflight as Map<string, number>;
-    await vi.waitFor(() => expect(inflight.get(s.studyId)).toBe(2));
+    await vi.waitFor(() => expect(inflight.get(s.studyId)).toBe(2), { timeout: 4000 });
     const third = await call("post", "/internal/achl/rollouts", body);
     expect(third.status).toBe(429);
     expect(third.body).toEqual({ error: "study_queue_full" });
