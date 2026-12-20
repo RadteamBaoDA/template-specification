@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
-import { TOKEN_EDGES } from "./projector.js";
+import { TOKEN_EDGES, classify } from "./projector.js";
 import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, servableContent, setReleaseStatus } from "./releases.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
@@ -28,6 +28,9 @@ export interface StageInput {
   p95Ratio: number;
   tokenRatio: number;
   missingCheckDelta: number;
+  // verified / assigned per arm (FR-REL-03 operational guard); interrupted and cancelled runs count in assigned.
+  candidateOpRate?: number;
+  stableOpRate?: number;
   // No day-bucket rows for an arm that completed runs: the projector is down or lagging.
   monitoringMissing?: boolean;
 }
@@ -44,13 +47,16 @@ export function evaluateStage(live: StageInput, profile: StageProfile): StageDec
   const qualified = live.completedCandidate >= min.runs && live.completedStable >= min.runs;
   if (qualified && live.stableRate - live.candidateRate > QUALITY_DECLINE + 1e-9) return { disposition: "reverted", reason: "QUALITY_DECLINE_GT_3PP" };
   const countsShort = live.completedCandidate < min.runs || live.completedStable < min.runs;
-  if (live.hoursAtStage >= MAX_STAGE_HOURS && countsShort) return { disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" };
+  // Operational gate (FR-REL-03): not a quality decline, so it holds, and reverts only at the 7-day stage limit.
+  const opShort = (live.candidateOpRate ?? 1) + 1e-9 < (live.stableOpRate ?? 0);
+  if (live.hoursAtStage >= MAX_STAGE_HOURS && (countsShort || opShort)) return { disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" };
   if (live.monitoringMissing) {
     return live.hoursAtStage >= MAX_STAGE_HOURS ? { disposition: "reverted", reason: "MONITORING_MISSING_7D" } : { disposition: "hold", reason: "MONITORING_MISSING" };
   }
   if (live.p95Ratio > RATIO_LIMIT || live.tokenRatio > RATIO_LIMIT || live.missingCheckDelta > 0) {
     return { disposition: "hold", reason: "RESOURCE_OR_MISSING_GUARDRAIL" };
   }
+  if (opShort) return { disposition: "hold", reason: "OPERATIONAL_RATE_BELOW_STABLE" };
   if (live.hoursAtStage < min.hours || countsShort) return { disposition: "hold", reason: "INSUFFICIENT_STAGE_DATA" };
   return { disposition: "stage_advance_eligible", reason: "STAGE_GATES_MET" };
 }
@@ -63,6 +69,8 @@ export interface LedgerCounts {
   interrupted: number;
   failed: number;
   absent: number;
+  // Runs with a receipt (hence a projected bucket run), whatever their outcome. Defaults to verified + cancelled + failed.
+  receipted?: number;
 }
 
 // Every assigned run is accounted for operationally; absent (no receipt yet) freezes expansion. Quality counts only verified + failed.
@@ -82,22 +90,26 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
   // or ended (cancelled, killed, crashed) counts as interrupted so it cannot freeze the stage, nor count as a quality failure.
   const rows = db
     .prepare(
-      `SELECT r.outcome AS outcome,
+      `SELECT r.outcome AS outcome, r.code AS code,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id) AS has_run,
               EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL AND u.lease_expires_at > ?) AS live
          FROM achl_assignment a
          LEFT JOIN achl_receipt r ON r.scope = a.scope AND r.run_id = a.run_id
         WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; has_run: number; live: number }[];
-  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0 };
+    .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; has_run: number; live: number }[];
+  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0, receipted: 0 };
   for (const r of rows) {
     if (r.outcome === null) {
       if (r.has_run && !r.live) c.interrupted++;
       else c.absent++;
-    } else if (r.outcome === "verified") c.verified++;
+      continue;
+    }
+    c.receipted!++;
+    if (r.outcome === "verified") c.verified++;
     else if (r.outcome === "cancelled") c.cancelled++;
-    else c.failed++;
+    else if (classify(r.outcome, r.code).outcome === "failed") c.failed++;
+    else c.interrupted++; // launch/infra failure or timeout: operational, not quality (FR-REL-05)
   }
   return c;
 }
@@ -379,7 +391,7 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
     const since = d.stage_started_at ?? now;
     const c = ledgerFor(db, d.cell, digest, since, now);
     const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since, now) : { assigned: 0, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0 };
-    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.verified + c.cancelled + c.failed, stable: s.verified + s.cancelled + s.failed });
+    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.receipted ?? 0, stable: s.receipted ?? 0 });
     const decision = evaluateStage(
       {
         hoursAtStage: (now - since) / HOUR,
@@ -391,6 +403,8 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
         tokenRatio: sig.tokenRatio,
         missingCheckDelta: sig.missingCheckDelta + (c.absent > 0 ? 1 : 0),
         monitoringMissing: sig.monitoringMissing,
+        candidateOpRate: c.assigned > 0 ? c.verified / c.assigned : 0,
+        stableOpRate: s.assigned > 0 ? s.verified / s.assigned : 0,
       },
       profile,
     );

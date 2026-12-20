@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { classify } from "./projector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -485,6 +486,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       fixture_not_found: [404, "fixture_not_found"],
       template_not_found: [404, "template_not_found"],
       editor_failed: [502, "editor_failed"],
+      shutting_down: [503, "shutting_down"],
     };
     const k = known[m];
     throw k ? new ApiError(k[0], k[1]) : new ApiError(502, "run_failed");
@@ -529,7 +531,10 @@ export function createInternalApi(deps: InternalApiDeps): Express {
     const ok = (arm: string, fixtureId: string): boolean | null => {
       const rows = all.all(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string }[];
       if (rows.length === 0) return null;
-      const passed = rows.map((r) => (JSON.parse(r.pinned_identities) as { code?: string }).code === "OK");
+      // Only quality verdicts count: an attempt that ended in an infrastructure code (CAPACITY, TIMEOUT, ...) says nothing about the package.
+      const codes = rows.map((r) => (JSON.parse(r.pinned_identities) as { code?: string }).code ?? "UNKNOWN").filter((c) => c === "OK" || classify("failed", c).outcome === "failed");
+      if (codes.length === 0) return null;
+      const passed = codes.map((c) => c === "OK");
       return arm === "parent" ? passed.some(Boolean) : passed.every(Boolean);
     };
     const out: { fixtureId: string; baseline: boolean; candidate: boolean }[] = [];

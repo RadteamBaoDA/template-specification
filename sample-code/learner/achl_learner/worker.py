@@ -138,8 +138,11 @@ def _work(be, trigger, study, root):
 
     # 4. Reproduce the trigger code on baseline rollouts of the dev fixtures.
     baseline = [adapter.execute(fid, None, f"{study_id}/reproduce/{fid}") for fid in dev]
+    # Same rule as the BE (PATCH reproduced): only a fixture tagged with the study code is evidence.
+    index = adapter._index()
     reproduced = [fid for fid, rd in zip(dev, baseline)
-                  if code in (adapter.outcome(rd) or {}).get("failedChecks", [])]
+                  if code in index[fid].get("codes", [])
+                  and code in (adapter.outcome(rd) or {}).get("failedChecks", [])]
     if not reproduced:
         be.patch_study(study_id, "unreproduced")
         return "unreproduced"
