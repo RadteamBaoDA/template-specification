@@ -105,12 +105,10 @@ export class EventLedger {
 
   private fence(e: LedgerEvent): FenceCode | null {
     const l = this.lease;
-    if (!Number.isInteger(e.generation) || e.generation !== l.generation) {
-      return e.generation < l.generation ? "STALE_GENERATION" : "INVALID_GENERATION";
-    }
-    if (!Number.isInteger(e.epoch) || e.epoch !== l.epoch) {
-      return e.epoch < l.epoch ? "STALE_EPOCH" : "INVALID_EPOCH";
-    }
+    if (!Number.isInteger(e.generation)) return "INVALID_GENERATION";
+    if (e.generation !== l.generation) return e.generation < l.generation ? "STALE_GENERATION" : "INVALID_GENERATION";
+    if (!Number.isInteger(e.epoch)) return "INVALID_EPOCH";
+    if (e.epoch !== l.epoch) return e.epoch < l.epoch ? "STALE_EPOCH" : "INVALID_EPOCH";
     if (
       (e.policyRev !== undefined && e.policyRev !== l.policyRev) ||
       (e.deploymentRev !== undefined && e.deploymentRev !== l.deploymentRev) ||

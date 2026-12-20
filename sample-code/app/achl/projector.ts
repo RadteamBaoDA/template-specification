@@ -130,7 +130,8 @@ export function drain(db: DatabaseSync, limit = 200): number {
     try {
       n += tx(db, () => projectOutboxRow(db, id));
       attempts.delete(id);
-    } catch {
+    } catch (e) {
+      if (/locked|busy/i.test(e instanceof Error ? e.message : String(e))) continue; // contention, not a projection fault
       stats.failedRows++;
       const a = (attempts.get(id) ?? 0) + 1;
       attempts.set(id, a);

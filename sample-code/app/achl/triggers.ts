@@ -170,7 +170,7 @@ export function admitStudy(
   if (ctx.activeStudy || liveStudyExists(db, t.scope, t.cell)) return refuse("suppressed", "ACTIVE_STUDY_EXISTS");
   // The cell's deployed profile wins; the caller's profile is only a fallback.
   const dep = db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE scope = ? AND cell = ?").get(t.scope, t.cell) as { p: string } | undefined;
-  const profile: Profile = dep && dep.p in THRESHOLDS ? (dep.p as Profile) : (ctx.profile ?? "production");
+  const profile: Profile = dep && Object.hasOwn(THRESHOLDS, dep.p) ? (dep.p as Profile) : (ctx.profile ?? "production");
   if (!meetsProfile(t, profile)) return refuse("no_study", "BELOW_SCOPED_THRESHOLD");
 
   const budget = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = ?").get(t.scope, LEARNING_BUDGET_KIND) as

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp, startServers, type Settings } from "../../app/main.js";
 import { EventHub } from "../../app/events.js";
 import { GrantStore } from "../../app/proxy.js";
@@ -492,7 +492,7 @@ describe("candidates", () => {
     expect(count("achl_audit", "reasons LIKE '%EVALUATION_MISSING%'")).toBe(1);
     await evaluate(s, "eval-2", await runHoldouts(s, items));
     const failed = await call("post", "/internal/achl/candidates", { ...body, evaluationId: "eval-2", suiteResults: { ...SUITES, L1: "FAIL" } });
-    expect(failed.body).toMatchObject({ status: "held" }); // already a release (same digest): its first verdict stands
+    expect(failed.body).toMatchObject({ status: "rejected" }); // B16: a held release takes the verdict of its new evidence
   });
 
   it("a failed gate rejects an otherwise eligible candidate", async () => {
@@ -696,7 +696,8 @@ describe("review round 1: evaluation binding, gates, atomic decisions", () => {
     const first = call("post", "/internal/achl/rollouts", body);
     for (let i = 0; i < 200 && sandbox.created.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
     const second = call("post", "/internal/achl/rollouts", body);
-    await new Promise((r) => setTimeout(r, 50));
+    const inflight = api.locals.achlInflight as Map<string, number>;
+    await vi.waitFor(() => expect(inflight.get(s.studyId)).toBe(2), { timeout: 4000 });
     const third = await call("post", "/internal/achl/rollouts", body);
     expect(third.status).toBe(429);
     expect(third.body).toEqual({ error: "study_queue_full" });
@@ -929,5 +930,55 @@ describe("OW2 integrity: reproduction evidence and holdout aggregation", () => {
     const r = await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: s.devFixtureIds[0]!, releaseDigest: s.parentRelease.digest });
     expect(r.status).toBe(503);
     expect(r.body).toEqual({ error: "shutting_down" });
+  });
+});
+
+describe("WP-2 defects", () => {
+  const patch = (s: StudyReply, b: object) => call("patch", `/internal/achl/studies/${s.studyId}`, b);
+  const expiry = (s: StudyReply) => (db.prepare("SELECT lease_expires_at AS e FROM achl_study WHERE id = ?").get(s.studyId) as { e: number }).e;
+
+  it("B13: a lapsed study is not re-leased while its cell is in canary", async () => {
+    const s = await startStudy();
+    db.prepare("UPDATE achl_study SET lease_expires_at = ? WHERE id = ?").run(Date.now() - 1000, s.studyId);
+    const key = ((await call("get", "/internal/achl/triggers")).body as { studyKey: string }[])[0]!.studyKey;
+    db.prepare("UPDATE achl_deployment SET candidate_digest = stable_digest WHERE cell = ?").run(cell);
+    const r = await call("post", "/internal/achl/studies", { studyKey: key });
+    expect(r.status).toBe(409);
+    expect(r.body).toEqual({ error: "CELL_IN_CANARY" });
+  });
+
+  it("B14: a heartbeat flag on a same-status PATCH still extends the lease", async () => {
+    const s = await startStudy();
+    expect((await reproduce(s)).status).toBe(200);
+    db.prepare("UPDATE achl_study SET lease_expires_at = ? WHERE id = ?").run(Date.now() + 1000, s.studyId);
+    expect((await patch(s, { status: "reproduced", heartbeat: true })).status).toBe(200);
+    expect(expiry(s)).toBeGreaterThan(Date.now() + 60_000);
+  });
+
+  it("B15: unknown paths, oversized and malformed bodies are audited", async () => {
+    const n = () => count("achl_audit", "actor = 'learner'");
+    const before = n();
+    expect((await call("get", "/internal/achl/nope")).status).toBe(404);
+    expect(n()).toBe(before + 1);
+    const bad = await request(api).post("/internal/achl/studies").set(auth).set("Content-Type", "application/json").send("{nope");
+    expect(bad.status).toBe(400);
+    expect(n()).toBe(before + 2);
+    const big = await request(api).post("/internal/achl/studies").set(auth).set("Content-Type", "application/json").send(JSON.stringify({ x: "y".repeat(9 * 1024 * 1024) }));
+    expect(big.status).toBe(413);
+    expect(n()).toBe(before + 3);
+    expect(count("achl_audit", "reasons IN ('[\"not_found\"]', '[\"invalid_json\"]', '[\"payload_too_large\"]')")).toBe(3);
+  });
+
+  it("B16: a held candidate becomes eligible when re-posted with an eligible evaluation", async () => {
+    const s = await startStudy();
+    const items = unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+    await reproduce(s);
+    const body = { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-missing", evidence: ELIGIBLE, suiteResults: SUITES };
+    const first = await call("post", "/internal/achl/candidates", body);
+    expect(first.body).toMatchObject({ status: "held" });
+    await evaluate(s, "eval-2", await runHoldouts(s, items));
+    const again = await call("post", "/internal/achl/candidates", { ...body, evaluationId: "eval-2" });
+    expect(again.body).toMatchObject({ status: "candidate", digest: first.body.digest });
+    expect((db.prepare("SELECT status FROM achl_release WHERE digest = ?").get(first.body.digest) as { status: string }).status).toBe("candidate");
   });
 });

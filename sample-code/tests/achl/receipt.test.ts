@@ -310,3 +310,10 @@ describe("validateProjection", () => {
     expect(validateProjection(be, { oneshot: true }).ok).toBe(true);
   });
 });
+
+describe("B11 fractional fence values are invalid, not stale", () => {
+  it("rejects generation 1.5 and epoch 0.5 as INVALID_*", () => {
+    expect(new EventLedger(lease()).accept(ev(1, "d", { generation: 1.5 }))).toMatchObject({ ok: false, code: "INVALID_GENERATION" });
+    expect(new EventLedger(lease()).accept(ev(1, "d", { epoch: 0.5 }))).toMatchObject({ ok: false, code: "INVALID_EPOCH" });
+  });
+});

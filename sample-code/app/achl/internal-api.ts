@@ -388,6 +388,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       let studyId: string;
       const nat = naturalStudy(t);
       if (nat && lapsed(nat)) {
+        if (cellInCanary(db, SEED_SCOPE, t.cell)) throw new ApiError(409, "CELL_IN_CANARY");
         studyId = nat.id; // the previous learner stopped heartbeating: the same study is leased again
       } else {
         const r = admitStudy(db, t, { inCanary: cellInCanary(db, SEED_SCOPE, t.cell), activeStudy: false, profile: settings.thresholdProfile });
@@ -428,6 +429,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
       const status = b.status;
       if (status === undefined && b.heartbeat === undefined) bad("invalid_status");
       if (status !== undefined && !(STUDY_STATUSES as readonly unknown[]).includes(status)) bad("invalid_status");
+      if (b.heartbeat !== undefined) touch(id); // a heartbeat extends the lease even when the status is unchanged
       if (status === s.status) return { body: { ok: true } }; // idempotent
       if (!LIVE.includes(s.status)) throw new ApiError(409, "study_closed");
       if (status === undefined) {
@@ -494,6 +496,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
 
   // At most QUEUE_CAP requests per study wait for the slot; the budget is checked again inside the slot (guard), right before the run.
   const inflight = new Map<string, number>();
+  app.locals.achlInflight = inflight; // observable queue depth (tests wait on it instead of sleeping)
   const queued = async <T>(studyId: string, fn: () => Promise<T>): Promise<T> => {
     const n = inflight.get(studyId) ?? 0;
     if (n >= QUEUE_CAP) throw new ApiError(429, "study_queue_full");
@@ -787,9 +790,11 @@ export function createInternalApi(deps: InternalApiDeps): Express {
             const r = record(rel.riskClass, null);
             let st: ReleaseStatus = rel.status;
             const next = statusOf(r.decision);
-            if (rel.status === "candidate" && next) {
-              db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(next, SEED_SCOPE, digest);
-              st = next;
+            // A held release moves on with new evidence (spec §4.3 Held -> Evaluating); eligible leaves it a canary-ready candidate.
+            if (rel.status === "candidate" || rel.status === "held") {
+              const to: ReleaseStatus = next ?? "candidate";
+              if (to !== rel.status) db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(to, SEED_SCOPE, digest);
+              st = to;
             }
             return { reply: r, status: st };
           }));
@@ -807,14 +812,21 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   // ---- errors: codes only, never messages -----------------------------------------------------------------------
 
   app.use((_req: Request, res: Response) => {
+    note("not_found", []); // the bearer check ran first, so only authenticated callers reach here
     res.status(404).json({ error: "not_found" });
   });
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) return next(err);
     if (err instanceof ApiError) return void res.status(err.status).json({ error: err.code });
     const type = typeof err === "object" && err !== null ? (err as { type?: string }).type : undefined;
-    if (type === "entity.too.large") return void res.status(413).json({ error: "payload_too_large" });
-    if (type === "entity.parse.failed") return void res.status(400).json({ error: "invalid_json" });
+    if (type === "entity.too.large") {
+      note("payload_too_large", []);
+      return void res.status(413).json({ error: "payload_too_large" });
+    }
+    if (type === "entity.parse.failed") {
+      note("invalid_json", []);
+      return void res.status(400).json({ error: "invalid_json" });
+    }
     res.status(500).json({ error: "internal_error" });
   });
   return app;
