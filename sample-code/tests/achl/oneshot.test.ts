@@ -330,6 +330,19 @@ describe("OneShot user run", () => {
     expect(h.sandbox.provisioned.flatMap((p) => p.files).find((f) => f.path === "/workspace/in/ledger.csv")!.mode).toBe(444);
   });
 
+  it("a replaced in/ (a file named in) cannot break restaging; the user-run message carries the run contract", async () => {
+    const bridge = new ScriptedBridge([turn({ in: "not a directory", "tests/helper.mjs": "x", "memo.json": "{}" })]);
+    const checker = new FakeChecker([checkerOut({ "legal.pinpoint_inputs": "pass" }, { scan: cleanScan(["memo.json", "tests/helper.mjs"]) })]);
+    const o = h.oneshot(bridge, checker);
+    const id = h.store.reserveSession(h.providerId, "Verified run: lab_legal");
+    h.store.setAchlRun(id, id);
+    await o.startUserRun({ sessionId: id, templateId: "lab_legal", params: { task: "t" }, fileIds: [h.fileId], providerId: h.providerId, conversationId: "conv-1" });
+    const sent = readTar(checker.calls[0]!.snapshotTar);
+    expect(sent.has("in")).toBe(false);
+    expect(sent.get("in/ledger.csv")!.toString()).toBe("quarter,amount\nq1,1\n");
+    expect(bridge.prompts[0]!.message).toContain("read-only originals");
+  });
+
   it("a code run whose inputs hold no test file ends incomplete with CODE_NO_TESTS, not a quality failure", async () => {
     const bridge = new ScriptedBridge([turn({ "a.mjs": "1" })]);
     const checker = new FakeChecker([checkerOut({}, { results: [{ checkId: "code.tests_workspace", verdict: "fail", errorCode: "CODE_NO_TESTS" }], scan: cleanScan(["a.mjs"]) })]);
@@ -428,6 +441,14 @@ describe("OneShot fixture rollout", () => {
     // fixture inputs sit at the workspace root where the fixture's checks look for them
     expect(h.sandbox.provisioned[0]!.files.some((f) => f.path === "/workspace/ledger.csv")).toBe(true);
     expect(r.omittedDeliverables).toBe(0);
+  });
+
+  it("a fixture run does not restage: files the agent adds under in/ reach the checker", async () => {
+    const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+    const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+    const checker = new FakeChecker([checkerOut(PASS)]);
+    await h.oneshot(new ScriptedBridge([turn({ ...OUT_V1, "in/extra.txt": "x" })]), checker).runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1" });
+    expect(readTar(checker.calls[0]!.snapshotTar).has("in/extra.txt")).toBe(true);
   });
 
   it("deliverables keep valid UTF-8 files only and count the rest", async () => {

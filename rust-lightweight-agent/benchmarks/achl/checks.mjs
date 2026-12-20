@@ -72,17 +72,19 @@ function webShim(list, wide) {
       }
       const cl = freeze({ add: noop, remove: noop, toggle: () => false, contains: () => false, replace: () => false });
       defProp(el, "classList", { value: cl });
-      defProp(el, "style", { value: {} });
+      defProp(el, "style", { value: { setProperty: noop, removeProperty: noop, getPropertyValue: () => "" } });
       defProp(el, "dataset", { value: {} });
       defProp(el, "children", { value: freeze([]) });
       defProp(el, "parentNode", { value: null });
+      defProp(el, "parentElement", { value: null });
       for (const k of ["setAttribute", "removeAttribute", "removeEventListener", "click", "focus", "blur", "remove", "append", "prepend", "replaceChildren", "scrollIntoView"]) defProp(el, k, { value: noop });
       for (const k of ["appendChild", "removeChild"]) defProp(el, k, { value: (c) => c });
       defProp(el, "insertBefore", { value: (c) => c });
       defProp(el, "getAttribute", { value: nul });
       defProp(el, "closest", { value: nul });
-      defProp(el, "querySelector", { value: nul });
+      defProp(el, "querySelector", { value: () => inert() });
       defProp(el, "querySelectorAll", { value: none });
+      for (const k of ["getElementsByClassName", "getElementsByTagName", "getElementsByName"]) defProp(el, k, { value: none });
       defProp(el, "hasAttribute", { value: () => false });
       defProp(el, "contains", { value: () => false });
       defProp(el, "dispatchEvent", { value: () => false });
@@ -113,6 +115,7 @@ function webShim(list, wide) {
       return inert();
     };
     docObj.querySelectorAll = none;
+    for (const k of ["getElementsByClassName", "getElementsByTagName", "getElementsByName"]) docObj[k] = none;
     docObj.createElement = inert;
     docObj.createElementNS = inert;
     docObj.createTextNode = inert;
@@ -125,6 +128,9 @@ function webShim(list, wide) {
     defProp(docObj, "title", { get: () => title, set: (x) => { title = x; }, enumerable: true });
     def("addEventListener", onWin);
     def("removeEventListener", noop);
+    const store = () => freeze({ getItem: nul, setItem: noop, removeItem: noop, clear: noop, key: nul, length: 0 });
+    def("localStorage", store());
+    def("sessionStorage", store());
     def("alert", noop);
     def("confirm", () => false);
     def("getComputedStyle", () => ({}));
@@ -995,9 +1001,10 @@ function checkCodeTests(template, snapshotDir) {
 }
 
 // Shared node --test runner (hardened: see the comments below). `files` = explicit test files relative to snapshotDir.
-function runNodeTests(snapshotDir, files, minTests) {
+function runNodeTests(snapshotDir, files, minTests, countFiles) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-tap-"));
   const tapFile = path.join(outDir, "report.tap");
+  const xmlFile = path.join(outDir, "report.xml");
   try {
     // --test-isolation=none: the snapshot runs inside the runner process. An early process.exit that happens before
     // the reporter writes its summary leaves no summary => fail. The trusted preload (not from the snapshot) freezes
@@ -1012,7 +1019,7 @@ function runNodeTests(snapshotDir, files, minTests) {
     try {
       execFileSync(
         process.execPath,
-        ["--import", preload, "--test", "--test-isolation=none", "--test-reporter=tap", `--test-reporter-destination=${tapFile}`, ...files],
+        ["--import", preload, "--test", "--test-isolation=none", "--test-reporter=tap", `--test-reporter-destination=${tapFile}`, ...(countFiles ? ["--test-reporter=junit", `--test-reporter-destination=${xmlFile}`] : []), ...files],
         {
           cwd: snapshotDir,
           env: isolatedSubprocessEnv(),
@@ -1049,7 +1056,20 @@ function runNodeTests(snapshotDir, files, minTests) {
       }
     }
     // `# pass` counts tests only: a suite's own "ok" line, skipped and todo tests are not passes.
-    const passed = summary.pass;
+    let passed = summary.pass;
+    if (countFiles) {
+      // Only tests whose source file is one of the user's test files count (a module the test imports may register more).
+      let xml = "";
+      try {
+        xml = fs.readFileSync(xmlFile, "utf8");
+      } catch {}
+      const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
+      passed = 0;
+      for (const m of xml.matchAll(/<testcase\b[^>]*?\sfile="([^"]*)"[^>]*\/>/g)) {
+        const file = m[1].replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&apos;", "'");
+        if (mine.has(file.toLowerCase())) passed++;
+      }
+    }
     if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
       return {
         verdict: "fail",
@@ -1112,6 +1132,7 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
   let out = "";
   let pos = 0;
   let total = 0;
+  let count = 0;
   for (;;) {
     const i = low.indexOf("<script", pos);
     if (i < 0) break;
@@ -1119,11 +1140,12 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     const k = j < 0 ? -1 : low.indexOf("</script", j + 1);
     const e = k < 0 ? -1 : low.indexOf(">", k);
     if (e < 0) break;
-    const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(html.slice(i, j + 1));
-    const src = sm ? (sm[1] ?? sm[2]) : null;
+    const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(html.slice(i, j + 1));
+    const src = sm ? (sm[1] ?? sm[2] ?? sm[3]) : null;
     let rep = html.slice(i, e + 1);
     if (src !== null && /^\s*$/.test(html.slice(j + 1, k)) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
-      const full = safeResolve(snapshotDir, path.posix.join(dir, src));
+      if (++count > 256) throw new Error("too many local scripts");
+      const full = safeResolve(snapshotDir, path.posix.join(dir, src.replace(/[?#].*$/s, "")));
       if (!full || !fs.existsSync(full)) throw new Error("script source missing");
       const code = readBoundedUtf8(full);
       total += code.length;
@@ -1144,6 +1166,8 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
 const TEST_FILE_RE = /^(?:.*[.\-_]test|test-.*|test)\.[cm]?[jt]s$/;
 const isTestFile = (rel) => !/(?:^|\/)node_modules\//.test(rel) && (TEST_FILE_RE.test(rel.slice(rel.lastIndexOf("/") + 1)) || (/(?:^|\/)test\//.test(rel) && /\.[cm]?[jt]s$/.test(rel)));
 
+const PROTECTED_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|fixtures|__fixtures__)\//;
+
 function checkCodeTestsWorkspace(template, snapshotDir) {
   const fail = (detail) => ({ verdict: "fail", errorCode: "CODE_REGRESSION", detail });
   let files;
@@ -1152,9 +1176,13 @@ function checkCodeTestsWorkspace(template, snapshotDir) {
   } catch {
     return fail("snapshot rejected");
   }
-  const userTests = files.filter((f) => f.rel.startsWith("in/") && isTestFile(f.rel.slice(3)));
+  const inputs = files.filter((f) => f.rel.startsWith("in/")).map((f) => ({ rel: f.rel.slice(3), full: f.full }));
+  const userTests = inputs.filter((f) => isTestFile(f.rel));
   if (userTests.length === 0) return { verdict: "fail", errorCode: "CODE_NO_TESTS", detail: "no user test files among the inputs" };
   const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
+  // Protected = the user's test files and anything the inputs keep under a test directory (helpers, fixtures): restaged
+  // from the originals, and a deliverable that alters or shadows them fails. Other inputs are the baseline the deliverable patches.
+  const isProtected = (rel) => isTestFile(rel) || PROTECTED_DIR_RE.test(rel);
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "achl-ws-"));
   try {
     const put = (rel, buf) => {
@@ -1162,16 +1190,23 @@ function checkCodeTestsWorkspace(template, snapshotDir) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, buf);
     };
-    const original = new Map(userTests.map((f) => [f.rel.slice(3), fs.readFileSync(f.full)]));
-    for (const f of files) {
-      if (f.rel.startsWith("in/")) continue;
-      const buf = fs.readFileSync(f.full);
-      const orig = original.get(f.rel);
-      if (orig && !orig.equals(buf)) return fail("a user test file was modified in the deliverable");
-      put(f.rel, buf);
+    try {
+      const prot = new Map(inputs.filter((f) => isProtected(f.rel)).map((f) => [f.rel, fs.readFileSync(f.full)]));
+      const deliverable = files.filter((f) => !f.rel.startsWith("in/"));
+      for (const f of deliverable) {
+        const orig = prot.get(f.rel);
+        if (orig && !orig.equals(fs.readFileSync(f.full))) return fail("the deliverable alters a user test or its helper");
+        for (const p of prot.keys()) if (f.rel.startsWith(p + "/") || p.startsWith(f.rel + "/")) return fail("the deliverable conflicts with a user test path");
+      }
+      if (!deliverable.some((f) => !isTestFile(f.rel))) return fail("no deliverable file outside in/");
+      for (const f of inputs) if (!isProtected(f.rel)) put(f.rel, fs.readFileSync(f.full));
+      for (const f of deliverable) put(f.rel, fs.readFileSync(f.full));
+      for (const [rel, buf] of prot) put(rel, buf);
+    } catch {
+      return fail("the deliverable conflicts with the staged inputs");
     }
-    for (const [rel, buf] of original) put(rel, buf);
-    return runNodeTests(work, [...original.keys()].map((r) => "./" + r), minTests);
+    const rels = userTests.map((f) => f.rel);
+    return runNodeTests(work, rels.map((r) => "./" + r), minTests, rels);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

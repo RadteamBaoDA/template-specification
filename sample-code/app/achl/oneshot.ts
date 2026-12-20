@@ -196,6 +196,9 @@ function mapSession(s: Pick<Solved, "outcome" | "code">): { outcome: "completed"
   }
 }
 
+// Fixed line appended to every user-run message that has input files (seed catalog fragments stay untouched, so digests do not change).
+const RUN_CONTRACT = "Files under /workspace/in/ are read-only originals. Write every output under /workspace/ outside in/; a changed input goes to /workspace/<same name relative to in/> (this counts as editing that file). Unchanged inputs need not be copied.";
+
 export class OneShot {
   private readonly active = new Map<string, Ctx>();
   private readonly stopBeforeStart = new Map<string, "cancelled" | "killed">();
@@ -356,7 +359,7 @@ export class OneShot {
       }
       const message = [
         ...Object.entries(input.params).map(([k, v]) => `${k}: ${v}`),
-        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`)] : []),
+        ...(inputs.length ? ["Input files:", ...inputs.map((i) => `/workspace/${i.path}`), RUN_CONTRACT] : []),
       ].join("\n");
       const rev = res.revision;
       const plan: Plan = {
@@ -786,8 +789,9 @@ export class OneShot {
 
   // OW5 I-1: whatever the agent did under in/ (edits, deletions, extra files) never reaches the checker; the originals are re-staged.
   private restageInputs(plan: Plan, tar: Buffer): Buffer {
+    if (!plan.session) return tar; // fixture runs carry root-path inputs; boundary checks must see what the agent added
     const files = readTar(tar);
-    for (const k of [...files.keys()]) if (k.startsWith("in/")) files.delete(k);
+    for (const k of [...files.keys()]) if (k === "in" || k.startsWith("in/")) files.delete(k);
     for (const i of plan.inputs) if (i.path.startsWith("in/")) files.set(i.path, i.data);
     return writeTar(files);
   }
