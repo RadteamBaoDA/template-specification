@@ -17,7 +17,7 @@ rust_dir="$(cd "$here/../../rust-lightweight-agent" && pwd)"
 image="${AGENT_SANDBOX_BASE_IMAGE:-agent-sample-rust:local}"
 bench_image="${AGENT_BENCH_IMAGE:-agent-sample-bench:local}"
 
-docker build -f "$rust_dir/Dockerfile.sandbox" -t "$image" "$rust_dir"
+docker build -f "$rust_dir/Dockerfile.sandbox" --build-context netns="$here/../deploy/checker" -t "$image" "$rust_dir"
 
 if [ "${1:-}" = "bench" ] || [ "${1:-}" = "--achl" ]; then
   docker build -f "$here/../deploy/Dockerfile.bench" \

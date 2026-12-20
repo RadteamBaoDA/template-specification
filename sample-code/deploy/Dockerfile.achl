@@ -4,8 +4,6 @@
 FROM agent-base
 USER root
 COPY --chown=root:root --chmod=555 achl-bridge.py /opt/achl/achl-bridge.py
-# Same tool-command network wrapper as Dockerfile.bench (idempotent; needed when the base is not the bench image).
-COPY --chown=root:root --chmod=555 checker/netns-exec.sh /opt/sandbox/netns-exec.sh
 # /achl is created here, owned by the agent user, because execd runs as the image USER (agent, uid 1000) and cannot create a top-level
 # directory or chown to root at run time. Consequence (owner open point): execd is reachable from the agent (same uid), so /achl is NOT
 # a boundary against the agent inside its own run; the container boundary (dropped caps, seccomp) is. Never switch this to USER root:

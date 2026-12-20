@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import tls from "node:tls";
 import type { AddressInfo } from "node:net";
 import { SandboxApiException } from "@alibaba-group/opensandbox";
@@ -24,6 +26,7 @@ interface FakeOpts {
   createError?: unknown;
   endpoint?: string;
   probe?: { exitCode: number | null; stdout: string };
+  wrapperProbe?: { exitCode: number | null; stdout: string };
   states?: Record<string, string>;
   killError?: unknown;
   list?: { id: string; state: string }[];
@@ -52,6 +55,7 @@ function fakeSdk(o: FakeOpts = {}) {
     },
     run: async (cmd, opts, signal) => {
       log.runs.push({ cmd, opts, signal });
+      if (cmd[0] === "bash" && cmd[3] === "wprobe") return o.wrapperProbe ?? { exitCode: 0, stdout: "wrapper_probe=ok\n" };
       if (cmd[0] === "bash") {
         return o.probe ?? { exitCode: 0, stdout: "proxy_probe=ok\nmanagement_probe=blocked\ntoken_mode=ok\n" };
       }
@@ -129,10 +133,16 @@ describe("SandboxClient.create", () => {
     expect(log.closedHandles).toBe(1);
   });
 
-  it("requests bootstrap.execd.isolation so uid 1000 can create the tool network namespace", async () => {
+  it("requests bootstrap.execd.isolation only when the sandbox runs the tool network wrapper (toolNetns)", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).create("run-1", new AbortController().signal, { toolNetns: true });
+    expect(log.created[0].extensions).toEqual({ "bootstrap.execd.isolation": "enable" });
+  });
+
+  it("I1: a create without toolNetns (ACHL solver sandboxes) carries no extensions: default seccomp/apparmor stay", async () => {
     const { sdk, log } = fakeSdk();
     await makeClient(sdk).create("run-1", new AbortController().signal);
-    expect(log.created[0].extensions).toEqual({ "bootstrap.execd.isolation": "enable" });
+    expect(log.created[0]).not.toHaveProperty("extensions");
   });
 
   it("maps a timeout after the request was sent to AmbiguousCreateError", async () => {
@@ -232,7 +242,54 @@ describe("SandboxClient.provision", () => {
     const serve = log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent");
     const i = serve?.cmd.indexOf("--client-wrapper") ?? -1;
     expect(i).toBeGreaterThan(0);
-    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh");
+    // C2: --keep-cwd, so commands run in /workspace (or the bash workdir) instead of /
+    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd");
+  });
+
+  it("I3a: wss-serve is started with --no-mcp (no project MCP env can reach the wrapper program)", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).provision("sbx-1", provisionOpts());
+    expect(log.runs.find((r) => r.cmd[0] === "rust-lightweight-agent")?.cmd).toContain("--no-mcp");
+  });
+
+  it("C1/I4: the wrapper is run once as uid 1000 from /workspace before wss-serve starts", async () => {
+    const { sdk, log } = fakeSdk();
+    await makeClient(sdk).provision("sbx-1", provisionOpts());
+    const iProbe = log.runs.findIndex((r) => r.cmd[0] === "bash" && r.cmd[3] === "wprobe");
+    const iServe = log.runs.findIndex((r) => r.cmd[0] === "rust-lightweight-agent");
+    expect(iProbe).toBeGreaterThanOrEqual(0);
+    expect(iProbe).toBeLessThan(iServe);
+    const probe = log.runs[iProbe];
+    expect(probe.cmd.slice(4)).toEqual(["/usr/bin/unshare", "-Urn", "--", "/bin/sh", "/opt/sandbox/netns-exec.sh", "--keep-cwd"]);
+    expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000, workingDirectory: "/workspace" });
+    for (const needle of ["= /workspace", "44772", "unshare -U true"]) expect(probe.cmd[2]).toContain(needle);
+  });
+
+  it("C1: a broken or missing wrapper fails provisioning (fail closed): wss-serve never starts, TLS material is removed", async () => {
+    const { sdk, log } = fakeSdk({ wrapperProbe: { exitCode: 6, stdout: "wrapper=does_not_start_or_lost_cwd\n" } });
+    await expect(makeClient(sdk).provision("sbx-1", provisionOpts())).rejects.toThrow(/tool wrapper self-check failed: wrapper=does_not_start/);
+    expect(log.runs.some((r) => r.cmd[0] === "rust-lightweight-agent")).toBe(false);
+    expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(true);
+  });
+
+  it("C2: netns-exec.sh restores the caller's cwd only with --keep-cwd, after python's work from / and just before the cap drop", () => {
+    const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
+    const code = sh.split("\n").filter((l) => !l.startsWith("#"));
+    const at = (needle: string) => code.findIndex((l) => l.includes(needle));
+    expect(at('[ "${1:-}" = --keep-cwd ]')).toBeGreaterThanOrEqual(0);
+    expect(at("KEEP=$(pwd -P)")).toBeLessThan(at("cd / || exit 1")); // recorded before cd /
+    expect(at("os.chdir(keep_cwd)")).toBeGreaterThan(at("libc.unshare(0x10000000) != -1")); // after the filter and its self-check
+    expect(at("os.chdir(keep_cwd)")).toBeLessThan(at('os.execv("/usr/bin/setpriv"'));
+    expect(at('os.environ.pop("NETNS_KEEP_CWD"')).toBeGreaterThanOrEqual(0); // never leaks into the command
+    expect(sh).toContain('exec /usr/bin/python3 -I -S -c "$PY" "$@"'); // python still starts from / with -I -S
+  });
+
+  it("C1: the default sandbox image installs the wrapper script from the shared source file", () => {
+    const df = readFileSync(fileURLToPath(new URL("../../rust-lightweight-agent/Dockerfile.sandbox", import.meta.url)), "utf8");
+    expect(df).toMatch(/COPY --from=netns [^\n]*netns-exec\.sh \/opt\/sandbox\/netns-exec\.sh/);
+    expect(df).toContain("/usr/bin/setpriv --version");
+    expect(df).toContain("/usr/bin/unshare --version");
+    expect(df).toContain("-perm /6000");
   });
 
   it("starts wss-serve as uid 1000 with the bearer only in envs, never in the command", async () => {
@@ -269,7 +326,7 @@ describe("SandboxClient.provision", () => {
   it("runs the sandbox probes after wss-serve is listening and does not clean up on success", async () => {
     const { sdk, log } = fakeSdk();
     await makeClient(sdk).provision("sbx-1", provisionOpts());
-    const probe = log.runs.find((r) => r.cmd[0] === "bash");
+    const probe = log.runs.find((r) => r.cmd[0] === "bash" && r.cmd[3] === "probe");
     expect(probe?.cmd).toEqual(["bash", "-c", expect.any(String), "probe", "192.168.1.10", "8788", "10.0.0.5", "8080", "/home/agent/.agent-sample/token"]);
     expect(log.runs.some((r) => r.cmd[0] === "rm")).toBe(false);
   });
@@ -277,7 +334,7 @@ describe("SandboxClient.provision", () => {
   it("passes extra management probe targets as trailing positional args", async () => {
     const { sdk, log } = fakeSdk();
     await makeClient(sdk, { managementProbeExtra: ["h.docker.internal:8790", "172.28.250.10:8787"] }).provision("sbx-1", provisionOpts());
-    const probe = log.runs.find((r) => r.cmd[0] === "bash");
+    const probe = log.runs.find((r) => r.cmd[0] === "bash" && r.cmd[3] === "probe");
     expect(probe?.cmd.slice(-3)).toEqual(["/home/agent/.agent-sample/token", "h.docker.internal:8790", "172.28.250.10:8787"]);
   });
 

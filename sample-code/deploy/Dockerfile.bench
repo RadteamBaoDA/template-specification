@@ -92,7 +92,8 @@ RUN rust-lightweight-agent --help >/dev/null \
     && rg --version >/dev/null \
     && /usr/bin/python3 -c "import ctypes, fcntl" \
     && /usr/bin/setpriv --version >/dev/null \
-    && /usr/bin/unshare --version >/dev/null
+    && /usr/bin/unshare --version >/dev/null \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
 USER agent
 WORKDIR /workspace
