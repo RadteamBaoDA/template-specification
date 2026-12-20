@@ -173,6 +173,16 @@ function chownTree(dir) {
 
 // Kills every remaining process of `uid` (setsid escapees included). Needs root and /proc. Returns false when a process of the uid
 // was still found after the last round (or the sweep could not run as root), true when the uid is clear.
+function procStatus(pid) {
+  return parseProcStatus(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
+}
+
+// Pure parser of /proc/<pid>/status (exported for tests): uids = real/effective/saved/fs, state = first letter of State.
+export function parseProcStatus(text) {
+  const field = (k) => (text.split("\n").find((l) => l.startsWith(k + ":")) ?? "").slice(k.length + 1).trim();
+  return { uids: field("Uid").split(/\s+/).filter(Boolean).map(Number), state: field("State").charAt(0) };
+}
+
 export function sweepUid(uid) {
   if (!isRoot || !fs.existsSync("/proc")) return !isRoot; // non-root dev: nothing to sweep
   for (let round = 0; round < 10; round++) {
@@ -181,10 +191,12 @@ export function sweepUid(uid) {
     for (const name of fs.readdirSync("/proc")) {
       if (!/^\d+$/.test(name)) continue;
       try {
-        if (fs.statSync(`/proc/${name}`).uid !== uid) continue;
+        // /proc/<pid>/status, not the /proc/<pid> owner (a non-dumpable process shows as root there) and not a regex over
+        // /proc/<pid>/stat (comm may contain ") Z "). Any of real/effective/saved/fs uid matching counts.
+        if (!procStatus(name).uids.includes(uid)) continue;
         process.kill(Number(name), "SIGKILL");
         // A killed child we have not reaped yet (this sweep is synchronous) is a zombie: dead, not a survivor.
-        if (!/^\d+ \(.*\) Z /.test(fs.readFileSync(`/proc/${name}/stat`, "utf8"))) found = true;
+        if (procStatus(name).state !== "Z") found = true;
       } catch {}
     }
     if (!found) return true;
@@ -299,13 +311,18 @@ export async function runCodePhase(ok, input, netns, checksDir = CHECKER_DIR, ch
     fs.mkdirSync(dir, { mode: 0o700 });
     extractTar(path.join(checkDir, "snapshot.tar"), dir); // pristine: /check/out was writable by uid 1000
     let poisoned = false;
-    for (let i = 0; i < required.length; i++) {
-      if (!isCode(i) || required.indexOf(required[i]) !== i) continue;
-      const remaining = deadline - Date.now() - 4000; // headroom for the exit wait, sweeps and rmSync
+    let ranAny = false; // agent code has run: from here on a missing budget is the agent's doing, never "unavailable"
+    const codeIdx = required.map((_, i) => i).filter((i) => isCode(i) && required.indexOf(required[i]) === i);
+    // Each code check gets a fixed slice (4 s headroom each for the exit wait, sweeps and rmSync), so one check cannot eat another's time.
+    const slice = Math.floor((deadline - Date.now() - 4000 * codeIdx.length) / Math.max(1, codeIdx.length));
+    for (const i of codeIdx) {
+      const remaining = Math.min(slice, deadline - Date.now() - 4000);
       if (poisoned) { set(i, "fail", "CODE_REGRESSION"); continue; }
+      if (remaining <= 0) { set(i, ranAny ? "fail" : "unavailable", ranAny ? "CODE_REGRESSION" : null); continue; }
       let v;
       try {
-        v = remaining <= 0 ? { verdict: "unavailable", errorCode: null } : await checks.runCodeCheck(required[i], input.template ?? {}, dir, { ...iso, timeoutMs: remaining });
+        ranAny = true;
+        v = await checks.runCodeCheck(required[i], input.template ?? {}, dir, { ...iso, timeoutMs: remaining });
       } catch {
         v = { verdict: "unavailable", errorCode: null }; // runCodeCheck throws only before the code host spawned (its own staging)
       }

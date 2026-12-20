@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:net";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
@@ -615,6 +615,27 @@ describe("round 2 hardening", () => {
     expect(out.results.map((x: { verdict: string }) => x.verdict)).toEqual(["unavailable", "pass", "fail"]);
     expect(out.results[2].errorCode).toBe("DUPLICATE_CHECK_ID");
   });
+
+  it("sweepUid parses /proc/<pid>/status: a comm with \") Z \" is not a zombie, every uid field counts", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    const st = m.parseProcStatus("Name:\tx) Z y\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t9\nUid:\t1002\t1002\t1002\t1002\nGid:\t1002\t1002\t1002\t1002\n");
+    expect(st).toEqual({ uids: [1002, 1002, 1002, 1002], state: "S" });
+    expect(m.parseProcStatus("Name:\ta\nState:\tZ (zombie)\nUid:\t0\t1002\t0\t0\n")).toEqual({ uids: [0, 1002, 0, 0], state: "Z" });
+  });
+
+  it("runCodePhase gives each code check a fixed slice; after agent code ran, a check left without budget fails (never unavailable)", async () => {
+    const m = await import(RUN_CHECKS_URL);
+    const dir = tempDir();
+    writeFileSync(join(dir, "checks.mjs"), 'export const CODE_CHECK_IDS = new Set(["code.tests", "code.tests_workspace"]);\nexport const seen = [];\nexport const runCodeCheck = async (id, t, d, o) => { seen.push(o.timeoutMs); if (id === "code.tests") await new Promise((r) => setTimeout(r, 4700)); return { verdict: "pass", errorCode: null }; };\n');
+    const checkDir = tempDir();
+    writeFileSync(join(checkDir, "snapshot.tar"), snapshotOf({ "a.txt": "x" }));
+    const input = { requiredChecks: ["code.tests", "code.tests_workspace"], template: {} };
+    const r = (id: string) => ({ checkId: id, verdict: "unavailable", errorCode: null });
+    const out = await m.runCodePhase({ results: [r("code.tests"), r("code.tests_workspace")], limitations: [] }, input, false, dir, checkDir, 8600);
+    const checks = await import(pathToFileURL(join(dir, "checks.mjs")).href);
+    expect(checks.seen[0]).toBeLessThanOrEqual(300);
+    expect(out.results[1]).toEqual({ checkId: "code.tests_workspace", verdict: "fail", errorCode: "CODE_REGRESSION" });
+  }, 15_000);
 
   it("H-4: readiness wait uses the budget", async () => {
     const { sdk, calls } = fakeSdk();
