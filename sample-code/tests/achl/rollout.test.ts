@@ -171,15 +171,15 @@ describe("evaluateStage", () => {
 
 describe("checkLedger", () => {
   it("ledger 90/100 exact denominator", () => {
-    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, failed: 6, absent: 0 })).toEqual({ ok: true, observedRate: "90/100", frozen: false });
+    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, interrupted: 0, failed: 6, absent: 0 })).toEqual({ ok: true, observedRate: "90/100", frozen: false });
   });
 
   it("sum mismatch rejected", () => {
-    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, failed: 5, absent: 0 }).ok).toBe(false);
+    expect(checkLedger({ assigned: 100, verified: 90, cancelled: 4, interrupted: 0, failed: 5, absent: 0 }).ok).toBe(false);
   });
 
   it("absent runs freeze expansion", () => {
-    expect(checkLedger({ assigned: 10, verified: 8, cancelled: 0, failed: 1, absent: 1 })).toMatchObject({ ok: true, frozen: true });
+    expect(checkLedger({ assigned: 10, verified: 8, cancelled: 0, interrupted: 0, failed: 1, absent: 1 })).toMatchObject({ ok: true, frozen: true });
   });
 });
 
@@ -197,14 +197,14 @@ describe("final review A-I1/A-I2 ledger", () => {
   const withRun = (db: DatabaseSync, runId: string, lease: number, terminal: string | null = null): void => {
     db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', ?, 1, 1, 1, 'oneshot', ?, ?)").run(runId, lease, terminal);
   };
-  it("A-I1: a receipt-less run whose lease lapsed or ended counts as cancelled, a live lease stays absent", () => {
+  it("A-I1: a receipt-less run whose lease lapsed or ended counts as interrupted, a live lease stays absent", () => {
     const db = openDb();
     const { cand } = canaryCell(db);
     runs(db, cand, "candidate", 3, null, NOW - HOUR, "x");
     withRun(db, "x-0", NOW + HOUR); // live
     withRun(db, "x-1", NOW - 1); // expired
     withRun(db, "x-2", NOW + HOUR, "killed"); // ended
-    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 3, absent: 1, cancelled: 2 });
+    expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 3, absent: 1, interrupted: 2, cancelled: 0 });
   });
   it("A-I1: a cancelled canary-arm run does not freeze the stage", () => {
     const db = openDb();
@@ -226,6 +226,45 @@ describe("final review A-I1/A-I2 ledger", () => {
       db.prepare("UPDATE achl_assignment SET assigned_at = ? WHERE scope = 'local' AND run_id = ?").run(NOW - HOUR, `o-${origin}`);
     }
     expect(ledgerFor(db, CELL, cand, NOW - 25 * HOUR, NOW)).toMatchObject({ assigned: 2 });
+  });
+});
+
+describe("OW2 rollout quality gates (N-1, O-1, O-3)", () => {
+  const withRun = (db: DatabaseSync, runId: string): void => {
+    db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at, terminal_state) VALUES ('local', ?, 1, 1, 1, 'oneshot', ?, NULL)").run(runId, NOW - 1);
+  };
+  const local = (db: DatabaseSync) => canaryCell(db, { percent: 5, stageStartedAt: NOW - 2 * HOUR, profile: "local" });
+  it("N-1: one interrupted candidate run is not a quality failure", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, cand, "candidate", 1, null, NOW - HOUR, "dead");
+    withRun(db, "dead-0");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    bucket(db, cand, { ok: 10, at: NOW - HOUR });
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+  });
+  it("O-1: a candidate with no runs yet is not reverted against one stable run", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, stable, "stable", 1, "verified", NOW - HOUR, "s");
+    bucket(db, stable, { ok: 1, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(statusOf(db, cand)).toBe("canary");
+    expect(dep(db).percent).toBe(5);
+  });
+  it("O-3: fewer bucket runs than completed ledger runs is monitoring missing (hold)", () => {
+    const db = openDb();
+    const { stable, cand } = local(db);
+    runs(db, cand, "candidate", 10, "verified", NOW - HOUR, "c");
+    runs(db, stable, "stable", 10, "verified", NOW - HOUR, "s");
+    bucket(db, cand, { ok: 9, at: NOW - HOUR }); // one projection missing
+    bucket(db, stable, { ok: 10, at: NOW - HOUR });
+    tick(db, NOW);
+    expect(dep(db).percent).toBe(5);
+    expect(statusOf(db, cand)).toBe("canary");
   });
 });
 

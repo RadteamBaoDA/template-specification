@@ -39,7 +39,10 @@ export interface StageDecision {
 // Gates in this order: quality, then the 168 h timeout, then guardrails, then stage data sufficiency.
 export function evaluateStage(live: StageInput, profile: StageProfile): StageDecision {
   const min = STAGE_MIN[profile];
-  if (live.stableRate - live.candidateRate > QUALITY_DECLINE + 1e-9) return { disposition: "reverted", reason: "QUALITY_DECLINE_GT_3PP" };
+  // completedCandidate/Stable count quality-eligible runs (verified + failed). The decline gate needs both arms at min.runs:
+  // an arm with no completed runs has no rate to compare (FR-REL-04 "a qualified window").
+  const qualified = live.completedCandidate >= min.runs && live.completedStable >= min.runs;
+  if (qualified && live.stableRate - live.candidateRate > QUALITY_DECLINE + 1e-9) return { disposition: "reverted", reason: "QUALITY_DECLINE_GT_3PP" };
   const countsShort = live.completedCandidate < min.runs || live.completedStable < min.runs;
   if (live.hoursAtStage >= MAX_STAGE_HOURS && countsShort) return { disposition: "reverted", reason: "STAGE_HOLD_TIMEOUT_7D" };
   if (live.monitoringMissing) {
@@ -56,15 +59,18 @@ export interface LedgerCounts {
   assigned: number;
   verified: number;
   cancelled: number;
+  // Receipt-less runs whose lease lapsed or ended (killed, fenced, lost lease): operational, never a quality failure.
+  interrupted: number;
   failed: number;
   absent: number;
 }
 
-// Every assigned run stays in the denominator: cancelled and failed runs count, absent (no receipt yet) freezes expansion.
+// Every assigned run is accounted for operationally; absent (no receipt yet) freezes expansion. Quality counts only verified + failed.
 export function checkLedger(l: LedgerCounts): { ok: boolean; observedRate: string; frozen: boolean } {
-  const whole = [l.assigned, l.verified, l.cancelled, l.failed, l.absent].every((n) => Number.isInteger(n) && n >= 0);
+  const interrupted = l.interrupted ?? 0;
+  const whole = [l.assigned, l.verified, l.cancelled, interrupted, l.failed, l.absent].every((n) => Number.isInteger(n) && n >= 0);
   return {
-    ok: whole && l.verified + l.cancelled + l.failed + l.absent === l.assigned,
+    ok: whole && l.verified + l.cancelled + interrupted + l.failed + l.absent === l.assigned,
     observedRate: `${l.verified}/${l.assigned}`,
     frozen: l.absent > 0,
   };
@@ -73,7 +79,7 @@ export function checkLedger(l: LedgerCounts): { ok: boolean; observedRate: strin
 // Reads only the assignments made inside the stage window (retention keeps that window for live releases).
 export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceMs: number, now: number = nowMs()): LedgerCounts {
   // Same origin set as bucketSignals. A receipt-less run is absent only while its lease is live; a run whose lease lapsed
-  // or ended (cancelled, killed, crashed) counts as cancelled so it cannot freeze the stage forever.
+  // or ended (cancelled, killed, crashed) counts as interrupted so it cannot freeze the stage, nor count as a quality failure.
   const rows = db
     .prepare(
       `SELECT r.outcome AS outcome,
@@ -84,10 +90,10 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
         WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
     .all(now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; has_run: number; live: number }[];
-  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, failed: 0, absent: 0 };
+  const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0 };
   for (const r of rows) {
     if (r.outcome === null) {
-      if (r.has_run && !r.live) c.cancelled++;
+      if (r.has_run && !r.live) c.interrupted++;
       else c.absent++;
     } else if (r.outcome === "verified") c.verified++;
     else if (r.outcome === "cancelled") c.cancelled++;
@@ -96,10 +102,9 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
   return c;
 }
 
-const rateOf = (c: LedgerCounts): number => {
-  const completed = c.assigned - c.absent;
-  return completed > 0 ? c.verified / completed : 0;
-};
+// Quality-eligible runs: a verified or failed receipt. Cancelled, interrupted and absent runs are not task quality.
+const eligible = (c: LedgerCounts): number => c.verified + c.failed;
+const rateOf = (c: LedgerCounts): number => (eligible(c) > 0 ? c.verified / eligible(c) : 0);
 
 interface ArmSignal {
   hist: number[];
@@ -162,7 +167,8 @@ function bucketSignals(
   const tokenRatio = s && c.known > 0 && s.known > 0 && s.sum > 0 ? c.sum / c.known / (s.sum / s.known) : 1;
   // Rates, not counts: at a 5 % split the arms differ in size by an order of magnitude.
   const delta = (c.runs > 0 ? c.missing / c.runs : 0) - (s && s.runs > 0 ? s.missing / s.runs : 0);
-  const monitoringMissing = (completed.candidate > 0 && c.runs === 0) || (stable !== null && completed.stable > 0 && (s?.runs ?? 0) === 0);
+  // `completed` = runs with a receipt; each should have a projected bucket run (AC-17: a shortfall is a missing projection).
+  const monitoringMissing = completed.candidate > c.runs || (stable !== null && completed.stable > (s?.runs ?? 0));
   return { p95Ratio, tokenRatio, missingCheckDelta: delta > 1e-9 ? delta : 0, monitoringMissing };
 }
 
@@ -372,13 +378,13 @@ export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number }
     const profile: StageProfile = d.threshold_profile === "local" ? "local" : "production";
     const since = d.stage_started_at ?? now;
     const c = ledgerFor(db, d.cell, digest, since, now);
-    const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since, now) : { assigned: 0, verified: 0, cancelled: 0, failed: 0, absent: 0 };
-    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.assigned - c.absent, stable: s.assigned - s.absent });
+    const s: LedgerCounts = d.stable_digest ? ledgerFor(db, d.cell, d.stable_digest, since, now) : { assigned: 0, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0 };
+    const sig = bucketSignals(db, d.cell, digest, d.stable_digest, since, { candidate: c.verified + c.cancelled + c.failed, stable: s.verified + s.cancelled + s.failed });
     const decision = evaluateStage(
       {
         hoursAtStage: (now - since) / HOUR,
-        completedCandidate: c.assigned - c.absent,
-        completedStable: s.assigned - s.absent,
+        completedCandidate: eligible(c),
+        completedStable: eligible(s),
         stableRate: rateOf(s),
         candidateRate: rateOf(c),
         p95Ratio: sig.p95Ratio,
