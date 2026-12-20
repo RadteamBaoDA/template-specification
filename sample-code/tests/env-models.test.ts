@@ -48,6 +48,14 @@ describe("parseEnvModels", () => {
     expect(c).toMatchObject({ editorModel: "frontier", budgetUsd: 5 });
   });
 
+  it("parses optional per-model CONTEXT_WINDOW and MAX_OUTPUT_TOKENS (absent = null)", () => {
+    const c = parseEnvModels({ ...three, AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "200000", AGENT_MODEL_FRONTIER_MAX_OUTPUT_TOKENS: "16000" });
+    expect(c.models[0]).toMatchObject({ contextWindow: 200_000, maxOutputTokens: 16_000 });
+    expect(c.models[1]).toMatchObject({ contextWindow: null, maxOutputTokens: null });
+    for (const patch of [{ AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "0" }, { AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "1e5" }, { AGENT_MODEL_FRONTIER_MAX_OUTPUT_TOKENS: "-1" }, { AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "4096", AGENT_MODEL_FRONTIER_MAX_OUTPUT_TOKENS: "4096" }])
+      expect(bad(patch), JSON.stringify(patch)).toThrow(/AGENT_MODEL_FRONTIER_(CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)/);
+  });
+
   it("keeps the key out of JSON and spreads", () => {
     const m = parseEnvModels(three).models[0]!;
     expect(m.apiKey).toBe(KEY);
@@ -182,6 +190,17 @@ describe("seedEnvModels", () => {
     seedEnvModels(store, db, s2, () => undefined);
     expect((db.prepare("SELECT MAX(route_revision) AS r FROM achl_route WHERE provider_id = ?").get(ids.get("frontier")!) as { r: number }).r).toBe(2);
     expect(store.resolve(ids.get("frontier")!).apiKey).toBe("sk-placeholder-rotated");
+    db.close();
+    store.close();
+  });
+
+  it("seeds the per-model context window and max output tokens into the route; a change opens a new revision", () => {
+    const { settings, store, db } = open({ ...three, AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "200000", AGENT_MODEL_FRONTIER_MAX_OUTPUT_TOKENS: "16000" });
+    const ids = seedEnvModels(store, db, settings, () => undefined);
+    const row = () => db.prepare("SELECT route_revision AS r, context_window AS c, max_output_tokens AS m FROM achl_route WHERE provider_id = ? ORDER BY r DESC").get(ids.get("frontier")!);
+    expect(row()).toEqual({ r: 1, c: 200_000, m: 16_000 });
+    seedEnvModels(store, db, loadSettings({ ...base, ...three, AGENT_DB_PATH: settings.dbPath, ACHL_ENABLED: "1", AGENT_MODEL_FRONTIER_CONTEXT_WINDOW: "100000", AGENT_MODEL_FRONTIER_MAX_OUTPUT_TOKENS: "16000" }), () => undefined);
+    expect(row()).toEqual({ r: 2, c: 100_000, m: 16_000 });
     db.close();
     store.close();
   });

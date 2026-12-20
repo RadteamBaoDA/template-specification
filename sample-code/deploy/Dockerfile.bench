@@ -22,6 +22,11 @@ FROM agent-base AS agent
 FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
 FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
+ARG DEBIAN_SNAPSHOT=20261218T000000Z
+# apt resolves from a dated snapshot, so the same Dockerfile and base digest give the same packages (no live deb.debian.org drift).
+RUN sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
+        -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" /etc/apt/sources.list.d/debian.sources \
+ && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99snapshot
 # libreoffice component packages instead of the full libreoffice metapackage (smaller image).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \

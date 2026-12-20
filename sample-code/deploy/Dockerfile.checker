@@ -10,18 +10,27 @@ FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05
 
 ENV PATH=/opt/checker/venv/bin:$PATH
 
+ARG DEBIAN_SNAPSHOT=20261218T000000Z
+# apt resolves from a dated snapshot, so the same Dockerfile and base digest give the same packages (no live deb.debian.org drift).
+RUN sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
+        -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" /etc/apt/sources.list.d/debian.sources \
+ && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99snapshot
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv \
+ && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # web.load runs the page in a real headless Chromium: playwright-core (same version as sample-code/web @playwright/test) and the
 # matching chromium-headless-shell with its OS libraries, installed now so nothing is downloaded at run time. run-checks.mjs sets
 # PLAYWRIGHT_BROWSERS_PATH=/opt/checker/browsers for the runner. checks-web.mjs launches Chromium with --no-sandbox: the checker
 # sandbox (container + netns-exec.sh user/net namespace + seccomp + dropped caps) is the boundary, not the browser's own sandbox.
-# Playwright's installer downloads from its CDN and does not check the archive against a pinned sha256; the sha256 of the installed
-# browser tree is recorded in VERSION (and folded into checksVersion) so a changed browser shows up, and the base image is digest-pinned.
+# The browser is NOT fetched by Playwright's installer (it does not check the archive): install-browser.py downloads the exact
+# chrome-headless-shell archive Playwright 1.66.1 uses for chromium-headless-shell rev 1260 (browsers.json 161.0.8219.4) and the build
+# FAILS unless its sha256 equals BROWSER_SHA256 (bump both together with playwright-core). `install-deps` only runs apt for the OS libs.
+ARG BROWSER_SHA256=5a72bbd73f9031eaca95a604d8e0c2a88286bf35109f2036928ca28c0152a430
+COPY deploy/checker/install-browser.py /opt/checker/install-browser.py
 RUN npm install --prefix /opt/checker --no-audit --no-fund --omit=dev playwright-core@1.66.1 \
- && PLAYWRIGHT_BROWSERS_PATH=/opt/checker/browsers node /opt/checker/node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell \
+ && node /opt/checker/node_modules/playwright-core/cli.js install-deps chromium-headless-shell \
+ && python3 /opt/checker/install-browser.py https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux64/chrome-headless-shell-linux64.zip "$BROWSER_SHA256" /opt/checker/browsers 1260 \
  && apt-get clean && rm -rf /var/lib/apt/lists/* /root/.npm
 
 # run-checks.mjs, scan.py (Task 9) and the scan config land here.
@@ -33,6 +42,6 @@ COPY --from=achl checks.mjs checks-web.mjs /opt/checker/
 RUN python3 -m venv /opt/checker/venv \
  && /opt/checker/venv/bin/pip install --no-cache-dir detect-secrets==1.5.0 firecrawl-anydoc==0.2.5 \
  && BROWSER="$(node -e 'const b=require("/opt/checker/node_modules/playwright-core/browsers.json").browsers.find((x)=>x.name==="chromium-headless-shell");console.log("revision "+b.revision+" ("+b.browserVersion+")")')" \
- && printf 'checks.mjs+checks-web.mjs sha256=%s\ndetect-secrets==1.5.0\nfirecrawl-anydoc==0.2.5\nplaywright-core==1.66.1\nchromium-headless-shell %s\nbrowsers-tree sha256=%s\n' "$(cat /opt/checker/checks.mjs /opt/checker/checks-web.mjs | sha256sum | cut -d' ' -f1)" "$BROWSER" "$(cd /opt/checker/browsers && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)" > /opt/checker/VERSION \
+ && printf 'checks.mjs+checks-web.mjs sha256=%s\ndetect-secrets==1.5.0\nfirecrawl-anydoc==0.2.5\nplaywright-core==1.66.1\nchromium-headless-shell %s\nbrowsers-tree sha256=%s\ndebian-snapshot=%s\nbrowser-archive sha256=%s\n' "$(cat /opt/checker/checks.mjs /opt/checker/checks-web.mjs | sha256sum | cut -d' ' -f1)" "$BROWSER" "$(cd /opt/checker/browsers && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)" "$DEBIAN_SNAPSHOT" "$BROWSER_SHA256" > /opt/checker/VERSION \
  && printf 'node=%s\n' "$(node --version)" >> /opt/checker/VERSION \
  && chmod -R a+rX /opt/checker

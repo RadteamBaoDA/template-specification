@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createServer } from "node:net";
+import { connect as connectNet, createServer } from "node:net";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
@@ -516,27 +516,51 @@ describe("round 2 hardening", () => {
     expect(calls.created).toHaveLength(0);
   });
 
-  const probeOnce = (...targets: string[]) => execFileAsync(process.execPath, ["-e", CHECKER_PROBE_SCRIPT, ...targets]).then(
+  // The probe has hard 2 s / 3 s socket timeouts; on a starved machine (the whole suite runs in parallel) its own positive control can
+  // time out first and it exits 5 ("control_failed"). That is the fail-closed answer, not a result about the target, so the tests retry it.
+  const probeRaw = (...targets: string[]) => execFileAsync(process.execPath, ["-e", CHECKER_PROBE_SCRIPT, ...targets]).then(
     (r) => ({ code: 0, out: r.stdout }),
     (e: { code: number; stdout: string }) => ({ code: e.code, out: e.stdout }),
   );
+  const probeOnce = async (...targets: string[]) => {
+    let r = await probeRaw(...targets);
+    for (let i = 0; i < 4 && r.code === 5; i++) r = await probeRaw(...targets);
+    return r;
+  };
+  // close() resolves only once the port is released, so no fixed sleep is needed before probing it.
   const listen = () =>
-    new Promise<{ target: string; close: () => void }>((resolve) => {
-      const srv = createServer((s) => s.destroy()).listen(0, "127.0.0.1", () => resolve({ target: `127.0.0.1:${(srv.address() as { port: number }).port}`, close: () => srv.close() }));
+    new Promise<{ target: string; close: () => Promise<void> }>((resolve) => {
+      const srv = createServer((s) => s.destroy()).listen(0, "127.0.0.1", () => resolve({ target: `127.0.0.1:${(srv.address() as { port: number }).port}`, close: () => new Promise<void>((r) => srv.close(() => r())) }));
     });
+
+  // A port that was just freed can be handed to another process (parallel test files bind port 0 too) before the probe looks at it,
+  // and a fixed sleep after close() says nothing about when the OS has released it: take a freed port, confirm in this process
+  // that connecting to it is refused, and only then hand it to the probe. Retries if the port was taken in between.
+  const refusedTarget = async (): Promise<string> => {
+    for (let i = 0; i < 20; i++) {
+      const c = await listen();
+      await c.close();
+      const [host, port] = c.target.split(":");
+      const refused = await new Promise<boolean>((res) => {
+        const s = connectNet({ host, port: Number(port) });
+        s.setTimeout(10_000, () => { s.destroy(); res(false); });
+        s.once("connect", () => { s.destroy(); res(false); });
+        s.once("error", (e: NodeJS.ErrnoException) => res(e.code === "ECONNREFUSED"));
+      });
+      if (refused) return c.target;
+    }
+    throw new Error("no refused loopback port found");
+  };
 
   it("H-5: the probe script reports a reachable target (exit 4) and a refused one as blocked (exit 0) after its own positive control", async () => {
     const l = await listen();
     try {
       expect(await probeOnce(l.target)).toMatchObject({ code: 4 });
-      const closed = await listen();
-      closed.close();
-      await new Promise((r) => setTimeout(r, 50));
-      expect(await probeOnce(closed.target)).toMatchObject({ code: 0, out: expect.stringContaining("blocked") });
+      expect(await probeOnce(await refusedTarget())).toMatchObject({ code: 0, out: expect.stringContaining("blocked") });
     } finally {
-      l.close();
+      await l.close();
     }
-  });
+  }, 60_000);
 
   it("H-5: with no working connect mechanism the probe fails closed (control failed), never 'blocked'", async () => {
     const r = await execFileAsync(process.execPath, ["-e", "require('node:net').Socket.prototype.connect = function () { throw new Error('no net'); };\n" + CHECKER_PROBE_SCRIPT, "127.0.0.1:1"]).then(
@@ -545,7 +569,7 @@ describe("round 2 hardening", () => {
     );
     expect(r.code).not.toBe(0);
     expect(r.out).not.toContain("blocked");
-  });
+  }, 30_000);
 
   // H-2 / H-3 / H-6 via the real run-checks module
   it("H-2: the runner is spawned with --disable-sigusr1", async () => {

@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Router, type Request, type Response } from "express";
 import type { Settings } from "../config.js";
 import { ApiError } from "../store.js";
-import { nowMs, tx } from "./db.js";
+import { DEFAULT_CONTEXT_WINDOW, nowMs, tx } from "./db.js";
 import { FAMILIES, CHECK_CODES, type Family, type FixtureTask } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
 import { MICRO, setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
@@ -88,11 +88,11 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
   if ((b.inputUsdPerMtok !== undefined && !isPrice(b.inputUsdPerMtok)) || (b.outputUsdPerMtok !== undefined && !isPrice(b.outputUsdPerMtok))) throw new ApiError(422, "invalid_price");
   const cur = db
     .prepare(
-      `SELECT r.route_revision AS rev, r.model_id, r.capabilities, r.local_only, r.region, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
+      `SELECT r.route_revision AS rev, r.model_id, r.capabilities, r.local_only, r.region, r.context_window, r.max_output_tokens, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
          FROM achl_route r LEFT JOIN achl_route_price p ON p.scope = r.scope AND p.provider_id = r.provider_id AND p.route_revision = r.route_revision
         WHERE r.scope = ? AND r.provider_id = ? ORDER BY r.route_revision DESC LIMIT 1`,
     )
-    .get(SEED_SCOPE, providerId) as { rev: number; model_id: string | null; capabilities: string | null; local_only: number; region: string | null; i: number | null; o: number | null } | undefined;
+    .get(SEED_SCOPE, providerId) as { rev: number; model_id: string | null; capabilities: string | null; local_only: number; region: string | null; context_window: number | null; max_output_tokens: number | null; i: number | null; o: number | null } | undefined;
   const inP = (b.inputUsdPerMtok as number | undefined) ?? cur?.i ?? null;
   const outP = (b.outputUsdPerMtok as number | undefined) ?? cur?.o ?? null;
   if (b.qualified && (inP === null || outP === null)) throw new ApiError(422, "invalid_price");
@@ -102,14 +102,24 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
   if (typeof region !== "string" || region.length === 0 || region.length > 40) throw new ApiError(422, "invalid_region");
   if (b.localOnly !== undefined && typeof b.localOnly !== "boolean") throw new ApiError(422, "invalid_localOnly");
   const localOnly = (b.localOnly === undefined ? cur?.local_only === 1 : b.localOnly === true) ? 1 : 0;
+  // Model limits: omitted keeps the stored value, null clears it (the defaults apply), otherwise a positive integer; output stays below the window.
+  const limit = (key: "contextWindow" | "maxOutputTokens", stored: number | null | undefined): number | null => {
+    const v = b[key];
+    if (v === undefined) return stored ?? null;
+    if (v !== null && (!Number.isSafeInteger(v) || (v as number) <= 0)) throw new ApiError(422, `invalid_${key}`);
+    return v as number | null;
+  };
+  const contextWindow = limit("contextWindow", cur?.context_window);
+  const maxOutputTokens = limit("maxOutputTokens", cur?.max_output_tokens);
+  if (maxOutputTokens !== null && maxOutputTokens >= (contextWindow ?? DEFAULT_CONTEXT_WINDOW)) throw new ApiError(422, "invalid_maxOutputTokens");
   const qualification = b.qualified ? "live-qualified" : "unqualified";
   const capsJson = JSON.stringify(caps);
-  const termsChanged = cur !== undefined && (capsJson !== (cur.capabilities ?? "[]") || region !== (cur.region ?? "local") || localOnly !== cur.local_only || inP !== cur.i || outP !== cur.o || (cur.model_id !== null && cur.model_id !== prov.model));
+  const termsChanged = cur !== undefined && (capsJson !== (cur.capabilities ?? "[]") || region !== (cur.region ?? "local") || localOnly !== cur.local_only || inP !== cur.i || outP !== cur.o || contextWindow !== cur.context_window || maxOutputTokens !== cur.max_output_tokens || (cur.model_id !== null && cur.model_id !== prov.model));
   const rev = cur === undefined ? 1 : termsChanged ? cur.rev + 1 : cur.rev;
   tx(db, () => {
     db.prepare(
-      "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification, model_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification, model_id = excluded.model_id",
-    ).run(SEED_SCOPE, providerId, rev, capsJson, localOnly, region, qualification, prov.model);
+      "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification, model_id, context_window, max_output_tokens) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification, model_id = excluded.model_id, context_window = excluded.context_window, max_output_tokens = excluded.max_output_tokens",
+    ).run(SEED_SCOPE, providerId, rev, capsJson, localOnly, region, qualification, prov.model, contextWindow, maxOutputTokens);
     if (inP !== null && outP !== null) setRoutePrice(db, SEED_SCOPE, providerId, rev, inP, outP);
     audit(db, { actor, reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
   });
@@ -426,14 +436,14 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (!gate(req, res, "view", undefined)) return;
     const rows = db
       .prepare(
-        `SELECT r.provider_id, r.route_revision, r.qualification, r.capabilities, r.local_only, r.region, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
+        `SELECT r.provider_id, r.route_revision, r.qualification, r.capabilities, r.local_only, r.region, r.context_window, r.max_output_tokens, p.input_usd_per_mtok AS i, p.output_usd_per_mtok AS o
            FROM achl_route r LEFT JOIN achl_route_price p ON p.scope = r.scope AND p.provider_id = r.provider_id AND p.route_revision = r.route_revision
           WHERE r.scope = ? AND r.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id) ORDER BY r.provider_id`,
       )
       .all(SEED_SCOPE) as Record<string, unknown>[];
     res.json(rows.map((r) => ({
       providerId: r.provider_id, routeRevision: r.route_revision, qualification: r.qualification, capabilities: JSON.parse((r.capabilities as string | null) ?? "[]") as unknown,
-      localOnly: r.local_only === 1, region: r.region, inputUsdPerMtok: r.i ?? null, outputUsdPerMtok: r.o ?? null,
+      localOnly: r.local_only === 1, region: r.region, inputUsdPerMtok: r.i ?? null, outputUsdPerMtok: r.o ?? null, contextWindow: r.context_window ?? null, maxOutputTokens: r.max_output_tokens ?? null,
     })));
   });
 

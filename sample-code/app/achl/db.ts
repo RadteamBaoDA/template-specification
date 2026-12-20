@@ -148,6 +148,10 @@ CREATE TABLE IF NOT EXISTS achl_meta (
 `;
 
 // Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and adds the columns older databases lack (additive; existing databases may keep tables the schema no longer creates).
+/** What a route without a stored context_window / max_output_tokens is launched with. */
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
+
 export function openAchlDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
@@ -172,6 +176,9 @@ export function openAchlDb(path: string): DatabaseSync {
     // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
     const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
     if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
+    // Model limits of a route (additive): NULL = not set, the solver gets DEFAULT_CONTEXT_WINDOW / DEFAULT_MAX_OUTPUT_TOKENS.
+    if (!rcols.some((c) => c.name === "context_window")) db.exec("ALTER TABLE achl_route ADD COLUMN context_window INTEGER");
+    if (!rcols.some((c) => c.name === "max_output_tokens")) db.exec("ALTER TABLE achl_route ADD COLUMN max_output_tokens INTEGER");
     // Image record (additive): the sandbox and checker image references a release was created with; NULL = created before this column.
     const relCols = db.prepare("PRAGMA table_info(achl_release)").all() as { name: string }[];
     if (!relCols.some((c) => c.name === "images")) db.exec("ALTER TABLE achl_release ADD COLUMN images TEXT");

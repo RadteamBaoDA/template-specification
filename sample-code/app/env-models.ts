@@ -13,6 +13,9 @@ export interface EnvModel {
   readonly apiKey: string | null;
   priceInUsdPerMtok: number;
   priceOutUsdPerMtok: number;
+  /** Optional model limits seeded into the route; null = the route default. */
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
 }
 
 export interface EnvModelConfig {
@@ -73,6 +76,14 @@ function price(env: NodeJS.ProcessEnv, v: string, required: boolean): number {
   return n;
 }
 
+function limit(env: NodeJS.ProcessEnv, v: string): number | null {
+  const raw = env[v]?.trim();
+  if (raw === undefined || raw === "") return null;
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${v} must be a positive integer`);
+  return n;
+}
+
 /** Returns an empty config when AGENT_MODELS is unset. Throws a clear Error naming the offending variable. */
 export function parseEnvModels(env: NodeJS.ProcessEnv): EnvModelConfig {
   const names = (env.AGENT_MODELS ?? "").split(",").map((n) => n.trim()).filter((n) => n.length > 0);
@@ -119,7 +130,10 @@ export function parseEnvModels(env: NodeJS.ProcessEnv): EnvModelConfig {
       apiKey: null,
       priceInUsdPerMtok: price(env, v("PRICE_IN_USD_PER_MTOK"), kind === "frontier"),
       priceOutUsdPerMtok: price(env, v("PRICE_OUT_USD_PER_MTOK"), kind === "frontier"),
+      contextWindow: limit(env, v("CONTEXT_WINDOW")),
+      maxOutputTokens: limit(env, v("MAX_OUTPUT_TOKENS")),
     };
+    if (m.contextWindow !== null && m.maxOutputTokens !== null && m.maxOutputTokens >= m.contextWindow) throw new Error(`${v("MAX_OUTPUT_TOKENS")} must be below ${v("CONTEXT_WINDOW")}`);
     Object.defineProperty(m, "apiKey", { value: key === "" ? null : key, enumerable: false });
     return m;
   });

@@ -8,6 +8,11 @@ COPY third_party/earendil/LICENSE ./third_party/earendil/LICENSE
 RUN cargo build --features documents --release --locked --bin rust-lightweight-agent
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG DEBIAN_SNAPSHOT=20261218T000000Z
+# apt resolves from a dated snapshot, so the same Dockerfile and base digest give the same packages (no live deb.debian.org drift).
+RUN sed -i -e "s|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
+        -e "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" /etc/apt/sources.list.d/debian.sources \
+ && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99snapshot
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
