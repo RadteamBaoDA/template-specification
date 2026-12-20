@@ -359,31 +359,40 @@ function rawFetch(s) {
   return fin(s.length);
 }
 
+// CSS helpers shared by hasExternalRef (child) and the parent-side local stylesheet scan.
+function unesc(c) {
+  return c.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([\s\S])/gi, (all, h, ch) => {
+    if (ch !== undefined) return ch;
+    const cp = parseInt(h, 16);
+    return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+  });
+}
+function noComments(c) {
+  let o = "";
+  let p = 0;
+  for (;;) {
+    const a = c.indexOf("/*", p);
+    if (a < 0) return o + c.slice(p);
+    const e = c.indexOf("*/", a + 2);
+    o += c.slice(p, a);
+    if (e < 0) return o; // unterminated comment runs to the end
+    p = e + 2;
+  }
+}
+// Raw @import targets of a stylesheet; the caller resolves the local ones (external ones fail the CSS scan).
+function cssImports(c) {
+  const out = [];
+  for (const m of noComments(unesc(c)).matchAll(/@import\s*(?:url\(\s*)?["']?([^"';)\s]{0,512})/gi)) out.push(decodeEnt(m[1]));
+  return out;
+}
+
 // True when the page would fetch something from outside: a scheme or protocol-relative URL (data: is fine) in a
 // URL-bearing attribute, in <style>/style="" CSS (escapes decoded), in srcdoc (scanned recursively) or in script code.
 // Text nodes are never scanned. An attribute value that still holds an undecodable &name; is treated as external.
-function hasExternalRef(html, depth = 0) {
+function hasExternalRef(html, depth = 0, asCss = false) {
   const ext = (u) => {
     u = u.replace(/[\t\r\n]/g, "").replace(/^[\s\u0000-\u001f]+/, "").replace(/^[\\/]{2}/, "//");
     return /^(?!data:)(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(u);
-  };
-  const unesc = (c) =>
-    c.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([\s\S])/gi, (all, h, ch) => {
-      if (ch !== undefined) return ch;
-      const cp = parseInt(h, 16);
-      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
-    });
-  const noComments = (c) => {
-    let o = "";
-    let p = 0;
-    for (;;) {
-      const a = c.indexOf("/*", p);
-      if (a < 0) return o + c.slice(p);
-      const e = c.indexOf("*/", a + 2);
-      o += c.slice(p, a);
-      if (e < 0) return o; // unterminated comment runs to the end
-      p = e + 2;
-    }
   };
   // Captures are capped (only the URL prefix matters): an unbounded [^"')]* rescans to the end for every "url(".
   const css = (c, flags, urlOnly) => {
@@ -394,6 +403,7 @@ function hasExternalRef(html, depth = 0) {
     }
     return false;
   };
+  if (asCss) return css(unesc(html), "gi"); // a stylesheet file: only the CSS scan applies
   const undecoded = /&[a-z][a-z0-9]*;/i;
   if (rawFetch(html) || rawFetch(decodeEnt(html))) return true;
   const toks = tokenizeHtml(html);
@@ -403,9 +413,16 @@ function hasExternalRef(html, depth = 0) {
     if (t.name === "style" && css(unesc(html.slice(t.end, t.bodyEnd)), "gi")) return true;
     const attr = (nm) => { const a = t.attrs.find((x) => x[0] === nm); return a && a[1] !== null ? decodeEnt(a[1]) : null; };
     if (t.name === "meta" && (attr("http-equiv") ?? "").trim().toLowerCase() === "refresh") return true;
-    // ponytail: known static-scan residuals (not closed, owner's call): SMIL set/animate to/values/from/by, svg
-    // presentation url() (mask/filter/fill/clip-path/marker/cursor), local <iframe src>/<object data> sub-documents and
-    // local CSS @import recursion.
+    // ponytail: residual (owner's call): runtime-built URLs in scripts are not modelled; local sub-documents and
+    // stylesheets are scanned parent-side (localRefsBad), where any <base href> fails closed.
+    if (/^(?:set|animate|animatemotion|animatetransform|animatecolor)$/.test(t.name)) {
+      const an = (attr("attributename") ?? "").trim().toLowerCase();
+      if (/^(?:xlink:)?href$|^src$/.test(an)) return true;
+      for (const nm of ["to", "from", "by", "values"]) {
+        const v = attr(nm);
+        if (v !== null && (undecoded.test(v) || /url\(/i.test(v) || ext(v) || v.split(";").some((p) => ext(p.trim())))) return true;
+      }
+    }
     if (t.name === "meta") {
       const cs = attr("charset") ?? /charset\s*=\s*["']?([^\s"';]+)/i.exec(attr("content") ?? "")?.[1];
       if (cs != null && !/^(?:utf-?8|us-ascii)$/i.test(cs.trim())) return true;
@@ -416,6 +433,7 @@ function hasExternalRef(html, depth = 0) {
       if ((name === "src" && /^(?:script|embed|iframe|frame)$/.test(t.name)) || (name === "data" && t.name === "object") || ((name === "href" || name === "xlink:href") && t.name === "script")) {
         if (/^[\s\u0000-\u001f]*(?:d[\t\n\r]*a[\t\n\r]*t[\t\n\r]*a)[\t\n\r]*:/i.test(v)) return true;
       }
+      if (name !== "style" && /url\(/i.test(unesc(v)) && css(unesc(v), "gi")) return true; // SVG presentation attributes etc.
       if (name === "srcdoc") {
         if (depth >= 3 || hasExternalRef(v, depth + 1)) return true;
       } else if (name === "style") {
@@ -436,7 +454,7 @@ function hasExternalRef(html, depth = 0) {
   }
   return false;
 }
-const SCRIPT_BODIES_SRC = [tokenizeHtml, decodeEnt, jsScripts, relIsInert, rawFetch, hasExternalRef].map((f) => f.toString()).join("\n");
+const SCRIPT_BODIES_SRC = [tokenizeHtml, decodeEnt, jsScripts, relIsInert, rawFetch, unesc, noComments, hasExternalRef].map((f) => f.toString()).join("\n");
 
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
@@ -1510,6 +1528,61 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
   return out + html.slice(pos);
 }
 
+// Parent-side scan of LOCAL sub-resources the child cannot read: <iframe/frame src>, <object data>, <embed src> (read as
+// HTML and scanned with hasExternalRef, recursively, plus their own local scripts/sub-resources) and local stylesheets
+// (<link rel=stylesheet>, @import in <style> or in a stylesheet, scanned with the CSS scanner). Depth cap 3 (as srcdoc),
+// at most 256 reads and MAX_FILE_BYTES in total across the whole page. true = bad; throws (= fail) on a missing,
+// unresolvable or undecodable target; any <base href> fails closed (it would re-root every relative reference).
+function localRefsBad(html, snapshotDir, baseDir, depth, st) {
+  const read = (ref, dir, d) => {
+    let p = decodeEnt(ref).replace(/[\t\n\r]/g, "").trim();
+    if (/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(p)) return null; // external or data:/about: (hasExternalRef decides those)
+    p = p.replace(/[?#].*$/s, "");
+    if (p === "") return null;
+    if (d >= 3) throw new Error("sub-resource nesting too deep");
+    p = decodeURIComponent(p).replaceAll("\\", "/");
+    const relPath = p.startsWith("/") ? p : path.posix.join(dir, p);
+    if (++st.n > 256) throw new Error("too many local sub-resources");
+    const full = safeResolve(snapshotDir, relPath);
+    if (!full || !fs.existsSync(full)) throw new Error("local sub-resource missing");
+    const text = readBoundedUtf8(full);
+    if (badEncoding(text)) throw new Error("unsupported encoding");
+    st.bytes += text.length;
+    if (st.bytes > MAX_FILE_BYTES) throw new Error("local sub-resources exceed the size limit");
+    return { text, relPath: normalizePosixRel(relPath) };
+  };
+  const css = (text, dir, d) => {
+    for (const imp of cssImports(text)) {
+      const r = read(imp, dir, d);
+      if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), d + 1))) return true;
+    }
+    return false;
+  };
+  for (const t of tokenizeHtml(html)) {
+    if (t.close) continue;
+    const attr = (nm) => { const a = t.attrs.find((x) => x[0] === nm); return a && a[1] !== null ? decodeEnt(a[1]) : null; };
+    if (t.name === "base" && attr("href") !== null) return true;
+    if (t.name === "style") {
+      if (css(html.slice(t.end, t.bodyEnd), baseDir, depth)) return true;
+      continue;
+    }
+    const sd = attr("srcdoc");
+    if (sd !== null && (depth >= 3 || localRefsBad(sd, snapshotDir, baseDir, depth + 1, st))) return true;
+    if (t.name === "link" && /(?:^|[\t\n\f\r ])stylesheet(?:$|[\t\n\f\r ])/i.test(attr("rel") ?? "") && attr("href") !== null) {
+      const r = read(attr("href"), baseDir, depth);
+      if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), depth + 1))) return true;
+      continue;
+    }
+    const ref = (t.name === "iframe" || t.name === "frame" || t.name === "embed") ? attr("src") : t.name === "object" ? attr("data") : null;
+    if (ref === null) continue;
+    const r = read(ref, baseDir, depth);
+    if (!r) continue;
+    const inl = inlineLocalScripts(r.text, snapshotDir, r.relPath);
+    if (hasExternalRef(inl, depth + 1) || localRefsBad(inl, snapshotDir, path.posix.dirname(r.relPath), depth + 1, st)) return true;
+  }
+  return false;
+}
+
 // User-run code check. Mapping (documented in the OW5 fix report): the user's inputs live under in/ (re-staged by the
 // trusted side); the agent's deliverable tree is everything outside in/. The user's ORIGINAL test files (inputs that
 // match node's test-name patterns) are laid over the deliverable tree at their in/-stripped path and run there, so
@@ -1576,8 +1649,9 @@ function checkWebLoad(template, snapshotDir, env) {
     html = readBoundedUtf8(entry);
     // Local <script src> is inlined (the child has no file access); network or unresolvable sources are left for the child to reject.
     html = inlineLocalScripts(html, snapshotDir, String(template.entryFile ?? "index.html"));
+    if (localRefsBad(html, snapshotDir, path.posix.dirname(String(template.entryFile ?? "index.html")), 0, { n: 0, bytes: 0 })) return fail("page loads a local sub-document or stylesheet that references the network");
   } catch {
-    return fail("entry HTML or a local script source unreadable");
+    return fail("entry HTML, a local script, sub-document or stylesheet unreadable");
   }
   try {
     const out = execFileSync(process.execPath, ["--permission", "--input-type=module", "-e", WEB_LOAD_SCRIPT], {
