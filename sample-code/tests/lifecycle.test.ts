@@ -61,6 +61,9 @@ class FakeSocket extends EventEmitter {
 
 // Fake OpenSandbox: label lookup, deletion and create outcomes are all scripted per test.
 class FakeSandbox implements SandboxClient {
+  provisionAchl(): Promise<RunSandbox> {
+    throw new Error("not used");
+  }
   // Server-side inventory: sandbox id -> run label.
   readonly live = new Map<string, string>();
   readonly creates: string[] = [];

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, UNAUTHORIZED_EVENT, listProviders, login, type Provider } from "./api";
+import { Admin } from "./Admin";
 import { Chat } from "./Chat";
 import { Providers } from "./Providers";
 
-type View = "chat" | "providers";
+type View = "chat" | "providers" | "achl-admin";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -69,9 +70,18 @@ export function App() {
           >
             Providers
           </button>
+          <button
+            type="button"
+            aria-current={view === "achl-admin" ? "page" : undefined}
+            onClick={() => setView("achl-admin")}
+          >
+            ACHL admin
+          </button>
         </nav>
       </header>
-      {view === "chat" ? (
+      {view === "achl-admin" ? (
+        <Admin />
+      ) : view === "chat" ? (
         <Chat
           providers={providers}
           selectedProviderId={selectedProviderId}

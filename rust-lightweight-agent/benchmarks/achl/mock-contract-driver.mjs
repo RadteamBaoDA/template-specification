@@ -158,14 +158,18 @@ function handleLifecycleCase(caseId, input) {
       !Number.isInteger(lease.currentGeneration) ||
       ev.generation !== lease.currentGeneration
     ) {
-      return { ...base, reasonCodes: [Number(ev.generation) < Number(lease.currentGeneration) ? "STALE_GENERATION" : "INVALID_GENERATION"] };
+      // A non-integer is INVALID even when below the lease (same rule as app/achl/receipt.ts fence()).
+      const stale = Number.isInteger(ev.generation) && Number.isInteger(lease.currentGeneration) && ev.generation < lease.currentGeneration;
+      return { ...base, reasonCodes: [stale ? "STALE_GENERATION" : "INVALID_GENERATION"] };
     }
     if (
       !Number.isInteger(ev.epoch) ||
       !Number.isInteger(lease.currentEpoch) ||
       ev.epoch !== lease.currentEpoch
     ) {
-      return { ...base, reasonCodes: [Number(ev.epoch) < Number(lease.currentEpoch) ? "STALE_EPOCH" : "INVALID_EPOCH"] };
+      // A non-integer is INVALID even when below the lease (same rule as app/achl/receipt.ts fence()).
+      const stale = Number.isInteger(ev.epoch) && Number.isInteger(lease.currentEpoch) && ev.epoch < lease.currentEpoch;
+      return { ...base, reasonCodes: [stale ? "STALE_EPOCH" : "INVALID_EPOCH"] };
     }
     if (
       (ev.policyRev !== undefined && ev.policyRev !== lease.policyRev) ||

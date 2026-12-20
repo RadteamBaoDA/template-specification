@@ -79,6 +79,26 @@ services:
       additional_contexts:
         agent-base: "service:agent-base"
 
+  # ACHL sandbox image: the agent base plus the TLS bridge (build-only; scripts/build-image.sh --achl also builds the bench variant).
+  agent-achl:
+    profiles: ["build"]
+    image: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.achl
+      additional_contexts:
+        agent-base: "service:agent-base"
+
+  # ACHL checker image: pinned checks + output scan, no network at run time (build-only).
+  checker:
+    profiles: ["build"]
+    image: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.checker
+      additional_contexts:
+        achl: ../../rust-lightweight-agent/benchmarks/achl
+
   # Live E2E runner. Run with: docker compose --profile e2e run --rm e2e
   # network_mode host = the Docker VM's own network namespace, the same one OpenSandbox publishes sandbox ports in.
   # There 127.0.0.1:<port> reaches sandboxes, the proxy binds the sandbox gateway (bridge sandboxes reach it) and the
@@ -88,11 +108,15 @@ services:
   # image must be trusted. It is operator-side only (preflight docker checks); sandboxes never get it.
   e2e:
     profiles: ["e2e"]
-    image: agent-sample-app:local
+    image: ${APP_IMAGE:-agent-sample-app:local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.e2e
     network_mode: host
+    env_file:
+      # deploy/.env: forwards AGENT_MODELS / AGENT_MODEL_<NAME>_* / ACHL_EDITOR_MODEL / ACHL_BUDGET_USD (dynamic names, so a file, not a list). Values in environment: below win.
+      - path: .env
+        required: false
     depends_on:
       opensandbox-server:
         condition: service_healthy
@@ -118,13 +142,17 @@ services:
   # No docker socket here: the app drives sandboxes only through the OpenSandbox API.
   app:
     profiles: ["app"]
-    image: agent-sample-app:local
+    image: ${APP_IMAGE:-agent-sample-app:local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.e2e
     command: ["npm", "run", "dev"]
     network_mode: host
     restart: "no"
+    env_file:
+      # deploy/.env: forwards AGENT_MODELS / AGENT_MODEL_<NAME>_* / ACHL_EDITOR_MODEL / ACHL_BUDGET_USD (dynamic names, so a file, not a list). Values in environment: below win.
+      - path: .env
+        required: false
     depends_on:
       opensandbox-server:
         condition: service_healthy
@@ -147,12 +175,56 @@ services:
       AGENT_MASTER_KEY_B64: ${AGENT_MASTER_KEY_B64:-}
       AGENT_PROVIDER_ALLOWLIST: ${AGENT_PROVIDER_ALLOWLIST:-}
       AGENT_TRUSTED_LOCAL_URLS: ${AGENT_TRUSTED_LOCAL_URLS:-}
+      # ACHL (README section 11). Off unless ACHL_ENABLED=1; the learner API needs AGENT_LEARNER_TOKEN (>= 32 chars, not the operator token).
+      ACHL_ENABLED: ${ACHL_ENABLED:-0}
+      AGENT_LEARNER_PORT: ${AGENT_LEARNER_PORT:-8789}
+      AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:-}
+      ACHL_THRESHOLD_PROFILE: ${ACHL_THRESHOLD_PROFILE:-local}
+      ACHL_SANDBOX_IMAGE: ${ACHL_SANDBOX_IMAGE:-agent-sample-achl:local}
+      ACHL_CHECKER_IMAGE: ${ACHL_CHECKER_IMAGE:-agent-sample-checker:local}
+      # Checker isolation (README section 11): on a docker user-defined network the server rejects a sandbox networkPolicy, so set
+      # ACHL_CHECKER_NETWORK_POLICY=off there (egress then rests on the host sandbox-firewall; with isolation on, an extra unwrapped probe of the container netns fails the run if the firewall is missing). ACHL_CHECKER_ISOLATION=0 disables the empty namespace.
+      ACHL_CHECKER_NETWORK_POLICY: ${ACHL_CHECKER_NETWORK_POLICY:-deny}
+      ACHL_CHECKER_ISOLATION: ${ACHL_CHECKER_ISOLATION:-1}
     healthcheck:
       # Any HTTP answer counts; the guard accepts Host 127.0.0.1:8787.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(()=>process.exit(0),()=>process.exit(1))"]
       interval: 5s
       timeout: 5s
       retries: 12
+
+  # Scripted local provider for `npm run achl:live -- --local` (TEST DOUBLE, not a model). Host network = the same namespace as the app,
+  # so the app's trusted local URL is http://127.0.0.1:8799/v1 (AGENT_TRUSTED_LOCAL_URLS). Sandboxes never reach it, only the proxy does.
+  scripted-provider:
+    profiles: ["local"]
+    image: ${APP_IMAGE:-agent-sample-app:local}
+    command: ["npx", "tsx", "scripts/scripted-provider-serve.ts"]
+    network_mode: host
+    restart: "no"
+
+  # ACHL learner (Harness² pinned at 6868817 as a library). Talks only to the app's loopback learner API on the shared host
+  # network; no app data volume, no docker socket, no provider keys (its preflight refuses to start with one).
+  #   docker compose --profile learn up -d learner
+  # Build context harness2 = a clone of harness2 at the pinned commit (HARNESS2_DIR, default ../../harness2).
+  learner:
+    profiles: ["learn"]
+    image: achl-learner:local
+    build:
+      context: ../learner
+      additional_contexts:
+        harness2: ${HARNESS2_DIR:-../../harness2}
+    network_mode: host
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp", "/home/learner"]
+    volumes:
+      - learner-data:/data
+    environment:
+      AGENT_LEARNER_URL: http://127.0.0.1:${AGENT_LEARNER_PORT:-8789}
+      AGENT_LEARNER_TOKEN: ${AGENT_LEARNER_TOKEN:-}
+      ACHL_LEARNER_ROOT: /data
 
   # Host access to the management port without exposing it to sandboxes. Chain:
   #   Windows browser -> 127.0.0.1:${AGENT_UI_PORT:-8790} (published by mgmt-gateway, loopback only; 8787 may be taken on the Windows host)
@@ -190,6 +262,7 @@ services:
 volumes:
   opensandbox-state: {}
   app-data: {}
+  learner-data: {}
   mgmt-sock: {}
 
 networks:

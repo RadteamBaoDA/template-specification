@@ -421,3 +421,34 @@ describe.skipIf(!hasOpenssl)("generateRunTls (real openssl)", () => {
     await expect(connect(port, { host: "127.0.0.1", ca: m.ca, servername: "localhost" })).resolves.toBeUndefined();
   });
 });
+
+describe("SandboxClient.provisionAchl", () => {
+  const sig = () => new AbortController().signal;
+  it("makes /achl read-only by mode (agent-owned: execd runs as the image user), keeps the grant in an agent-only dir, starts the bridge as uid 1000", async () => {
+    const { sdk, log } = fakeSdk();
+    const files = [
+      { path: "/achl/assignment.json", data: "{}", mode: 600 },
+      { path: "/achl/package/a/x.md", data: Buffer.from("x"), mode: 600 },
+      { path: "/home/agent/.achl-secret/env.json", data: "{}", mode: 600 },
+      { path: "/workspace/in/a.txt", data: "a", mode: 644 },
+    ];
+    const sb = await makeClient(sdk).provisionAchl("sbx-1", { files, signal: sig() });
+    expect(sb.servername).toBe("203.0.113.7");
+    expect(log.files.find((f) => f.path === "/achl/package/a/x.md")).toMatchObject({ mode: 444, owner: "agent" });
+    expect(log.files.find((f) => f.path === "/achl/assignment.json")).toMatchObject({ mode: 444, owner: "agent" });
+    expect(log.files.find((f) => f.path === "/home/agent/.achl-secret/env.json")).toMatchObject({ mode: 600, owner: "agent" });
+    for (const d of ["/achl", "/achl/package", "/achl/package/a"]) expect(log.dirs.find((x) => x.path === d)).toMatchObject({ owner: "agent", mode: 755 });
+    expect(log.dirs.find((x) => x.path === "/home/agent/.achl-secret")).toMatchObject({ owner: "agent", mode: 700 });
+    const start = log.runs.find((r) => r.cmd[0] === "python3")!;
+    expect(start.cmd[1]).toBe("/opt/achl/achl-bridge.py");
+    expect(start.opts).toMatchObject({ background: true, uid: 1000 });
+    expect(log.runs.some((r) => r.cmd[0] === "rust-lightweight-agent")).toBe(false);
+  });
+
+  it("rejects relative, traversing or out-of-prefix file paths", async () => {
+    const { sdk } = fakeSdk();
+    const run = (path: string) => makeClient(sdk).provisionAchl("sbx-1", { files: [{ path, data: "x", mode: 600 }], signal: sig() });
+    await expect(run("/achl/../etc/x")).rejects.toThrow(/normalized/);
+    for (const p of ["/etc/cron.d/x", "/opt/achl/achl-bridge.py", "/achlx/a", "/home/agent/.bashrc", "/tmp/x"]) await expect(run(p)).rejects.toThrow(/not allowed/);
+  });
+});

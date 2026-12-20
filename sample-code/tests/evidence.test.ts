@@ -23,6 +23,14 @@ it("requires distinct, cleaned runs for every local model task", () => {
   expect(verifyEvidence(rows, rows.length, true)).not.toEqual([]);
 });
 
+it("counts extra scenarios in the required set and the provider-call floor", () => {
+  const extra: [string, string][] = [["Verified text: <b>x</b>", "completed"]];
+  const withExtra = [...sessions, { id: "8", sandboxId: "sandbox-8", prompt: extra[0]![0], status: "completed", outcome: "completed", cleanup: "done", remainingSandboxes: [] }];
+  expect(verifyEvidence(withExtra, 12, false, false, extra)).toEqual([]);
+  expect(verifyEvidence(sessions, 12, false, false, extra)).toEqual(["Missing scenarios: 1"]); // extra never ran
+  expect(verifyEvidence(withExtra, 11, false, false, extra)).not.toEqual([]); // floor rises with the extra scenario
+});
+
 it.each([
   {cleanup: null}, {cleanup: "pending"}, {status: "running"}, {outcome: "failed"},
   {sandboxId: null}, {sandboxId: "sandbox-1"}, {remainingSandboxes: ["leak"]},

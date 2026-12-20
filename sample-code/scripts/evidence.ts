@@ -25,8 +25,8 @@ const scenarios = [
   ["Truncated reply", "failed"],
 ];
 
-export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number, live = false, model = false): string[] {
-  const expected = model ? modelCases.map(task => [task.prompt, "completed"]) : scenarios.slice();
+export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number, live = false, model = false, extra: [string, string][] = []): string[] {
+  const expected = model ? modelCases.map(task => [task.prompt, "completed"]) : [...scenarios, ...extra];
   if (live && !model) for (const task of adaptiveCases) expected.push([task.prompt, "completed"]);
   const errors: string[] = [];
   const ids = new Set<string>();
@@ -42,7 +42,7 @@ export function verifyEvidence(sessions: SessionEvidence[], providerRequests: nu
   }
   if (expected.length) errors.push("Missing scenarios: " + expected.length);
   // One call per prompt, plus the second model call after each successful tool call.
-  const minimum = model ? modelCases.length : scenarios.length + 3 + (live ? 3 * adaptiveCases.length : 0);
+  const minimum = model ? modelCases.length : scenarios.length + extra.length + 3 + (live ? 3 * adaptiveCases.length : 0);
   if (providerRequests < minimum) errors.push("Missing provider calls");
   return errors;
 }

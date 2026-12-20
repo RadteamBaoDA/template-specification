@@ -1,0 +1,14 @@
+[project]
+name = "achl-learner"
+version = "0.1.0"
+description = "ACHL learner service driving unmodified Harness² (pinned 6868817)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "harness2 @ git+https://github.com/google-research/harness2@6868817518876de8fd170c6a8354daca273b6191",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["achl_learner"]

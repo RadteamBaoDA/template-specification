@@ -37,6 +37,13 @@ export function makeFixture(): Fixture {
     openSandboxProtocol: "http",
     sandboxImage: "agent-sample-rust:local",
     proxyPublicUrl: "http://host.docker.internal:8788/v1",
+    achlEnabled: false,
+    learnerPort: 0,
+    learnerToken: null,
+    thresholdProfile: "local",
+    achlImage: "agent-sample-achl:local",
+    checkerImage: "agent-sample-checker:local",
+    dataDir: dir,
   };
   const app = createApp(settings);
   const store = app.locals.store as ProviderStore;

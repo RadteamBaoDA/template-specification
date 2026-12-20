@@ -83,4 +83,20 @@ describe("live-sandbox launcher boundary", () => {
       expect(result.stderr).toMatch(/dist/i);
     }
   }, 90_000);
+
+  it("--model needs --live-sandbox, and an unknown model is refused before anything starts", async () => {
+    const env = {
+      AGENT_MODELS: "local",
+      AGENT_MODEL_LOCAL_KIND: "local",
+      AGENT_MODEL_LOCAL_BASE_URL: "http://127.0.0.1:9/v1",
+      AGENT_MODEL_LOCAL_MODEL: "m",
+    };
+    const noLive = await runLauncher(["--model", "local"], env, 30_000);
+    expect(noLive.exitCode).not.toBe(0);
+    expect(noLive.stderr).toMatch(/--live-sandbox/);
+    const unknown = await runLauncher(["--live-sandbox", "--model", "nope"], env, 30_000);
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.stderr).toMatch(/unknown model nope.*local/);
+    expect(unknown.stdout).not.toMatch(/preflight/i);
+  }, 90_000);
 });

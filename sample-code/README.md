@@ -250,3 +250,117 @@ Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonze
 - **Compose stack** and the port-8080 endpoint shape were verified on Docker Desktop only.
 - **Images**: `agent-sample-rust:local` is built and used by the live run. `agent-sample-bench:local` builds but no bench task was run in it.
 - **Benchmark (FR-E2E-02 to FR-E2E-04)** remains open for official runs. See the [Rust evaluation report](../rust-lightweight-agent/docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md) for paired synthetic trials and a separate local Harvey LAB diagnostic.
+
+## 11. ACHL: verified runs and the learning service
+
+ACHL adds a *verified run* mode to the chat (a template, input files, mechanical checks, a scanned output) and a learner that studies recurring check failures and proposes releases. It is off unless `ACHL_ENABLED=1`. Design: `docs/superpowers/specs/2026-12-19-achl-learning-service-design.md`; criterion map and evidence: `docs/achl-ac-map.md`.
+
+**Every release is `internal_only`. No official score is claimed.** Official L3 suites (JobBench, LAB, WorkBuddy) are out of scope for the sample (D-8) and are recorded as `UNSUPPORTED_DOMAIN`. The only agent runtime is the Rust lightweight agent; every model call (solver and editor; selection runs through the editor session) goes through `app/proxy.ts` using a `providers` row, so no other runtime, endpoint or provider key exists in the stack.
+
+### Build the images
+
+```bash
+scripts/build-image.sh --achl          # base + bench + the ACHL bridge layer: agent-sample-achl:local, agent-sample-achl-bench:local
+docker build -f deploy/Dockerfile.checker -t agent-sample-checker:local \
+  --build-context achl=../rust-lightweight-agent/benchmarks/achl .      # checker (run from sample-code/)
+# learner (Harness² pinned at 6868817, installed from a clean `git archive` of the pin):
+OPEN_SANDBOX_API_KEY=x AGENT_LEARNER_TOKEN=<32+ chars> HARNESS2_DIR=<absolute path to the harness2 clone, checked out at 6868817> \
+  docker compose -f deploy/docker-compose.yml --profile learn build learner
+```
+
+Compose has the same targets as `--profile build` services `agent-achl` and `checker`. The learner service (profile `learn`) runs on the host network, mounts only `learner-data:/data`, holds no docker socket, no app data volume and no provider key (its preflight refuses to start if one is set).
+
+### Enable it
+
+1. Set `OPEN_SANDBOX_API_KEY` (compose refuses to interpolate any service without it, so every `docker compose` command below needs it), `ACHL_ENABLED=1`, `AGENT_LEARNER_TOKEN` (at least 32 characters, different from `AGENT_OPERATOR_TOKEN`) and, optionally, `AGENT_LEARNER_PORT`, `ACHL_THRESHOLD_PROFILE`, `ACHL_SANDBOX_IMAGE`, `ACHL_CHECKER_IMAGE` (see `.env.example`). Start `app`, then `docker compose --profile learn up -d learner`. A relative `HARNESS2_DIR` resolves against `deploy/`, and the clone must be checked out at the pin.
+2. **Provider, route and price (no SQL).** Add one provider in the UI (note its id). Qualify it as the solver and price it, as an operator or approver (`$T` is the operator token, `$B` the management URL):
+   `curl -X PUT $B/api/achl/admin/routes/<providerId> -H "Authorization: Bearer $T" -H 'content-type: application/json' -d '{"qualified": true, "inputUsdPerMtok": 3, "outputUsdPerMtok": 15}'`
+   The prices are USD per million tokens; without them every charge is unknown and the next request answers `402`. Each qualified route is a pinned solver profile `<providerId>/<modelId>@<routeRevision>` with its own cells and its own baseline; several providers may be qualified, and a cell's studies run on its own profile. Omitted fields keep their stored value; changing capabilities, region, `localOnly` or a price opens a new route revision (a new profile, new cells, fresh learning), while a pure `qualified` toggle edits in place. With no qualified route nothing is seeded for learning, and an un-qualified or revised route's old cells get no new studies (`412 solver_unpinned` on a stray rollout). A price change also ends in-flight runs bound to the old revision. Editing a provider's model after qualification un-qualifies that profile until the next `PUT` opens a new revision. Cells created before this change (profile `production`) are kept for audit but are no longer served or studied; each qualified route starts from a fresh baseline on the next boot or qualifying `PUT`. `GET /api/achl/admin/routes` lists the rows. Both calls are audited.
+3. **Editor role and budget (ACHL Q-1).** Studies spend money, so nothing paid runs until both are set by the operator:
+   `PUT /api/achl/admin/roles/editor` with `{"providerId": "<id>"}` and `PUT /api/achl/admin/budget` with `{"limitUsd": 5}`. Without a budget a study is refused (`402`). An unknown charge (usage the provider did not report) blocks further paid work until reconciled: `GET /api/achl/admin/budget` lists the studies that hold one, and `POST /api/achl/admin/studies/<id>/reconcile` with `{"usd": 0.5}` (the real cost, or `null` to write it off) clears it. Every call is audited. Other operator calls: `POST /api/achl/admin/items/<id>/revoke` (revokes a catalog item, suspends its releases and reverts any deployment that served them) and `POST /api/achl/admin/cells/<cell>/resume` (restarts a paused canary).
+4. With the app running, `npm run achl:traffic` posts fixture tasks as `synthetic_traffic` runs (labelled apart from user runs in the admin cells view). With the app stopped, `npm run achl:sweep` runs each family's stable release over its approved dev fixtures as origin `sweep` (it starts its own proxy so sandboxes can reach it, and refuses with exit 1 while an app listens on the management or proxy port, because a second stack on the same DB would interrupt the live app's runs and release its learning slot: under compose run `docker compose stop app`, then `docker compose run --rm app npm run achl:sweep`). `npm run achl:live` is the live gate; it exits 2 with `BLOCKED on Q-1` while a precondition is missing (a missing price on the qualified route included). `npm run achl:live -- --local` makes it runnable without a real provider, see the next section.
+
+### Run the live loop locally (no real model)
+
+`--local` seeds the scripted local provider (`tests/scripted-provider.ts`, a test double, never a model) as the sole qualified route priced 3 / 15 USD per Mtok, assigns it the editor role and sets a 1 USD budget (`ACHL_LOCAL_BUDGET_USD`), then runs every step. It needs the local threshold profile and a running stack. On Docker Desktop (all commands from `deploy/`, `deploy/.env` as in section 5 plus the values below):
+
+```bash
+# .env: ACHL_ENABLED=1  ACHL_THRESHOLD_PROFILE=local  AGENT_OPERATOR_TOKEN  AGENT_MASTER_KEY_B64  AGENT_LEARNER_TOKEN (>= 32 chars)
+#       AGENT_TRUSTED_LOCAL_URLS=http://127.0.0.1:8799/v1  ACHL_CHECKER_NETWORK_POLICY=off   (user-defined docker network: see below)
+#       APP_IMAGE / ACHL_SANDBOX_IMAGE / ACHL_CHECKER_IMAGE to use images you built under other tags
+docker compose --profile build build agent-achl checker && docker compose --profile e2e build e2e
+docker compose --profile app --profile learn --profile local up -d app learner scripted-provider
+docker compose --profile app exec -T app npx tsx scripts/achl-live-loop.ts --local     # ~15 minutes, prints PASS/FAIL per step
+```
+
+The scripted provider answers the office family deterministically: it reads `source-sheets.json` and writes `workbook.json`, counting the derived Summary tab as a source (an `OFFICE_COVERAGE` failure) unless the system prompt carries the `workbook-reconcile` skill text. So the baseline fails, the `single_workflow` arm swaps in the approved alternate skill, and the candidate passes. The other families only reach a receipt (`CHECK_UNAVAILABLE` or failed checks). Step 7 (editor R2 candidate) runs only when the cheap arm fails, so this loop does not exercise the editor. `--local` refuses (exit 1, nothing written) when a qualified route other than the scripted provider, another editor role or a different budget already exists, and it pins the loop to the scripted provider. Stop with `docker compose --profile app --profile learn --profile local down -v`: `-v` drops `app-data`, so the scripted route is not left qualified on a stack you later point at a real provider.
+
+### Checker isolation (execd)
+
+Inside every sandbox OpenSandbox runs execd on `127.0.0.1:44772`, unauthenticated. Verified live: uid 1000 in the checker sandbox can connect to it, which would let checked code act as root in the checker. The checker therefore runs the probe and the pinned checks as uid 1000 in their own user + network namespace (`deploy/checker/netns-exec.sh`: `setpriv --reuid=1000 unshare -Urn`, loopback only, no capabilities, `no_new_privs`); the sandbox is created with the server extension `bootstrap.execd.isolation`, which removes the container's seccomp/apparmor confinement and adds `SYS_ADMIN` so uid 1000 may create that namespace (the checker's root only runs our `run-checks.mjs`). Because that leaves nested user namespaces creatable, the wrapper installs a seccomp filter before dropping capabilities (`unshare`/`setns`/`mount`/... and `clone` with `CLONE_NEWUSER` get EPERM, `clone3` gets ENOSYS so libc falls back to `clone`; any failure there fails closed, an unknown CPU architecture too), runs from `/` with `python3 -I -S` and absolute tool paths (the cwd holds the untrusted snapshot), and the archive scan runs through the same wrapper as uid 1001. With isolation on, the probe also runs unwrapped as uid 1000 in the container's own network namespace against the egress targets and must report `blocked`, so a missing host firewall cannot go unnoticed when `ACHL_CHECKER_NETWORK_POLICY=off`. Isolation defaults to on everywhere. The probe still fails closed: if execd is reachable from where the checks run, no file is written and no check runs. `ACHL_CHECKER_ISOLATION=0` disables the namespace (then a reachable execd blocks every run). `ACHL_CHECKER_NETWORK_POLICY=off` omits the sandbox `networkPolicy`, which the server rejects on a docker user-defined network such as `agent-sample-sandbox`. Re-check on a live stack (compose network namespace): `docker compose --profile e2e run --rm --entrypoint npx e2e tsx scripts/checker-live.ts` prints PASS/FAIL for the positive control (reachable without the wrapper), the blocked probe through the wrapper, the nested-userns, planted-`socket.py` and thread-spawn checks (D0-D3b; a D1 PASS requires the `inside` marker, so a wrapper that merely exits 1 shows FAIL) and a full checker run.
+
+**Residual (owner open point).** The ACHL sandbox image runs execd as the image user `agent` (uid 1000), the same uid as the agent, so execd (unauthenticated, 127.0.0.1) is reachable from agent tools: `/achl` (created at build time, agent-owned, files mode 444) is not a boundary against the agent inside its own run. The container boundary (dropped capabilities, `no_new_privs`, default seccomp, no isolation extension for solver sandboxes) still holds; verdicts come from the separate checker sandbox. An execd auth option on the docker runtime would close this.
+
+### Threshold profiles
+
+| | `production` | `local` (default) |
+|---|---|---|
+| Trigger window | 7 complete UTC days | same |
+| Eligible runs / failures / rate | 100 / 10 / 5 % | 10 / 3 / 5 % |
+| Canary stages | 5 → 20 → 50 → 100 %, each at least 24 h and 100 runs per arm | same stages, at least 10 minutes and 10 runs per arm |
+
+A deployment keeps the profile it was created with; changing `ACHL_THRESHOLD_PROFILE` later does not rewrite it. Local-profile results are never production evidence.
+
+### Emergency switch
+
+`ACHL_ENABLED=0` at boot opens the database read-only: receipts and the audit stay readable through the admin API, and no writer starts (no seed, rollout, projector, retention, one-shot, learner API). At runtime `POST /api/achl/admin/emergency` with `{"enabled": false}` revokes ACHL grants, frees the learning slot, ends live studies and stops new runs; the switch survives a restart.
+
+### Checker: what the pinned checks guarantee
+
+`checks.mjs` is a public smoke gate. `web.action` evaluates the page in a vm context built from a null-prototype sandbox with code generation off, under the Node permission model; only primitives leave it, and element state sits in closure storage behind non-configurable accessors with the prototypes frozen. `code.tests` runs the public test file with `--test-isolation=none` after a trusted preload that freezes `node:assert` and `node:test`, and reads its verdict only from the reporter destination file (an early `process.exit` that happens before the reporter writes its summary leaves no summary and fails; skipped/todo tests do not count; `minTests` sets the floor). The reporter file is writable by snapshot code, so code that writes a passing summary there and then exits still gets a pass; the layers stop accidental or naive early exits, not a deliberate forge. **Residual limit:** the snapshot's own code runs in the same process as its assertions, so a deliberately adversarial deliverable can still game in-process checks in ways not listed here. Do not base a promotion decision on `code.tests` alone.
+
+### Output scan: measured quality
+
+The checker scans every output for secrets (detect-secrets, pinned entropy limits `base64_limit=4.5`, `hex_limit=3.0`) and PII (9 rules × en, vi, ja). Measured on the generated corpus (seed 20261219, `deploy/checker/scan-corpus/gen_corpus.py --report`, Task 9):
+
+- PII recall 1.0000 (200/200) for each rule × language; precision against 600 hard negatives 1.0000 (0 false positives per rule).
+- Secret recall 160/160; entropy grid 150/150 recall with 0/300 code-negative false positives.
+- Known false positives, fail-closed on purpose: **checksum-only rules** (they cannot tell a number from a random one that passes the checksum). Epoch-millisecond timestamps pass the Luhn check about 9.8 % of the time (`credit_card`), and arbitrary 12-digit IDs pass the My Number check about 10.2 % of the time (`jp_my_number`). Such files show as `pii_warn` and download after the user confirms. Hex hashes (sha1, sha256) look like random hex secrets and are blocked (`secret_blocked`) until an admin releases the file (`POST /api/achl/admin/files/:id/release`).
+
+### Known limits
+
+- The proxy adds `stream_options.include_usage` to streamed requests so cost can be reconciled. A strict provider may answer `400` to that field; no usage then means an unknown charge, which holds promotion. Do not use such a provider as the solver without a route fix.
+- Live OpenSandbox, a funded provider with a qualified, priced route (step 2), the editor role and a budget are required for the live loop; this repository's `docs/achl-ac-map.md` records it as blocked until they exist.
+- Run the learner tests in its container: `docker compose --profile learn run --rm --entrypoint python learner -m pytest -q /app/tests` (the image entrypoint is the worker).
+
+## 12. Env-seeded models (3 models: frontier and local) and per-model e2e
+
+Env only **seeds** the database at boot (`app/env-models.ts`, `app/env-seed.ts`); at runtime every model call reads the `providers` row. Put the variables from `.env.example` in `.env`:
+
+| Variable (`<NAME>` = upper-cased name, `-` becomes `_`) | Rule |
+|---|---|
+| `AGENT_MODELS` | comma list, order = e2e order, `[a-z0-9_-]`, at most 8 |
+| `AGENT_MODEL_<NAME>_KIND` | `frontier` or `local` |
+| `AGENT_MODEL_<NAME>_BASE_URL` | frontier: `https` (added to the provider allowlist automatically). local: `http` or `https` on a loopback or private host only (127/8, 10/8, 172.16/12, 192.168/16, `::1`, `localhost`, `host.docker.internal`; hostnames are not resolved), added to the trusted local URLs |
+| `AGENT_MODEL_<NAME>_MODEL`, `_API_KEY` | model id; key required for frontier, optional for local |
+| `AGENT_MODEL_<NAME>_PRICE_IN_USD_PER_MTOK`, `_OUT_` | required for frontier; local defaults to 0 |
+| `ACHL_EDITOR_MODEL` | name that takes the editor role |
+| `ACHL_BUDGET_USD` | total learning spend ceiling in USD (not a daily budget; spend is summed over all time), 0 to 1000000 |
+
+A bad value stops the boot with a message naming the variable (never the value). Seeding is idempotent: the provider is upserted by name (key encrypted with the master key), and its route goes through the same code as `PUT /api/achl/admin/routes/:providerId` (frontier: region `remote`, `localOnly` 0; local: region `local`, `localOnly` 1), so a changed price opens a new route revision. A model removed from env stays in the database (one log line says it is no longer env-managed). A provider created in the UI under the same name is never overwritten: the boot fails with a clear error until one of them is renamed. Routes, the editor role and the budget are seeded only with `ACHL_ENABLED=1`. **Seed rule:** env seeds a value only when the database has none or when the env value changed since the last seed (a non-secret hash in `achl_meta`); a restart never undoes an admin's un-qualification, budget cut or role change. Seeds are audited with actor `env-seed`. Env-managed providers are read-only in the UI/API (`409 env_managed` on PATCH/DELETE): change them in env. Frontier URLs must be public hosts; URLs are stored in normalised form (origin + path, no trailing slash). Compose forwards `deploy/.env` (`env_file`, long `path`/`required` syntax: **Docker Compose >= 2.24.0** required) to the `app` and `e2e` services, so the variables above reach them:
+
+```bash
+# from deploy/
+docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --model frontier
+docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --all-models
+docker compose --profile app exec app npx tsx scripts/achl-live-loop.ts --model frontier
+```
+
+Each per-model e2e passes only when the run completed, sandbox cleanup is confirmed and the proxy recorded token usage for the run; it writes `reports/e2e-models-<ts>/models.json` (name, kind, status, error; no URL or key).
+
+Per-model runs (the owner runs them; nothing here starts a model call by itself):
+
+- `npm run e2e -- --live-sandbox --model <name>`: an isolated instance seeded with that one model, one real chat run on its provider row, then the sandbox cleanup check. The scripted Playwright scenarios are not run (they assert scripted-provider output).
+- `npm run e2e -- --live-sandbox --all-models`: the same for every model in `AGENT_MODELS` order; prints `PASS|FAIL <name> (<kind>)` per model and a summary; exit 1 if any fails.
+- `npm run achl:live -- --model <name>`: the live loop with that model's priced route as the solver and `ACHL_EDITOR_MODEL` as editor; run it in the environment of the running app (same `AGENT_MODELS`). A missing precondition is `BLOCKED on Q-1: ...`, exit 2.
+- `npm run e2e` without flags is unchanged (test doubles).

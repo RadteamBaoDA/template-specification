@@ -1,3 +1,5 @@
+import { dirname } from "node:path";
+import { parseEnvModels, type EnvModelConfig } from "./env-models.js";
 import { splitHostPort } from "./sandbox.js";
 
 export interface Settings {
@@ -17,6 +19,21 @@ export interface Settings {
   sandboxImage: string;
   // URL the sandbox uses to reach the model proxy on the host.
   proxyPublicUrl: string;
+  achlEnabled: boolean;
+  learnerPort: number;
+  // Service token for the internal learner API; distinct from the operator token. Null when unset.
+  learnerToken: string | null;
+  thresholdProfile: "production" | "local";
+  achlImage: string;
+  checkerImage: string;
+  /** ACHL_CHECKER_NETWORK_POLICY=off omits the sandbox networkPolicy (docker user-defined network rejects it). */
+  checkerNetworkPolicy?: boolean;
+  /** ACHL_CHECKER_ISOLATION=0 disables the empty network namespace for the checks (then execd reachable from uid 1000 fails closed). */
+  checkerIsolation?: boolean;
+  /** Models seeded into the DB at boot (AGENT_MODELS). Their endpoints are already in the two URL lists above. */
+  envModels?: EnvModelConfig;
+  // Directory holding dbPath; ACHL artefacts live beside the database.
+  dataDir: string;
 }
 
 export const DEFAULT_SANDBOX_IMAGE = "agent-sample-rust:local";
@@ -88,6 +105,12 @@ export function proxyPortFor(env: NodeJS.ProcessEnv): number | null {
   return Number(url.port || (url.protocol === "https:" ? 443 : 80));
 }
 
+function flag(value: string | undefined, name: string): boolean {
+  if (value === undefined || value === "" || value === "0" || value === "false") return false;
+  if (value === "1" || value === "true") return true;
+  throw new Error(`${name} must be 0, 1, true or false`);
+}
+
 // Reads operator settings from the environment. Secrets are never logged or echoed.
 export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   const operatorToken = env.AGENT_OPERATOR_TOKEN ?? "";
@@ -113,12 +136,26 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   const sandbox = resolveOpenSandbox(env);
   const proxyPort = port("AGENT_PROXY_PORT", 8788);
 
+  const learnerToken = env.AGENT_LEARNER_TOKEN || null;
+  if (learnerToken !== null) {
+    if (learnerToken.length < 32) throw new Error("AGENT_LEARNER_TOKEN must be at least 32 characters");
+    if (learnerToken === operatorToken) throw new Error("AGENT_LEARNER_TOKEN must differ from AGENT_OPERATOR_TOKEN");
+  }
+  const thresholdProfile = env.ACHL_THRESHOLD_PROFILE || "local";
+  if (thresholdProfile !== "production" && thresholdProfile !== "local") throw new Error("ACHL_THRESHOLD_PROFILE must be production or local");
+  const dbPath = env.AGENT_DB_PATH ?? "./data/agent.sqlite";
+  // Env models extend the allowlists automatically: https frontier endpoints and private local endpoints, exactly as written.
+  const envModels = parseEnvModels(env);
+  const allowedBaseUrls = list(env.AGENT_PROVIDER_ALLOWLIST);
+  const trustedLocalUrls = list(env.AGENT_TRUSTED_LOCAL_URLS);
+  for (const m of envModels.models) (m.kind === "frontier" ? allowedBaseUrls : trustedLocalUrls).push(m.baseUrl);
+
   return {
     operatorToken,
     masterKey,
-    dbPath: env.AGENT_DB_PATH ?? "./data/agent.sqlite",
-    allowedBaseUrls: list(env.AGENT_PROVIDER_ALLOWLIST),
-    trustedLocalUrls: list(env.AGENT_TRUSTED_LOCAL_URLS),
+    dbPath,
+    allowedBaseUrls,
+    trustedLocalUrls,
     proxyHost: env.AGENT_PROXY_HOST ?? "127.0.0.1",
     proxyPort,
     mgmtPort: port("AGENT_MGMT_PORT", 8787),
@@ -128,5 +165,15 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     openSandboxProtocol: sandbox.protocol,
     sandboxImage: sandbox.image,
     proxyPublicUrl: env.AGENT_PROXY_PUBLIC_URL || `http://host.docker.internal:${proxyPort}/v1`,
+    achlEnabled: flag(env.ACHL_ENABLED, "ACHL_ENABLED"),
+    learnerPort: port("AGENT_LEARNER_PORT", 8789),
+    learnerToken,
+    thresholdProfile,
+    achlImage: env.ACHL_SANDBOX_IMAGE || "agent-sample-achl:local",
+    checkerImage: env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local",
+    checkerNetworkPolicy: env.ACHL_CHECKER_NETWORK_POLICY !== "off",
+    checkerIsolation: env.ACHL_CHECKER_ISOLATION !== "0",
+    envModels,
+    dataDir: dirname(dbPath),
   };
 }

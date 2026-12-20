@@ -6,6 +6,16 @@ const base = {
   AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
 };
 
+describe("checker flags (M-2)", () => {
+  it("isolation defaults on, off only for ACHL_CHECKER_ISOLATION=0; network policy deny unless exactly off", () => {
+    expect(loadSettings(base)).toMatchObject({ checkerIsolation: true, checkerNetworkPolicy: true });
+    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "1" }).checkerIsolation).toBe(true);
+    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "0" }).checkerIsolation).toBe(false);
+    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "off" }).checkerNetworkPolicy).toBe(false);
+    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "deny" }).checkerNetworkPolicy).toBe(true);
+  });
+});
+
 describe("loadSettings OpenSandbox defaults (M1)", () => {
   it("defaults domain, protocol, image and proxy public URL in one place", () => {
     const s = loadSettings(base);
@@ -78,5 +88,45 @@ describe("proxyPortFor (M3): the proxy listener must match the URL the sandbox i
     expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "https://proxy.example/v1" })).toBe(443);
     expect(proxyPortFor({ AGENT_PROXY_PUBLIC_URL: "http://proxy.example/v1" })).toBe(80);
     expect(proxyPortFor({})).toBeNull();
+  });
+});
+
+describe("ACHL settings", () => {
+  it("defaults: disabled, port 8789, no learner token, local profile, default images, dataDir from dbPath", () => {
+    const s = loadSettings({ ...base, AGENT_DB_PATH: "/var/lib/agent/agent.sqlite" });
+    expect(s).toMatchObject({
+      achlEnabled: false,
+      learnerPort: 8789,
+      learnerToken: null,
+      thresholdProfile: "local",
+      achlImage: "agent-sample-achl:local",
+      checkerImage: "agent-sample-checker:local",
+      dataDir: "/var/lib/agent",
+    });
+  });
+
+  it("reads ACHL_ENABLED, AGENT_LEARNER_PORT, ACHL_THRESHOLD_PROFILE and the image overrides", () => {
+    const s = loadSettings({
+      ...base,
+      ACHL_ENABLED: "1",
+      AGENT_LEARNER_PORT: "9001",
+      ACHL_THRESHOLD_PROFILE: "production",
+      ACHL_SANDBOX_IMAGE: "img:a",
+      ACHL_CHECKER_IMAGE: "img:b",
+    });
+    expect(s).toMatchObject({ achlEnabled: true, learnerPort: 9001, thresholdProfile: "production", achlImage: "img:a", checkerImage: "img:b" });
+    expect(() => loadSettings({ ...base, ACHL_THRESHOLD_PROFILE: "staging" })).toThrow(/ACHL_THRESHOLD_PROFILE/);
+    expect(() => loadSettings({ ...base, ACHL_ENABLED: "yes" })).toThrow(/ACHL_ENABLED/);
+  });
+
+  it("rejects a learner token shorter than 32 characters or equal to the operator token, without echoing it", () => {
+    expect(loadSettings({ ...base, AGENT_LEARNER_TOKEN: "y".repeat(32) }).learnerToken).toBe("y".repeat(32));
+    expect(() => loadSettings({ ...base, AGENT_LEARNER_TOKEN: "short-token" })).toThrow(/AGENT_LEARNER_TOKEN/);
+    expect(() => loadSettings({ ...base, AGENT_LEARNER_TOKEN: base.AGENT_OPERATOR_TOKEN })).toThrow(/AGENT_LEARNER_TOKEN/);
+    try {
+      loadSettings({ ...base, AGENT_LEARNER_TOKEN: "short-token" });
+    } catch (e) {
+      expect((e as Error).message).not.toContain("short-token");
+    }
   });
 });

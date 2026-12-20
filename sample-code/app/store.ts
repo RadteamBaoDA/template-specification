@@ -20,6 +20,7 @@ export interface PublicProvider {
   baseUrl: string;
   model: string;
   hasKey: boolean;
+  envManaged: boolean; // seeded from AGENT_MODELS: the UI must not edit or delete it
 }
 
 // Internal use only (proxy). Never returned by any management route.
@@ -46,6 +47,7 @@ interface ProviderRow {
   api_key_iv: Uint8Array | null;
   api_key_tag: Uint8Array | null;
   api_key_ct: Uint8Array | null;
+  env_managed: number;
 }
 
 const SCHEMA = `
@@ -130,6 +132,8 @@ export interface SessionRecord {
   createRequestedAt: number | null;
   createdAt: number;
   finishedAt: number | null;
+  profile: "chat" | "achl";
+  achlRunId: string | null;
 }
 
 export interface StoredEvent {
@@ -153,6 +157,8 @@ interface SessionRow {
   create_requested_at: number | null;
   created_at: number;
   finished_at: number | null;
+  profile: "chat" | "achl" | null;
+  achl_run_id: string | null;
 }
 
 export class ProviderStore {
@@ -165,6 +171,7 @@ export class ProviderStore {
   ) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout=5000"); // the file is shared with the ACHL connection
     this.db.exec(SCHEMA);
     this.migrate();
   }
@@ -172,12 +179,24 @@ export class ProviderStore {
   // Additive, versioned: columns added after v1 are created only when missing; then user_version advances.
   private migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version >= 3) return;
-    this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
-    this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
-    this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
-    this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
-    this.db.exec("PRAGMA user_version = 3");
+    if (version < 3) {
+      this.addColumnIfMissing("sessions", "create_requested_at", "INTEGER");
+      this.addColumnIfMissing("pending_interactions", "multi_select", "INTEGER NOT NULL DEFAULT 0");
+      this.addColumnIfMissing("pending_interactions", "allow_free_text", "INTEGER NOT NULL DEFAULT 0");
+      this.addColumnIfMissing("sessions", "cleanup_reason", "TEXT");
+      this.db.exec("PRAGMA user_version = 3");
+    }
+    // v4: existing rows get the DEFAULT 'chat' when the column is added; ACHL run link stays NULL.
+    if (version < 4) {
+      this.addColumnIfMissing("sessions", "profile", "TEXT DEFAULT 'chat'");
+      this.addColumnIfMissing("sessions", "achl_run_id", "TEXT");
+      this.db.exec("PRAGMA user_version = 4");
+    }
+    // v5: providers seeded from AGENT_MODELS are env-managed; a UI-created provider with the same name is never overwritten.
+    if (version < 5) {
+      this.addColumnIfMissing("providers", "env_managed", "INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("PRAGMA user_version = 5");
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -187,6 +206,12 @@ export class ProviderStore {
 
   close(): void {
     this.db.close();
+  }
+
+  // Marks an existing session as an ACHL run; the slot, events and SSE are reused as-is.
+  setAchlRun(sessionId: string, achlRunId: string): void {
+    const r = this.db.prepare("UPDATE sessions SET profile = 'achl', achl_run_id = ? WHERE id = ?").run(achlRunId, sessionId);
+    if (r.changes === 0) throw new ApiError(404, "session_not_found");
   }
 
   listPublic(): PublicProvider[] {
@@ -208,9 +233,46 @@ export class ProviderStore {
     });
   }
 
+  /** Boot seeding of an AGENT_MODELS entry: insert, or refresh a provider that an earlier boot created. Refuses a provider made any other way. */
+  upsertEnvProvider(input: { name: string; baseUrl: string; model: string; apiKey: string | null }): string {
+    return this.tx(() => {
+      const cur = this.db.prepare("SELECT id, env_managed FROM providers WHERE name = ?").get(input.name) as { id: string; env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${input.name}: a provider with this name already exists and is not env-managed; rename one of them`);
+      const id = cur?.id ?? randomUUID();
+      const enc = input.apiKey === null ? null : this.encrypt(input.apiKey, id, input.baseUrl);
+      if (cur) {
+        this.db
+          .prepare("UPDATE providers SET base_url = ?, model = ?, api_key_iv = ?, api_key_tag = ?, api_key_ct = ? WHERE id = ?")
+          .run(input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null, id);
+      } else {
+        this.db
+          .prepare("INSERT INTO providers (id, name, base_url, model, api_key_iv, api_key_tag, api_key_ct, env_managed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)")
+          .run(id, input.name, input.baseUrl, input.model, enc?.iv ?? null, enc?.tag ?? null, enc?.ct ?? null);
+      }
+      return id;
+    });
+  }
+
+  envManagedNames(): string[] {
+    return (this.db.prepare("SELECT name FROM providers WHERE env_managed = 1 ORDER BY rowid").all() as { name: string }[]).map((r) => r.name);
+  }
+
+  /** Boot check, before anything listens: an env model name must not collide with a provider made another way. */
+  assertEnvNamesFree(names: string[]): void {
+    for (const name of names) {
+      const cur = this.db.prepare("SELECT env_managed FROM providers WHERE name = ?").get(name) as { env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${name}: a provider with this name already exists and is not env-managed; rename one of them`);
+    }
+  }
+
+  private assertNotEnvManaged(id: string): void {
+    if ((this.db.prepare("SELECT env_managed FROM providers WHERE id = ?").get(id) as { env_managed: number } | undefined)?.env_managed === 1) throw new ApiError(409, "env_managed");
+  }
+
   update(id: string, patch: ProviderPatch): PublicProvider {
     return this.tx(() => {
       const current = this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       const baseUrlChanged = patch.baseUrl !== undefined && patch.baseUrl !== current.base_url;
       // A changed URL must never keep the previous credential: the caller decides explicitly.
@@ -247,6 +309,7 @@ export class ProviderStore {
   delete(id: string): void {
     this.tx(() => {
       this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       this.db.prepare("DELETE FROM providers WHERE id = ?").run(id);
     });
@@ -511,6 +574,8 @@ function toSession(row: SessionRow): SessionRecord {
     createRequestedAt: row.create_requested_at,
     createdAt: row.created_at,
     finishedAt: row.finished_at,
+    profile: row.profile ?? "chat",
+    achlRunId: row.achl_run_id ?? null,
   };
 }
 
@@ -521,5 +586,6 @@ function toPublic(row: ProviderRow): PublicProvider {
     baseUrl: row.base_url,
     model: row.model,
     hasKey: row.api_key_ct !== null,
+    envManaged: row.env_managed === 1,
   };
 }

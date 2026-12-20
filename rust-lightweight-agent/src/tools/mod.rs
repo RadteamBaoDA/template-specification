@@ -4,6 +4,8 @@ pub mod ask_user;
 mod business;
 #[cfg(feature = "documents")]
 mod documents;
+#[cfg(feature = "documents")]
+pub use documents::pdf_child_main;
 pub mod edit;
 pub mod file_mutation_queue;
 pub mod file_times;

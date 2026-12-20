@@ -1,1 +1,2 @@
 *.sh text eol=lf
+sample-code/achl-seed/** text eol=lf
