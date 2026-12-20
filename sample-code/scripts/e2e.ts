@@ -1,5 +1,5 @@
 // E2E launcher. Default mode uses explicit test doubles for the sandbox and the agent transport.
-// --live-sandbox runs preflight first and never falls back to a double. A real model needs --model <name> / --all-models (env models).
+// --live-sandbox runs preflight first and never falls back to a double. A real model needs --plan [path] / --model <name> / --all-models (env models).
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -17,7 +17,8 @@ import { ProviderStore } from "../app/store.js";
 import type { EnvModel } from "../app/env-models.js";
 import { client, waitSession } from "./achl-lib.js";
 import { parseModelArgs, playwrightEnv, selectModels } from "./model-args.js";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { casePrompt, pairEvidence, parsePlanArg, planFor, playwrightStatuses, type Pair } from "./model-plan.js";
 import { verifyEvidence, type SessionEvidence } from "./evidence.js";
 import { runPreflight } from "./preflight.js";
 import { scriptedSandbox, TEST_DOUBLE_LABEL } from "../tests/scripted-agent.js";
@@ -133,17 +134,21 @@ async function verifyNoSandboxes(
 }
 
 /**
- * One env model against the live sandbox: an isolated instance whose database is seeded from env (this model only, so no other key is
- * loaded). First a smoke run (one API chat run, cleanup check, proof the proxy recorded token usage), then the five model cases through
- * the UI (Playwright model.spec.ts, output under outDir) against the same provider, then evidence (cleanup, no sandboxes, expected
- * outcomes, request count from adaptive.metrics). The scripted Playwright scenarios are not run: they assert scripted-provider output,
- * which a real model cannot reproduce. Returns an error text on failure (never a key or URL).
+ * The model plan against the live sandbox: ONE isolated instance seeded with every preset model. Smoke pairs are API runs on that
+ * model's provider; family pairs run through the UI (Playwright model.spec.ts, output under outDir). Evidence per pair: completed,
+ * cleanup done, no sandbox left, proxy usage > 0 (sessions mapped by providerId + prompt). Returns an error per pair (null = PASS);
+ * errors never contain a key or URL.
  */
-async function runModelSmoke(m: EnvModel, outDir: string): Promise<string | null> {
+async function runPlan(models: EnvModel[], pairs: Pair[], outDir: string): Promise<Map<Pair, string | null>> {
+  const res = new Map<Pair, string | null>();
   const dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-model-"));
   let running: ReturnType<typeof startServers> | null = null;
   let reader: ProviderStore | null = null;
   const grants = new GrantStore();
+  const fail = (err: string) => {
+    for (const p of pairs) if (!res.has(p)) res.set(p, err);
+    return res;
+  };
   try {
     const token = randomBytes(32).toString("hex");
     const mgmtPort = await freePort();
@@ -154,46 +159,65 @@ async function runModelSmoke(m: EnvModel, outDir: string): Promise<string | null
       AGENT_DB_PATH: join(dataDir, "agent.sqlite"),
       AGENT_PROXY_PORT: String(proxyPortFor(process.env) ?? (await freePort())),
       AGENT_MGMT_PORT: String(mgmtPort),
-      AGENT_MODELS: m.name,
-      ACHL_EDITOR_MODEL: process.env.ACHL_EDITOR_MODEL === m.name ? m.name : "",
+      AGENT_MODELS: models.map((m) => m.name).join(","),
     });
     running = startServers(settings, grants, undefined, {});
     reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
     const baseUrl = `http://127.0.0.1:${mgmtPort}`;
     await waitReady(baseUrl, token);
     const api = client({ AGENT_OPERATOR_TOKEN: token, ACHL_BASE_URL: baseUrl });
-    const list = await api("GET", "/api/providers");
-    const providerId = (list.json as { id: string; name: string }[]).find((p) => p.name === m.name)?.id;
-    if (!providerId) return "provider not seeded from env";
-    const started = await api("POST", "/api/agent/sessions", { providerId, message: "Create hello.txt" });
-    if (started.status !== 202) return `run refused (${started.status})`;
-    const status = await waitSession(api, started.json.id as string, 10 * 60_000);
-    const smokeId = started.json.id as string;
-    const sandbox = createSandboxClient(sandboxClientConfig(settings));
-    const [ev] = await verifyNoSandboxes(reader, sandbox, baseUrl, token);
-    if (status !== "completed") return `run ${status}`;
-    if (!ev || ev.cleanup !== "done" || ev.remainingSandboxes.length) return "cleanup unconfirmed";
-    // Proof the model was reached: the proxy recorded token usage for this run's grant (a completed run alone proves nothing).
-    const used = grants.usage(smokeId);
-    if (!(used.input + used.output > 0)) return "no model call recorded by the proxy";
+    const list = (await api("GET", "/api/providers")).json as { id: string; name: string }[];
+    const ids = new Map(list.map((p) => [p.name, p.id]));
+    for (const m of models) if (!ids.has(m.name)) return fail(`provider ${m.name} not seeded from env`);
 
-    // The owner's model suite through the UI, in this same instance. E2E_PROVIDER_URL / E2E_ALLOWED_URL are not needed in model mode.
-    mkdirSync(outDir, { recursive: true });
-    const code = await runPlaywright({
-      ...playwrightEnv(process.env),
-      BASE_URL: baseUrl,
-      E2E_OPERATOR_TOKEN: token,
-      E2E_RUN_MODE: "model",
-      E2E_JSON_REPORT: join(outDir, "playwright.json"),
-      PLAYWRIGHT_HTML_REPORT: join(outDir, "playwright-html"),
-    });
-    const sessions = (await verifyNoSandboxes(reader, sandbox, baseUrl, token)).filter((x) => x.id !== smokeId);
-    const failures = verifyEvidence(sessions, adaptiveRequests(reader, sessions), true, true);
-    if (code !== 0) return `model suite failed (playwright exit ${code})`;
-    if (failures.length) return `evidence: ${failures.join("; ")}`;
-    return null;
+    // Smoke pairs: one API run each ("Create hello.txt"), waited to the end; evidence is checked with the rest below.
+    for (const p of pairs.filter((x) => x.case === "smoke")) {
+      const started = await api("POST", "/api/agent/sessions", { providerId: ids.get(p.model), message: casePrompt("smoke") });
+      if (started.status !== 202) res.set(p, `run refused (${started.status})`);
+      else await waitSession(api, started.json.id as string, 10 * 60_000);
+    }
+
+    // Family pairs: Playwright loops the pair list (model name + case only, no secrets).
+    const families = pairs.filter((x) => x.case !== "smoke");
+    let statuses = new Map<string, boolean>();
+    let code = 0;
+    if (families.length) {
+      mkdirSync(outDir, { recursive: true });
+      const report = join(outDir, "playwright.json");
+      code = await runPlaywright({
+        ...playwrightEnv(process.env),
+        BASE_URL: baseUrl,
+        E2E_OPERATOR_TOKEN: token,
+        E2E_RUN_MODE: "model",
+        E2E_MODEL_PAIRS: JSON.stringify(families),
+        E2E_JSON_REPORT: report,
+        PLAYWRIGHT_HTML_REPORT: join(outDir, "playwright-html"),
+      });
+      try {
+        statuses = playwrightStatuses(JSON.parse(readFileSync(report, "utf8")));
+      } catch {
+        // no readable report: every family pair fails below
+      }
+    }
+
+    const sandbox = createSandboxClient(sandboxClientConfig(settings));
+    const rd = reader;
+    const sessions = (await verifyNoSandboxes(rd, sandbox, baseUrl, token)).map((e) => ({ ...e, providerId: rd.getSession(e.id)?.providerId ?? null }));
+    const usage = (id: string) => {
+      const u = grants.usage(id);
+      return u.input + u.output;
+    };
+    for (const p of pairs) {
+      if (res.has(p)) continue;
+      if (p.case !== "smoke" && statuses.get(`${p.case} @ ${p.model}`) !== true) {
+        res.set(p, statuses.size ? "UI case failed" : `model suite failed (playwright exit ${code})`);
+        continue;
+      }
+      res.set(p, pairEvidence(p, ids.get(p.model)!, sessions, usage));
+    }
+    return res;
   } catch (e) {
-    return e instanceof Error ? e.message : "error";
+    return fail(e instanceof Error ? e.message : "error");
   } finally {
     reader?.close();
     await running?.close().catch(() => undefined);
@@ -201,37 +225,39 @@ async function runModelSmoke(m: EnvModel, outDir: string): Promise<string | null
   }
 }
 
-/** --live-sandbox --model <name> | --all-models. Prints PASS/FAIL per model and a summary; non-zero when any model fails. */
-async function runModels(models: EnvModel[]): Promise<number> {
+/** --live-sandbox with --plan | --model | --all-models. Prints PASS/FAIL per (case, model) and a summary; non-zero when any pair fails. */
+async function runModels(models: EnvModel[], pairs: Pair[]): Promise<number> {
   assertWebDist();
   const pre = await runPreflight(process.env);
   for (const line of pre.lines) (pre.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
   if (pre.exitCode !== 0) return 1;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dir = join(ROOT, "reports", `e2e-models-${stamp}`);
-  const failed: string[] = [];
-  const results: { name: string; kind: string; status: "PASS" | "FAIL"; error: string | null }[] = [];
-  for (const m of models) {
-    const err = await runModelSmoke(m, join(dir, "playwright", m.name));
-    results.push({ name: m.name, kind: m.kind, status: err === null ? "PASS" : "FAIL", error: err });
-    console.log(`${err === null ? "PASS" : "FAIL"} ${m.name} (${m.kind})${err === null ? "" : `: ${err}`}`);
-    if (err !== null) failed.push(m.name);
-  }
-  // Evidence file: name, kind, status and the error text only (never a URL or key).
+  const used = models.filter((m) => pairs.some((p) => p.model === m.name));
+  const outcome = await runPlan(used, pairs, join(dir, "playwright"));
+  const kind = new Map(models.map((m) => [m.name, m.kind]));
+  const results = pairs.map((p) => ({ case: p.case, model: p.model, kind: kind.get(p.model)!, status: outcome.get(p) === null ? "PASS" : "FAIL", error: outcome.get(p) ?? null }));
+  for (const r of results) console.log(`${r.status} ${r.case} @ ${r.model} (${r.kind})${r.error === null ? "" : `: ${r.error}`}`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "models.json"), JSON.stringify(results, null, 2));
-  console.log(`summary: ${models.length - failed.length}/${models.length} passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}; evidence ${dir}`);
-  return failed.length ? 1 : 0;
+  writeFileSync(join(dir, "results.json"), JSON.stringify(results, null, 2)); // case, model, kind, status, error only (never a URL or key)
+  const bad = results.filter((r) => r.status === "FAIL");
+  console.log(`summary: ${results.length - bad.length}/${results.length} passed${bad.length ? `; failed: ${bad.map((r) => `${r.case}@${r.model}`).join(", ")}` : ""}; evidence ${dir}`);
+  return bad.length ? 1 : 0;
 }
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const modelArgs = parseModelArgs(argv);
-  if ((modelArgs.model !== null || modelArgs.allModels) && !argv.includes("--live-sandbox")) throw new Error("--model / --all-models need --live-sandbox (a real model is never driven through the test doubles)");
-  if (modelArgs.model !== null || modelArgs.allModels) {
+  const planPath = parsePlanArg(argv);
+  const modelRun = modelArgs.model !== null || modelArgs.allModels || planPath !== null;
+  if (modelRun && !argv.includes("--live-sandbox")) throw new Error("--model / --all-models / --plan need --live-sandbox (a real model is never driven through the test doubles)");
+  if (modelRun) {
     // The default modes never read AGENT_MODELS: their behaviour is unchanged.
     const cfg = loadSettings({ ...process.env, AGENT_OPERATOR_TOKEN: "x".repeat(32), AGENT_MASTER_KEY_B64: Buffer.alloc(32).toString("base64") }).envModels;
-    return runModels(selectModels(cfg, modelArgs));
+    if (modelArgs.model !== null) selectModels(cfg, modelArgs); // an unknown --model is refused with the AGENT_MODELS list
+    const models = cfg?.models ?? [];
+    if (models.length === 0) throw new Error("no models configured: set AGENT_MODELS (see .env.example)");
+    return runModels(models, planFor(models, { ...modelArgs, planPath: planPath === null ? null : resolve(ROOT, planPath) })); // relative plan paths are from sample-code/
   }
   const live = process.argv.slice(2).includes("--live-sandbox");
   const achlScripted = process.env.E2E_ACHL_SCRIPTED === "1";

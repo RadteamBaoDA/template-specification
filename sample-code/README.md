@@ -343,7 +343,7 @@ Env only **seeds** the database at boot (`app/env-models.ts`, `app/env-seed.ts`)
 
 | Variable (`<NAME>` = upper-cased name, `-` becomes `_`) | Rule |
 |---|---|
-| `AGENT_MODELS` | comma list, order = e2e order, `[a-z0-9_-]`, at most 8 |
+| `AGENT_MODELS` | comma list, order = e2e order, `[a-z0-9_-]`, at most 32 |
 | `AGENT_MODEL_<NAME>_KIND` | `frontier` or `local` |
 | `AGENT_MODEL_<NAME>_BASE_URL` | frontier: `https` (added to the provider allowlist automatically). local: `http` or `https` on a loopback or private host only (127/8, 10/8, 172.16/12, 192.168/16, `::1`, `localhost`, `host.docker.internal`; hostnames are not resolved), added to the trusted local URLs |
 | `AGENT_MODEL_<NAME>_MODEL`, `_API_KEY` | model id; key required for frontier, optional for local |
@@ -357,14 +357,21 @@ A bad value stops the boot with a message naming the variable (never the value).
 # from deploy/
 docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --model frontier
 docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --all-models
+docker compose --profile e2e run --rm e2e npm run e2e -- --live-sandbox --plan e2e/model-plan.json
 docker compose --profile app exec app npx tsx scripts/achl-live-loop.ts --model frontier
 ```
 
-Each per-model e2e passes only when the run completed, sandbox cleanup is confirmed and the proxy recorded token usage for the run; it writes `reports/e2e-models-<ts>/models.json` (name, kind, status, error; no URL or key).
+One BE instance holds every preset model (up to 32 in `AGENT_MODELS`); the e2e starts ONE isolated instance seeded with all of them and runs the (case, model) pairs of a **plan file**. A pair passes only when the run completed, sandbox cleanup is confirmed and the proxy recorded token usage for that session. Output: `PASS|FAIL <case> @ <model> (<kind>)` per pair, a summary, and `reports/e2e-models-<ts>/results.json` (case, model, kind, status, error; no URL or key); Playwright output is under the same directory.
+
+**Plan file** (`e2e/model-plan.json`, or `--plan <path>`): `{ "<case>": [<selector>, ...] }`. Cases: `smoke` (an API run "Create hello.txt" with cleanup and proxy-usage proof) and the UI families `professional`, `legal`, `office`, `web`, `code` (Playwright selects the model in the chat selector and runs the case). Selectors: an exact model name, `*` (all), `frontier:*`, `local:*`. The plan is validated before anything starts: an unknown case, an unknown model name, or a case whose selectors match no preset model stops the run naming the case and selector. Default (shipped) plan: every case on every model.
+
+```json
+{ "smoke": ["*"], "legal": ["frontier:*"], "office": ["local:*"], "web": ["my-local"], "code": ["frontier", "my-local"] }
+```
 
 Per-model runs (the owner runs them; nothing here starts a model call by itself):
 
-- `npm run e2e -- --live-sandbox --model <name>`: an isolated instance seeded with that one model, a smoke run on its provider row (cleanup check, proxy token usage), then the five model cases through the UI (`web/e2e/model.spec.ts`, evidence incl. cleanup and no leftover sandboxes). PASS needs both. The scripted Playwright scenarios are not run (they assert scripted-provider output). Frontier models are billed for the five cases.
-- `npm run e2e -- --live-sandbox --all-models`: the same for every model in `AGENT_MODELS` order; prints `PASS|FAIL <name> (<kind>)` per model and a summary; exit 1 if any fails.
+- `npm run e2e -- --live-sandbox --plan [path]`: run the plan (default `e2e/model-plan.json`). **Cost: every frontier pair is billed** (a model on all 6 cases = 6 billed runs); narrow the plan to control spend.
+- `--model <name>`: the plan restricted to that model. `--all-models`: the default plan (every case on every model; not combinable with `--plan`). All three need `--live-sandbox`. The scripted Playwright scenarios are not run (they assert scripted-provider output).
 - `npm run achl:live -- --model <name>`: the live loop with that model's priced route as the solver and `ACHL_EDITOR_MODEL` as editor; run it in the environment of the running app (same `AGENT_MODELS`). A missing precondition is `BLOCKED on Q-1: ...`, exit 2.
 - `npm run e2e` without flags is unchanged (test doubles).

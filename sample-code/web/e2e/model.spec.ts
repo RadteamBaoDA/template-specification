@@ -1,11 +1,17 @@
 import { expect, test } from "@playwright/test";
 import { modelCases } from "../../tests/model-cases";
-import { signIn, openChat, sendPrompt } from "./helpers";
+import { signIn, openChat, selectProvider, sendPrompt } from "./helpers";
 
-for (const task of modelCases) {
-  test("local model " + task.family, async ({page}) => {
+// The launcher passes the (case, model name) pairs for this run; nothing secret.
+const pairs = JSON.parse(process.env.E2E_MODEL_PAIRS ?? "[]") as { case: string; model: string }[];
+
+for (const pair of pairs) {
+  const task = modelCases.find((c) => c.family === pair.case);
+  if (!task) continue;
+  test(`${task.family} @ ${pair.model}`, async ({page}) => {
     await signIn(page);
     await openChat(page);
+    await selectProvider(page, pair.model);
     await sendPrompt(page, task.prompt);
     const panel = page.getByRole("region", {name:"Adaptive workflow"});
     await expect(panel).toContainText("Workflow · " + task.family, {timeout: 30_000});

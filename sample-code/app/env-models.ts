@@ -22,7 +22,7 @@ export interface EnvModelConfig {
 }
 
 const NAME = /^[a-z0-9_-]{1,32}$/;
-const MAX_MODELS = 8;
+const MAX_MODELS = 32;
 const MAX_PRICE = 10_000; // same cap as PUT /routes
 
 /** Loopback, RFC 1918 and host.docker.internal; a bare IPv6 ::1. Hostnames are not resolved (no DNS at validation time). */
