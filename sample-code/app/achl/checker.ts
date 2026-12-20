@@ -3,7 +3,7 @@ import { CHECK_CODES } from "./templates.js";
 
 type CheckVerdict = "pass" | "fail" | "unavailable";
 const VERDICTS: readonly string[] = ["pass", "fail", "unavailable"];
-const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"] as const;
+export const SCAN_STATUSES = ["clean", "pii_warn", "secret_blocked", "scan_failed"] as const;
 
 // Task 9 scan output. USER-FACING ONLY (download gating, UI): never put it in the outbox, logs, buckets or
 // anything the learner sees, and never let it influence the verdict (§7.2).

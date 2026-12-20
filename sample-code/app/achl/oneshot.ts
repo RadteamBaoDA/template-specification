@@ -11,7 +11,7 @@ import type { CleanupReason, ProviderStore } from "../store.js";
 import { usdFor } from "./budget.js";
 import { achlOn } from "./rollout.js";
 import { BridgeClient, type AchlMetrics, type BridgeEvent } from "./bridge-client.js";
-import { evaluate, type CheckerOutput, type CheckerSandbox, type ScanResult, type Verdict } from "./checker.js";
+import { SCAN_STATUSES, evaluate, type CheckerOutput, type CheckerSandbox, type ScanResult, type Verdict } from "./checker.js";
 import { nowMs, tx } from "./db.js";
 import { getFile, readFileBytes, storeOutput, type ScanStatus } from "./files.js";
 import { SEED_SCOPE } from "./fixtures.js";
@@ -98,7 +98,6 @@ const SECRET_ENV = "/home/agent/.achl-secret/env.json";
 const VALUE_CHECKS: ReadonlySet<string> = new Set(["prof.totals", "legal.pinpoint", "office.coverage", "web.action", "code.boundary", "code.tests"]);
 const NOT_RECOVERABLE = new Set(["OFFICE_HOSTILE"]); // a hostile output is not repaired
 export const NAMES_NOT_CHECKED = "names_not_checked"; // the v1 scan does not detect person or place names (D-13)
-const SCAN_STATUSES: readonly string[] = ["clean", "pii_warn", "secret_blocked", "scan_failed"];
 const sha256 = (s: string | Buffer): string => createHash("sha256").update(s).digest("hex");
 
 interface Halt {
@@ -1049,7 +1048,7 @@ function verdictsOf(out: CheckerOutput | null, required: string[]): RolloutResul
 function scanOf(scan: ScanResult | null, path: string): { status: ScanStatus; findings: unknown } {
   if (!scan) return { status: "scan_failed", findings: null };
   const f = scan.files.find((x) => x.path === path);
-  if (f) return { status: (SCAN_STATUSES.includes(f.status) ? f.status : "scan_failed") as ScanStatus, findings: f.findings };
+  if (f) return { status: ((SCAN_STATUSES as readonly string[]).includes(f.status) ? f.status : "scan_failed") as ScanStatus, findings: f.findings };
   return { status: "scan_failed", findings: null }; // a file the scanner did not list is never clean
 }
 
