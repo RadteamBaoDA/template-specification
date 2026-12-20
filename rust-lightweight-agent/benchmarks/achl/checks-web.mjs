@@ -547,7 +547,10 @@ const WEB_INIT_SCRIPT = `(() => {
   const RP = first && window.RTCPeerConnection && RTCPeerConnection.prototype;
   if (RP) {
     const LF = String.fromCharCode(10);
-    const localHost = (h) => { h = String(h).toLowerCase(); return h.endsWith(".local") || h.startsWith("127.") || h === "::1" || h === "[::1]"; };
+    // literal loopback only, or a browser-made mDNS name (UUID.local); no backslashes: this is a template literal
+    const V4 = /^127([.](25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$/;
+    const MDNS = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]local$/;
+    const localHost = (h) => { h = String(h).toLowerCase(); return V4.test(h) || MDNS.test(h) || h === "::1" || h === "[::1]"; };
     const checkCand = (line) => {
       const p = String(line).trim().split(" ");
       const k = p[0] && p[0].startsWith("a=") ? p[0].slice(2) : p[0];
