@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { RELEASE_SCOPE, type ReleaseStatus } from "../releases.js";
+import { type ReleaseStatus } from "../releases.js";
+import { SEED_SCOPE } from "../fixtures.js";
 
 // Shared staging for the contract adapters. Reply shapes are plain JSON objects.
 export type Json = Record<string, any>;
@@ -26,7 +27,7 @@ export function insertRelease(
 ): void {
   db.prepare(
     "INSERT OR REPLACE INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, evaluation_id, created_at) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)",
-  ).run(RELEASE_SCOPE, r.digest, r.parent ?? null, r.cell, JSON.stringify(r.manifest ?? {}), r.riskClass ?? "R1", r.status, r.studyId ?? null, r.evaluationId ?? null, Date.now());
+  ).run(SEED_SCOPE, r.digest, r.parent ?? null, r.cell, JSON.stringify(r.manifest ?? {}), r.riskClass ?? "R1", r.status, r.studyId ?? null, r.evaluationId ?? null, Date.now());
 }
 
 export const reason = (...codes: string[]): string[] => (codes.length ? codes : ["CONTRACT_CASE_PROCESSED"]);

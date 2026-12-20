@@ -107,7 +107,7 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
       );
     };
     const suspendRelease = (scope: string, digest: string, reason: string): void => {
-      void scope; // ponytail: single scope; setReleaseStatus writes to RELEASE_SCOPE
+      void scope; // ponytail: single scope; setReleaseStatus writes to SEED_SCOPE
       setReleaseStatus(db, digest, "suspended", "system", [reason], "erasure");
       suspendedReleases++;
     };

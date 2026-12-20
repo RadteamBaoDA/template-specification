@@ -66,7 +66,7 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | n
 const one = <T>(db: DatabaseSync, sql: string, ...p: (string | number)[]): T | undefined => db.prepare(sql).get(...p) as T | undefined;
 
 export const pricedRoutes = (db: DatabaseSync, only?: string) =>
-  qualifiedRoutes(db).filter((r) => (!only || r.providerId === only) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
+  qualifiedRoutes(db).filter((r) => (!only || r.providerId === only) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?", SEED_SCOPE, r.providerId, r.revision));
 
 /** `only` pins the loop to one provider (--local: the seeded scripted double, never a real route). */
 export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = process.env, only?: string): Step[] {
@@ -113,10 +113,10 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
         const stable = one<{ d: string }>(db, "SELECT stable_digest AS d FROM achl_deployment WHERE cell = ?", cell)?.d;
         if (!stable) throw new Error("no stable release for the office cell");
         const day = new Date(Date.now() - DAY).toISOString().slice(0, 10);
-        const ins = db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('local', ?, ?, 0, 'synthetic_traffic', ?, ?, ?, ?) ON CONFLICT DO NOTHING");
-        ins.run(cell, stable, day, "NONE", "verified", 20);
-        ins.run(cell, stable, day, "OFFICE_COVERAGE", "failed", 5);
-        if (!findTriggers(db, "local", Date.now()).some((t) => t.code === "OFFICE_COVERAGE")) throw new Error("trigger not found");
+        const ins = db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES (?, ?, ?, 0, 'synthetic_traffic', ?, ?, ?, ?) ON CONFLICT DO NOTHING");
+        ins.run(SEED_SCOPE, cell, stable, day, "NONE", "verified", 20);
+        ins.run(SEED_SCOPE, cell, stable, day, "OFFICE_COVERAGE", "failed", 5);
+        if (!findTriggers(db, SEED_SCOPE, Date.now()).some((t) => t.code === "OFFICE_COVERAGE")) throw new Error("trigger not found");
         return "10/3/5% thresholds met";
       },
     },
@@ -239,7 +239,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     try {
       const dbr = openAchlDb(settings.dbPath);
       try {
-        const role = one<{ name: string }>(dbr, "SELECT p.name AS name FROM achl_model_role m JOIN providers p ON p.id = m.provider_id WHERE m.scope = 'local' AND m.role = 'editor'");
+        const role = one<{ name: string }>(dbr, "SELECT p.name AS name FROM achl_model_role m JOIN providers p ON p.id = m.provider_id WHERE m.scope = ? AND m.role = 'editor'", SEED_SCOPE);
         if (role && role.name !== LOCAL_PROVIDER_NAME) throw new Error(`the editor role is already assigned to "${role.name}"; --local refuses to overwrite it`);
       } finally {
         dbr.close();
@@ -262,7 +262,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     if (pricedRoutes(db, pinned).length === 0 && !(modelName && !pinned)) blocked.push(`a priced provider with a qualified route${modelName ? ` for model ${modelName}` : ""} (PUT /api/achl/admin/routes/<id> with inputUsdPerMtok and outputUsdPerMtok)`);
     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
     else if (env.ACHL_EDITOR_MODEL && roleProvider(db, "editor") !== one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ? AND env_managed = 1", env.ACHL_EDITOR_MODEL)?.id) blocked.push("the editor role to be ACHL_EDITOR_MODEL (restart the app with it set, or clear ACHL_EDITOR_MODEL)");
-    if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
+    if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = ?", SEED_SCOPE)) blocked.push("a learning budget (Q-1)");
     if (blocked.length) {
       console.error(`BLOCKED on Q-1: missing ${blocked.join("; ")}`);
       return 2;

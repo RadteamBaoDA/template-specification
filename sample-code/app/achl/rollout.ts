@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { HIST_BINS, TOKEN_EDGES, classify, normalizeHist } from "./projector.js";
-import { type DepRow, GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getDeployment, getRelease, listDeployments, restorable, servableContent, setReleaseStatus } from "./releases.js";
+import { type DepRow, GENERAL_CELL, audit, casDeployment, getDeployment, getRelease, listDeployments, restorable, servableContent, setReleaseStatus } from "./releases.js";
+import { SEED_SCOPE } from "./fixtures.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
 export const EMERGENCY_KEY = "emergency_off";
@@ -110,7 +111,7 @@ export function ledgerFor(db: DatabaseSync, cell: string, digest: string, sinceM
          LEFT JOIN achl_receipt r ON r.scope = a.scope AND r.run_id = a.run_id
         WHERE a.scope = ? AND a.cell = ? AND a.release_digest = ? AND a.assigned_at >= ? AND a.origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(now - PENDING_MAX_MS, now, RELEASE_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; pending: number; has_run: number; live: number }[];
+    .all(now - PENDING_MAX_MS, now, SEED_SCOPE, cell, digest, sinceMs) as { outcome: string | null; code: string | null; pending: number; has_run: number; live: number }[];
   const c: LedgerCounts = { assigned: rows.length, verified: 0, cancelled: 0, interrupted: 0, failed: 0, absent: 0, receipted: 0, pending: 0 };
   for (const r of rows) {
     if (r.outcome === null) {
@@ -154,7 +155,7 @@ function bucketSignals(
       `SELECT release_digest, code, runs, usage_known_runs, sum_value, histogram FROM achl_bucket
         WHERE scope = ? AND cell = ? AND release_digest IN (?, ?) AND day >= ? AND origin IN ('user', 'synthetic_traffic')`,
     )
-    .all(RELEASE_SCOPE, cell, cand, stable ?? "", day) as {
+    .all(SEED_SCOPE, cell, cand, stable ?? "", day) as {
     release_digest: string;
     code: string;
     runs: number;
@@ -227,7 +228,7 @@ function activeRuns(db: DatabaseSync, cell: string, digest: string): string[] {
            AND EXISTS (SELECT 1 FROM achl_run u WHERE u.scope = a.scope AND u.run_id = a.run_id AND u.terminal_state IS NULL AND u.lease_expires_at > ?)
          ORDER BY a.run_id`,
       )
-      .all(RELEASE_SCOPE, cell, digest, nowMs()) as { run_id: string }[]
+      .all(SEED_SCOPE, cell, digest, nowMs()) as { run_id: string }[]
   ).map((r) => r.run_id);
 }
 
@@ -236,7 +237,7 @@ function activeRuns(db: DatabaseSync, cell: string, digest: string): string[] {
 // A run with no achl_run row has no lease to fence here; its grant is revoked by the caller's fence.
 function fenceRuns(db: DatabaseSync, runs: string[]): void {
   for (const runId of runs) {
-    db.prepare("UPDATE achl_run SET terminal_state = 'fenced', lease_owner = NULL, epoch = epoch + 1 WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(RELEASE_SCOPE, runId);
+    db.prepare("UPDATE achl_run SET terminal_state = 'fenced', lease_owner = NULL, epoch = epoch + 1 WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(SEED_SCOPE, runId);
   }
 }
 
@@ -318,7 +319,7 @@ function promote(db: DatabaseSync, d: DepRow, digest: string): boolean {
 function admitCandidates(db: DatabaseSync, now: number): number {
   const rows = db
     .prepare("SELECT digest, cell, parent FROM achl_release WHERE scope = ? AND status = 'candidate' AND risk_class IN ('R0', 'R1') AND cell <> ? ORDER BY created_at, digest")
-    .all(RELEASE_SCOPE, GENERAL_CELL) as { digest: string; cell: string; parent: string | null }[];
+    .all(SEED_SCOPE, GENERAL_CELL) as { digest: string; cell: string; parent: string | null }[];
   let n = 0;
   const busy = new Set<string>();
   for (const r of rows) {

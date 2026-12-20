@@ -5,10 +5,9 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
-import { seedAchl } from "../../app/achl/fixtures.js";
+import { SEED_SCOPE, seedAchl } from "../../app/achl/fixtures.js";
 import type { PackageManifest } from "../../app/achl/packages.js";
 import {
-  RELEASE_SCOPE,
   SEED_LIMITS,
   SEED_TOOLS,
   casDeployment,
@@ -360,7 +359,7 @@ describe("diffReleases", () => {
 });
 
 describe("cellKey", () => {
-  const base = { scope: RELEASE_SCOPE, family: "lab_legal", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
+  const base = { scope: SEED_SCOPE, family: "lab_legal", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
   it("is 32 hex characters and changes with any identity field", () => {
     const key = cellKey(base);
     expect(key).toMatch(/^[0-9a-f]{32}$/);
@@ -371,10 +370,10 @@ describe("cellKey", () => {
 
 describe("releases", () => {
   const status = (db: DatabaseSync, id: string): string =>
-    (db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string }).status;
+    (db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(SEED_SCOPE, id) as { status: string }).status;
 
   it("uses the shared scope local for releases, deployments and the catalog", () => {
-    expect(RELEASE_SCOPE).toBe("local");
+    expect(SEED_SCOPE).toBe("local");
     const db = catalogDb();
     const d = draft("rel-a");
     create(db, DATA, d);
@@ -539,7 +538,7 @@ describe("seed baseline releases", () => {
     seedBaselineReleases(db, tmp(), ENV, SEED_ROOT);
     expect(ENV.image).toBe("agent-sample-achl:local");
     for (const t of templates) {
-      const key = cellKey({ scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: ENV.profile, image: ENV.image, policy: ACHL_POLICY });
+      const key = cellKey({ scope: SEED_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: ENV.profile, image: ENV.image, policy: ACHL_POLICY });
       expect(resolveRelease(db, key, "run-1")).toMatchObject({ arm: "stable" });
       const rel = getRelease(db, (resolveRelease(db, key, "run-1") as { digest: string }).digest)!;
       expect(rel.manifest).toMatchObject({ image: ENV.image, profile: ENV.profile, policy: ACHL_POLICY });

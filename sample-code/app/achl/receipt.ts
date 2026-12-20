@@ -4,7 +4,6 @@ import { SEED_SCOPE } from "./fixtures.js";
 import { projectOutboxRow } from "./projector.js";
 
 // One ACHL scope (`local`, spec §465). DEFAULT_CELL is only the placeholder for callers that pass no `cell` (unit tests); the one-shot always passes its real cell.
-const SCOPE = SEED_SCOPE;
 const DEFAULT_CELL = "default";
 // Raw retention window (plan global constraints: raw 7 d).
 const RAW_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -201,7 +200,7 @@ interface Decision {
 }
 
 function writeGap(db: DatabaseSync, cell: string, reason: string): void {
-  db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES (?, ?, ?, ?)").run(SCOPE, cell, reason, nowMs());
+  db.prepare("INSERT INTO achl_gap(scope, cell, reason_code, created_at) VALUES (?, ?, ?, ?)").run(SEED_SCOPE, cell, reason, nowMs());
 }
 
 // Decides the lifecycle outcome and writes the receipt, projection and outbox row in one transaction.
@@ -236,7 +235,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     // 2. DB fence: the lease must match the current (highest-attempt) run row; behind is stale, ahead is invalid.
     const cur = db
       .prepare("SELECT generation, epoch FROM achl_run WHERE scope = ? AND run_id = ? ORDER BY attempt DESC LIMIT 1")
-      .get(SCOPE, lease.runId) as { generation: number; epoch: number } | undefined;
+      .get(SEED_SCOPE, lease.runId) as { generation: number; epoch: number } | undefined;
     if (cur) {
       if (lease.generation !== cur.generation) return reject(lease.generation < cur.generation ? "STALE_GENERATION" : "INVALID_GENERATION");
       if (lease.epoch !== cur.epoch) return reject(lease.epoch < cur.epoch ? "STALE_EPOCH" : "INVALID_EPOCH");
@@ -244,11 +243,11 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
 
     const stored = db
       .prepare("SELECT accepted_attempt, outcome, code, first_code, projection FROM achl_receipt WHERE scope = ? AND run_id = ?")
-      .get(SCOPE, lease.runId) as
+      .get(SEED_SCOPE, lease.runId) as
       | { accepted_attempt: number; outcome: string; code: string | null; first_code: string | null; projection: string | null }
       | undefined;
     const expired =
-      db.prepare("SELECT 1 FROM achl_projection_expiry WHERE scope = ? AND run_id = ?").get(SCOPE, lease.runId) !== undefined;
+      db.prepare("SELECT 1 FROM achl_projection_expiry WHERE scope = ? AND run_id = ?").get(SEED_SCOPE, lease.runId) !== undefined;
 
     // 3. Replay and expiry. A replay never inserts a second receipt or outbox row; it must match the stored receipt exactly.
     if (stored) {
@@ -299,7 +298,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
 
     // 5. Kill versus final upload.
     if (input.killedBeforeUpload) {
-      db.prepare("UPDATE achl_run SET terminal_state = 'killed' WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(SCOPE, lease.runId);
+      db.prepare("UPDATE achl_run SET terminal_state = 'killed' WHERE scope = ? AND run_id = ? AND terminal_state IS NULL").run(SEED_SCOPE, lease.runId);
       return {
         result: {
           disposition: "incomplete",
@@ -328,7 +327,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
     db.prepare(
       "INSERT INTO achl_receipt(scope, run_id, accepted_attempt, generation, outcome, code, first_code, projection, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
-      SCOPE,
+      SEED_SCOPE,
       lease.runId,
       lease.attempt,
       lease.generation,
@@ -339,7 +338,7 @@ export function commitReceipt(db: DatabaseSync, input: CommitInput): ReceiptResu
       `${lease.runId}:${lease.attempt}`,
       nowMs(),
     );
-    const outbox = db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at) VALUES (?, ?, ?)").run(SCOPE, lease.runId, nowMs());
+    const outbox = db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at) VALUES (?, ?, ?)").run(SEED_SCOPE, lease.runId, nowMs());
     if (!projOk) writeGap(db, cell, "PROJECTION_REJECTED_GAP");
 
     return {

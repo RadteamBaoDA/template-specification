@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs } from "./db.js";
-import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getDeployment, getRelease, liveRelease, manifestMismatch } from "./releases.js";
+import { GENERAL_CELL, getCellIdentity, getDeployment, getRelease, liveRelease, manifestMismatch } from "./releases.js";
+import { SEED_SCOPE } from "./fixtures.js";
 
 export { GENERAL_CELL };
 
@@ -61,5 +62,5 @@ export interface AssignmentRecord {
 export function recordAssignment(db: DatabaseSync, a: AssignmentRecord): void {
   db.prepare(
     "INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(RELEASE_SCOPE, a.runId, a.cell, a.digest, a.arm, a.bucket, a.origin, nowMs());
+  ).run(SEED_SCOPE, a.runId, a.cell, a.digest, a.arm, a.bucket, a.origin, nowMs());
 }

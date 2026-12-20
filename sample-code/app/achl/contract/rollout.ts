@@ -4,7 +4,8 @@ import { GrantStore } from "../../proxy.js";
 import { recordAssignment, resolveRelease, cohortBucket } from "../resolve.js";
 import { admitCandidate, applySafety, checkLedger, evaluateStage, STAGES, type SafetySignal, type StageInput } from "../rollout.js";
 import { renderUserResult } from "../routes.js";
-import { authorizeGeneral, casDeployment, cellKey, getDeployment, GENERAL_CELL, registerCell, RELEASE_SCOPE, type CellIdentity } from "../releases.js";
+import { authorizeGeneral, casDeployment, cellKey, getDeployment, GENERAL_CELL, registerCell, type CellIdentity } from "../releases.js";
+import { SEED_SCOPE } from "../fixtures.js";
 import { insertRelease, reason, revNum, type Json, type Staged } from "./stage.js";
 
 const CELL = "contract-cell";
@@ -24,10 +25,10 @@ const liveRevision = (db: DatabaseSync): number => getDeployment(db, CELL)!.revi
 
 // Resolution context: revoked versions are suspended, the rest take the status their slot implies.
 function resolveContext(db: DatabaseSync, ctx: Json): Json {
-  const id: CellIdentity = { scope: RELEASE_SCOPE, family: "office", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
+  const id: CellIdentity = { scope: SEED_SCOPE, family: "office", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
   const cell = cellKey(id);
   registerCell(db, cell, id);
-  db.prepare("INSERT INTO achl_template(scope, id, revision, body, created_at) VALUES (?, 't', 1, ?, 0)").run(RELEASE_SCOPE, JSON.stringify({ family: "office", language: "en" }));
+  db.prepare("INSERT INTO achl_template(scope, id, revision, body, created_at) VALUES (?, 't', 1, ?, 0)").run(SEED_SCOPE, JSON.stringify({ family: "office", language: "en" }));
   const revoked = new Set<string>(ctx.revokedVersions ?? []);
   const manifest = { family: id.family, profile: id.profile, image: id.image, policy: id.policy };
   const add = (digest: string | undefined, status: "stable" | "canary", c: string = cell): void => {
@@ -53,7 +54,7 @@ function safety(db: DatabaseSync, s: Json): Json {
   const grants = new GrantStore();
   const bearer = grants.issue("run-live", "sbx-live", "p", "m", Date.now() + 60_000);
   recordAssignment(db, { runId: "run-live", cell: CELL, digest: "rel-cand", arm: "candidate", bucket: 1, origin: "user" });
-  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at) VALUES (?, 'run-live', 1, 1, 1, 'contract', ?)").run(RELEASE_SCOPE, Date.now() + 60_000);
+  db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at) VALUES (?, 'run-live', 1, 1, 1, 'contract', ?)").run(SEED_SCOPE, Date.now() + 60_000);
   const before = liveRevision(db);
   const stopped: string[] = [];
   const outcome = applySafety(db, CELL, signal, { revoke: (id) => grants.revoke(id), stop: (id) => void stopped.push(id) });
