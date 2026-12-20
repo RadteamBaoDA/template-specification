@@ -270,7 +270,9 @@ async function main() {
   const scan = runScan(outDir, netns);
   if (isRoot) chownTree(outDir);
 
-  const checksBytes = fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs"));
+  // checks.mjs imports checks-web.mjs from the same directory: the digest covers both files.
+  const webPath = path.join(CHECKER_DIR, "checks-web.mjs");
+  const checksBytes = Buffer.concat([fs.readFileSync(path.join(CHECKER_DIR, "checks.mjs")), ...(fs.existsSync(webPath) ? [fs.readFileSync(webPath)] : [])]);
   const line = await runUntrusted(outDir, process.execPath, netns);
   const ok = line === null ? null : validRunnerResult(line);
   const { results, limitations } = ok ?? {
