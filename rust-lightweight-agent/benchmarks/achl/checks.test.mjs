@@ -5,7 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
-import { countOwnPassed, executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
+import { countOwnPassed, executionOrder, loadFixtures, materializeFixture, runPublicChecks as runStrict } from "./checks.mjs";
+
+// code.tests now requires the template to pin testFileSha256. Tests that are not about the pin use this wrapper, which
+// pins the file as it is on disk (the honest baseline); pin tests call runStrict.
+const runPublicChecks = (args) => {
+  const t = args.template ?? {};
+  const f = t.testFile && path.join(args.snapshotDir, t.testFile);
+  if (f && t.testFileSha256 === undefined && fs.existsSync(f)) {
+    return runStrict({ ...args, template: { ...t, testFileSha256: crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex") } });
+  }
+  return runStrict(args);
+};
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-t10-"));
@@ -1471,4 +1482,55 @@ test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s"
       assert.ok(Date.now() - t0 < 1000, k + " took " + (Date.now() - t0) + " ms");
     });
   }
+});
+
+// --- infra D: the checker alone decides code.tests; agent-controlled data never reaches the verdict ---
+const sha = (t) => crypto.createHash("sha256").update(t).digest("hex");
+const GOOD_SUITE = `${SUITE}import { add } from "./impl.mjs";\ntest("adds", () => assert.equal(add(1, 2), 3));\n`;
+const pinned = (suite = GOOD_SUITE, extra = {}) => ({ testFile: "suite.test.mjs", testFileSha256: sha(suite), ...extra });
+const runPinned = (dir, tpl) => runStrict({ template: tpl, snapshotDir: dir, requiredCheckIds: ["code.tests"] }).then((o) => o.results[0]);
+
+test("code.tests: a template without testFileSha256 fails closed (the test file lives in the snapshot)", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), GOOD_SUITE);
+    const r = await runPinned(dir, { testFile: "suite.test.mjs" });
+    assert.equal(r.verdict, "fail");
+    assert.match(r.detail, /testFileSha256/);
+  });
+});
+
+test("code.tests: a test file rewritten to a no-op is caught by the pin; the honest snapshot passes", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a - b;\n");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), `${SUITE}test("noop", () => {});\n`);
+    const r = await runPinned(dir, pinned());
+    assert.equal(r.verdict, "fail");
+    assert.match(r.detail, /digest mismatch/);
+  });
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), GOOD_SUITE);
+    assert.equal((await runPinned(dir, pinned())).verdict, "pass");
+  });
+});
+
+test("code.tests: a fake passing junit/result file and an edited package.json test script do not change the verdict", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a - b;\n"); // failing implementation
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), GOOD_SUITE);
+    fs.writeFileSync(path.join(dir, "junit.xml"), '<testsuites tests="9" failures="0"><testcase name="x" file="suite.test.mjs"/></testsuites>');
+    fs.writeFileSync(path.join(dir, "test-results.json"), '{"passed":9,"failed":0}');
+    fs.writeFileSync(path.join(dir, "report.tap"), "ok 1 - x\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n");
+    fs.writeFileSync(path.join(dir, "package.json"), '{"scripts":{"test":"node -e 0"}}');
+    const r = await runPinned(dir, pinned());
+    assert.equal(r.verdict, "fail");
+    assert.equal(r.errorCode, "CODE_REGRESSION");
+  });
+  await withTempDir(async (dir) => { // the same junk next to an honest implementation still passes: the files are simply ignored
+    fs.writeFileSync(path.join(dir, "impl.mjs"), "export const add = (a, b) => a + b;\n");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), GOOD_SUITE);
+    fs.writeFileSync(path.join(dir, "junit.xml"), "<testsuites/>");
+    assert.equal((await runPinned(dir, pinned())).verdict, "pass");
+  });
 });

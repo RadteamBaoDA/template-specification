@@ -636,20 +636,23 @@ function checkCodeTests(template, snapshotDir) {
   if (!testFile || !fs.existsSync(testFile)) {
     return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test file missing" };
   }
-  if (typeof template.testFileSha256 === "string" && template.testFileSha256.trim()) {
-    let actualHash;
-    try {
-      actualHash = sha256File(testFile);
-    } catch (err) {
-      return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: err.message };
-    }
-    if (actualHash !== template.testFileSha256.trim().toLowerCase()) {
-      return {
-        verdict: "fail",
-        errorCode: "CODE_REGRESSION",
-        detail: "public test file digest mismatch (tampered test)",
-      };
-    }
+  // The test file lives in the snapshot the agent wrote, so it is only trusted when the template pins its digest;
+  // an unpinned template fails closed (an agent could otherwise rewrite the tests to a no-op).
+  if (typeof template.testFileSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(template.testFileSha256.trim())) {
+    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "template pins no testFileSha256 (test file would be agent-controlled)" };
+  }
+  let actualHash;
+  try {
+    actualHash = sha256File(testFile);
+  } catch (err) {
+    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: err.message };
+  }
+  if (actualHash !== template.testFileSha256.trim().toLowerCase()) {
+    return {
+      verdict: "fail",
+      errorCode: "CODE_REGRESSION",
+      detail: "public test file digest mismatch (tampered test)",
+    };
   }
   const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
   return runNodeTests(snapshotDir, [testFile], minTests);
