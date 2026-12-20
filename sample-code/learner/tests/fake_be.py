@@ -64,7 +64,8 @@ class FakeBE:
                 if self.headers.get("Authorization") != f"Bearer {fake.token}":
                     return self._send(401, {"error": "unauthorized"})
                 if url.path in fake.errors:
-                    return self._send(fake.errors[url.path], {"error": "scripted"})
+                    err = fake.errors[url.path]  # status, or (status, payload)
+                    return self._send(*(err if isinstance(err, tuple) else (err, {"error": "scripted"})))
                 if method == "GET" and url.path == "/internal/achl/triggers":
                     return self._send(200, fake.triggers_list)
                 if method == "POST" and url.path == "/internal/achl/studies":

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs } from "./db.js";
-import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getRelease, liveRelease, manifestMismatch } from "./releases.js";
+import { GENERAL_CELL, RELEASE_SCOPE, getCellIdentity, getDeployment, getRelease, liveRelease, manifestMismatch } from "./releases.js";
 
 export { GENERAL_CELL };
 
@@ -20,11 +20,7 @@ export type Resolution = { digest: string; arm: Arm; revision: number } | { refu
 // Precedence: cell canary (bucket below percent) → cell stable → authorized general release → image baseline.
 // Anything suspended, retired or otherwise not live is skipped.
 export function resolveRelease(db: DatabaseSync, cell: string, runId: string): Resolution {
-  const dep = db
-    .prepare("SELECT revision, stable_digest, candidate_digest, cohort_salt, percent FROM achl_deployment WHERE scope = ? AND cell = ?")
-    .get(RELEASE_SCOPE, cell) as
-    | { revision: number; stable_digest: string | null; candidate_digest: string | null; cohort_salt: string; percent: number }
-    | undefined;
+  const dep = getDeployment(db, cell);
   const revision = dep?.revision ?? 0;
 
   if (

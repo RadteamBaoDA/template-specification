@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { HIST_BINS, TOKEN_EDGES, classify, normalizeHist } from "./projector.js";
-import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, servableContent, setReleaseStatus } from "./releases.js";
+import { type DepRow, GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getDeployment, getRelease, listDeployments, restorable, servableContent, setReleaseStatus } from "./releases.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
 export const EMERGENCY_KEY = "emergency_off";
@@ -214,17 +214,6 @@ export interface Fence {
   stop?: (runId: string) => void;
 }
 
-interface DepRow {
-  cell: string;
-  revision: number;
-  stable_digest: string | null;
-  candidate_digest: string | null;
-  previous_stable_digest: string | null;
-  percent: number;
-  stage_started_at: number | null;
-  threshold_profile: string;
-}
-
 // Runs assigned to the release that are still live: no receipt and an achl_run row with an unexpired lease and no terminal
 // state. RELEASE_MOVED and crashed runs keep their row but their lease lapses, so dead ids never enter the stop list.
 function activeRuns(db: DatabaseSync, cell: string, digest: string): string[] {
@@ -249,14 +238,12 @@ function fenceRuns(db: DatabaseSync, runs: string[]): void {
   }
 }
 
-// Deployment changes here bypass casDeployment on purpose: a safety action always wins, and the revision bump invalidates
-// any in-flight compare-and-set (an operator or tick holding the old revision fails and retries).
+// A safety action always wins: it reads the live revision inside its transaction, so its casDeployment cannot lose, and the
+// revision bump it makes invalidates any in-flight compare-and-set (an operator or tick holding the old revision retries).
 export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fence: Fence = {}): Disposition {
   if (!s.isolationViolation && !s.emergencyRollbackRequested && !s.scopeRevoked) return "none";
   const actor = s.actor ?? "system";
-  const dep = db.prepare("SELECT candidate_digest, stable_digest, previous_stable_digest, percent, stage_started_at FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
-    | { candidate_digest: string | null; stable_digest: string | null; previous_stable_digest: string | null; percent: number; stage_started_at: number | null }
-    | undefined;
+  const dep = getDeployment(db, cell);
   if (!dep) return "none";
   const { stable_digest: stable, candidate_digest: cand } = dep;
   // A revoked scope (FR-SCP-02) drops its stable and its canary and reverts to the eligible baseline; a violating stable
@@ -281,11 +268,15 @@ export function applySafety(db: DatabaseSync, cell: string, s: SafetySignal, fen
       setReleaseStatus(db, prev, "stable", actor, ["ISOLATION_FALLBACK_RESTORED"]);
       next = prev;
     }
-    db.prepare(
-      `UPDATE achl_deployment SET stable_digest = ?, previous_stable_digest = ${dropStable ? "NULL" : "previous_stable_digest"},
-         candidate_digest = ?, percent = ?, stage_started_at = ?, revision = revision + 1 WHERE scope = ? AND cell = ?`,
-    ).run(next, dropCand ? null : cand, dropCand ? 0 : dep.percent, dropCand ? null : dep.stage_started_at, RELEASE_SCOPE, cell);
-    const rev = (db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { revision: number }).revision;
+    const cas = casDeployment(db, cell, getDeployment(db, cell)!.revision, {
+      stableDigest: next,
+      ...(dropStable ? { previousStableDigest: null } : {}),
+      candidateDigest: dropCand ? null : cand,
+      percent: dropCand ? 0 : dep.percent,
+      stageStartedAt: dropCand ? null : dep.stage_started_at,
+    });
+    if (!cas.ok) throw new Error("deployment changed inside the safety transaction"); // unreachable: tx holds the write lock
+    const rev = cas.revision;
     audit(db, dropStable ? { actor, reasons: [stableReason], digests: [stable!], revision: rev } : { actor, reasons: [candReason], digests: [cand!], revision: rev });
     fenceRuns(db, [...stableRuns, ...candRuns]);
   });
@@ -330,9 +321,7 @@ function admitCandidates(db: DatabaseSync, now: number): number {
   const busy = new Set<string>();
   for (const r of rows) {
     if (busy.has(r.cell) || !admitCandidate(db, r.digest)) continue;
-    const d = db.prepare("SELECT revision, candidate_digest, stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
-      | { revision: number; candidate_digest: string | null; stable_digest: string | null }
-      | undefined;
+    const d = getDeployment(db, r.cell);
     if (d?.candidate_digest) {
       busy.add(r.cell);
       continue;
@@ -374,11 +363,7 @@ function suspendCandidate(db: DatabaseSync, d: DepRow, digest: string, reason: s
 // Only one writer wins a revision; a conflict is retried on the next tick.
 export function tick(db: DatabaseSync, now: number = nowMs()): { acted: number } {
   if (isEmergencyOff(db)) return { acted: 0 }; // the emergency switch: no writers
-  const rows = db
-    .prepare(
-      "SELECT cell, revision, stable_digest, candidate_digest, previous_stable_digest, percent, stage_started_at, threshold_profile FROM achl_deployment WHERE scope = ? AND candidate_digest IS NOT NULL",
-    )
-    .all(RELEASE_SCOPE) as unknown as DepRow[];
+  const rows = listDeployments(db, true);
   let acted = 0;
   for (const d of rows) {
     const digest = d.candidate_digest!;
@@ -468,9 +453,7 @@ export function admitCandidate(db: DatabaseSync, digest: string): boolean {
 // Called from erasure, inside its transaction. A deployment pointing at a release that is no longer canary or stable
 // is cleared; a stable pointer falls back to the previous stable release when that is still retired (never suspended).
 export function revertDeployments(db: DatabaseSync): void {
-  const rows = db
-    .prepare("SELECT cell, revision, stable_digest, candidate_digest, previous_stable_digest FROM achl_deployment WHERE scope = ?")
-    .all(RELEASE_SCOPE) as { cell: string; revision: number; stable_digest: string | null; candidate_digest: string | null; previous_stable_digest: string | null }[];
+  const rows = listDeployments(db);
   const statusOf = (digest: string | null): string | undefined => (digest === null ? undefined : getRelease(db, digest)?.status);
   for (const d of rows) {
     let candidate = d.candidate_digest;
@@ -492,9 +475,13 @@ export function revertDeployments(db: DatabaseSync): void {
       }
     }
     if (reasons.length === 0) continue;
-    db.prepare(
-      "UPDATE achl_deployment SET candidate_digest = ?, stable_digest = ?, previous_stable_digest = ?, percent = CASE WHEN ? IS NULL THEN 0 ELSE percent END, stage_started_at = CASE WHEN ? IS NULL THEN NULL ELSE stage_started_at END, revision = revision + 1 WHERE scope = ? AND cell = ?",
-    ).run(candidate, stable, previous, candidate, candidate, RELEASE_SCOPE, d.cell);
+    const cas = casDeployment(db, d.cell, d.revision, {
+      candidateDigest: candidate,
+      stableDigest: stable,
+      previousStableDigest: previous,
+      ...(candidate === null ? { percent: 0, stageStartedAt: null } : {}),
+    });
+    if (!cas.ok) throw new Error("deployment changed inside the erasure transaction"); // unreachable: erase runs in tx
     audit(db, { actor: "system", policy: "erasure", reasons, digests: [d.candidate_digest, d.stable_digest].filter((x): x is string => x !== null), revision: d.revision + 1 });
   }
 }

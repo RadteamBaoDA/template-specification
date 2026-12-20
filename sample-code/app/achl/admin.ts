@@ -10,7 +10,7 @@ import { setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
 import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
-import { getRelease, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent, revokeItem, routeProfile, seedBaselineReleases } from "./releases.js";
+import { getRelease, getDeployment, listDeployments, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent, revokeItem, routeProfile, seedBaselineReleases } from "./releases.js";
 import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
 
@@ -145,7 +145,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
   const now = (): number => nowMs();
 
   const revisionOf = (cell: string): number =>
-    (db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { revision: number } | undefined)?.revision ?? 0;
+    getDeployment(db, cell)?.revision ?? 0;
 
   // Enforces the role and, when given, the UI revision. Writes the 403 / 409 itself and reports whether to go on.
   const gate = (req: Request, res: Response, action: Action, expected: number | undefined, cell?: string): boolean => {
@@ -185,9 +185,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     if (!gate(req, res, "view", undefined)) return;
     const t = now();
     const needs = new Set(needsFixture(db, settings.thresholdProfile as Profile, t).map((n) => n.cell));
-    const out = (db.prepare("SELECT cell, revision, stable_digest, candidate_digest, percent, stage_started_at, threshold_profile FROM achl_deployment WHERE scope = ?").all(RELEASE_SCOPE) as {
-      cell: string; revision: number; stable_digest: string | null; candidate_digest: string | null; percent: number; stage_started_at: number | null; threshold_profile: string;
-    }[]).map((d) => {
+    const out = listDeployments(db).map((d) => {
       const since = d.stage_started_at ?? t;
       const rate = (digest: string | null) => (digest === null ? null : checkLedger(ledgerFor(db, d.cell, digest, since)).observedRate);
       return {
@@ -231,9 +229,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
       return;
     }
     if (r.status !== "review") throw new ApiError(409, "not_approvable");
-    const dep = db.prepare("SELECT candidate_digest, stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, r.cell) as
-      | { candidate_digest: string | null; stable_digest: string | null }
-      | undefined;
+    const dep = getDeployment(db, r.cell);
     if (dep?.candidate_digest) throw new ApiError(409, "candidate_in_progress");
     // The risk class was computed against the parent: refuse a release that no longer sits on the served stable release.
     if (r.parent !== (dep?.stable_digest ?? null)) throw new ApiError(409, "stale_parent");
@@ -276,7 +272,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const b = bodyOf(req);
     const expected = revisionIn(b);
     if (!gate(req, res, "pause", expected, cell)) return;
-    const dep = db.prepare("SELECT candidate_digest, percent FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as { candidate_digest: string | null; percent: number } | undefined;
+    const dep = getDeployment(db, cell);
     if (!dep) throw new ApiError(404, "not_found");
     if (dep.candidate_digest === null || dep.percent !== 0) throw new ApiError(409, "not_paused");
     const cas = casDeployment(db, cell, expected, { percent: STAGES[0], stageStartedAt: now() });
@@ -295,9 +291,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const b = bodyOf(req);
     const expected = revisionIn(b);
     if (!gate(req, res, "rollback", expected, cell)) return;
-    const dep = db.prepare("SELECT stable_digest, candidate_digest, previous_stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
-      | { stable_digest: string | null; candidate_digest: string | null; previous_stable_digest: string | null }
-      | undefined;
+    const dep = getDeployment(db, cell);
     if (!dep) throw new ApiError(404, "not_found");
     if (dep.candidate_digest !== null) {
       // The canary is reverted at once: no queue, no cache.
@@ -336,9 +330,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const digest = bodyOf(req).digest;
     if (digest !== undefined && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) throw new ApiError(422, "invalid_digest");
     if (digest !== undefined) {
-      const d = db.prepare("SELECT stable_digest, candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell) as
-        | { stable_digest: string | null; candidate_digest: string | null }
-        | undefined;
+      const d = getDeployment(db, cell);
       // Nothing is contained for a digest that is not served in this cell.
       if (!d || (digest !== d.stable_digest && digest !== d.candidate_digest)) throw new ApiError(409, "digest_not_deployed");
     }

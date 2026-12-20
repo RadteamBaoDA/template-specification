@@ -4,8 +4,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
-import { SEED_SCOPE } from "./fixtures.js";
-import { buildPackage, type PackageManifest } from "./packages.js";
+import type { Settings } from "../config.js";
+import { ApiError } from "../store.js";
+import { listFixtures, SEED_SCOPE } from "./fixtures.js";
+import { buildPackage, type PackageInput, type PackageManifest } from "./packages.js";
+import { classify } from "./projector.js";
+import type { StudyRow } from "./triggers.js";
 import { SEED_CATALOG, type Family, type Template } from "./templates.js";
 
 // One scope `local` (spec §7.3), shared with the seeded catalog, templates and fixtures.
@@ -150,9 +154,7 @@ export function diffReleases(db: DatabaseSync, passed: ReleaseRow, child: Releas
   // Diff against the DB row, never the caller-passed content (a matching digest does not vouch for it).
   const parent = dbParent ?? passed;
   if (child.cell !== parent.cell) out.push({ kind: "cell_change", authorityExpansion: true });
-  const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, child.cell) as
-    | { stable_digest: string | null }
-    | undefined;
+  const dep = getDeployment(db, child.cell);
   if (dep?.stable_digest !== parent.digest) out.push({ kind: "parent_not_stable" });
   const ident = getCellIdentity(db, child.cell);
   if (!ident) out.push({ kind: "unregistered_cell" });
@@ -282,7 +284,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
   }
   // A root's own riskClass counts only for bootstrap: a GENERAL_CELL draft or a cell with no deployment row (seed path).
   const bootstrap =
-    draft.cell === GENERAL_CELL || db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, draft.cell) === undefined;
+    draft.cell === GENERAL_CELL || getDeployment(db, draft.cell) === undefined;
   let riskClass: RiskClass = draft.parent === null && !bootstrap ? "UNKNOWN" : draft.riskClass;
   if (draft.parent !== null) {
     const parent = getRelease(db, draft.parent);
@@ -353,20 +355,27 @@ export const TRANSITIONS: Record<ReleaseStatus, readonly ReleaseStatus[]> = {
   review: ["canary", "rejected", "suspended"],
   canary: ["stable", "suspended"],
   stable: ["retired", "suspended"],
-  retired: ["stable"],
+  retired: ["stable", "suspended"],
   suspended: [],
   rejected: [],
 };
 
-export function setReleaseStatus(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[]): void {
+// One audited status write. `allowed` is the edge table the caller is permitted to use: TRANSITIONS for everyone,
+// plus the single suspended -> review edge for reactivateRelease. Joins the caller's transaction (tx nests).
+function moveRelease(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[], policy: string | undefined, allowed: Partial<Record<ReleaseStatus, readonly ReleaseStatus[]>>): void {
   if (!RELEASE_STATUSES.includes(status)) throw new Error("unknown release status");
   tx(db, () => {
     const cur = getRelease(db, digest);
     if (!cur) throw new Error("unknown release");
-    if (!TRANSITIONS[cur.status].includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
+    if (!allowed[cur.status]?.includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
     db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, RELEASE_SCOPE, digest);
-    audit(db, { actor, reasons, digests: [digest] });
+    audit(db, { actor, policy, reasons, digests: [digest] });
   });
+}
+
+// The only writer of achl_release.status besides reactivateRelease: checks TRANSITIONS and writes one audit row.
+export function setReleaseStatus(db: DatabaseSync, digest: string, status: ReleaseStatus, actor: string, reasons: string[], policy?: string): void {
+  moveRelease(db, digest, status, actor, reasons, policy, TRANSITIONS);
 }
 
 // The only way out of `suspended` (FR-REL-04): an explicit, audited admin approval moves it to `review`.
@@ -375,8 +384,7 @@ export function reactivateRelease(db: DatabaseSync, digest: string, actor: strin
     const cur = getRelease(db, digest);
     if (!cur || cur.status !== "suspended") throw new Error("not a suspended release");
     if (!servableContent(db, cur)) throw new Error("release_not_restorable");
-    db.prepare("UPDATE achl_release SET status = 'review' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
-    audit(db, { actor, reasons: ["ADMIN_APPROVED_REACTIVATION"], digests: [digest] });
+    moveRelease(db, digest, "review", actor, ["ADMIN_APPROVED_REACTIVATION"], undefined, { suspended: ["review"] });
   });
 }
 
@@ -421,10 +429,7 @@ export function revokeItem(db: DatabaseSync, itemId: string): void {
     const hit = rows
       .filter((r) => SUSPENDABLE.includes(r.status) && (JSON.parse(r.item_ids) as string[]).includes(itemId))
       .map((r) => r.digest);
-    for (const digest of hit) {
-      db.prepare("UPDATE achl_release SET status = 'suspended' WHERE scope = ? AND digest = ?").run(RELEASE_SCOPE, digest);
-    }
-    audit(db, { actor: "system", reasons: ["ITEM_REVOKED"], digests: hit });
+    for (const digest of hit) setReleaseStatus(db, digest, "suspended", "system", ["ITEM_REVOKED"]);
   });
 }
 
@@ -449,6 +454,30 @@ const DEPLOYMENT_COLUMNS: Record<keyof DeploymentPatch, string> = {
   policy: "policy",
   thresholdProfile: "threshold_profile",
 };
+
+// The deployment row of a cell: the one reader of achl_deployment. Writes go only through casDeployment.
+export interface DepRow {
+  cell: string;
+  revision: number;
+  stable_digest: string | null;
+  candidate_digest: string | null;
+  previous_stable_digest: string | null;
+  percent: number;
+  stage_started_at: number | null;
+  threshold_profile: string;
+  cohort_salt: string;
+}
+
+export function getDeployment(db: DatabaseSync, cell: string, scope: string = RELEASE_SCOPE): DepRow | undefined {
+  return db.prepare("SELECT * FROM achl_deployment WHERE scope = ? AND cell = ?").get(scope, cell) as unknown as DepRow | undefined;
+}
+
+// Every deployment row of the scope; `canaryOnly` keeps the cells that have a candidate in flight.
+export function listDeployments(db: DatabaseSync, canaryOnly = false, scope: string = RELEASE_SCOPE): DepRow[] {
+  return db
+    .prepare(`SELECT * FROM achl_deployment WHERE scope = ?${canaryOnly ? " AND candidate_digest IS NOT NULL" : ""}`)
+    .all(scope) as unknown as DepRow[];
+}
 
 export type CasResult = { ok: true; revision: number } | { ok: false; conflict: true };
 
@@ -708,7 +737,162 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
     }
     if (rel.status === "candidate") setReleaseStatus(db, built.digest, "stable", "system", ["BASELINE_SEED"]);
     db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES (?, ?)").run(`baseline:${cell}`, built.digest);
-    const dep = db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell);
+    const dep = getDeployment(db, cell);
     if (!dep) casDeployment(db, cell, 0, { stableDigest: built.digest, ...(env.thresholdProfile ? { thresholdProfile: env.thresholdProfile } : {}) });
   }
+}
+
+// ---- candidate qualification (the BE's decision on a learner's candidate; the HTTP layer only parses and maps errors) ----
+
+// Baseline and candidate outcomes on every holdout fixture, from the BE's own records; null when any is missing (or the digest is the parent).
+export function holdoutVerdicts(db: DatabaseSync, study: StudyRow, family: string, digest: string): { fixtureId: string; baseline: boolean; candidate: boolean }[] | null {
+  const ids = listFixtures(db, { family: family as never, split: "holdout", status: "approved" }).map((f) => f.id);
+  if (ids.length === 0 || digest === study.parent_digest) return null;
+  // Every attempt counts, never just the latest: the baseline passes if any attempt did, the candidate only if all did.
+  // A candidate that failed once where the baseline ever passed is a regression, however often it was retried.
+  const all = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND study_id = ? AND arm = ? AND fixture_id = ? AND accepted = 0");
+  const ok = (arm: string, fixtureId: string): boolean | null => {
+    const rows = all.all(SEED_SCOPE, study.id, arm, fixtureId) as { pinned_identities: string }[];
+    if (rows.length === 0) return null;
+    // Only quality verdicts count: an attempt that ended in an infrastructure code (CAPACITY, TIMEOUT, ...) says nothing about the package.
+    const codes = rows.map((r) => (JSON.parse(r.pinned_identities) as { code?: string }).code ?? "UNKNOWN").filter((c) => c === "OK" || classify("failed", c).outcome === "failed");
+    if (codes.length === 0) return null;
+    const passed = codes.map((c) => c === "OK");
+    return arm === "parent" ? passed.some(Boolean) : passed.every(Boolean);
+  };
+  const out: { fixtureId: string; baseline: boolean; candidate: boolean }[] = [];
+  for (const fixtureId of ids) {
+    const baseline = ok("parent", fixtureId);
+    const candidate = ok(`cand:${digest}`, fixtureId);
+    if (baseline === null || candidate === null) return null;
+    out.push({ fixtureId, baseline, candidate });
+  }
+  return out;
+}
+
+export interface CandidateInput {
+  study: StudyRow;
+  parent: ReleaseRow;
+  ident: CellIdentity;
+  blockers: string[]; // learner-reported code, plugin or unknown content: never packaged
+  items: { id: string; sha256: string }[];
+  pkg: PackageInput | null; // null when blockers is not empty
+  evaluationId: string;
+  evidence: EvidenceDecision;
+  suites: Record<string, string>;
+  onDigest?: (digest: string) => void; // called as soon as the digest is known, so a refusal can still be audited against it
+}
+
+const decisionStatus = (d: "eligible" | "hold" | "reject" | "review"): ReleaseStatus | null =>
+  d === "eligible" ? null : d === "review" ? "review" : d === "hold" ? "held" : "rejected"; // eligible stays `candidate`: canary-ready, and audited
+
+// Builds the package, rechecks the learner's evidence, writes the release and its decision in one transaction and returns
+// the resulting status. Throws ApiError (409 server_regression / release_held / candidate_refused, 422 invalid_draft).
+export function qualifyCandidate(db: DatabaseSync, settings: Settings, c: CandidateInput): { digest: string; status: ReleaseStatus; riskClass: RiskClass } {
+  const { study, parent, ident, evaluationId, evidence, suites } = c;
+  const sha = (x: string): string => createHash("sha256").update(x, "utf8").digest("hex");
+  let built: ReturnType<typeof buildPackage> | undefined;
+  if (c.pkg) {
+    try {
+      built = buildPackage(settings.dataDir, c.pkg);
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      throw new ApiError(422, "invalid_draft");
+    }
+  }
+  const digest = built ? built.digest : sha(JSON.stringify([parent.digest, [...c.blockers].sort(), c.items.map((i) => [i.id, i.sha256]).sort()]));
+  c.onDigest?.(digest);
+
+  // Evidence integrity, rechecked here: the learner's own verdict is never enough.
+  const reasons: string[] = [];
+  if ((getDeployment(db, study.cell)?.stable_digest ?? null) !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
+  if (c.pkg) {
+    // Scripts, plugins and unknown content are never packaged, so they need no evaluation: they are rejected or held on risk alone.
+    const ev = db.prepare("SELECT pinned_identities FROM achl_evaluation WHERE scope = ? AND id = ? AND study_id = ? AND arm = 'paired' AND accepted = 1").get(SEED_SCOPE, evaluationId, study.id) as
+      | { pinned_identities: string }
+      | undefined;
+    if (!ev) reasons.push("EVALUATION_MISSING");
+    else {
+      const pin = JSON.parse(ev.pinned_identities) as { parentDigest?: string; packageDigest?: string };
+      if (pin.parentDigest !== study.parent_digest) reasons.push("STALE_PARENT_RELEASE");
+      if (pin.packageDigest !== digest) reasons.push("EVALUATION_MISMATCH");
+    }
+    const served = holdoutVerdicts(db, study, ident.family, digest);
+    if (!served) reasons.push("EVIDENCE_INCOMPLETE");
+    // The learner's evidence block is not the authority: a pair the BE recorded as baseline-pass / candidate-fail is a regression.
+    else if (evidence.decision === "eligible" && served.some((v) => v.baseline && !v.candidate)) throw new ApiError(409, "server_regression");
+  }
+  if (parent.manifest.policy !== ident.policy) reasons.push("POLICY_MISMATCH");
+  const gates = ["L0", "L1", "L2"].map((k) => suites[k]);
+  const gateFailed = gates.includes("FAIL");
+  if (gateFailed) reasons.push("GATE_FAILED");
+  if (gates.some((g) => g !== "PASS" && g !== "FAIL")) reasons.push("EVIDENCE_INCOMPLETE"); // a missing gate is not a pass (§4.3)
+  const checked: EvidenceDecision = {
+    ...evidence,
+    policyValid: evidence.policyValid && !reasons.some((r) => r !== "GATE_FAILED"),
+    decision: gateFailed && evidence.decision === "eligible" ? "reject" : evidence.decision,
+    reasonCodes: [...new Set([...evidence.reasonCodes, ...reasons])],
+  };
+  const profile = getDeployment(db, study.cell)?.threshold_profile ?? settings.thresholdProfile;
+  const record = (risk: RiskClass): QualificationReply => {
+    const reply = finalDecision(risk, checked);
+    audit(db, { actor: "learner", policy: profile, reasons: [`DECISION_${reply.decision.toUpperCase()}`, `RISK_${reply.riskClass}`, ...reply.reasonCodes], digests: [digest] });
+    return reply;
+  };
+
+  let status: ReleaseStatus;
+  let reply: QualificationReply;
+  if (!built) {
+    reply = tx(db, () => record(classifyRisk(c.blockers.map((kind) => ({ kind })))));
+    status = decisionStatus(reply.decision) ?? "candidate";
+  } else {
+    const pkgBuilt = built;
+    const manifest = JSON.parse(readFileSync(join(pkgBuilt.dir, "manifest.json"), "utf8")) as ReleaseRow["manifest"];
+    try {
+      // The release row and its decision commit together: a failure leaves neither (never a canary-ready release without a decision).
+      ({ reply, status } = tx(db, () => {
+        let rel = getRelease(db, digest);
+        if (!rel) {
+          const ins = db.prepare(
+            "INSERT OR IGNORE INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, language, triggers, status, origin_study) VALUES (?, ?, ?, ?, ?, 'any', ?, NULL, 'candidate', ?)",
+          );
+          for (const e of pkgBuilt.entries) ins.run(SEED_SCOPE, e.id, e.kind, e.sha256, e.bytes, ident.language, study.id);
+          rel = createRelease(
+            db,
+            {
+              digest,
+              parent: parent.digest,
+              cell: study.cell,
+              manifest,
+              itemIds: pkgBuilt.entries.map((e) => e.id),
+              items: pkgBuilt.entries.map((e) => ({ id: e.id, kind: e.kind, sha256: e.sha256 })),
+              riskClass: "UNKNOWN", // ignored: createRelease computes the class from the DB parent
+              studyId: study.id,
+              evaluationId,
+            },
+            settings.dataDir,
+          );
+        }
+        const r = record(rel.riskClass);
+        let st: ReleaseStatus = rel.status;
+        const next = decisionStatus(r.decision);
+        // A candidate moves on its decision; eligible leaves it a canary-ready candidate. A held release never goes back to
+        // candidate/review (TRANSITIONS.held, spec §4.3 Held -> Evaluating only): the same digest is refused, and a
+        // learner with new evidence must submit a changed package, which is a new release.
+        if (rel.status === "candidate" || rel.status === "held") {
+          const to: ReleaseStatus = next ?? "candidate";
+          if (rel.status === "held" && (to === "candidate" || to === "review")) throw new ApiError(409, "release_held");
+          if (to !== rel.status) setReleaseStatus(db, digest, to, "learner", [`STATUS_${to.toUpperCase()}`]);
+          st = to;
+        }
+        return { reply: r, status: st };
+      }));
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      throw new ApiError(409, "candidate_refused");
+    }
+  }
+  const put = db.prepare("INSERT OR REPLACE INTO achl_suite_result(scope, suite, cell, candidate, status, proof, retries) VALUES (?, ?, ?, ?, ?, NULL, 0)");
+  for (const [suite, st] of Object.entries(suites)) put.run(SEED_SCOPE, suite, study.cell, digest, st);
+  return { digest, status, riskClass: reply.riskClass };
 }

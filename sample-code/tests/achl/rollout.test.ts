@@ -391,6 +391,23 @@ describe("applySafety", () => {
     expect((db.prepare("SELECT terminal_state FROM achl_run WHERE run_id = 'run-iso'").get() as { terminal_state: string }).terminal_state).toBe("fenced");
   });
 
+  it("applySafety and revertDeployments bump the revision through casDeployment: a stale holder is refused", () => {
+    const db = openDb();
+    const { cand } = canaryCell(db, { percent: 100 });
+    const held = dep(db).revision;
+    applySafety(db, CELL, { emergencyRollbackRequested: true });
+    expect(dep(db).revision).toBe(held + 1);
+    expect(casDeployment(db, CELL, held, { percent: 50 })).toEqual({ ok: false, conflict: true });
+    expect(dep(db).percent).toBe(0);
+    expect(casDeployment(db, CELL, held + 1, { candidateDigest: cand, percent: 5 }).ok).toBe(true);
+    // revertDeployments: the candidate is no longer canary, so the cell is cleared and the revision moves.
+    const before = dep(db).revision; // cand was suspended by the rollback and is pointed at again above
+    revertDeployments(db);
+    expect(dep(db).revision).toBe(before + 1);
+    expect(casDeployment(db, CELL, before, { percent: 50 })).toEqual({ ok: false, conflict: true });
+    expect(dep(db).candidate_digest).toBeNull();
+  });
+
   it("emergency rollback no queue no cache: takes effect synchronously and resolve sees it at once", async () => {
     const db = openDb();
     const { stable, cand } = canaryCell(db, { percent: 100 });
