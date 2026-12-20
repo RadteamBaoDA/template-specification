@@ -32,3 +32,9 @@ export async function sendPrompt(page: Page, text: string): Promise<void> {
     await expect(workflow).toBeVisible();
   }
 }
+
+/** Picks the provider whose option reads "<name> (<model id>)" in the chat selector. */
+export async function selectProvider(page: Page, name: string): Promise<void> {
+  const option = page.getByLabel("Model", { exact: true }).locator("option").filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`) }).first();
+  await page.getByLabel("Model", { exact: true }).selectOption((await option.getAttribute("value"))!);
+}

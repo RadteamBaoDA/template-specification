@@ -74,7 +74,7 @@ describe("parseEnvModels", () => {
     [{ AGENT_MODEL_LOCAL_BASE_URL: "https://api.public.example/v1" }, /AGENT_MODEL_LOCAL_BASE_URL.*private/],
     [{ AGENT_MODEL_LOCAL_BASE_URL: "ftp://127.0.0.1/v1" }, /AGENT_MODEL_LOCAL_BASE_URL/],
     [{ AGENT_MODELS: "Frontier" }, /AGENT_MODELS/],
-    [{ AGENT_MODELS: "a,b,c,d,e,f,g,h,i" }, /more than 8/],
+    [{ AGENT_MODELS: "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,a1,a2,a3,a4,a5,a6,a7" }, /more than 32/],
     [{ AGENT_MODELS: "local,local" }, /twice/],
     [{ ACHL_EDITOR_MODEL: "nope" }, /ACHL_EDITOR_MODEL/],
     [{ ACHL_BUDGET_USD: "-2" }, /ACHL_BUDGET_USD/],
