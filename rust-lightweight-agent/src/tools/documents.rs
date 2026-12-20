@@ -249,13 +249,14 @@ fn run_bounded(mut cmd: std::process::Command, data: &[u8], cap: u64, wall: std:
 }
 
 /// Extracts PDF text in a re-exec'd child of this binary with RLIMIT_AS / RLIMIT_CPU, a wall timeout and a capped
-/// stdout. `ACHL_PDF_EXE` overrides the helper binary (integration tests, where current_exe is the test harness).
+/// stdout. `ACHL_PDF_EXE` overrides the helper binary in debug builds only (integration tests, where current_exe is
+/// the test harness); release builds always re-exec current_exe.
 #[cfg(unix)]
 fn pdf_text_sandboxed(data: &[u8]) -> Result<String, String> {
     use std::os::unix::process::CommandExt;
     let exe = match std::env::var_os("ACHL_PDF_EXE") {
-        Some(p) => p.into(),
-        None => std::env::current_exe().map_err(err)?,
+        Some(p) if cfg!(debug_assertions) => p.into(),
+        _ => std::env::current_exe().map_err(err)?,
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(CHILD_ARG).env_clear();

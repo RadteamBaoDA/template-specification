@@ -928,14 +928,15 @@ function runNodeTests(snapshotDir, files, minTests, noTestsCode) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-tap-"));
   const tapFile = path.join(outDir, "report.tap");
   try {
-    // --test-isolation=none: the snapshot runs inside the runner process, so process.exit(0) at import or mid-run
-    // kills the reporter before it writes its summary (=> no summary => fail) instead of looking like a file-level
-    // pass. The trusted preload (not from the snapshot) freezes node:assert and node:test before any snapshot module
-    // loads. The verdict is read only from the reporter destination file, never from stdout (which snapshot code
-    // can write to freely).
-    // RESIDUAL (author's call, accepted): code running in the same process can always game in-process assertions
-    // (e.g. a module under test that detects the runner and does its own tampering of other globals). This check is a
-    // public smoke gate, not tamper-proof; no promotion decision may rest on code.tests alone.
+    // --test-isolation=none: the snapshot runs inside the runner process. An early process.exit that happens before
+    // the reporter writes its summary leaves no summary => fail. The trusted preload (not from the snapshot) freezes
+    // node:assert and node:test before any snapshot module loads. The verdict is read only from the reporter
+    // destination file, never from stdout (which snapshot code can write to freely).
+    // RESIDUAL (author's call, accepted): the reporter destination file is writable by snapshot code, so code that
+    // writes a passing TAP summary there and then calls process.exit (or sets exitCode from an exit handler) still
+    // gets a pass. Code in the same process can also always game in-process assertions. The layers only stop
+    // accidental or naive early exits; this check is a public smoke gate, not tamper-proof; no promotion decision
+    // may rest on code.tests alone.
     const preload = "data:text/javascript;base64," + Buffer.from(CODE_TESTS_PRELOAD).toString("base64");
     try {
       execFileSync(
