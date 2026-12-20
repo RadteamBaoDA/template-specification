@@ -76,7 +76,8 @@ export interface LedgerCounts {
   interrupted: number;
   failed: number;
   absent: number;
-  // Runs with a receipt whose outbox row is processed (hence a projected bucket run), whatever their outcome. tick reads it as `?? 0`.
+  // Runs with a receipt whose outbox row is processed (a projected bucket run) or has been pending for a full window or more
+  // (counted so the missing-monitoring guardrail sees it), whatever their outcome. tick reads it as `?? 0`.
   receipted?: number;
   // Receipted runs whose projection has been pending for under one window (PENDING_MAX_MS); older pending rows count as receipted, i.e. missing.
   pending?: number;
