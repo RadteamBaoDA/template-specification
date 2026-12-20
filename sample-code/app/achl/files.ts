@@ -108,6 +108,16 @@ const MAX_CONTENT_TYPES = 1024 * 1024;
 // Office keys off the declared content type, not the part name: a renamed VBA part still declares one of these.
 const MACRO_TYPES = /macroEnabled|vbaProject|activeX/i;
 
+// UTF-16 (BOM) and numeric character references would otherwise hide a macro type from MACRO_TYPES.
+function decodeXml(b: Buffer): string {
+  let t: string;
+  if (b[0] === 0xff && b[1] === 0xfe) t = b.subarray(2).toString("utf16le");
+  else if (b[0] === 0xfe && b[1] === 0xff) t = Buffer.from(b.subarray(2)).swap16().toString("utf16le");
+  else t = b.toString("utf8");
+  const ch = (n: number) => (n <= 0x10ffff ? String.fromCodePoint(n) : "");
+  return t.replace(/&#x([0-9a-f]+);/gi, (_, h) => ch(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => ch(Number(d)));
+}
+
 // Text of [Content_Types].xml (stored or deflated); null when it cannot be read safely.
 function contentTypes(b: Buffer, e: { local: number; method: number; csize: number; size: number }): string | null {
   if (e.size > MAX_CONTENT_TYPES || e.local + 30 > b.length || b.readUInt32LE(e.local) !== 0x04034b50) return null;
@@ -115,8 +125,8 @@ function contentTypes(b: Buffer, e: { local: number; method: number; csize: numb
   if (start + e.csize > b.length) return null;
   const raw = b.subarray(start, start + e.csize);
   try {
-    if (e.method === 0) return raw.toString("utf8");
-    if (e.method === 8) return inflateRawSync(raw, { maxOutputLength: MAX_CONTENT_TYPES }).toString("utf8");
+    if (e.method === 0) return decodeXml(raw);
+    if (e.method === 8) return decodeXml(inflateRawSync(raw, { maxOutputLength: MAX_CONTENT_TYPES }));
   } catch {
     // unreadable
   }
