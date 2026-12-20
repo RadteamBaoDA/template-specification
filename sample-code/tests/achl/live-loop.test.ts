@@ -96,7 +96,7 @@ it("--model: unknown name and --local combination exit 1; a model missing from t
     expect(await main(env, ["--model", "local", "--local"])).toBe(1);
     err.mockClear();
     const db = openAchlDb(dbPath);
-    db.exec("CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, name TEXT, model TEXT)");
+    db.exec("CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, name TEXT, model TEXT, env_managed INTEGER NOT NULL DEFAULT 0)");
     db.close();
     expect(await main(env, ["--model", "local"])).toBe(2);
     expect(String(err.mock.calls[0]?.[0])).toMatch(/BLOCKED on Q-1.*model local in the database/);

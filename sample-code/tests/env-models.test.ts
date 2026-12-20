@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadSettings } from "../app/config.js";
-import { isPrivateHost, parseEnvModels } from "../app/env-models.js";
+import { isNonPublicHost, isPrivateHost, parseEnvModels } from "../app/env-models.js";
 import { seedEnvModels } from "../app/env-seed.js";
 import { openAchlDb } from "../app/achl/db.js";
-import { roleProvider } from "../app/achl/model-roles.js";
+import { roleProvider, setRole } from "../app/achl/model-roles.js";
+import { applyRoute } from "../app/achl/admin.js";
+import { setBudget } from "../app/achl/budget.js";
 import { ProviderStore } from "../app/store.js";
 import { parseModelArgs, selectModels } from "../scripts/model-args.js";
 
@@ -33,7 +35,7 @@ const three = {
   AGENT_MODEL_LOCAL_BASE_URL: "http://192.168.1.20:8000/v1",
   AGENT_MODEL_LOCAL_MODEL: "gguf-1",
   ACHL_EDITOR_MODEL: "frontier",
-  ACHL_BUDGET_USD_PER_DAY: "5",
+  ACHL_BUDGET_USD: "5",
 } as NodeJS.ProcessEnv;
 
 const bad = (patch: Record<string, string | undefined>) => () => parseEnvModels({ ...three, ...patch });
@@ -75,7 +77,18 @@ describe("parseEnvModels", () => {
     [{ AGENT_MODELS: "a,b,c,d,e,f,g,h,i" }, /more than 8/],
     [{ AGENT_MODELS: "local,local" }, /twice/],
     [{ ACHL_EDITOR_MODEL: "nope" }, /ACHL_EDITOR_MODEL/],
-    [{ ACHL_BUDGET_USD_PER_DAY: "-2" }, /ACHL_BUDGET_USD_PER_DAY/],
+    [{ ACHL_BUDGET_USD: "-2" }, /ACHL_BUDGET_USD/],
+    [{ ACHL_BUDGET_USD: "0x10" }, /ACHL_BUDGET_USD/],
+    [{ ACHL_BUDGET_USD: "1e3" }, /ACHL_BUDGET_USD/],
+    [{ ACHL_BUDGET_USD: "2000000" }, /ACHL_BUDGET_USD/],
+    [{ AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK: "0x10" }, /AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK/],
+    [{ AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK: "1e3" }, /AGENT_MODEL_FRONTIER_PRICE_IN_USD_PER_MTOK/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://169.254.169.254/latest" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://127.0.0.1/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://[::ffff:127.0.0.1]/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://10.0.0.5/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://0.0.0.0/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
+    [{ AGENT_MODEL_FRONTIER_BASE_URL: "https://[fe80::1]/v1" }, /AGENT_MODEL_FRONTIER_BASE_URL.*public/],
   ])("rejects %j naming the variable and never echoing the key", (patch, re) => {
     let msg = "";
     try {
@@ -90,6 +103,22 @@ describe("parseEnvModels", () => {
   it("accepts private hosts for local and rejects lookalikes", () => {
     for (const h of ["127.0.0.1", "localhost", "[::1]", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "host.docker.internal"]) expect(isPrivateHost(h)).toBe(true);
     for (const h of ["172.32.0.1", "172.15.0.1", "8.8.8.8", "192.169.0.1", "localhost.evil.example", "10.0.0.1.evil.example"]) expect(isPrivateHost(h)).toBe(false);
+  });
+});
+
+describe("hosts and URL forms", () => {
+  it("isPrivateHost regression: dangerous forms stay rejected, normalised private forms accepted", () => {
+    for (const h of ["0.0.0.0", "169.254.169.254", "[::ffff:7f00:1]", "[::ffff:a9fe:a9fe]", "fe80::1", "fc00::1", "100.64.0.1", "localhost.", "host.docker.internal.evil.example"]) expect(isPrivateHost(h)).toBe(false);
+    for (const h of ["2130706433", "0177.0.0.1"]) expect(isPrivateHost(new URL(`http://${h}/`).hostname)).toBe(true); // WHATWG normalises to 127.0.0.1
+  });
+  it("isNonPublicHost covers metadata, 0/8, CGNAT, mapped, link-local and unique-local", () => {
+    for (const h of ["169.254.169.254", "0.0.0.0", "100.64.0.1", "127.0.0.1", "10.0.0.1", "[::ffff:7f00:1]", "[fe80::1]", "[fc00::1]", "[::]", "[::1]", "localhost", "x."]) expect(isNonPublicHost(h)).toBe(true);
+    for (const h of ["api.frontier.example", "8.8.8.8", "[2606:4700::1111]"]) expect(isNonPublicHost(h)).toBe(false);
+  });
+  it("stores a normalised URL (origin + path, no trailing slash)", () => {
+    const c = parseEnvModels({ ...three, AGENT_MODEL_FRONTIER_BASE_URL: "https://API.Frontier.example:443/v1/", AGENT_MODEL_LOCAL_BASE_URL: "http://0177.0.0.1:8000/v1" });
+    expect(c.models[0]!.baseUrl).toBe("https://api.frontier.example/v1");
+    expect(c.models[2]!.baseUrl).toBe("http://127.0.0.1:8000/v1");
   });
 });
 
@@ -184,6 +213,41 @@ describe("seedEnvModels", () => {
     store.close();
   });
 
+  it("a restart never undoes admin changes; changed env re-applies; seeds audited as env-seed", () => {
+    const { settings, store, db } = open();
+    const ids = seedEnvModels(store, db, settings, () => undefined);
+    const f = ids.get("frontier")!;
+    applyRoute(db, settings, f, { qualified: false }); // admin un-qualifies
+    setBudget(db, "local", 0); // admin stops spend
+    setRole(db, "editor", ids.get("local")!); // admin moves the role
+    seedEnvModels(store, db, settings, () => undefined);
+    expect(db.prepare("SELECT qualification FROM achl_route WHERE provider_id = ?").get(f)).toEqual({ qualification: "unqualified" });
+    expect((db.prepare("SELECT ceiling_micro AS c FROM achl_budget WHERE kind = 'study'").get() as { c: number }).c).toBe(0);
+    expect(roleProvider(db, "editor")).toBe(ids.get("local"));
+    // changed env values do re-apply
+    const s2 = loadSettings({ ...base, ...three, AGENT_DB_PATH: settings.dbPath, ACHL_ENABLED: "1", ACHL_BUDGET_USD: "7", ACHL_EDITOR_MODEL: "open-weight" });
+    seedEnvModels(store, db, s2, () => undefined);
+    expect((db.prepare("SELECT ceiling_micro AS c FROM achl_budget WHERE kind = 'study'").get() as { c: number }).c).toBe(7_000_000);
+    expect(roleProvider(db, "editor")).toBe(ids.get("open-weight"));
+    const actors = db.prepare("SELECT DISTINCT actor FROM achl_audit WHERE reasons LIKE '%ROLE_SET%' OR reasons LIKE '%BUDGET_SET%' OR reasons LIKE '%ROUTE_QUALIFIED%'").all() as { actor: string }[];
+    expect(actors.map((a) => a.actor)).toEqual(["env-seed"]);
+    db.close();
+    store.close();
+  });
+
+  it("env-managed providers refuse UI edit and delete; name conflict is checkable before boot", () => {
+    const { settings, store, db } = open();
+    const ids = seedEnvModels(store, db, settings, () => undefined);
+    const id = ids.get("local")!;
+    expect(() => store.update(id, { name: "renamed" })).toThrow(/env_managed/);
+    expect(() => store.delete(id)).toThrow(/env_managed/);
+    expect(() => store.assertEnvNamesFree(["local", "frontier"])).not.toThrow();
+    store.create({ name: "mine", baseUrl: "http://192.168.1.20:8000/v1", model: "m", apiKey: null });
+    expect(() => store.assertEnvNamesFree(["mine"])).toThrow(/mine.*not env-managed/);
+    db.close();
+    store.close();
+  });
+
   it("providers only when ACHL is not given", () => {
     const { settings, store, db } = open();
     seedEnvModels(store, null, settings, () => undefined);
@@ -201,6 +265,11 @@ describe("model arguments", () => {
     expect(parseModelArgs(["--model=local"])).toEqual({ model: "local", allModels: false });
     expect(parseModelArgs(["--all-models"])).toEqual({ model: null, allModels: true });
     expect(parseModelArgs([])).toEqual({ model: null, allModels: false });
+  });
+  it("rejects unknown --model* / --all-model* options instead of ignoring them", () => {
+    expect(() => parseModelArgs(["--models", "x"])).toThrow(/unknown option --models/);
+    expect(() => parseModelArgs(["--all-model"])).toThrow(/unknown option/);
+    expect(() => parseModelArgs(["--model-x=1"])).toThrow(/unknown option/);
   });
   it("rejects a missing value, a repeat and the combination", () => {
     expect(() => parseModelArgs(["--model"])).toThrow(/needs a model name/);

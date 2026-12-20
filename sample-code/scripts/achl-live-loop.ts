@@ -237,12 +237,13 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     if (!settings.achlEnabled) blocked.push("ACHL_ENABLED=1");
     if (!settings.learnerToken) blocked.push("AGENT_LEARNER_TOKEN (learner service)");
     if (modelName) {
-      modelProvider = one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ?", modelName)?.id;
+      modelProvider = one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ? AND env_managed = 1", modelName)?.id;
       if (!modelProvider) blocked.push(`model ${modelName} in the database (start the app with AGENT_MODELS containing it)`);
     }
     const priced = qualifiedRoutes(db).filter((r) => (modelProvider === undefined || r.providerId === modelProvider) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
     if (priced.length === 0) blocked.push(`a priced provider with a qualified route${modelName ? ` for model ${modelName}` : ""} (PUT /api/achl/admin/routes/<id> with inputUsdPerMtok and outputUsdPerMtok)`);
     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
+    else if (process.env.ACHL_EDITOR_MODEL && roleProvider(db, "editor") !== one<{ id: string }>(db, "SELECT id FROM providers WHERE name = ? AND env_managed = 1", process.env.ACHL_EDITOR_MODEL)?.id) blocked.push("the editor role to be ACHL_EDITOR_MODEL (restart the app with it set, or clear ACHL_EDITOR_MODEL)");
     if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
     if (blocked.length) {
       console.error(`BLOCKED on Q-1: missing ${blocked.join("; ")}`);

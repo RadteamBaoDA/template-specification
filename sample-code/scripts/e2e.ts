@@ -12,6 +12,7 @@ import { startServers } from "../app/main.js";
 import { createSandboxClient, type CheckerSandbox, type SandboxClient } from "../app/sandbox.js";
 import { openAchlDb } from "../app/achl/db.js";
 import { seedBaselineReleases } from "../app/achl/releases.js";
+import { GrantStore } from "../app/proxy.js";
 import { ProviderStore } from "../app/store.js";
 import type { EnvModel } from "../app/env-models.js";
 import { client, waitSession } from "./achl-lib.js";
@@ -125,6 +126,7 @@ async function runModelSmoke(m: EnvModel): Promise<string | null> {
   const dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-model-"));
   let running: ReturnType<typeof startServers> | null = null;
   let reader: ProviderStore | null = null;
+  const grants = new GrantStore();
   try {
     const token = randomBytes(32).toString("hex");
     const mgmtPort = await freePort();
@@ -138,7 +140,7 @@ async function runModelSmoke(m: EnvModel): Promise<string | null> {
       AGENT_MODELS: m.name,
       ACHL_EDITOR_MODEL: process.env.ACHL_EDITOR_MODEL === m.name ? m.name : "",
     });
-    running = startServers(settings, undefined, undefined, {});
+    running = startServers(settings, grants, undefined, {});
     reader = new ProviderStore(settings.dbPath, settings.masterKey, settings);
     const baseUrl = `http://127.0.0.1:${mgmtPort}`;
     await waitReady(baseUrl, token);
@@ -152,6 +154,9 @@ async function runModelSmoke(m: EnvModel): Promise<string | null> {
     const [ev] = await verifyNoSandboxes(reader, createSandboxClient(sandboxClientConfig(settings)), baseUrl, token);
     if (status !== "completed") return `run ${status}`;
     if (!ev || ev.cleanup !== "done" || ev.remainingSandboxes.length) return "cleanup unconfirmed";
+    // Proof the model was reached: the proxy recorded token usage for this run's grant (a completed run alone proves nothing).
+    const used = grants.usage(started.json.id as string);
+    if (!(used.input + used.output > 0)) return "no model call recorded by the proxy";
     return null;
   } catch (e) {
     return e instanceof Error ? e.message : "error";
@@ -168,12 +173,18 @@ async function runModels(models: EnvModel[]): Promise<number> {
   for (const line of pre.lines) (pre.exitCode === 0 ? process.stdout : process.stderr).write(`${line}\n`);
   if (pre.exitCode !== 0) return 1;
   const failed: string[] = [];
+  const results: { name: string; kind: string; status: "PASS" | "FAIL"; error: string | null }[] = [];
   for (const m of models) {
     const err = await runModelSmoke(m);
+    results.push({ name: m.name, kind: m.kind, status: err === null ? "PASS" : "FAIL", error: err });
     console.log(`${err === null ? "PASS" : "FAIL"} ${m.name} (${m.kind})${err === null ? "" : `: ${err}`}`);
     if (err !== null) failed.push(m.name);
   }
-  console.log(`summary: ${models.length - failed.length}/${models.length} passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}`);
+  // Evidence file: name, kind, status and the error text only (never a URL or key).
+  const dir = join(ROOT, "reports", `e2e-models-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "models.json"), JSON.stringify(results, null, 2));
+  console.log(`summary: ${models.length - failed.length}/${models.length} passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}; evidence ${dir}`);
   return failed.length ? 1 : 0;
 }
 
@@ -230,6 +241,7 @@ async function main(): Promise<number> {
           }),
           allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
           trustedLocalUrls: [provider.baseUrl],
+          envModels: undefined, // the scripted live run never loads AGENT_MODELS (only --model / --all-models do)
         }
       : {
           operatorToken,

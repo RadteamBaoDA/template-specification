@@ -168,6 +168,12 @@ export function startServers(
   deps: StartDeps = {},
 ): { close: () => Promise<void>; servers: Server[]; achl: { db: DatabaseSync; oneshot: OneShot } | null } {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+  try {
+    store.assertEnvNamesFree(settings.envModels?.models.map((m) => m.name) ?? []);
+  } catch (e) {
+    store.close();
+    throw e;
+  }
   let lifecycle!: RunLifecycle;
   let oneshot: OneShot | null = null;
   let stopRollout: () => void = () => undefined;

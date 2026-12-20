@@ -17,7 +17,7 @@ export function parseModelArgs(argv: string[]): ModelArgs {
       if (!v || v.startsWith("--")) throw new Error("--model needs a model name (one of AGENT_MODELS)");
       if (model !== null) throw new Error("--model given twice");
       model = v;
-    }
+    } else if (a.startsWith("--model") || a.startsWith("--all-model")) throw new Error(`unknown option ${a.split("=")[0]} (use --model <name> or --all-models)`);
   }
   if (model !== null && allModels) throw new Error("--model and --all-models are mutually exclusive");
   return { model, allModels };

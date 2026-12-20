@@ -34,6 +34,23 @@ export function isPrivateHost(hostname: string): boolean {
   return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
+/** Hosts a frontier endpoint must never be: private, loopback, link-local (cloud metadata), 0.0.0.0/8, ::, IPv4-mapped / link-local / unique-local IPv6. */
+export function isNonPublicHost(hostname: string): boolean {
+  if (isPrivateHost(hostname)) return true;
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h.endsWith(".")) return true;
+  if (isIP(h) === 4) {
+    const [a, b] = h.split(".").map(Number) as [number, number];
+    return a === 0 || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return h.includes(":") && (h === "::" || h.startsWith("::ffff:") || /^(fe[89ab]|f[cd])/.test(h));
+}
+
+const NUM = /^\d+(\.\d+)?$/;
+const MAX_BUDGET_USD = 1_000_000;
+/** The form that is stored and allowlisted: the WHATWG-normalised origin + path without a trailing slash, so validation and use see the same host. */
+const normalizeUrl = (u: URL): string => u.origin + u.pathname.replace(/\/+$/, "");
+
 const varName = (name: string, field: string): string => `AGENT_MODEL_${name.toUpperCase().replace(/-/g, "_")}_${field}`;
 
 function price(env: NodeJS.ProcessEnv, v: string, required: boolean): number {
@@ -42,7 +59,7 @@ function price(env: NodeJS.ProcessEnv, v: string, required: boolean): number {
     if (required) throw new Error(`${v} is required for a frontier model`);
     return 0;
   }
-  const n = Number(raw);
+  const n = NUM.test(raw.trim()) ? Number(raw) : NaN;
   if (!Number.isFinite(n) || n < 0 || n > MAX_PRICE) throw new Error(`${v} must be a number from 0 to ${MAX_PRICE}`);
   return n;
 }
@@ -69,7 +86,10 @@ export function parseEnvModels(env: NodeJS.ProcessEnv): EnvModelConfig {
       throw new Error(`${v("BASE_URL")} must be a valid URL`);
     }
     if (url.username || url.password || url.search || url.hash) throw new Error(`${v("BASE_URL")} must not contain credentials, a query or a fragment`);
-    if (kind === "frontier" && url.protocol !== "https:") throw new Error(`${v("BASE_URL")} must be https for a frontier model`);
+    if (kind === "frontier") {
+      if (url.protocol !== "https:") throw new Error(`${v("BASE_URL")} must be https for a frontier model`);
+      if (isNonPublicHost(url.hostname)) throw new Error(`${v("BASE_URL")} must be a public host for a frontier model (not loopback, private, link-local or mapped)`);
+    }
     if (kind === "local") {
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`${v("BASE_URL")} must be http or https`);
       if (!isPrivateHost(url.hostname)) throw new Error(`${v("BASE_URL")} must be a loopback or private-network host (127/8, 10/8, 172.16/12, 192.168/16, ::1, localhost, host.docker.internal) for a local model`);
@@ -85,7 +105,7 @@ export function parseEnvModels(env: NodeJS.ProcessEnv): EnvModelConfig {
     const m: EnvModel = {
       name,
       kind,
-      baseUrl: rawUrl,
+      baseUrl: normalizeUrl(url),
       model: modelId,
       apiKey: null,
       priceInUsdPerMtok: price(env, v("PRICE_IN_USD_PER_MTOK"), kind === "frontier"),
@@ -98,10 +118,10 @@ export function parseEnvModels(env: NodeJS.ProcessEnv): EnvModelConfig {
   const editorModel = env.ACHL_EDITOR_MODEL?.trim() || null;
   if (editorModel !== null && !names.includes(editorModel)) throw new Error("ACHL_EDITOR_MODEL must name one of AGENT_MODELS");
   let budgetUsd: number | null = null;
-  const rawBudget = env.ACHL_BUDGET_USD_PER_DAY;
+  const rawBudget = env.ACHL_BUDGET_USD;
   if (rawBudget !== undefined && rawBudget.trim() !== "") {
-    budgetUsd = Number(rawBudget);
-    if (!Number.isFinite(budgetUsd) || budgetUsd < 0) throw new Error("ACHL_BUDGET_USD_PER_DAY must be a number >= 0");
+    budgetUsd = NUM.test(rawBudget.trim()) ? Number(rawBudget) : NaN;
+    if (!Number.isFinite(budgetUsd) || budgetUsd > MAX_BUDGET_USD) throw new Error(`ACHL_BUDGET_USD must be a number from 0 to ${MAX_BUDGET_USD}`);
   }
   return { models, editorModel, budgetUsd };
 }

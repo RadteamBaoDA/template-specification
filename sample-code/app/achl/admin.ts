@@ -85,7 +85,7 @@ const revisionIn = (b: Record<string, unknown>): number => {
 };
 
 /** The PUT /routes/:providerId logic (merge, revision bump, price, cell seeding); also the env-model seeding path. */
-export function applyRoute(db: DatabaseSync, settings: Settings, providerId: string, b: Record<string, unknown>): { providerId: string; qualification: string; routeRevision: number; profile: string } {
+export function applyRoute(db: DatabaseSync, settings: Settings, providerId: string, b: Record<string, unknown>, actor = "admin"): { providerId: string; qualification: string; routeRevision: number; profile: string } {
   const prov = db.prepare("SELECT model FROM providers WHERE id = ?").get(providerId) as { model: string } | undefined;
   if (!prov) throw new ApiError(404, "provider_not_found");
   if (typeof b.qualified !== "boolean") throw new ApiError(422, "invalid_qualified");
@@ -116,7 +116,7 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
       "INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification, model_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(scope, provider_id, route_revision) DO UPDATE SET capabilities = excluded.capabilities, local_only = excluded.local_only, region = excluded.region, qualification = excluded.qualification, model_id = excluded.model_id",
     ).run(SEED_SCOPE, providerId, rev, capsJson, localOnly, region, qualification, prov.model);
     if (inP !== null && outP !== null) setRoutePrice(db, SEED_SCOPE, providerId, rev, inP, outP);
-    audit(db, { actor: "admin", reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
+    audit(db, { actor, reasons: [b.qualified ? "ROUTE_QUALIFIED" : "ROUTE_UNQUALIFIED"], digests: [providerId] });
   });
   // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
   const profile = routeProfile(providerId, prov.model, rev);

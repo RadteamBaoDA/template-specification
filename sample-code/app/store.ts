@@ -255,9 +255,22 @@ export class ProviderStore {
     return (this.db.prepare("SELECT name FROM providers WHERE env_managed = 1 ORDER BY rowid").all() as { name: string }[]).map((r) => r.name);
   }
 
+  /** Boot check, before anything listens: an env model name must not collide with a provider made another way. */
+  assertEnvNamesFree(names: string[]): void {
+    for (const name of names) {
+      const cur = this.db.prepare("SELECT env_managed FROM providers WHERE name = ?").get(name) as { env_managed: number } | undefined;
+      if (cur && cur.env_managed !== 1) throw new Error(`env model ${name}: a provider with this name already exists and is not env-managed; rename one of them`);
+    }
+  }
+
+  private assertNotEnvManaged(id: string): void {
+    if ((this.db.prepare("SELECT env_managed FROM providers WHERE id = ?").get(id) as { env_managed: number } | undefined)?.env_managed === 1) throw new ApiError(409, "env_managed");
+  }
+
   update(id: string, patch: ProviderPatch): PublicProvider {
     return this.tx(() => {
       const current = this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       const baseUrlChanged = patch.baseUrl !== undefined && patch.baseUrl !== current.base_url;
       // A changed URL must never keep the previous credential: the caller decides explicitly.
@@ -294,6 +307,7 @@ export class ProviderStore {
   delete(id: string): void {
     this.tx(() => {
       this.row(id);
+      this.assertNotEnvManaged(id);
       this.assertNotReserved(id);
       this.db.prepare("DELETE FROM providers WHERE id = ?").run(id);
     });
