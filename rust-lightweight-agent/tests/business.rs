@@ -200,11 +200,6 @@ async fn office_round_trip_create_only() {
 #[cfg(feature = "documents")]
 fn test_pdf(page_stream: &str, form: Option<&str>) -> String {
     use std::fmt::Write;
-    // The PDF child re-execs the agent binary; under cargo test current_exe is this harness, so point at the real one.
-    #[cfg(unix)]
-    unsafe {
-        std::env::set_var("ACHL_PDF_EXE", env!("CARGO_BIN_EXE_rust-lightweight-agent"));
-    }
     let xobj = if form.is_some() { "/XObject << /Fm0 6 0 R >>" } else { "" };
     let page = format!(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> {xobj} >> /Contents 5 0 R >>"
