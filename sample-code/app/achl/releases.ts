@@ -150,9 +150,7 @@ export function diffReleases(db: DatabaseSync, passed: ReleaseRow, child: Releas
   // Diff against the DB row, never the caller-passed content (a matching digest does not vouch for it).
   const parent = dbParent ?? passed;
   if (child.cell !== parent.cell) out.push({ kind: "cell_change", authorityExpansion: true });
-  const dep = db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, child.cell) as
-    | { stable_digest: string | null }
-    | undefined;
+  const dep = getDeployment(db, child.cell);
   if (dep?.stable_digest !== parent.digest) out.push({ kind: "parent_not_stable" });
   const ident = getCellIdentity(db, child.cell);
   if (!ident) out.push({ kind: "unregistered_cell" });
@@ -282,7 +280,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
   }
   // A root's own riskClass counts only for bootstrap: a GENERAL_CELL draft or a cell with no deployment row (seed path).
   const bootstrap =
-    draft.cell === GENERAL_CELL || db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, draft.cell) === undefined;
+    draft.cell === GENERAL_CELL || getDeployment(db, draft.cell) === undefined;
   let riskClass: RiskClass = draft.parent === null && !bootstrap ? "UNKNOWN" : draft.riskClass;
   if (draft.parent !== null) {
     const parent = getRelease(db, draft.parent);
@@ -452,6 +450,30 @@ const DEPLOYMENT_COLUMNS: Record<keyof DeploymentPatch, string> = {
   policy: "policy",
   thresholdProfile: "threshold_profile",
 };
+
+// The deployment row of a cell: the one reader of achl_deployment. Writes go only through casDeployment.
+export interface DepRow {
+  cell: string;
+  revision: number;
+  stable_digest: string | null;
+  candidate_digest: string | null;
+  previous_stable_digest: string | null;
+  percent: number;
+  stage_started_at: number | null;
+  threshold_profile: string;
+  cohort_salt: string;
+}
+
+export function getDeployment(db: DatabaseSync, cell: string, scope: string = RELEASE_SCOPE): DepRow | undefined {
+  return db.prepare("SELECT * FROM achl_deployment WHERE scope = ? AND cell = ?").get(scope, cell) as unknown as DepRow | undefined;
+}
+
+// Every deployment row of the scope; `canaryOnly` keeps the cells that have a candidate in flight.
+export function listDeployments(db: DatabaseSync, canaryOnly = false, scope: string = RELEASE_SCOPE): DepRow[] {
+  return db
+    .prepare(`SELECT * FROM achl_deployment WHERE scope = ?${canaryOnly ? " AND candidate_digest IS NOT NULL" : ""}`)
+    .all(scope) as unknown as DepRow[];
+}
 
 export type CasResult = { ok: true; revision: number } | { ok: false; conflict: true };
 
@@ -711,7 +733,7 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
     }
     if (rel.status === "candidate") setReleaseStatus(db, built.digest, "stable", "system", ["BASELINE_SEED"]);
     db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES (?, ?)").run(`baseline:${cell}`, built.digest);
-    const dep = db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, cell);
+    const dep = getDeployment(db, cell);
     if (!dep) casDeployment(db, cell, 0, { stableDigest: built.digest, ...(env.thresholdProfile ? { thresholdProfile: env.thresholdProfile } : {}) });
   }
 }

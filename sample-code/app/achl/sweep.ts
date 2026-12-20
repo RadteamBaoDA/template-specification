@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Settings } from "../config.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
 import type { OneShot } from "./oneshot.js";
-import { cellKey, getCellIdentity, qualifiedRoutes, seedCellIdentity } from "./releases.js";
+import { cellKey, getCellIdentity, getDeployment, qualifiedRoutes, seedCellIdentity } from "./releases.js";
 import { loadTemplates } from "./suggest.js";
 
 // Ruling P-2: a sweep is recorded with origin `sweep`, not `eval`. Triggers count `sweep` runs (origin <> 'eval'), so the
@@ -26,7 +26,7 @@ export async function runSweep(
   for (const route of routes) for (const template of loadTemplates(db)) {
     if (opts.family && template.family !== opts.family) continue;
     const cell = cellKey(seedCellIdentity(template, { image: settings.achlImage, profile: route.profile }));
-    const stable = (db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, cell) as { stable_digest: string | null } | undefined)?.stable_digest;
+    const stable = getDeployment(db, cell)?.stable_digest;
     const ident = getCellIdentity(db, cell);
     if (!stable || !ident) continue;
     const fixtures = listFixtures(db, { family: template.family, split: "dev", status: "approved" }).slice(0, opts.limitPerFamily ?? Infinity);

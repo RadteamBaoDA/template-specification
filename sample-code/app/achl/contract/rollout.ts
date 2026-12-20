@@ -4,7 +4,7 @@ import { GrantStore } from "../../proxy.js";
 import { recordAssignment, resolveRelease, cohortBucket } from "../resolve.js";
 import { admitCandidate, applySafety, checkLedger, evaluateStage, STAGES, type SafetySignal, type StageInput } from "../rollout.js";
 import { renderUserResult } from "../routes.js";
-import { authorizeGeneral, casDeployment, cellKey, GENERAL_CELL, registerCell, RELEASE_SCOPE, type CellIdentity } from "../releases.js";
+import { authorizeGeneral, casDeployment, cellKey, getDeployment, GENERAL_CELL, registerCell, RELEASE_SCOPE, type CellIdentity } from "../releases.js";
 import { insertRelease, reason, revNum, type Json, type Staged } from "./stage.js";
 
 const CELL = "contract-cell";
@@ -20,8 +20,7 @@ function seedDeployment(db: DatabaseSync, live: Json): void {
   }
 }
 
-const liveRevision = (db: DatabaseSync): number =>
-  (db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, CELL) as { revision: number }).revision;
+const liveRevision = (db: DatabaseSync): number => getDeployment(db, CELL)!.revision;
 
 // Resolution context: revoked versions are suspended, the rest take the status their slot implies.
 function resolveContext(db: DatabaseSync, ctx: Json): Json {
@@ -58,7 +57,7 @@ function safety(db: DatabaseSync, s: Json): Json {
   const before = liveRevision(db);
   const stopped: string[] = [];
   const outcome = applySafety(db, CELL, signal, { revoke: (id) => grants.revoke(id), stop: (id) => void stopped.push(id) });
-  const dep = db.prepare("SELECT candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(RELEASE_SCOPE, CELL) as { candidate_digest: string | null };
+  const dep = getDeployment(db, CELL)!;
   const acted = outcome !== "none";
   // The disposition is what applySafety audited, not what the case asked for.
   const lastReason = acted ? (JSON.parse((db.prepare("SELECT reasons FROM achl_audit ORDER BY id DESC LIMIT 1").get() as { reasons: string }).reasons) as string[])[0] : undefined;

@@ -28,6 +28,7 @@ import {
   type ReleaseRow,
   type ReleaseStatus,
   type RiskClass,
+  getDeployment,
   setReleaseStatus,
 } from "./releases.js";
 import { readTar, writeTar } from "./tarpack.js";
@@ -196,9 +197,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
   };
 
   const stableOf = (cell: string): { stable: string | null; candidate: string | null } => {
-    const d = db.prepare("SELECT stable_digest, candidate_digest FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, cell) as
-      | { stable_digest: string | null; candidate_digest: string | null }
-      | undefined;
+    const d = getDeployment(db, cell);
     return { stable: d?.stable_digest ?? null, candidate: d?.candidate_digest ?? null };
   };
 
@@ -746,7 +745,7 @@ export function createInternalApi(deps: InternalApiDeps): Express {
         decision: gateFailed && evidence.decision === "eligible" ? "reject" : evidence.decision,
         reasonCodes: [...new Set([...evidence.reasonCodes, ...reasons])],
       };
-      const profile = (db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, study.cell) as { p: string } | undefined)?.p ?? settings.thresholdProfile;
+      const profile = getDeployment(db, study.cell)?.threshold_profile ?? settings.thresholdProfile;
       const record = (risk: RiskClass, status: ReleaseStatus | null): QualificationReply => {
         const reply = finalDecision(risk, checked);
         audit(db, { actor: "learner", policy: profile, reasons: [`DECISION_${reply.decision.toUpperCase()}`, `RISK_${reply.riskClass}`, ...reply.reasonCodes], digests: [digest] });

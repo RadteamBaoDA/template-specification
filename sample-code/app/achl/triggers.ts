@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { tx } from "./db.js";
 import { unreconciledUnknowns } from "./budget.js";
 import { listFixtures } from "./fixtures.js";
+import { getDeployment } from "./releases.js";
 
 export const THRESHOLDS = {
   production: { days: 7, eligible: 100, failures: 10 },
@@ -157,7 +158,7 @@ function spentMicro(db: DatabaseSync, scope: string): number {
 
 // A cell with a candidate in canary: the one predicate behind admitStudy's `inCanary` (production and the contract driver).
 export function cellInCanary(db: DatabaseSync, scope: string, cell: string): boolean {
-  return db.prepare("SELECT 1 FROM achl_deployment WHERE scope = ? AND cell = ? AND candidate_digest IS NOT NULL").get(scope, cell) !== undefined;
+  return getDeployment(db, cell, scope)?.candidate_digest != null;
 }
 
 // Admits one study for a trigger, or says why not. `profile` sets the floor the trigger must still meet (production by default).
@@ -169,8 +170,8 @@ export function admitStudy(
   if (ctx.inCanary) return refuse("suppressed", "CELL_IN_CANARY");
   if (ctx.activeStudy || liveStudyExists(db, t.scope, t.cell)) return refuse("suppressed", "ACTIVE_STUDY_EXISTS");
   // The cell's deployed profile wins; the caller's profile is only a fallback.
-  const dep = db.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE scope = ? AND cell = ?").get(t.scope, t.cell) as { p: string } | undefined;
-  const profile: Profile = dep && Object.hasOwn(THRESHOLDS, dep.p) ? (dep.p as Profile) : (ctx.profile ?? "production");
+  const dep = getDeployment(db, t.cell, t.scope);
+  const profile: Profile = dep && Object.hasOwn(THRESHOLDS, dep.threshold_profile) ? (dep.threshold_profile as Profile) : (ctx.profile ?? "production");
   if (!meetsProfile(t, profile)) return refuse("no_study", "BELOW_SCOPED_THRESHOLD");
 
   const budget = db.prepare("SELECT ceiling_micro FROM achl_budget WHERE scope = ? AND kind = ?").get(t.scope, LEARNING_BUDGET_KIND) as

@@ -24,7 +24,7 @@ import {
   type RouteBinding,
 } from "./packages.js";
 import { commitReceipt, EventLedger, type AchlOutcome, type Lease } from "./receipt.js";
-import { cellKey, getRelease, routeProfile, seedCellIdentity } from "./releases.js";
+import { cellKey, getDeployment, getRelease, routeProfile, seedCellIdentity } from "./releases.js";
 import { cohortBucket, recordAssignment, resolveRelease, type Arm } from "./resolve.js";
 import type { RouteProfile } from "./routes-policy.js";
 import { loadTemplate, loadTemplates } from "./suggest.js";
@@ -641,8 +641,7 @@ export class OneShot {
   }
 
   private revisionOf(cell: string): number {
-    const r = this.deps.db.prepare("SELECT revision FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, cell) as { revision: number } | undefined;
-    return r?.revision ?? 0;
+    return getDeployment(this.deps.db, cell)?.revision ?? 0;
   }
 
   private routeOf(providerId: string): { revision: string; region: string | null; localOnly: boolean } | null {
@@ -826,7 +825,7 @@ export class OneShot {
     };
 
     // Recorded before dispatch (FR-REL-05), with the lease row the receipt fence reads.
-    const bucket = cohortBucket((db.prepare("SELECT cohort_salt FROM achl_deployment WHERE scope = ? AND cell = ?").get(SEED_SCOPE, plan.cell) as { cohort_salt: string } | undefined)?.cohort_salt ?? "", runId);
+    const bucket = cohortBucket(getDeployment(db, plan.cell)?.cohort_salt ?? "", runId);
     tx(db, () => {
       recordAssignment(db, { runId, cell: plan.cell, digest: plan.release.digest, arm: plan.release.arm, bucket, origin: plan.origin });
       db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_owner, lease_expires_at) VALUES (?, ?, 1, 1, 1, 'oneshot', ?)").run(SEED_SCOPE, runId, deadline);
