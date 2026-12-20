@@ -98,6 +98,13 @@ export interface ReleaseRow {
   studyId: string | null;
   evaluationId: string | null;
   createdAt: number;
+  /** The sandbox and checker image references the release was created (evaluated) with; null for releases created before this record. */
+  images: ReleaseImages | null;
+}
+
+export interface ReleaseImages {
+  sandbox: string;
+  checker: string;
 }
 
 export interface ReleaseDraft {
@@ -110,6 +117,7 @@ export interface ReleaseDraft {
   riskClass: RiskClass;
   studyId?: string | null;
   evaluationId?: string | null;
+  images?: ReleaseImages | null;
 }
 
 const ITEM_KINDS = ["prompt", "skill", "lesson", "reference"];
@@ -237,6 +245,7 @@ function rowToRelease(r: Record<string, unknown>): ReleaseRow {
     studyId: (r.study_id as string | null) ?? null,
     evaluationId: (r.evaluation_id as string | null) ?? null,
     createdAt: r.created_at as number,
+    images: r.images ? (JSON.parse(r.images as string) as ReleaseImages) : null,
   };
 }
 
@@ -294,7 +303,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
   const studyId = draft.studyId ?? null;
   const evaluationId = draft.evaluationId ?? null;
   db.prepare(
-    "INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, evaluation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?)",
+    "INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, evaluation_id, created_at, images) VALUES (?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?, ?)",
   ).run(
     SEED_SCOPE,
     draft.digest,
@@ -306,6 +315,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
     studyId,
     evaluationId,
     createdAt,
+    draft.images ? JSON.stringify(draft.images) : null,
   );
   return {
     digest: draft.digest,
@@ -318,6 +328,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
     studyId,
     evaluationId,
     createdAt,
+    images: draft.images ?? null,
   };
 }
 
@@ -673,6 +684,7 @@ export function cellSolver(db: DatabaseSync, cell: string): string | null {
 
 export interface SeedEnv {
   image: string; // Settings.achlImage
+  checkerImage?: string; // Settings.checkerImage; recorded on the seeded releases with `image`
   profile?: string; // seed this profile only; omitted = every qualified route
   policy?: string;
   thresholdProfile?: string; // only used when a deployment row is first created
@@ -732,6 +744,7 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
         itemIds: [prompt.ref, skill.ref],
         items: built.entries.map((e) => ({ id: e.id, kind: e.kind, sha256: e.sha256 })),
         riskClass: "R1",
+        ...(env.checkerImage ? { images: { sandbox: env.image, checker: env.checkerImage } } : {}),
       }, dataDir);
     }
     if (rel.status === "candidate") setReleaseStatus(db, built.digest, "stable", "system", ["BASELINE_SEED"]);
@@ -868,6 +881,7 @@ export function qualifyCandidate(db: DatabaseSync, settings: Settings, c: Candid
               riskClass: "UNKNOWN", // ignored: createRelease computes the class from the DB parent
               studyId: study.id,
               evaluationId,
+              images: { sandbox: settings.achlImage, checker: settings.checkerImage },
             },
             settings.dataDir,
           );

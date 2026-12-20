@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response, type Express } from "express";
-import { loadSettings, sandboxClientConfig, type Settings } from "./config.js";
+import { assertNodeMajor, loadSettings, sandboxClientConfig, type Settings } from "./config.js";
 import type { DatabaseSync } from "node:sqlite";
 import { mountStatic } from "./static.js";
 import type { Server } from "node:http";
@@ -191,7 +191,7 @@ export function startServers(
       // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
       seedEnvModels(store, achlDb, settings);
       envSeeded = true;
-      seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, thresholdProfile: settings.thresholdProfile });
+      seedBaselineReleases(achlDb, settings.dataDir, { image: settings.achlImage, checkerImage: settings.checkerImage, thresholdProfile: settings.thresholdProfile });
       achlDb.prepare("UPDATE learning_slot SET holder = NULL, acquired_at = NULL WHERE id = 1").run(); // this process owns the slot: a holder from before a crash is dead
     }
     // Providers-only seed (ACHL off, or a persisted emergency): still before anything listens.
@@ -308,6 +308,7 @@ export function startServers(
 
 // Direct run: both listeners in one process; close them together on shutdown.
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  assertNodeMajor();
   const running = startServers(loadSettings());
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => void running.close().then(() => process.exit(0)));

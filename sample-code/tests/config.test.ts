@@ -111,10 +111,11 @@ describe("ACHL settings", () => {
       ACHL_ENABLED: "1",
       AGENT_LEARNER_PORT: "9001",
       ACHL_THRESHOLD_PROFILE: "production",
-      ACHL_SANDBOX_IMAGE: "img:a",
-      ACHL_CHECKER_IMAGE: "img:b",
+      AGENT_SANDBOX_IMAGE: `r@sha256:${"c".repeat(64)}`,
+      ACHL_SANDBOX_IMAGE: `img@sha256:${"a".repeat(64)}`,
+      ACHL_CHECKER_IMAGE: `img@sha256:${"b".repeat(64)}`,
     });
-    expect(s).toMatchObject({ achlEnabled: true, learnerPort: 9001, thresholdProfile: "production", achlImage: "img:a", checkerImage: "img:b" });
+    expect(s).toMatchObject({ achlEnabled: true, learnerPort: 9001, thresholdProfile: "production", achlImage: `img@sha256:${"a".repeat(64)}`, checkerImage: `img@sha256:${"b".repeat(64)}` });
     expect(() => loadSettings({ ...base, ACHL_THRESHOLD_PROFILE: "staging" })).toThrow(/ACHL_THRESHOLD_PROFILE/);
     expect(() => loadSettings({ ...base, ACHL_ENABLED: "yes" })).toThrow(/ACHL_ENABLED/);
   });

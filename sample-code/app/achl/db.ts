@@ -172,6 +172,9 @@ export function openAchlDb(path: string): DatabaseSync {
     // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
     const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
     if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
+    // Image record (additive): the sandbox and checker image references a release was created with; NULL = created before this column.
+    const relCols = db.prepare("PRAGMA table_info(achl_release)").all() as { name: string }[];
+    if (!relCols.some((c) => c.name === "images")) db.exec("ALTER TABLE achl_release ADD COLUMN images TEXT");
     return db;
   } catch (e) {
     db.close();

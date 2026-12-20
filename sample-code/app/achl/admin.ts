@@ -116,7 +116,7 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
   // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
   const profile = routeProfile(providerId, prov.model, rev);
   if (b.qualified && achlOn(db, settings) && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
-    seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, profile, thresholdProfile: settings.thresholdProfile });
+    seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, checkerImage: settings.checkerImage, profile, thresholdProfile: settings.thresholdProfile });
   }
   return { providerId, qualification, routeRevision: rev, profile };
 }

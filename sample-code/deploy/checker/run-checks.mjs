@@ -16,6 +16,11 @@ const CHECKER_DIR = process.env.CHECKER_DIR || "/opt/checker";
 const SCAN_PY = process.env.CHECKER_SCAN_PY || path.join(CHECKER_DIR, "scan.py");
 const PYTHON = process.env.CHECKER_PYTHON || "python3";
 // Budget: the host allows 120 s for the whole run (see CHECKER_BUDGET in app/sandbox.ts); scan 15 s + runner 30 s here.
+// Same rule as assertNodeMajor in app/config.ts (the checker image is node:24; a different node must not run the checks).
+export function assertNodeMajor(version = process.versions.node, min = 24) {
+  if (!(Number(version.split(".")[0]) >= min)) throw new Error(`Node ${min} or newer is required (running ${version})`);
+}
+
 export const SCAN_TIMEOUT_MS = 15_000;
 export const RUNNER_TIMEOUT_MS_DEFAULT = 30_000;
 const RUNNER_TIMEOUT_MS = Number(process.env.CHECKER_RUNNER_TIMEOUT_MS) || RUNNER_TIMEOUT_MS_DEFAULT;
@@ -256,6 +261,7 @@ function validRunnerResult(line) {
 }
 
 async function main() {
+  assertNodeMajor();
   const input = JSON.parse(fs.readFileSync(path.join(CHECK_DIR, "input.json"), "utf8"));
   if (!Array.isArray(input.requiredChecks) || !input.requiredChecks.every((c) => typeof c === "string")) {
     throw new Error("input.requiredChecks must be a string array");

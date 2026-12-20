@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 # ACHL sandbox image: the agent base (or the bench image) plus the TLS bridge. Needs python3 in the base.
 # Standalone: docker build -f Dockerfile.achl --build-context agent-base=docker-image://agent-sample-bench:local .
+# agent-base is a locally built image supplied through --build-context (see the header), so it cannot carry a digest here; its own base layers are
+# digest-pinned in rust-lightweight-agent/Dockerfile.sandbox and scripts/pin-image-env.sh records the built result by digest.
 FROM agent-base
 USER root
 COPY --chown=root:root --chmod=555 achl-bridge.py /opt/achl/achl-bridge.py
