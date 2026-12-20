@@ -195,6 +195,9 @@ fn run_bounded(
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Instant;
+    if cancel.is_cancelled() {
+        return Err("Operation aborted".into());
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -268,16 +271,11 @@ fn pdf_text_sandboxed(data: &[u8], cancel: &CancellationToken) -> Result<String,
     use std::os::unix::process::CommandExt;
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut exe = std::env::current_exe().map_err(err)?;
-    // Debug builds only (no env mutation): under `cargo test` current_exe is `target/<profile>/deps/<harness>`, so
-    // use the agent binary cargo builds next to it. Release builds always re-exec current_exe.
+    // Debug builds only: under `cargo test` current_exe is the test harness, but cargo exports the agent binary's
+    // path at run time as CARGO_BIN_EXE_<name> (read-only; layout-independent). Release builds re-exec current_exe.
     #[cfg(debug_assertions)]
-    if exe.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "deps") {
-        let bin = exe.parent().and_then(|p| p.parent()).map(|p| {
-            p.join(format!("{}{}", env!("CARGO_PKG_NAME"), std::env::consts::EXE_SUFFIX))
-        });
-        if let Some(bin) = bin.filter(|b| b.is_file()) {
-            exe = bin;
-        }
+    if let Some(bin) = std::env::var_os(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME"))) {
+        exe = bin.into();
     }
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(CHILD_ARG).env_clear();
@@ -594,10 +592,17 @@ mod tests {
     #[test]
     fn cancelled_token_kills_the_child_promptly() {
         let c = CancellationToken::new();
-        c.cancel();
+        let c2 = c.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            c2.cancel();
+        });
         let t = std::time::Instant::now();
         let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_secs(30), &c).unwrap_err();
         assert_eq!(e, "Operation aborted");
-        assert!(t.elapsed().as_millis() < 200);
+        assert!(t.elapsed().as_secs() < 2);
+        // Already cancelled: no child is spawned at all.
+        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_secs(30), &c).unwrap_err();
+        assert_eq!(e, "Operation aborted");
     }
 }

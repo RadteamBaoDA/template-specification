@@ -153,21 +153,71 @@ function webShim(list, wide) {
   for (const proto of [Object.prototype, Function.prototype, Array.prototype, String.prototype]) freeze(proto);
 }
 
-// Shared by the web child programs: the bodies of <script> elements that are JavaScript (no type, a JS MIME or
-// "module"); data blocks such as application/ld+json are not run.
-const SCRIPT_BODIES_SRC = `
-const jsScripts = (html) => {
+// Shared by the web child programs (embedded via toString, so they must stay self-contained function declarations).
+// Attributes of one opening tag as [lowercased name, value|null] pairs; names need a real boundary (whitespace, not "-").
+function parseAttrs(src) {
   const out = [];
-  const re = /<script\\b([^>]*)>([\\s\\S]*?)<\\/script>/gi;
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+  let m;
+  while ((m = re.exec(src)) !== null) out.push([m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? null]);
+  return out;
+}
+
+// The bodies of <script> elements that are JavaScript (no type, a JS MIME or "module"); data blocks such as
+// application/ld+json are not run. Only the `type` attribute itself decides, never text inside another value.
+function jsScripts(html) {
+  const out = [];
+  const re = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script>/gi;
   let m;
   while ((m = re.exec(html)) !== null) {
-    const t = /(?:^|\\s)type\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))/i.exec(m[1]);
-    const type = t ? (t[1] ?? t[2] ?? t[3]).trim() : "";
-    if (type === "" || /^module$|^(?:text|application)\\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(m[2]);
+    const t = parseAttrs(m[1]).find((a) => a[0] === "type");
+    const type = t && t[1] !== null ? t[1].trim() : "";
+    if (type === "" || /^module$|^(?:text|application)\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(m[2]);
   }
   return out;
-};
-`;
+}
+
+// True when the page would fetch something from outside: a scheme or protocol-relative URL (data: is fine) in a
+// fetching attribute, in <style>/style="" CSS, or in script code. Text nodes are never scanned.
+function hasExternalRef(html) {
+  const named = { colon: ":", sol: "/", bsol: "\\", Tab: "\t", NewLine: "\n", amp: "&" };
+  const decode = (v) =>
+    v.replace(/&#(x[0-9a-f]+|\d+);?|&([a-z]+);/gi, (all, n, nm) => {
+      if (nm) return nm in named ? named[nm] : all;
+      const c = n[0] === "x" || n[0] === "X" ? parseInt(n.slice(1), 16) : parseInt(n, 10);
+      return c <= 0x10ffff ? String.fromCodePoint(c) : all;
+    });
+  const ext = (v) => {
+    const u = decode(v).replace(/[\t\r\n]/g, "").replace(/^[\s\u0000-\u001f]+/, "").replace(/^[\\/]{2}/, "//");
+    return /^(?!data:)(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(u);
+  };
+  const css = (c, flags, urlOnly) => {
+    const res = [/url\(\s*["']?([^"')]*)/, /@import\s*(?:url\(\s*)?["']?([^"';)\s]*)/, /image-set\(\s*["']([^"']*)/];
+    for (const re of urlOnly ? res.slice(0, 1) : res) {
+      for (const m of c.matchAll(new RegExp(re.source, flags))) if (ext(m[1])) return true;
+    }
+    return false;
+  };
+  const fetching = /^(?:script|img|link|iframe|source|video|audio|embed|object|form|input|track|frame)$/i;
+  for (const m of html.matchAll(/<([a-z][a-z0-9:-]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi)) {
+    const tag = m[1].toLowerCase();
+    for (const [name, value] of parseAttrs(m[2])) {
+      if (value === null) continue;
+      if (/^(?:src|href|action|data)$/.test(name) && fetching.test(tag)) { if (ext(value)) return true; }
+      else if (name === "href" && /^(?:base|use|image)$/.test(tag)) { if (ext(value)) return true; }
+      else if (/^(?:poster|ping|background|formaction|xlink:href)$/.test(name)) { if (ext(value)) return true; }
+      else if (name === "srcset" || name === "imagesrcset") { if (value.split(",").some((c) => ext(c))) return true; }
+      else if (name === "style" && css(decode(value), "gi")) return true;
+    }
+  }
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style/gi)) if (css(m[1], "gi")) return true;
+  for (const code of jsScripts(html)) {
+    if (css(code, "g", true)) return true; // case-sensitive: new URL("https://...") is not CSS
+    for (const m of code.matchAll(/\bimport\s*\(\s*["'`]([^"'`]*)/g)) if (ext(m[1])) return true;
+  }
+  return false;
+}
+const SCRIPT_BODIES_SRC = [parseAttrs, jsScripts, hasExternalRef].map((f) => f.toString()).join("\n");
 
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
@@ -261,24 +311,14 @@ const done = (ok, detail) => {
 process.on("unhandledRejection", () => done(false, "unhandled rejection during load"));
 process.on("uncaughtException", () => done(false, "uncaught error during load"));
 if (!/<html[\\s>]|<body[\\s>]|<[a-z][a-z0-9]*[\\s>]/i.test(html)) done(false, "page has no markup");
-if (/<(?:script|img|link|iframe|source|video|audio|embed|object|form)\\b[^>]*\\b(?:src|href|action|data)\\s*=\\s*["']?\\s*(?!data:)(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i.test(html)) done(false, "page references a network or external resource");
-// Other fetching attributes on any tag, <base>, SVG href, CSS url()/@import and import(): any scheme or // target.
-const EXT = "(?!data:)(?:[a-z][a-z0-9+.-]*:|\\\\/\\\\/)";
-if (new RegExp("<(?:base|use|image)\\\\b[^>]*\\\\bhref\\\\s*=\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
-  || new RegExp("\\\\b(?:poster|ping|background|formaction|xlink:href)\\\\s*=\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
-  || new RegExp("url\\\\(\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
-  || new RegExp("@import\\\\s*[\\"']?\\\\s*(?:url\\\\(\\\\s*)?[\\"']?\\\\s*" + EXT, "i").test(html)
-  || new RegExp("\\\\bimport\\\\s*\\\\(\\\\s*[\\"']\\\\s*" + EXT, "i").test(html)) done(false, "page references a network or external resource");
-for (const sm of html.matchAll(/\\bsrcset\\s*=\\s*(?:"([^"]*)"|'([^']*)')/gi)) {
-  if (new RegExp("(?:^|,)\\\\s*" + EXT, "i").test(sm[1] ?? sm[2])) done(false, "page references a network or external resource");
-}
 if (/<meta[^>]+http-equiv\\s*=\\s*["']?refresh/i.test(html)) done(false, "page redirects");
+${SCRIPT_BODIES_SRC}
+if (hasExternalRef(html)) done(false, "page references a network or external resource");
 const ids = new Set();
 const list = [];
 let m;
 const idRe = /<[a-z0-9]+\\b[^>]*?(?<![\\w-])id\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s"'>]+))/gi;
 while ((m = idRe.exec(html)) !== null) { const v = m[1] ?? m[2] ?? m[3]; if (!ids.has(v)) { ids.add(v); list.push({ id: v, text: "" }); } }
-${SCRIPT_BODIES_SRC}
 const scripts = jsScripts(html);
 const handlerRe = /\\bon[a-z]+\\s*=\\s*("([^"]*)"|'([^']*)')/gi;
 const handlers = [];
@@ -1100,9 +1140,10 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       } catch {}
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
       passed = countOwnPassed(xml, mine);
-      if (passed === null) return { verdict: "unavailable", errorCode: null, detail: "junit reporter carries no per-test file (Node < 24)" };
     }
-    if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
+    const failing = failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0;
+    if (!failing && passed === null) return { verdict: "unavailable", errorCode: null, detail: "junit reporter carries no per-test file (Node < 24)" };
+    if (failing || passed < minTests) {
       return {
         verdict: "fail",
         errorCode: "CODE_REGRESSION",
@@ -1147,7 +1188,7 @@ function checkLegalPinpointInputs(template, snapshotDir) {
     if (!rel) return fail("citation does not name an attached input file");
     if (!texts.has(rel)) {
       try {
-        texts.set(rel, wsNorm(readBoundedUtf8(inputs.get(rel))));
+        texts.set(rel, readBoundedUtf8(inputs.get(rel)));
       } catch {
         return fail("cited input file unreadable");
       }
@@ -1155,12 +1196,17 @@ function checkLegalPinpointInputs(template, snapshotDir) {
     const text = texts.get(rel);
     const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
     if (!clause || clause.length > 64) return fail("missing or oversized clause pinpoint");
-    const head = new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").exec(text);
-    if (!head) return fail("cited clause not found in the input");
-    // The quote must sit in the cited clause: from its heading to the next "Clause <x>" (an inline "see Clause 2" ends it early).
-    const rest = text.slice(head.index + head[0].length);
-    const next = rest.search(/\bClause\s+\S/i);
-    const body = next < 0 ? rest : rest.slice(0, next);
+    // The quote must sit in the cited clause: sections are cut at line-anchored "Clause <x>" headings in the raw text
+    // (before whitespace normalisation), so an inline "Subject to Clause 5" does not end the clause.
+    const starts = [...text.matchAll(/^[ \t]*Clause[ \t]+\S/gim)].map((m) => m.index);
+    const headRe = new RegExp(`^Clause\\s+${escapeRegExp(clause)}(?![\\w]|\\.\\w)`, "i");
+    let body = null;
+    for (let n = 0; n < starts.length && body === null; n++) {
+      const sec = wsNorm(text.slice(starts[n], starts[n + 1]));
+      const head = headRe.exec(sec);
+      if (head) body = sec.slice(head[0].length);
+    }
+    if (body === null) return fail("cited clause not found in the input");
     const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
     // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
     if (quote.length < 12 || !body.includes(quote)) return fail("quote mismatch or too short");
@@ -1183,8 +1229,9 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     const k = j < 0 ? -1 : low.indexOf("</script", j + 1);
     const e = k < 0 ? -1 : low.indexOf(">", k);
     if (e < 0) break;
-    const sm = /(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(html.slice(i, j + 1));
-    const src = sm ? (sm[1] ?? sm[2] ?? sm[3]) : null;
+    const attrs = parseAttrs(html.slice(i + 7, j));
+    const sa = attrs.find((a) => a[0] === "src");
+    const src = sa && sa[1] !== null ? sa[1] : null;
     let rep = html.slice(i, e + 1);
     if (src !== null && /^\s*$/.test(html.slice(j + 1, k)) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
       if (++count > 256) throw new Error("too many local scripts");
@@ -1193,7 +1240,9 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
       const code = readBoundedUtf8(full);
       total += code.length;
       if (total > MAX_FILE_BYTES) throw new Error("inlined scripts exceed the size limit");
-      rep = `<script>${code.replaceAll("</script", "<\\/script")}</script>`;
+      // Keep the other attributes (type/module) so a non-JS typed script is still skipped by jsScripts.
+      const rest = attrs.filter((a) => a[0] !== "src").map((a) => (a[1] === null ? ` ${a[0]}` : ` ${a[0]}="${a[1].replaceAll('"', "&quot;")}"`));
+      rep = `<script${rest.join("")}>${code.replaceAll("</script", "<\\/script")}</script>`;
     }
     out += html.slice(pos, i) + rep;
     pos = e + 1;

@@ -884,3 +884,63 @@ test("legal.pinpoint_inputs: quote must sit inside the cited clause; unrelated o
     assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
   });
 });
+
+test("legal.pinpoint_inputs: an inline cross-reference does not end the clause; headings are line-anchored", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/c.txt", "see Clause 5 below.\nClause 3\nSubject to Clause 5, the Supplier shall indemnify the Customer.\nClause 5\nOther text is here and long.");
+    put(dir, "memo.json", memo([{ clause: "3", quote: "the Supplier shall indemnify the Customer" }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "pass");
+    put(dir, "memo.json", memo([{ clause: "3", quote: "Other text is here and long." }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
+  });
+});
+
+test("web.load: data-* look-alike attributes, new URL(), and prose are not network references", async () => {
+  const good = [
+    '<html><body><div data-background="https://x/a" data-poster="//x/p" data-ping="http://x"></div></body></html>',
+    '<html><body><script>function URL(s) { this.s = s; } var u = new URL("https://x/a");</script></body></html>',
+    '<html><body><p>Docs: url(https://x/a) and import("https://x/b") and src="https://x"</p></body></html>',
+  ];
+  for (const html of good) {
+    await withTempDir(async (dir) => {
+      put(dir, "index.html", html);
+      const r = await one(dir, "web.load");
+      assert.equal(r.verdict, "pass", `${html}: ${r.detail}`);
+    });
+  }
+});
+
+test("web.load: more network vectors fail (input/track/frame src, imagesrcset, unquoted srcset, image-set, entities, tabs, backslashes)", async () => {
+  const bad = [
+    '<html><body><input type="image" src="https://x/a.png"></body></html>',
+    '<html><body><video><track src="//x/t.vtt"></video></body></html>',
+    '<html><body><iframe src="https://x/"></iframe></body></html>',
+    '<html><head><link rel="preload" as="image" imagesrcset="https://x/a.png 1x"></head><body></body></html>',
+    "<html><body><img srcset=https://x/a.png></body></html>",
+    '<html><head><style>div{background:image-set("https://x/a.png" 1x)}</style></head><body></body></html>',
+    '<html><body><img src="&#104;ttps://x/a.png"></body></html>',
+    '<html><body><img src="ht&Tab;tps://x/a.png"></body></html>',
+    '<html><body><img src="ht\ttps://x/a.png"></body></html>',
+    '<html><body><img src="\\\\x/a.png"></body></html>',
+  ];
+  for (const html of bad) {
+    await withTempDir(async (dir) => {
+      put(dir, "index.html", html);
+      const r = await one(dir, "web.load");
+      assert.equal(r.verdict, "fail", `${html}: ${r.detail}`);
+    });
+  }
+});
+
+test("web.load: <script> type is read from the type attribute only; inlined scripts keep their type", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><div id="a"></div><script data-x=" type=text/plain">document.getElementById("zz");</script></body></html>');
+    assert.equal((await one(dir, "web.load")).verdict, "fail"); // it is a classic script and runs
+  });
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><div id="a"></div><script type="text/plain" src="a.txt"></script></body></html>');
+    put(dir, "a.txt", "throw new Error('not js');");
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
