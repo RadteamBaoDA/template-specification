@@ -509,16 +509,21 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [], csp
 // eager (a load-time resource on a real screen); popups are recorded by the checker (context "page" event).
 const WEB_INIT_SCRIPT = `(() => {
   const bad = (what) => { try { window.__achlViolation(what); } catch {} throw new Error(what + " is not available"); };
+  // A popup's initial about:blank window is reused by its first navigation: the init script then runs again in the same global.
+  const first = !Object.prototype.hasOwnProperty.call(window, "__achlInit");
+  if (first) Object.defineProperty(window, "__achlInit", { value: 1 });
   const sw = window.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
-  if (sw) sw.register = function () { try { window.__achlViolation("service worker registration"); } catch {} return Promise.reject(new Error("service workers are not available")); };
+  if (first && sw) sw.register = function () { try { window.__achlViolation("service worker registration"); } catch {} return Promise.reject(new Error("service workers are not available")); };
   const lock = (name, value) => Object.defineProperty(window, name, { value, writable: false, configurable: false });
   // WebTransport is always network. SharedWorker is allowed for a same-origin http(s) script URL only (its script response then
   // carries the strict CSP, whose violation reports reach the checker; blob:/data: and foreign URLs are violations).
   // RTCPeerConnection is allowed without iceServers (no STUN/TURN: nothing to reach; the browser is pinned to no UDP).
-  if ("WebTransport" in window) lock("WebTransport", function () { bad("WebTransport"); });
-  if ("SharedWorker" in window) lock("SharedWorker", new Proxy(SharedWorker, { construct(t, a, nt) {
+  if (first && "WebTransport" in window) lock("WebTransport", function () { bad("WebTransport"); });
+  if (first && "SharedWorker" in window) lock("SharedWorker", new Proxy(SharedWorker, { construct(t, a, nt) {
     let u; try { u = new URL(String(a[0]), document.baseURI); } catch { u = null; }
     if (!u || !/^https?:$/.test(u.protocol) || u.origin !== window.origin) bad("SharedWorker with a non-same-origin script");
+    try { window.__achlSharedWorker(u.href); } catch {}
+    // the browser reports no response for a shared worker's script request: tell the checker so it is not counted as in flight
     return Reflect.construct(t, a, nt);
   } }));
   const ice = (cfg) => {
@@ -529,7 +534,7 @@ const WEB_INIT_SCRIPT = `(() => {
     return c;
   };
   for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
-    if (!(name in window)) continue;
+    if (!first || !(name in window)) continue;
     lock(name, new Proxy(window[name], { construct(t, a, nt) {
       const pc = Reflect.construct(t, [ice(a[0]), ...a.slice(1)], nt);
       const set = pc.setConfiguration;
@@ -546,17 +551,22 @@ const WEB_INIT_SCRIPT = `(() => {
     .observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["loading"] });
 })();`;
 
-// Registered AFTER page.clock.install (so it wraps the fake clock): every read of performance.now()/Date moves time forward by
-// a small epsilon, so a time-budget loop (while (performance.now() - s < 8) work()) ends under the frozen virtual clock. Only
-// reads move it: timers still fire only when the checker advances the clock, so this cannot hide a delayed request.
+// Registered AFTER page.clock.install (it wraps the fake clock). Under the frozen virtual clock a time-budget loop
+// (while (performance.now() - s < 8) work()) would never end, so every read returns at least EPS more than the previous read; when
+// the checker advances the clock past that, the page simply sees the virtual time (the skew is absorbed, time stays monotone and
+// never runs ahead of the clock by more than the reads made since the last advance). Timers fire only when the checker advances
+// the clock, so a delayed request cannot be skipped by reading the clock. Date and performance.now share the same offset.
 const WEB_TIME_SCRIPT = `(() => {
-  let skew = 0;
+  if (Object.prototype.hasOwnProperty.call(window, "__achlTime")) return;
+  Object.defineProperty(window, "__achlTime", { value: 1 });
   const EPS = 0.05;
-  const pn = performance.now;
-  performance.now = function now() { skew += EPS; return pn.call(performance) + skew; };
+  const pn = performance.now.bind(performance);
+  let last = 0;
+  const tick = () => { const r = pn(); last = Math.max(r, last + EPS); return last - r; }; // returns the skew over the virtual time
+  performance.now = function now() { tick(); return last; };
   const D = Date;
   const dn = D.now.bind(D);
-  const read = () => dn() + Math.floor((skew += EPS));
+  const read = () => dn() + Math.floor(tick());
   window.Date = new Proxy(D, {
     construct(t, a, nt) { return a.length ? Reflect.construct(t, a, nt) : Reflect.construct(t, [read()], nt); },
     get(t, k) { return k === "now" ? function now() { return read(); } : Reflect.get(t, k, t); },
@@ -600,6 +610,12 @@ async function checkWebLoad(template, snapshotDir, env) {
       browser.on("disconnected", () => { if (!closing) lost = true; });
       context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, viewport: { width: 1280, height: 800 } });
       await context.exposeFunction("__achlViolation", (what) => { external.push(short(what)); });
+      // A shared worker's script request gets no response/finish event (the worker target is not attached): never "in flight".
+      const sharedScripts = new Set();
+      await context.exposeFunction("__achlSharedWorker", (url) => {
+        sharedScripts.add(String(url));
+        for (const r of pending) if (sharedScripts.has(r.url())) pending.delete(r);
+      });
       await context.addInitScript(WEB_INIT_SCRIPT);
       await context.route("**/*", (route) => {
         const url = route.request().url();
@@ -613,7 +629,7 @@ async function checkWebLoad(template, snapshotDir, env) {
         return ws.close();
       });
       // In flight = request sent, no response headers/finish/failure yet (an unread same-origin fetch body never "finishes").
-      context.on("request", (r) => { pending.add(r); activity++; });
+      context.on("request", (r) => { if (!sharedScripts.has(r.url())) pending.add(r); activity++; });
       context.on("response", (r) => { pending.delete(r.request()); activity++; });
       for (const ev of ["requestfinished", "requestfailed"]) context.on(ev, (r) => { pending.delete(r); activity++; });
       // Per page (the page and every popup): errors, crash, refused local resources, dialogs, and speculation-rules prefetch

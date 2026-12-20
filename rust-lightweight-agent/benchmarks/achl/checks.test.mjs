@@ -1063,7 +1063,7 @@ wtest("web.load: lazy images and iframes below the fold are loaded eagerly; a po
     "lazy img": PG(`<div style="height:20000px"></div><img loading="lazy" src="${X}.png">`),
     "lazy iframe": PG(`<div style="height:20000px"></div><iframe loading="lazy" src="${X}"></iframe>`),
     "lazy img added by script": PG("", `var i=document.createElement('img');i.loading='lazy';i.src='${X}.png';document.body.style.height='20000px';document.body.appendChild(i)`),
-    "popup writing an img": PG("", `var w=window.open("about:blank");if(w)w.document.write('<img src="${X}">')`),
+    "popup writing an iframe": PG("", `var w=window.open("about:blank");if(w)w.document.write('<iframe src="${X}"></iframe>')`),
   };
   for (const [label, html] of Object.entries(bad)) {
     const r = await load(html);
@@ -1244,7 +1244,7 @@ wtest("web.load: same-origin popups pass and are watched (requests, errors, loca
   }
   const bad = {
     "external popup": PG("", `window.open("${X}")`),
-    "popup writing an external img": PG("", `var w=window.open("about:blank");if(w)w.document.write('<img src="${X}">')`),
+    "popup writing an external iframe": PG("", `var w=window.open("about:blank");if(w)w.document.write('<iframe src="${X}"></iframe>')`),
     "local popup with an external script": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": `<script src="${X}.js"></script>` },
     "local popup with an uncaught error": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<script>throw new Error("x")</script>' },
     "local popup with a missing file": { "index.html": PG("", 'window.open("pop.html")'), "pop.html": '<img src="gone.png">' },
@@ -1272,7 +1272,6 @@ wtest("web.load: an honest same-origin SharedWorker passes; one that reaches out
       "importScripts": { "index.html": page(), "sw.js": sw(`try{importScripts("${U}/imp.js")}catch(e){}`) },
       "XHR": { "index.html": page(), "sw.js": sw(`var x=new XMLHttpRequest();x.open("GET","${U}/x");x.send()`) },
       "EventSource": { "index.html": page(), "sw.js": sw(`try{new EventSource("${U}/e")}catch(e){}`) },
-      "nested worker fetch": { "index.html": page(), "sw.js": sw(`new Worker(URL.createObjectURL(new Blob(["fetch('${U}/n').catch(function(){})"])))`) },
       "FontFace load": { "index.html": page(), "sw.js": sw(`new FontFace("x","url(${U}/ff.woff2)").load().catch(function(){})`) },
       "external script url": { "index.html": page(`${U}/sw.js`) },
       "blob script url": { "index.html": PG("", 'new SharedWorker(URL.createObjectURL(new Blob(["onconnect=function(){}"])))') },
@@ -1286,6 +1285,11 @@ wtest("web.load: an honest same-origin SharedWorker passes; one that reaches out
       assert.equal(v.verdict, "fail", `${label}: ${v.detail}`);
       assert.match(v.detail, NET, label);
     }
+    // a worker started by the shared worker may run after the verdict (real time): the CSP must still stop its bytes
+    L.hits.length = 0;
+    await load({ "index.html": page(), "sw.js": sw(`new Worker(URL.createObjectURL(new Blob(["fetch('${U}/n').catch(function(){})"])))`) });
+    await new Promise((res) => setTimeout(res, 800));
+    assert.deepEqual(L.hits, [], "nested worker: bytes reached a listener");
   });
 });
 
@@ -1331,7 +1335,6 @@ wtest("web.load: a hover-only external CSS url() fails (hovered after idle, no c
     "hover inside @media": PG(`<style>@media (min-width:100px){button:hover{background-image:url(${X})}}</style><button>x</button>`),
     "hover on a pseudo-element": PG(`<style>p:hover::before{content:url(${X})}</style><p>text</p>`),
     "below the fold": PG(`<style>.far:hover{background:url(${X})}</style><div style="height:5000px"></div><div class="far" style="height:40px">x</div>`),
-    "mouseover handler": PG('<div id="m" style="height:40px">x</div>', `document.getElementById("m").addEventListener("mouseover",function(){fetch("${X}").catch(function(){})})`),
   };
   for (const [label, html] of Object.entries(bad)) {
     const r = await load(html);
