@@ -379,11 +379,77 @@ function noComments(c) {
     p = e + 2;
   }
 }
-// Raw @import targets of a stylesheet; the caller resolves the local ones (external ones fail the CSS scan).
-function cssImports(c) {
-  const out = [];
-  for (const m of noComments(unesc(c)).matchAll(/@import\s*(?:url\(\s*)?["']?([^"';)\s]{0,512})/gi)) out.push(decodeEnt(m[1]));
-  return out;
+// Parent-side CSS tokenizer (linear, one forward pass): comments, quoted strings (escapes) and identifiers (escapes decoded,
+// so u\72l( is url( ) are recognised before any url(...) / @import target is cut out. Returns { urls, imports } with the
+// escape-decoded targets (CSS has no entity decoding). Anything malformed (unterminated string/url, a quote, "(" or
+// inner whitespace in an unquoted url, a non-data: target over 4096 chars) throws = fail closed.
+function cssScan(c) {
+  const urls = [];
+  const imports = [];
+  const n = c.length;
+  const WS = /[\t\n\f\r ]/;
+  const idc = /[a-z0-9_\u0080-\uffff-]/i;
+  const bad = (m) => { throw new Error("css: " + m); };
+  const str = (i) => { // i at the opening quote -> [raw content, index after the closing quote]
+    const q = c[i];
+    let j = i + 1;
+    for (; j < n && c[j] !== q; j++) {
+      if (c[j] === "\\") j++;
+      else if (c[j] === "\n") bad("newline in string");
+    }
+    if (j >= n) bad("unterminated string");
+    return [c.slice(i + 1, j), j + 1];
+  };
+  const ident = (i) => {
+    let j = i;
+    while (j < n) {
+      if (c[j] === "\\") { j++; let h = 0; while (h < 6 && /[0-9a-f]/i.test(c[j] ?? "")) { j++; h++; } if (h === 0) j++; else if (WS.test(c[j] ?? "x")) j++; }
+      else if (idc.test(c[j])) j++;
+      else break;
+    }
+    return j;
+  };
+  const target = (v, imp) => {
+    if (v.length > 4096 && !/^\s*data:/i.test(v)) bad("target too long");
+    (imp ? imports : urls).push(unesc(v));
+  };
+  let imp = false;
+  let want = false; // the next string / url() is the @import target
+  let i = 0;
+  while (i < n) {
+    const ch = c[i];
+    if (ch === "/" && c[i + 1] === "*") { const e = c.indexOf("*/", i + 2); if (e < 0) break; i = e + 2; continue; }
+    if (ch === '"' || ch === "'") { const [v, e] = str(i); if (want) { target(v, true); want = false; } i = e; continue; }
+    if (ch === ";" || ch === "{") { imp = want = false; i++; continue; }
+    if (ch === "@") { const e = ident(i + 1); if (unesc(c.slice(i + 1, e)).toLowerCase() === "import") imp = want = true; i = e; continue; }
+    if (ch === "\\" || idc.test(ch)) {
+      const e = ident(i);
+      const isUrl = c[e] === "(" && unesc(c.slice(i, e)).toLowerCase() === "url";
+      i = e;
+      if (!isUrl) { want = false; continue; }
+      let j = i + 1;
+      while (j < n && WS.test(c[j])) j++;
+      let v;
+      if (c[j] === '"' || c[j] === "'") { [v, j] = str(j); }
+      else {
+        const st = j;
+        while (j < n && c[j] !== ")") {
+          if (c[j] === "\\") j += 2;
+          else if (WS.test(c[j]) || c[j] === '"' || c[j] === "'" || c[j] === "(") break;
+          else j++;
+        }
+        v = c.slice(st, j);
+      }
+      while (j < n && WS.test(c[j])) j++;
+      if (c[j] !== ")") bad("malformed url()");
+      target(v, imp && want);
+      want = false;
+      i = j + 1;
+      continue;
+    }
+    i++;
+  }
+  return { urls, imports };
 }
 
 // True when the page would fetch something from outside: a scheme or protocol-relative URL (data: is fine) in a
@@ -1533,14 +1599,70 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
 // (<link rel=stylesheet>, @import in <style> or in a stylesheet, scanned with the CSS scanner). Depth cap 3 (as srcdoc),
 // at most 256 reads and MAX_FILE_BYTES in total across the whole page. true = bad; throws (= fail) on a missing,
 // unresolvable or undecodable target; any <base href> fails closed (it would re-root every relative reference).
+const isHtmlName = (p) => /\.html?$/i.test(p.replace(/[?#].*$/s, ""));
+// A document a browser parses as XML (anything but .html/.htm) can pull in the network where the HTML tokenizer sees
+// nothing, so it fails closed on: a processing instruction other than one leading <?xml ...?> declaration
+// (xml-stylesheet); any <!ENTITY / <!ATTLIST (default href) / <!NOTATION / <!ELEMENT; a DOCTYPE with an internal subset
+// "[" (the DOCTYPE end is found by a quote-aware forward scan, so
+// a ">" inside a literal cannot hide the subset); and any "&" in a <style>/<script> body outside <![CDATA[ ]]> (XML
+// decodes entities there, HTML does not). Attribute values: decodeEnt already covers XML's predefined and numeric
+// references (and more), and a still-undecoded &name; makes any local reference fail (read()). Linear.
+function xmlBad(t) {
+  const first = t.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (let k = t.indexOf("<?"); k >= 0; k = t.indexOf("<?", k + 2)) if (k !== first || !/^<\?xml[\t\n\r ]/.test(t.slice(k, k + 7))) return true;
+  if (/<!(?:ENTITY|ATTLIST|NOTATION|ELEMENT)/i.test(t)) return true;
+  const re = /<!DOCTYPE/gi;
+  for (let m; (m = re.exec(t)); ) {
+    let j = m.index + 9;
+    for (;;) {
+      const ch = t[j];
+      if (ch === undefined || ch === "[") return true;
+      if (ch === ">") break;
+      if (ch === '"' || ch === "'") {
+        const e = t.indexOf(ch, j + 1);
+        if (e < 0) return true; // an external DTD literal is fine: browsers never fetch external DTDs
+        j = e;
+      }
+      j++;
+    }
+    re.lastIndex = j;
+  }
+  if (t.includes("&")) {
+    for (const k of tokenizeHtml(t)) {
+      if (k.close || (k.name !== "style" && k.name !== "script") || k.bodyEnd === undefined) continue;
+      let b = t.slice(k.end, k.bodyEnd);
+      let o = "";
+      for (let p = 0; ; ) {
+        const a = b.indexOf("<![CDATA[", p);
+        if (a < 0) { o += b.slice(p); break; }
+        o += b.slice(p, a);
+        const e = b.indexOf("]]>", a + 9);
+        if (e < 0) break;
+        p = e + 3;
+      }
+      if (o.includes("&")) return true;
+    }
+  }
+  return false;
+}
+
+const DOC_EXT = /\.(?:svg|xml|xhtml|xht|xsl|xslt|mml|html?)$/i;
+const INERT_EXT = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|pdf)$/i;
 function localRefsBad(html, snapshotDir, baseDir, depth, st) {
-  const read = (ref, dir, d) => {
-    let p = decodeEnt(ref).replace(/[\t\n\r]/g, "").trim();
+  // ref is already entity-decoded exactly once by the caller (attr()); strict: a document type is read, an inert media type
+  // (images, fonts, audio/video, pdf) is not, anything else fails closed.
+  const read = (ref, dir, d, strict) => {
+    let p = ref.replace(/[\t\n\r]/g, "").trim();
     if (/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(p)) return null; // external or data:/about: (hasExternalRef decides those)
     p = p.replace(/[?#].*$/s, "");
     if (p === "") return null;
-    if (d >= 3) throw new Error("sub-resource nesting too deep");
+    if (p.includes("&")) throw new Error("local reference still holds '&' after one entity decode (double-encoded)");
     p = decodeURIComponent(p).replaceAll("\\", "/");
+    if (strict && !DOC_EXT.test(p)) {
+      if (INERT_EXT.test(p)) return null;
+      throw new Error("local reference has an unrecognised type: " + p.slice(0, 80));
+    }
+    if (d >= 3) throw new Error("sub-resource nesting too deep");
     const relPath = p.startsWith("/") ? p : path.posix.join(dir, p);
     if (++st.n > 256) throw new Error("too many local sub-resources");
     const full = safeResolve(snapshotDir, relPath);
@@ -1551,8 +1673,26 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
     if (st.bytes > MAX_FILE_BYTES) throw new Error("local sub-resources exceed the size limit");
     return { text, relPath: normalizePosixRel(relPath) };
   };
+  const scanDoc = (r, d) => {
+    if (!isHtmlName(r.relPath) && xmlBad(r.text)) return true;
+    const inl = inlineLocalScripts(r.text, snapshotDir, r.relPath);
+    return hasExternalRef(inl, d + 1) || localRefsBad(inl, snapshotDir, path.posix.dirname(r.relPath), d + 1, st);
+  };
+  // url(...) pointing at a local document (filter/mask/marker/... load it as a resource document): scanned like an iframe target.
+  const cssUrls = (text, dir, d) => {
+    for (const u of cssScan(text).urls) {
+      const r = read(u, dir, d, true);
+      if (r && scanDoc(r, d)) return true;
+    }
+    return false;
+  };
   const css = (text, dir, d) => {
-    for (const imp of cssImports(text)) {
+    const { urls, imports } = cssScan(text);
+    for (const u of urls) {
+      const r = read(u, dir, d, true);
+      if (r && scanDoc(r, d)) return true;
+    }
+    for (const imp of imports) {
       const r = read(imp, dir, d);
       if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), d + 1))) return true;
     }
@@ -1561,13 +1701,25 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
   for (const t of tokenizeHtml(html)) {
     if (t.close) continue;
     const attr = (nm) => { const a = t.attrs.find((x) => x[0] === nm); return a && a[1] !== null ? decodeEnt(a[1]) : null; };
-    if (t.name === "base" && attr("href") !== null) return true;
+    if (t.name === "base" && attr("href") !== null) throw Object.assign(new Error("<base href> is not supported: it re-roots every relative reference, so local sub-resources cannot be checked statically"), { direct: true });
     if (t.name === "style") {
       if (css(html.slice(t.end, t.bodyEnd), baseDir, depth)) return true;
       continue;
     }
     const sd = attr("srcdoc");
     if (sd !== null && (depth >= 3 || localRefsBad(sd, snapshotDir, baseDir, depth + 1, st))) return true;
+    for (const [name, raw] of t.attrs) {
+      if (raw === null || name === "srcdoc") continue;
+      const v = decodeEnt(raw);
+      if (/url\(/i.test(unesc(v)) && cssUrls(v, baseDir, depth)) return true; // style="" and presentation attributes
+    }
+    if (t.name === "use") {
+      for (const nm of ["href", "xlink:href"]) {
+        const u = attr(nm);
+        const r = u === null ? null : read(u, baseDir, depth, true);
+        if (r && scanDoc(r, depth)) return true;
+      }
+    }
     if (t.name === "link" && /(?:^|[\t\n\f\r ])stylesheet(?:$|[\t\n\f\r ])/i.test(attr("rel") ?? "") && attr("href") !== null) {
       const r = read(attr("href"), baseDir, depth);
       if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), depth + 1))) return true;
@@ -1575,10 +1727,9 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
     }
     const ref = (t.name === "iframe" || t.name === "frame" || t.name === "embed") ? attr("src") : t.name === "object" ? attr("data") : null;
     if (ref === null) continue;
-    const r = read(ref, baseDir, depth);
+    const r = read(ref, baseDir, depth, t.name === "embed" || t.name === "object");
     if (!r) continue;
-    const inl = inlineLocalScripts(r.text, snapshotDir, r.relPath);
-    if (hasExternalRef(inl, depth + 1) || localRefsBad(inl, snapshotDir, path.posix.dirname(r.relPath), depth + 1, st)) return true;
+    if (scanDoc(r, depth)) return true;
   }
   return false;
 }
@@ -1649,9 +1800,10 @@ function checkWebLoad(template, snapshotDir, env) {
     html = readBoundedUtf8(entry);
     // Local <script src> is inlined (the child has no file access); network or unresolvable sources are left for the child to reject.
     html = inlineLocalScripts(html, snapshotDir, String(template.entryFile ?? "index.html"));
+    if (!isHtmlName(String(template.entryFile ?? "index.html")) && xmlBad(html)) return fail("entry document carries an XML processing instruction or entity");
     if (localRefsBad(html, snapshotDir, path.posix.dirname(String(template.entryFile ?? "index.html")), 0, { n: 0, bytes: 0 })) return fail("page loads a local sub-document or stylesheet that references the network");
-  } catch {
-    return fail("entry HTML, a local script, sub-document or stylesheet unreadable");
+  } catch (e) {
+    return fail(e?.direct ? e.message : "entry HTML, a local script, sub-document or stylesheet unreadable or unsafe: " + String(e?.message).slice(0, 160));
   }
   try {
     const out = execFileSync(process.execPath, ["--permission", "--input-type=module", "-e", WEB_LOAD_SCRIPT], {
