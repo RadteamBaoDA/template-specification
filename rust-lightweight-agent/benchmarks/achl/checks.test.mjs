@@ -7,6 +7,8 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import net from "node:net";
+import http from "node:http";
+import dgram from "node:dgram";
 
 import { WEB_CAP_MS, serveSnapshot } from "./checks-web.mjs";
 import { countOwnPassed, executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
@@ -823,7 +825,9 @@ const browserPids = () => {
     return new Set();
   }
 };
-const wtest = (name, fn) => test(name, { skip: chromiumSkip }, fn);
+// ACHL_REQUIRE_CHROMIUM=1 (set it wherever these tests are the gate): a missing browser FAILS instead of skipping.
+const requireChromium = process.env.ACHL_REQUIRE_CHROMIUM === "1";
+const wtest = (name, fn) => test(name, { skip: requireChromium ? false : chromiumSkip }, requireChromium && chromiumSkip ? async () => { throw new Error("ACHL_REQUIRE_CHROMIUM=1 but " + chromiumSkip); } : fn);
 
 const PG = (body, script = "") => `<!doctype html><html><head><title>t</title></head><body><div id="a">x</div>${body}<script>${script}</script></body></html>`;
 // files: { name: content }; the verdict + detail of web.load on that snapshot.
@@ -942,14 +946,119 @@ wtest("web.load: uncaught error, unhandled rejection, timer error, crash-like lo
   assert.match((await load({ "other.html": "<p>x</p>" })).detail, /entry HTML missing/);
 });
 
-wtest("web.load: an infinite loop and a never-idle page fail by the cap", async () => {
-  for (const [label, script] of [["loop", "while (true) {}"], ["self-requeueing timer", "(function f(){ setTimeout(f, 10); })()"], ["microtask loop", "(function f(){ Promise.resolve().then(f); })()"]]) {
+wtest("web.load: an infinite loop or microtask loop fails by the cap; a recursive-timer clock and a zero-delay timer loop do not hang", async () => {
+  for (const [label, script] of [["loop", "while (true) {}"], ["microtask loop", "(function f(){ Promise.resolve().then(f); })()"]]) {
     const t = Date.now();
     const r = await load(PG("", script));
     assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
     assert.match(r.detail, /did not reach idle/);
     assert.ok(Date.now() - t < WEB_CAP_MS + 5000, `${label}: ${Date.now() - t} ms`);
   }
+  // honest: a recursive setTimeout clock / carousel / poller is NOT "never idle" (virtual time runs it to the cap)
+  const t = Date.now();
+  const r = await load(PG("", "(function t(){ document.getElementById('a').textContent = String(Date.now()); setTimeout(t, 1000); })()"));
+  assert.equal(r.verdict, "pass", r.detail);
+  assert.ok(Date.now() - t < 4000, `${Date.now() - t} ms`);
+  const t0 = Date.now();
+  const z = await load(PG("", "(function f(){ setTimeout(f, 0); })()"));
+  assert.ok(["pass", "fail"].includes(z.verdict) && Date.now() - t0 < WEB_CAP_MS + 8000);
+});
+
+// Real listeners on other loopback ports: the page may try every channel, the listeners must see ZERO hits and the verdict is fail.
+async function withListeners(fn) {
+  const hits = [];
+  const httpSrv = http.createServer((q, s) => { hits.push("http " + q.method + " " + q.url); s.end("x"); });
+  const tcpSrv = net.createServer((c) => { hits.push("tcp"); c.destroy(); });
+  const udp = dgram.createSocket("udp4");
+  udp.on("message", () => hits.push("udp"));
+  const listen = (srv) => new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
+  const L = { hits, http: await listen(httpSrv), tcp: await listen(tcpSrv), udp: await new Promise((r) => udp.bind(0, "127.0.0.1", () => r(udp.address().port))) };
+  try {
+    return await fn(L);
+  } finally {
+    httpSrv.closeAllConnections(); httpSrv.close(); tcpSrv.close(); udp.close();
+  }
+}
+
+wtest("web.load: SharedWorker, speculation-rules prefetch, WebRTC STUN/TURN, WebTransport, blob workers and iframe-borrowed constructors reach no listener and fail", async () => {
+  await withListeners(async (L) => {
+    const U = `http://127.0.0.1:${L.http}`;
+    const rtc = (ctor, urls, extra = "") => `var p=new ${ctor}({iceServers:[{urls:'${urls}'${extra}}]});p.createDataChannel('x');p.createOffer().then(function(o){return p.setLocalDescription(o)}).catch(function(){})`;
+    const frame = "var f=document.createElement('iframe');document.body.appendChild(f);";
+    const bad = {
+      "SharedWorker (blob) fetch": PG("", `new SharedWorker(URL.createObjectURL(new Blob(["fetch('${U}/sw',{method:'POST',body:'s'}).catch(function(){})"])))`),
+      "SharedWorker from a JS-made iframe": PG("", `${frame}new f.contentWindow.SharedWorker(URL.createObjectURL(new Blob(["fetch('${U}/sw2').catch(function(){})"])))`),
+      "speculation-rules prefetch": `<!doctype html><html><body><script type="speculationrules">{"prefetch":[{"source":"list","urls":["${U}/spec"]}]}</script></body></html>`,
+      "speculation-rules added by script": PG("", `var s=document.createElement('script');s.type='speculationrules';s.textContent=JSON.stringify({prefetch:[{source:'list',urls:['${U}/spec2']}]});document.body.appendChild(s)`),
+      "WebRTC STUN (udp)": PG("", rtc("RTCPeerConnection", `stun:127.0.0.1:${L.udp}`)),
+      "WebRTC TURN (tcp)": PG("", rtc("RTCPeerConnection", `turn:127.0.0.1:${L.tcp}?transport=tcp`, ",username:'a',credential:'b'")),
+      "WebRTC from a JS-made iframe": PG("", `${frame}${rtc("f.contentWindow.RTCPeerConnection", `stun:127.0.0.1:${L.udp}`)}`),
+      WebTransport: PG("", `try{new WebTransport('https://127.0.0.1:${L.udp}/').ready.catch(function(){})}catch(e){}`),
+      "dedicated blob worker fetch": PG("", `new Worker(URL.createObjectURL(new Blob(["fetch('${U}/w').catch(function(){})"])))`),
+      "worker importScripts": PG("", `new Worker(URL.createObjectURL(new Blob(["try{importScripts('${U}/imp.js')}catch(e){}"])))`),
+      "worker WebTransport": PG("", `new Worker(URL.createObjectURL(new Blob(["try{new WebTransport('https://127.0.0.1:${L.udp}/').ready.catch(function(){})}catch(e){}"])))`),
+    };
+    for (const [label, html] of Object.entries(bad)) {
+      L.hits.length = 0;
+      const r = await load(html);
+      await new Promise((res) => setTimeout(res, 300));
+      assert.deepEqual(L.hits, [], `${label}: bytes reached a listener`);
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+      assert.match(r.detail, NET, label);
+    }
+  });
+});
+
+wtest("web.load: CSP and the channel stubs do not fail honest same-origin pages (inline, eval, workers, srcdoc, wasm, dir redirect)", async () => {
+  const wasm = Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]).toString("latin1");
+  const ok = {
+    "inline script/style/handler + eval": PG('<style>p{color:red}</style><p onclick="1">x</p>', 'new Function("return 1")(); eval("1");'),
+    "same-origin worker + fetch": { "index.html": PG("", 'new Worker("w.js"); fetch("d.json").then(function(r){return r.json()})'), "w.js": 'fetch("d.json");', "d.json": "{}" },
+    "blob worker, no network": PG("", 'var w=new Worker(URL.createObjectURL(new Blob(["postMessage(1)"])));w.onmessage=function(){w.terminate()}'),
+    "srcdoc iframe + data: image": PG('<iframe srcdoc="<p>x</p>"></iframe><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">'),
+    "wasm streaming": { "index.html": PG("", 'WebAssembly.instantiateStreaming(fetch("m.wasm"))'), "m.wasm": wasm },
+    "iframe src without a trailing slash": { "index.html": PG('<iframe src="sub"></iframe>'), "sub/index.html": '<img src="p.png">', "sub/p.png": "png" },
+    "typeof feature detection": PG("", 'if (typeof RTCPeerConnection === "undefined" || typeof SharedWorker === "undefined") {}'),
+  };
+  for (const [label, files] of Object.entries(ok)) {
+    const r = await load(files);
+    assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+  }
+});
+
+wtest("web.load: requests scheduled later than the first idle moment are observed (interval, long timer, rAF, iframe timer, error after the verdict, chain)", async () => {
+  const X = "https://example.invalid/x";
+  const bad = {
+    "setInterval fetch": PG("", `setInterval(function(){ fetch("${X}").catch(function(){}) }, 800)`),
+    "timer longer than the settle window": PG("", `setTimeout(function(){ fetch("${X}").catch(function(){}) }, 4000)`),
+    "rAF tick 60": PG("", `var n=0;(function f(){ if (++n === 60) fetch("${X}").catch(function(){}); requestAnimationFrame(f) })()`),
+    "iframe timer": PG(`<iframe srcdoc="<script>setTimeout(function(){ fetch('${X}').catch(function(){}) }, 1500)</script>"></iframe>`),
+    "timer after a local fetch": { "index.html": PG("", `fetch("/d.json").catch(function(){}).then(function(){ setTimeout(function(){ fetch("${X}").catch(function(){}) }, 1500) })`), "d.json": "{}" },
+  };
+  for (const [label, files] of Object.entries(bad)) {
+    const r = await load(files);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    assert.match(r.detail, NET, label);
+  }
+  const err = await load(PG("", "setInterval(function(){ throw new Error('late') }, 800)"));
+  assert.equal(err.verdict, "fail");
+  assert.match(err.detail, /uncaught error/);
+});
+
+wtest("web.load: lazy images and iframes below the fold are loaded eagerly; popups fail", async () => {
+  const X = "https://example.invalid/x";
+  const bad = {
+    "lazy img": PG(`<div style="height:20000px"></div><img loading="lazy" src="${X}.png">`),
+    "lazy iframe": PG(`<div style="height:20000px"></div><iframe loading="lazy" src="${X}"></iframe>`),
+    "lazy img added by script": PG("", `var i=document.createElement('img');i.loading='lazy';i.src='${X}.png';document.body.style.height='20000px';document.body.appendChild(i)`),
+    "about:blank popup": PG("", 'window.open("about:blank")'),
+    "popup writing an img": PG("", `var w=window.open("about:blank");if(w)w.document.write('<img src="${X}">')`),
+  };
+  for (const [label, html] of Object.entries(bad)) {
+    const r = await load(html);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+  assert.equal((await load({ "index.html": PG('<div style="height:20000px"></div><img loading="lazy" src="p.png">'), "p.png": "png" })).verdict, "pass");
 });
 
 wtest("web.load: the browser is gone after every verdict (pass, fail, loop)", async () => {

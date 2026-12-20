@@ -18,6 +18,8 @@ RUN apt-get update \
 # matching chromium-headless-shell with its OS libraries, installed now so nothing is downloaded at run time. run-checks.mjs sets
 # PLAYWRIGHT_BROWSERS_PATH=/opt/checker/browsers for the runner. checks-web.mjs launches Chromium with --no-sandbox: the checker
 # sandbox (container + netns-exec.sh user/net namespace + seccomp + dropped caps) is the boundary, not the browser's own sandbox.
+# Playwright's installer downloads from its CDN and does not check the archive against a pinned sha256; the sha256 of the installed
+# browser tree is recorded in VERSION (and folded into checksVersion) so a changed browser shows up, and the base image is digest-pinned.
 RUN npm install --prefix /opt/checker --no-audit --no-fund --omit=dev playwright-core@1.66.1 \
  && PLAYWRIGHT_BROWSERS_PATH=/opt/checker/browsers node /opt/checker/node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell \
  && apt-get clean && rm -rf /var/lib/apt/lists/* /root/.npm
@@ -31,5 +33,5 @@ COPY --from=achl checks.mjs checks-web.mjs /opt/checker/
 RUN python3 -m venv /opt/checker/venv \
  && /opt/checker/venv/bin/pip install --no-cache-dir detect-secrets==1.5.0 firecrawl-anydoc==0.2.5 \
  && BROWSER="$(node -e 'const b=require("/opt/checker/node_modules/playwright-core/browsers.json").browsers.find((x)=>x.name==="chromium-headless-shell");console.log("revision "+b.revision+" ("+b.browserVersion+")")')" \
- && printf 'checks.mjs+checks-web.mjs sha256=%s\ndetect-secrets==1.5.0\nfirecrawl-anydoc==0.2.5\nplaywright-core==1.66.1\nchromium-headless-shell %s\n' "$(cat /opt/checker/checks.mjs /opt/checker/checks-web.mjs | sha256sum | cut -d' ' -f1)" "$BROWSER" > /opt/checker/VERSION \
+ && printf 'checks.mjs+checks-web.mjs sha256=%s\ndetect-secrets==1.5.0\nfirecrawl-anydoc==0.2.5\nplaywright-core==1.66.1\nchromium-headless-shell %s\nbrowsers-tree sha256=%s\n' "$(cat /opt/checker/checks.mjs /opt/checker/checks-web.mjs | sha256sum | cut -d' ' -f1)" "$BROWSER" "$(cd /opt/checker/browsers && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)" > /opt/checker/VERSION \
  && chmod -R a+rX /opt/checker

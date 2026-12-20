@@ -378,22 +378,33 @@ async function checkWebAction(template, snapshotDir, env) {
 // ---- web.load: the page runs in a real headless Chromium (playwright-core) -------------------------------------------
 // The browser is the parser: nothing here scans markup, CSS or script text. The checker serves the snapshot read-only over
 // a loopback HTTP server, opens the entry file and routes EVERY request the page makes. Same-origin snapshot files are
-// served; anything else is aborted and fails the verdict. Idle = load event, then WEB_SETTLE_MS with no request in flight
-// and no pending setTimeout (timers longer than the cap cannot fire inside it and are ignored; setInterval and
-// requestAnimationFrame loops are not "pending", so an honest clock or animation still settles).
+// served; anything else is aborted and fails the verdict. Channels the routing cannot see are closed separately: every
+// response carries a CSP (network origin control only: connect-src/default-src 'self', a violation report endpoint on the same
+// loopback server counts as a fail, which covers blob/shared workers, WebTransport and speculation-rules prefetch in every
+// realm), SharedWorker/WebRTC/WebTransport constructors are stubs that record a violation, WebRTC is pinned to no UDP.
+// Time is virtual (page.clock): after load the clock runs WEB_CAP_MS forward, so timers, intervals and rAF callbacks scheduled
+// up to the cap fire at once (their requests and errors are observed); idle = no request in flight for WEB_SETTLE_MS of real time.
 export const WEB_SETTLE_MS = 500;
-export const WEB_CAP_MS = 5000; // hard cap for load + settle; an infinite loop or a self-requeueing timer fails by it
-export const WEB_LAUNCH_TIMEOUT_MS = 15000;
+export const WEB_CAP_MS = 5000; // virtual-time horizon AND real wall-clock cap for load + settle (a blocked main thread fails by it)
+export const WEB_LAUNCH_TIMEOUT_MS = 8000; // launch 8 + cap 6 + close 3 stays well inside the runner's 30 s
 const WEB_CLOSE_TIMEOUT_MS = 3000;
+const WEB_ROUNDS = 3; // clock rounds: a round that issued new requests lets their continuations (timers set in .then) run too
+const CSP_PATH = "/__achl_csp";
+// Network origin control only (inline script/style/eval stay allowed: agent pages are normal pages). No script-src
+// 'inline-speculation-rules', so inline speculation rules are blocked (and reported) too.
+const CSP = `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' data: blob:; frame-src 'self' data: blob: about:; report-uri ${CSP_PATH}`;
 // Launch flags. --no-sandbox: the checker runs Chromium inside deploy/checker/netns-exec.sh (fresh user+net namespace whose
 // seccomp filter forbids new user namespaces), so Chromium's own sandbox cannot start; the checker sandbox (container +
-// netns + seccomp + dropped caps) is the security boundary, not the browser. The rest turns off every background network
-// feature, and the resolver rule makes any name other than 127.0.0.1 unresolvable even if a request were not routed.
+// netns + seccomp + dropped caps) is the security boundary, not the browser. RESIDUAL: a Chromium renderer exploit would run
+// with the checker's privileges (uid 1000, empty netns, no caps) inside that sandbox; keep the Chromium pin on a bump cadence.
+// The rest turns off every background network feature, makes any name other than 127.0.0.1 unresolvable even if a request were
+// not routed, keeps WebRTC off UDP/non-proxied paths and bounds renderer processes (window.open loops).
 const CHROMIUM_ARGS = [
-  "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+  "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--renderer-process-limit=4",
   "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-breakpad",
   "--disable-client-side-phishing-detection", "--safebrowsing-disable-auto-update", "--disable-domain-reliability",
   "--no-pings", "--no-first-run", "--no-default-browser-check", "--dns-prefetch-disable",
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
 ];
 const MIME = {
@@ -402,7 +413,11 @@ const MIME = {
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".txt": "text/plain; charset=utf-8", ".png": "image/png",
   ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon",
   ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
+  ".wasm": "application/wasm", ".webmanifest": "application/manifest+json", ".avif": "image/avif", ".webm": "video/webm", ".ogg": "audio/ogg", ".wav": "audio/wav",
 };
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const short = (v) => String(v).replace(/\s+/g, " ").slice(0, 160);
 
 // playwright-core is resolved from ACHL_PLAYWRIGHT_CORE (a path to the module directory, for local runs) or else the plain
 // module name, which resolves from this file's own node_modules (/opt/checker/node_modules in the checker image).
@@ -413,12 +428,26 @@ function loadChromium() {
 
 // Read-only loopback server over the snapshot. Only regular files inside snapshotDir (no ".." segment, no symlink on the
 // way: safeResolve) are served; a refused or missing path is recorded in `log`.
-export function serveSnapshot(snapshotDir, log = { refused: [], missing: [] }) {
+export function serveSnapshot(snapshotDir, log = { refused: [], missing: [], csp: [] }) {
+  log.csp ??= [];
   const server = http.createServer((req, res) => {
-    const end = (code, msg) => {
-      res.writeHead(code, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    const end = (code, msg, extra = {}) => {
+      res.writeHead(code, { "Content-Type": "text/plain", "Cache-Control": "no-store", "Content-Security-Policy": CSP, ...extra });
       res.end(msg);
     };
+    if (req.method === "POST" && String(req.url) === CSP_PATH) {
+      // CSP violation report: any network-origin violation (in any realm, workers included) fails the verdict.
+      let body = "";
+      req.on("data", (c) => { if (body.length < 4096) body += c; });
+      req.on("end", () => {
+        let r = {};
+        try { r = JSON.parse(body)["csp-report"] ?? {}; } catch {}
+        log.csp.push(short(`${r["violated-directive"] ?? "csp"} ${r["blocked-uri"] ?? ""}`));
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+      });
+      return;
+    }
     if (req.method !== "GET" && req.method !== "HEAD") return end(405, "method not allowed");
     let rel;
     try {
@@ -429,7 +458,11 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [] }) {
       return end(400, "bad path");
     }
     let full = rel.includes("\0") ? null : safeResolve(snapshotDir, rel.replace(/\/+$/, "") === "" ? "index.html" : rel);
-    if (full && fs.existsSync(full) && fs.statSync(full).isDirectory()) full = safeResolve(snapshotDir, rel.replace(/\/+$/, "") + "/index.html");
+    if (full && fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+      // /sub -> /sub/ so relative references inside sub/index.html resolve against sub/
+      if (!rel.endsWith("/") && rel !== "") return end(301, "moved", { Location: rel.split("/").map(encodeURIComponent).join("/") + "/" });
+      full = safeResolve(snapshotDir, rel.replace(/\/+$/, "") + "/index.html");
+    }
     if (!full || !normalizePosixRel(rel === "/" ? "index.html" : rel)) {
       log.refused.push(rel.slice(0, 120));
       return end(403, "outside the snapshot");
@@ -444,7 +477,7 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [] }) {
       log.missing.push(rel.slice(0, 120));
       return end(404, "not found");
     }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(full).toLowerCase()] ?? "application/octet-stream", "Content-Length": st.size, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+    res.writeHead(200, { "Content-Type": MIME[path.extname(full).toLowerCase()] ?? "application/octet-stream", "Content-Length": st.size, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": CSP });
     if (req.method === "HEAD") return res.end();
     fs.createReadStream(full).on("error", () => res.destroy()).pipe(res);
   });
@@ -454,32 +487,34 @@ export function serveSnapshot(snapshotDir, log = { refused: [], missing: [] }) {
   });
 }
 
-// Runs in every frame before page code: wraps setTimeout so the checker can see timers that are still pending, and
-// reports service-worker registration (blocked by the context) as a violation.
-const WEB_INIT_SCRIPT = (cap) => `(() => {
-  const live = new Set();
-  const set = window.setTimeout, clr = window.clearTimeout;
-  window.setTimeout = function (fn, ms, ...a) {
-    if (typeof fn !== "function" || !((Number(ms) || 0) <= ${cap})) return set.call(window, fn, ms, ...a);
-    const id = set.call(window, (...x) => { live.delete(id); return fn(...x); }, ms, ...a);
-    live.add(id);
-    return id;
-  };
-  window.clearTimeout = function (id) { live.delete(id); return clr.call(window, id); };
-  Object.defineProperty(window, "__achlPending", { get: () => live.size });
+// Runs in every frame before page code. Channels the request routing cannot see are replaced by stubs that record a violation
+// (window-only constructors; workers are covered by the CSP): service worker registration (also blocked by the context),
+// SharedWorker, WebRTC, WebTransport. Speculation-rules scripts are reported and removed; lazy images and iframes are made
+// eager (a load-time resource on a real screen); popups are recorded by the checker (context "page" event).
+const WEB_INIT_SCRIPT = `(() => {
+  const bad = (what) => { try { window.__achlViolation(what); } catch {} throw new Error(what + " is not available"); };
   const sw = window.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
-  if (sw) sw.register = function () { window.__achlViolation("service worker registration"); return Promise.reject(new Error("service workers are not available")); };
+  if (sw) sw.register = function () { try { window.__achlViolation("service worker registration"); } catch {} return Promise.reject(new Error("service workers are not available")); };
+  for (const name of ["SharedWorker", "RTCPeerConnection", "webkitRTCPeerConnection", "WebTransport"]) {
+    if (name in window) Object.defineProperty(window, name, { value: function () { bad(name); }, writable: false, configurable: false });
+  }
+  const fix = (e) => {
+    if (e.localName === "script" && String(e.type).toLowerCase() === "speculationrules") { try { window.__achlViolation("speculation rules"); } catch {} e.remove(); }
+    else if ((e.localName === "img" || e.localName === "iframe") && e.getAttribute("loading") === "lazy") e.setAttribute("loading", "eager");
+  };
+  const eager = (n) => { if (n.nodeType === 1) { fix(n); n.querySelectorAll("img,iframe,script").forEach(fix); } };
+  new MutationObserver((ms) => { for (const m of ms) { if (m.type === "attributes") eager(m.target); else m.addedNodes.forEach(eager); } })
+    .observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["loading"] });
 })();`;
 
 const IDLE_FAIL = `page did not reach idle within ${WEB_CAP_MS} ms`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const short = (v) => String(v).replace(/\s+/g, " ").slice(0, 160);
 
 async function checkWebLoad(template, snapshotDir, env) {
   if (env.serviceAvailable === false) {
     return { verdict: "unavailable", errorCode: null, detail: "local web check service unavailable" };
   }
   const fail = (detail) => ({ verdict: "fail", errorCode: "WEB_ACTION", detail });
+  const unavailable = (e) => ({ verdict: "unavailable", errorCode: null, detail: "headless Chromium unavailable: " + short(e?.message ?? e) });
   const entryFile = String(template.entryFile ?? "index.html");
   const entry = safeResolve(snapshotDir, entryFile);
   if (!entry || !fs.existsSync(entry)) return fail("entry HTML missing");
@@ -493,41 +528,61 @@ async function checkWebLoad(template, snapshotDir, env) {
   const { server, port, log } = await serveSnapshot(snapshotDir);
   const origin = `http://127.0.0.1:${port}`;
   let browser;
+  let closing = false;
+  let lost = false; // the browser process itself went away: an infrastructure fault, not the page's
   try {
-    try {
-      browser = await chromium.launch({ headless: true, args: CHROMIUM_ARGS, timeout: WEB_LAUNCH_TIMEOUT_MS });
-    } catch (e) {
-      return { verdict: "unavailable", errorCode: null, detail: "headless Chromium unavailable: " + short(e?.message) };
-    }
     const external = [];
     const errors = [];
     let crashed = false;
-    const context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
-    await context.exposeFunction("__achlViolation", (what) => { external.push(short(what)); });
-    await context.addInitScript(WEB_INIT_SCRIPT(WEB_CAP_MS));
-    await context.route("**/*", (route) => {
-      const url = route.request().url();
-      if (url.startsWith(origin + "/") || /^(?:data|blob|about):/i.test(url)) return route.continue();
-      external.push(short(url));
-      return route.abort();
-    });
-    // WebSockets are not covered by request routing: block and record every one (the handler never connects to the server).
-    await context.routeWebSocket(/.*/, (ws) => {
-      external.push("websocket " + short(ws.url()));
-      return ws.close();
-    });
-    const page = await context.newPage();
-    page.on("pageerror", (e) => errors.push(short(e?.message ?? e)));
-    page.on("crash", () => { crashed = true; });
-    // Chromium itself refuses file:, chrome: and similar from an http page (no request is made, even for frames and
-    // location changes) and logs this fixed message; that is the only signal there is, so it fails the verdict.
-    page.on("console", (m) => { if (m.type() === "error" && /^Not allowed to load local resource: /.test(m.text())) external.push(short(m.text().slice(36))); });
-    page.on("dialog", (d) => d.dismiss().catch(() => {}));
-    let inflight = 0;
-    page.on("request", () => { inflight++; });
-    for (const ev of ["requestfinished", "requestfailed"]) page.on(ev, () => { inflight--; });
+    const pending = new Set();
+    let requests = 0;
+    let page;
+    try {
+      browser = await chromium.launch({ headless: true, args: CHROMIUM_ARGS, timeout: WEB_LAUNCH_TIMEOUT_MS });
+      browser.on("disconnected", () => { if (!closing) lost = true; });
+      const context = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false, viewport: { width: 1280, height: 800 } });
+      await context.exposeFunction("__achlViolation", (what) => { external.push(short(what)); });
+      await context.addInitScript(WEB_INIT_SCRIPT);
+      await context.route("**/*", (route) => {
+        const url = route.request().url();
+        if (url.startsWith(origin + "/") || /^(?:data|blob|about):/i.test(url)) return route.continue();
+        external.push(short(url));
+        return route.abort();
+      });
+      // WebSockets are not covered by request routing: block and record every one (the handler never connects to the server).
+      await context.routeWebSocket(/.*/, (ws) => {
+        external.push("websocket " + short(ws.url()));
+        return ws.close();
+      });
+      // In flight = request sent, no response headers/finish/failure yet (an unread same-origin fetch body never "finishes").
+      context.on("request", (r) => { pending.add(r); requests++; });
+      context.on("response", (r) => { pending.delete(r.request()); });
+      for (const ev of ["requestfinished", "requestfailed"]) context.on(ev, (r) => { pending.delete(r); });
+      page = await context.newPage();
+      // Popups are not supported: any extra window is a violation and is closed (its requests are routed like the page's).
+      context.on("page", (p) => { if (p !== page) { external.push("popup window"); p.close().catch(() => {}); } });
+      page.on("pageerror", (e) => errors.push(short(e?.message ?? e)));
+      page.on("crash", () => { crashed = true; });
+      // Chromium itself refuses file:, chrome: and similar from an http page (no request is made, even for frames and
+      // location changes) and logs this fixed message; that is the only signal there is, so it fails the verdict.
+      page.on("console", (m) => { if (m.type() === "error" && /^Not allowed to load local resource: /.test(m.text())) external.push(short(m.text().slice(36))); });
+      page.on("dialog", (d) => d.dismiss().catch(() => {}));
+      await page.clock.install();
+    } catch (e) {
+      return unavailable(e);
+    }
 
     const deadline = Date.now() + WEB_CAP_MS;
+    const bad = () => crashed || external.length || log.refused.length || log.csp.length;
+    const quiet = async () => {
+      for (let q = null; ; ) {
+        if (bad()) return;
+        if (pending.size > 0) q = null;
+        else if ((q ??= Date.now()) + WEB_SETTLE_MS <= Date.now()) return;
+        if (Date.now() > deadline) throw new Error(IDLE_FAIL);
+        await sleep(50);
+      }
+    };
     let outcome = null; // set only when the page failed to load or settle
     const run = async () => {
       let resp;
@@ -537,14 +592,14 @@ async function checkWebLoad(template, snapshotDir, env) {
         throw new Error(/Timeout/.test(e?.message) ? IDLE_FAIL : "navigation failed: " + short(String(e?.message).split("\n")[0]));
       }
       if (!resp || resp.status() !== 200) throw new Error("navigation failed: HTTP " + resp?.status());
-      let quiet = null;
-      for (;;) {
-        if (crashed || external.length || log.refused.length) return;
-        const pending = await page.evaluate(() => window.__achlPending ?? 0);
-        if (inflight > 0 || pending > 0) quiet = null;
-        else if ((quiet ??= Date.now()) + WEB_SETTLE_MS <= Date.now()) return;
-        if (Date.now() > deadline) throw new Error(IDLE_FAIL);
-        await sleep(50);
+      // Virtual time: fire every timer, interval and animation frame scheduled up to the cap, then wait for the network to go
+      // quiet; a round that issued new requests runs again so continuations (timers set in a fetch callback) are seen too.
+      for (let round = 0; round < WEB_ROUNDS && !bad(); round++) {
+        const before = requests;
+        // an error thrown by a timer callback comes back as the rejection of runFor: it is the page's uncaught error
+        await page.clock.runFor(WEB_CAP_MS).catch((e) => { if (!crashed && !lost) errors.push(short(String(e?.message).replace(/^clock\.runFor: (Error: )?/, ""))); });
+        await quiet();
+        if (requests === before) break;
       }
     };
     const body = run().catch((e) => { outcome = short(e?.message ?? e); });
@@ -552,10 +607,13 @@ async function checkWebLoad(template, snapshotDir, env) {
     const capped = new Promise((r) => { timer = setTimeout(() => { outcome ??= IDLE_FAIL; r(); }, WEB_CAP_MS + 1000); });
     await Promise.race([body, capped]);
     clearTimeout(timer);
+    await sleep(100); // CSP reports and late page errors are delivered asynchronously
 
+    if (lost) return unavailable("the browser process exited");
     const frames = (() => { try { return page.frames().map((f) => f.url()); } catch { return []; } })();
     for (const u of frames) if (!(u.startsWith(origin + "/") || /^(?:data|blob|about):/i.test(u))) external.push(short(u) || "blocked navigation");
     if (external.length) return fail("page references a network or external resource: " + external[0]);
+    if (log.csp.length) return fail("page references a network or external resource: blocked by CSP: " + log.csp[0]);
     if (log.refused.length) return fail("page requests a path outside the snapshot: " + log.refused[0]);
     if (crashed) return fail("page crashed");
     if (errors.length) return fail("uncaught error during load: " + errors[0]);
@@ -564,10 +622,11 @@ async function checkWebLoad(template, snapshotDir, env) {
     if (missing.length) return fail("page references a missing local file: " + missing[0]);
     return { verdict: "pass", errorCode: null, detail: "page loaded to idle without errors in headless Chromium" };
   } catch (e) {
-    return fail("headless Chromium run failed: " + short(e?.message));
+    return lost || (browser && !browser.isConnected()) ? unavailable(e) : fail("headless Chromium run failed: " + short(e?.message));
   } finally {
     // Never leave the browser behind: close() ends the process (a renderer stuck in a loop does not block the browser
     // process); if it does not return in time the whole runner is killed by run-checks (process group) anyway.
+    closing = true;
     await Promise.race([browser?.close().catch(() => {}), sleep(WEB_CLOSE_TIMEOUT_MS)]);
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
