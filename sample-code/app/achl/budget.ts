@@ -5,7 +5,7 @@ import { tx } from "./db.js";
 export const CHARGE_KINDS = ["solver", "editor", "teacher", "judge"] as const;
 export type ChargeKind = (typeof CHARGE_KINDS)[number];
 const LEARNING_BUDGET_KIND = "study";
-const MICRO = 1_000_000;
+export const MICRO = 1_000_000;
 const UNRECONCILED = "NOT EXISTS (SELECT 1 FROM achl_charge_reconcile r WHERE r.unknown_id = u.id)";
 let failures = 0;
 
@@ -100,6 +100,15 @@ export function remaining(db: DatabaseSync, studyId: string): number | null {
   return (budget.ceiling_micro - spent) / MICRO;
 }
 
+// The one price x usage formula: USD for a usage on a priced route, or null when the usage or the price is unknown.
+export function usdFor(db: DatabaseSync, scope: string, providerId: string, routeRevision: number, u: Usage): number | null {
+  if (!u.known) return null;
+  const p = db
+    .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
+    .get(scope, providerId, routeRevision) as { i: number; o: number } | undefined;
+  return p ? (u.input * p.i + u.output * p.o) / MICRO : null;
+}
+
 // Wires GrantStore usage into charge. Grants without a study are not charged; an unknown usage or an unpriced route is an unknown charge.
 export function wireGrantUsage(db: DatabaseSync, grants: GrantStore): void {
   grants.onUsage = (g: Grant, u: Usage) => {
@@ -108,12 +117,7 @@ export function wireGrantUsage(db: DatabaseSync, grants: GrantStore): void {
     try {
       const scope = studyScope(db, g.studyId);
       if (scope === null) return;
-      const price = g.achl
-        ? (db
-            .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
-            .get(scope, g.providerId, Number(g.achl.routeRevision)) as { i: number; o: number } | undefined)
-        : undefined;
-      const usd = u.known && price ? (u.input * price.i + u.output * price.o) / MICRO : null;
+      const usd = g.achl ? usdFor(db, scope, g.providerId, Number(g.achl.routeRevision), u) : null;
       charge(db, g.studyId, kind, usd);
     } catch {
       // GrantStore swallows hook errors, so a lost charge would be free spend: fall back to unknown, which blocks paid work.

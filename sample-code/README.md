@@ -286,7 +286,7 @@ Compose has the same targets as `--profile build` services `agent-achl` and `che
 
 ### Run the live loop locally (no real model)
 
-`--local` seeds the scripted local provider (`tests/scripted-provider.ts`, a test double, never a model) as the sole qualified route priced 3 / 15 USD per Mtok, assigns it the editor role and sets a 1 USD budget (`ACHL_LOCAL_BUDGET_USD`), then runs every step. It needs the local threshold profile and a running stack. On Docker Desktop (all commands from `deploy/`, `deploy/.env` as in section 5 plus the values below):
+`--local` seeds the scripted local provider (`tests/scripted-provider.ts`, a test double, never a model) as an env model named `scripted` (`http://127.0.0.1:8799/v1`, through the same `seedEnvModels` as `AGENT_MODELS`) and so as the sole qualified route priced 3 / 15 USD per Mtok, assigns it the editor role and sets a 1 USD budget, then runs every step. It needs the local threshold profile and a running stack. On Docker Desktop (all commands from `deploy/`, `deploy/.env` as in section 5 plus the values below):
 
 ```bash
 # .env: ACHL_ENABLED=1  ACHL_THRESHOLD_PROFILE=local  AGENT_OPERATOR_TOKEN  AGENT_MASTER_KEY_B64  AGENT_LEARNER_TOKEN (>= 32 chars)

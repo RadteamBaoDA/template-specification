@@ -6,9 +6,6 @@ CREATE TABLE IF NOT EXISTS achl_template (
   scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (scope, id, revision)
 );
-CREATE TABLE IF NOT EXISTS achl_check_code (
-  check_id TEXT PRIMARY KEY, error_code TEXT NOT NULL, position INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS achl_fixture (
   scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, family TEXT NOT NULL, codes TEXT NOT NULL,
   grp TEXT, split TEXT NOT NULL, digest TEXT NOT NULL, generator_seed INTEGER, body TEXT,
@@ -17,11 +14,6 @@ CREATE TABLE IF NOT EXISTS achl_fixture (
 CREATE TABLE IF NOT EXISTS achl_catalog_item (
   scope TEXT NOT NULL, item_ref TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
   profile TEXT NOT NULL, language TEXT, triggers TEXT, status TEXT NOT NULL, origin_study TEXT,
-  PRIMARY KEY (scope, item_ref)
-);
-CREATE TABLE IF NOT EXISTS achl_lesson (
-  scope TEXT NOT NULL, item_ref TEXT NOT NULL, cue TEXT, changed_component TEXT, observed_effect TEXT,
-  counterexample TEXT, fixture_refs TEXT, compatible_profile TEXT,
   PRIMARY KEY (scope, item_ref)
 );
 CREATE TABLE IF NOT EXISTS achl_release (
@@ -155,7 +147,7 @@ CREATE TABLE IF NOT EXISTS achl_meta (
 );
 `;
 
-// Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and records schema_version=1.
+// Opens an ACHL database with WAL and a busy timeout, creates the schema if missing and adds the columns older databases lack (additive; existing databases may keep tables the schema no longer creates).
 export function openAchlDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
@@ -180,7 +172,6 @@ export function openAchlDb(path: string): DatabaseSync {
     // I-2 (additive): the model attested when a route was qualified; NULL (legacy / direct inserts) = not pinned.
     const rcols = db.prepare("PRAGMA table_info(achl_route)").all() as { name: string }[];
     if (!rcols.some((c) => c.name === "model_id")) db.exec("ALTER TABLE achl_route ADD COLUMN model_id TEXT");
-    db.prepare("INSERT OR IGNORE INTO achl_meta(key, value) VALUES ('schema_version', '1')").run();
     return db;
   } catch (e) {
     db.close();

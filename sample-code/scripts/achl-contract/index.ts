@@ -1,4 +1,4 @@
-import { openAchlDb } from "../db.js";
+import { openAchlDb } from "../../app/achl/db.js";
 import { lifecycle } from "./lifecycle.js";
 import { qualification } from "./qualification.js";
 import { rollout } from "./rollout.js";

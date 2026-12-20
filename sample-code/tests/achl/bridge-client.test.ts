@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BridgeClient, type BridgeEvent } from "../../app/achl/bridge-client.js";
 import type { RunSandbox } from "../../app/sandbox.js";
 
+import tls from "node:tls";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const certs = join(root, "tests/fixtures/certs");
 const hasPy = spawnSync("py", ["-3.12", "--version"]).status === 0;
@@ -93,5 +94,123 @@ describe.skipIf(!havePython)("BridgeClient against a real bridge", () => {
   it("refused command surfaces as error", async () => {
     await client.launch("achl", Date.now() / 1000 + 60);
     await expect(client.rpc({ type: "shutdown" })).rejects.toThrow(/refused/);
+  });
+});
+
+describe("bridge client defects", () => {
+  const certs = join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), "tests/fixtures/certs");
+
+  // ---- bridge client -------------------------------------------------------------------------------------------------
+  const line = (o: unknown) => JSON.stringify(o) + "\n";
+  let servers: tls.Server[] = [];
+  let clients: BridgeClient[] = [];
+  afterEach(() => {
+    clients.forEach((c) => c.close());
+    servers.forEach((s) => s.close());
+    clients = [];
+    servers = [];
+  });
+  async function setup(onMsg: (m: Record<string, unknown>, s: tls.TLSSocket) => void, authDelayMs = 0) {
+    const stats = { closed: 0, connections: 0 };
+    const srv = tls.createServer({ cert: readFileSync(join(certs, "server.pem")), key: readFileSync(join(certs, "server.key")) }, (s) => {
+      stats.connections++;
+      let buf = "";
+      s.on("error", () => {});
+      s.on("close", () => stats.closed++);
+      s.on("data", (d) => {
+        buf += d.toString();
+        let i: number;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const m = JSON.parse(buf.slice(0, i)) as Record<string, unknown>;
+          buf = buf.slice(i + 1);
+          if (m.op === "auth") setTimeout(() => s.writable && s.write(line({ kind: "auth_ok" })), authDelayMs);
+          else onMsg(m, s);
+        }
+      });
+    });
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const sb: RunSandbox = { id: "s", wssUrl: `wss://127.0.0.1:${port}/stream`, ca: readFileSync(join(certs, "ca1.pem"), "utf8"), servername: "localhost", agentToken: "t" };
+    const client = new BridgeClient();
+    clients.push(client);
+    return { client, sb, stats };
+  }
+  const resp = (id: string) => line({ seq: 1, kind: "stdout", line: JSON.stringify({ type: "response", id, success: true, data: { ok: 1 } }) });
+
+  describe("B5 abort not_running does not reject an unrelated rpc", () => {
+    it("get_state still resolves", async () => {
+      const { client, sb } = await setup((m, s) => {
+        const c = m.command as { type: string; id?: string };
+        if (c.type === "abort") s.write(line({ kind: "error", code: "not_running" }));
+        else setTimeout(() => s.write(resp(c.id!)), 100);
+      });
+      await client.connect(sb);
+      const p = client.getState();
+      client.abort();
+      await expect(p).resolves.toMatchObject({ usage: { input: 0, output: 0 } });
+    });
+    it("a non-snapshot error code does not reject an in-progress snapshot", async () => {
+      const { client, sb } = await setup((m, s) => {
+        if (m.op === "snapshot") {
+          s.write(line({ kind: "error", code: "bogus" }));
+          const tar = Buffer.alloc(0);
+          setTimeout(() => s.write(line({ kind: "snapshot_end", sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", bytes: tar.length })), 50);
+        }
+      });
+      await client.connect(sb);
+      const p = client.snapshot("/w");
+      const ev = client.events().next().catch((e: Error) => e); // the error frame is surfaced as an event error
+      await expect(p).resolves.toMatchObject({ tar: expect.any(Buffer) });
+      void ev;
+    });
+  });
+
+  describe("B6 exit frame rejects pending", () => {
+    it("get_state rejects promptly", async () => {
+      const { client, sb } = await setup((m, s) => {
+        if ((m.command as { type: string }).type === "get_state") s.write(line({ seq: 1, kind: "exit", code: 0 }));
+      });
+      await client.connect(sb);
+      await expect(client.getState()).rejects.toThrow(/agent exited/);
+    });
+  });
+
+  describe("B6 exit frame vs snapshot", () => {
+    it("rejects pending rpcs but not an in-progress snapshot", async () => {
+      const { client, sb } = await setup((m, s) => {
+        if (m.op === "snapshot") setTimeout(() => s.write(line({ kind: "snapshot_end", sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", bytes: 0 })), 150);
+        else if ((m.command as { type: string }).type === "get_state") s.write(line({ seq: 1, kind: "exit", code: 0 }));
+      });
+      await client.connect(sb);
+      const snap = client.snapshot("/w");
+      const rpc = client.getState();
+      await expect(rpc).rejects.toThrow(/agent exited/);
+      await expect(snap).resolves.toMatchObject({ tar: expect.any(Buffer) });
+    });
+  });
+
+  describe("B7 close wakes events()", () => {
+    it("iterator settles", async () => {
+      const { client, sb } = await setup(() => {});
+      await client.connect(sb);
+      const it = client.events().next();
+      setTimeout(() => client.close(), 20);
+      const r = await Promise.race([it, new Promise((res) => setTimeout(() => res("hang"), 500))]);
+      expect(r).toMatchObject({ done: true });
+    });
+  });
+
+  describe("B8 close during the auth handshake destroys the socket", () => {
+    it("server sees the connection close", async () => {
+      const { client, sb, stats } = await setup(() => {}, 300);
+      const p = client.connect(sb);
+      p.catch(() => {});
+      await new Promise((r) => setTimeout(r, 100));
+      client.close();
+      await expect(p).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 500));
+      expect(stats.closed).toBe(stats.connections);
+    });
   });
 });

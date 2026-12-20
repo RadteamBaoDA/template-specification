@@ -9,8 +9,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
 import { generateVariants } from "../../app/achl/fixtures.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
-import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
+import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox } from "../../app/achl/checker.js";
+import type { SdkFacade, SdkHandle } from "../../app/sandbox.js";
 
+import { spawnSync } from "node:child_process";
+import net from "node:net";
+import { splitHostPort } from "../../app/sandbox.js";
 const execFileAsync = promisify(execFile);
 const RUN_CHECKS = fileURLToPath(new URL("../../deploy/checker/run-checks.mjs", import.meta.url));
 // Pinned checks source, read-only: the local stand-in for /opt/checker.
@@ -618,3 +622,20 @@ function fakeCheckerDir(body: string) {
   writeFileSync(join(d, "checks.mjs"), body);
   return d;
 }
+
+describe("B1 IPv6 probe targets", () => {
+  it("splitHostPort strips brackets", () => {
+    expect(splitHostPort("[::1]:8080")).toEqual({ host: "::1", port: 8080 });
+    expect(splitHostPort("host:80").host).toBe("host");
+  });
+  it("probe script finds a listener on [::1]", async () => {
+    const srv = net.createServer((c) => c.destroy());
+    const ok = await new Promise<boolean>((r) => { srv.once("error", () => r(false)); srv.listen(0, "::1", () => r(true)); });
+    if (!ok) return; // no IPv6 loopback on this host
+    const port = (srv.address() as net.AddressInfo).port;
+    const r = spawnSync(process.execPath, ["-e", CHECKER_PROBE_SCRIPT, `[::1]:${port}`], { encoding: "utf8" });
+    srv.close();
+    expect(r.status).toBe(4);
+    expect(r.stdout).toContain("reachable");
+  });
+});

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseEvidence } from "../../app/achl/internal-api.js";
-import { qualification } from "../../app/achl/contract/qualification.js";
+import { qualification } from "../../scripts/achl-contract/qualification.js";
 
 const RUST = fileURLToPath(new URL("../../../rust-lightweight-agent/", import.meta.url));
 const DRIVER = fileURLToPath(new URL("../../scripts/achl-contract-driver.mjs", import.meta.url));

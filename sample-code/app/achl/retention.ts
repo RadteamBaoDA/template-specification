@@ -107,7 +107,7 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
       );
     };
     const suspendRelease = (scope: string, digest: string, reason: string): void => {
-      void scope; // ponytail: single scope; setReleaseStatus writes to RELEASE_SCOPE
+      void scope; // ponytail: single scope; setReleaseStatus writes to SEED_SCOPE
       setReleaseStatus(db, digest, "suspended", "system", [reason], "erasure");
       suspendedReleases++;
     };
@@ -157,17 +157,6 @@ export function erase(db: DatabaseSync, target: { studyId: string } | { fixtureI
     // Suspended releases must not stay pointed at by a deployment (a stable or canary digest is never served once erased).
     revertDeployments(db);
     if (isFixture) {
-      for (const l of db.prepare("SELECT scope, item_ref, fixture_refs FROM achl_lesson WHERE fixture_refs IS NOT NULL").all() as { scope: string; item_ref: string; fixture_refs: string }[]) {
-        let refs: unknown;
-        try {
-          refs = JSON.parse(l.fixture_refs);
-        } catch {
-          continue;
-        }
-        if (Array.isArray(refs) && refs.includes(target.fixtureId)) {
-          db.prepare("UPDATE achl_lesson SET fixture_refs = ? WHERE scope = ? AND item_ref = ?").run(JSON.stringify(refs.filter((x) => x !== target.fixtureId)), l.scope, l.item_ref);
-        }
-      }
       db.prepare("DELETE FROM achl_evaluation WHERE fixture_id = ?").run(target.fixtureId);
       db.prepare("DELETE FROM achl_fixture WHERE id = ?").run(target.fixtureId);
     } else {

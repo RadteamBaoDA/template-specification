@@ -150,7 +150,6 @@ describe("seedAchl", () => {
       seedAchl(db, SEED_ROOT);
       const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
       expect(count("SELECT COUNT(*) n FROM achl_template")).toBe(FAMILIES.length);
-      expect(count("SELECT COUNT(*) n FROM achl_check_code")).toBe(11);
       expect(count("SELECT COUNT(*) n FROM achl_catalog_item WHERE status='approved'")).toBe(15);
       expect(listFixtures(db, { family: "lab_legal", split: "dev", status: "approved" }).length).toBeGreaterThan(0);
       expect(listFixtures(db, { family: "lab_legal" })).toEqual(generateFixtures("lab_legal", Array.from({ length: 12 }, (_, i) => i + 1)));

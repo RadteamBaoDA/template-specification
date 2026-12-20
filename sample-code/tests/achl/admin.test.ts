@@ -16,7 +16,7 @@ import { loadTemplates } from "../../app/achl/suggest.js";
 import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
 
-// Final whole-branch review fix wave: the admin paths that replace hand-written SQL (A-I3 / B-I4, A-M2, A-M3).
+// Admin router: qualify/price/reconcile, revoke, resume, admin audit and the emergency write lock.
 const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
 const TOKEN = randomBytes(24).toString("hex");
 const AUTH = { Authorization: `Bearer ${TOKEN}` };

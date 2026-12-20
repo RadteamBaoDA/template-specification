@@ -7,6 +7,7 @@ import { CONVERSATION_ID, MAX_FILES_PER_RUN, MAX_FILE_BYTES, canDownload, extOf,
 import type { UserRunInput } from "./oneshot.js";
 import { loadTemplate, loadTemplates, suggest } from "./suggest.js";
 import { nowMs } from "./db.js";
+import { achlOn } from "./rollout.js";
 
 export interface AchlRouteDeps {
   settings: Settings;
@@ -54,7 +55,7 @@ export function achlRouter(deps: AchlRouteDeps): Router {
   const router = Router();
   // `readable`: existing receipts and outputs stay readable under the emergency switch (only the boot-time absence of ACHL blocks them).
   const need = (readable = false): { db: DatabaseSync; start: (i: UserRunInput) => Promise<void> } => {
-    if (!deps.achl || (!readable && !settings.achlEnabled)) throw new ApiError(503, "achl_disabled");
+    if (!deps.achl || (!readable && !achlOn(deps.achl.db, settings))) throw new ApiError(503, "achl_disabled");
     return deps.achl;
   };
 

@@ -13,7 +13,6 @@ import type { StudyRow } from "./triggers.js";
 import { SEED_CATALOG, type Family, type Template } from "./templates.js";
 
 // One scope `local` (spec §7.3), shared with the seeded catalog, templates and fixtures.
-export const RELEASE_SCOPE = SEED_SCOPE;
 
 export interface CellIdentity {
   scope: string;
@@ -132,7 +131,7 @@ function resolveItems(db: DatabaseSync, d: Pick<ReleaseDraft, "itemIds" | "items
   const out = new Map<string, KnownItem>();
   const get = db.prepare("SELECT kind, status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?");
   for (const item of d.items) {
-    const row = get.get(RELEASE_SCOPE, item.id) as { kind: string; status: string } | undefined;
+    const row = get.get(SEED_SCOPE, item.id) as { kind: string; status: string } | undefined;
     if (row?.status === "revoked") throw new Error(`revoked item: ${item.id}`);
     if (row && row.kind !== item.kind) throw new Error(`item kind mismatch: ${item.id}`);
     out.set(item.id, { kind: item.kind, approved: row?.status === "approved" });
@@ -242,7 +241,7 @@ function rowToRelease(r: Record<string, unknown>): ReleaseRow {
 }
 
 export function getRelease(db: DatabaseSync, digest: string): ReleaseRow | undefined {
-  const row = db.prepare("SELECT * FROM achl_release WHERE scope = ? AND digest = ?").get(RELEASE_SCOPE, digest) as Record<string, unknown> | undefined;
+  const row = db.prepare("SELECT * FROM achl_release WHERE scope = ? AND digest = ?").get(SEED_SCOPE, digest) as Record<string, unknown> | undefined;
   return row === undefined ? undefined : rowToRelease(row);
 }
 
@@ -260,7 +259,7 @@ function verifyPackage(db: DatabaseSync, dataDir: string, draft: ReleaseDraft): 
   if (JSON.stringify(JSON.parse(bytes.toString("utf8"))) !== JSON.stringify(draft.manifest)) throw new Error("draft manifest differs from package manifest");
   const get = db.prepare("SELECT sha256 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?");
   for (const i of draft.items) {
-    const row = get.get(RELEASE_SCOPE, i.id) as { sha256: string } | undefined;
+    const row = get.get(SEED_SCOPE, i.id) as { sha256: string } | undefined;
     if (row && row.sha256 !== i.sha256) throw new Error(`item sha256 differs from catalog: ${i.id}`);
     let text: Buffer;
     try {
@@ -297,7 +296,7 @@ export function createRelease(db: DatabaseSync, draft: ReleaseDraft, dataDir: st
   db.prepare(
     "INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, evaluation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?, ?)",
   ).run(
-    RELEASE_SCOPE,
+    SEED_SCOPE,
     draft.digest,
     draft.parent,
     draft.cell,
@@ -335,7 +334,7 @@ export function audit(db: DatabaseSync, entry: AuditEntry): void {
   db.prepare(
     "INSERT INTO achl_audit(scope, actor, policy, reasons, digests, revision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).run(
-    RELEASE_SCOPE,
+    SEED_SCOPE,
     entry.actor,
     entry.policy ?? null,
     entry.reasons === undefined ? null : JSON.stringify(entry.reasons),
@@ -368,7 +367,7 @@ function moveRelease(db: DatabaseSync, digest: string, status: ReleaseStatus, ac
     const cur = getRelease(db, digest);
     if (!cur) throw new Error("unknown release");
     if (!allowed[cur.status]?.includes(status)) throw new Error(`illegal release transition: ${cur.status} -> ${status}`);
-    db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, RELEASE_SCOPE, digest);
+    db.prepare("UPDATE achl_release SET status = ? WHERE scope = ? AND digest = ?").run(status, SEED_SCOPE, digest);
     audit(db, { actor, policy, reasons, digests: [digest] });
   });
 }
@@ -406,7 +405,7 @@ export function restorable(db: DatabaseSync, digest: string): boolean {
 // release. Ancestors are not checked: a revoked item in a retired ancestor must not block clean descendants. Ids and enums only (AR-1).
 export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<typeof getRelease>>): boolean {
   for (const id of r.itemIds) {
-    const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id) as { status: string } | undefined;
+    const it = db.prepare("SELECT status FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(SEED_SCOPE, id) as { status: string } | undefined;
     if (!it || it.status === "revoked" || it.status === "suspended") return false;
   }
   if (r.studyId !== null && db.prepare("SELECT 1 FROM achl_study WHERE id = ?").get(r.studyId) === undefined) return false;
@@ -420,8 +419,8 @@ export function servableContent(db: DatabaseSync, r: NonNullable<ReturnType<type
 const SUSPENDABLE = ["candidate", "evaluating", "review", "canary", "stable", "retired"];
 export function revokeItem(db: DatabaseSync, itemId: string): void {
   tx(db, () => {
-    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE scope = ? AND item_ref = ?").run(RELEASE_SCOPE, itemId);
-    const rows = db.prepare("SELECT digest, item_ids, status FROM achl_release WHERE scope = ?").all(RELEASE_SCOPE) as {
+    db.prepare("UPDATE achl_catalog_item SET status = 'revoked' WHERE scope = ? AND item_ref = ?").run(SEED_SCOPE, itemId);
+    const rows = db.prepare("SELECT digest, item_ids, status FROM achl_release WHERE scope = ?").all(SEED_SCOPE) as {
       digest: string;
       item_ids: string;
       status: string;
@@ -468,12 +467,12 @@ export interface DepRow {
   cohort_salt: string;
 }
 
-export function getDeployment(db: DatabaseSync, cell: string, scope: string = RELEASE_SCOPE): DepRow | undefined {
+export function getDeployment(db: DatabaseSync, cell: string, scope: string = SEED_SCOPE): DepRow | undefined {
   return db.prepare("SELECT * FROM achl_deployment WHERE scope = ? AND cell = ?").get(scope, cell) as unknown as DepRow | undefined;
 }
 
 // Every deployment row of the scope; `canaryOnly` keeps the cells that have a candidate in flight.
-export function listDeployments(db: DatabaseSync, canaryOnly = false, scope: string = RELEASE_SCOPE): DepRow[] {
+export function listDeployments(db: DatabaseSync, canaryOnly = false, scope: string = SEED_SCOPE): DepRow[] {
   return db
     .prepare(`SELECT * FROM achl_deployment WHERE scope = ?${canaryOnly ? " AND candidate_digest IS NOT NULL" : ""}`)
     .all(scope) as unknown as DepRow[];
@@ -490,14 +489,14 @@ export function casDeployment(db: DatabaseSync, cell: string, expectedRevision: 
     if (expectedRevision === 0) {
       db.prepare(
         "INSERT OR IGNORE INTO achl_deployment(scope, cell, revision, cohort_salt, percent, threshold_profile) VALUES (?, ?, 0, ?, 0, 'production')",
-      ).run(RELEASE_SCOPE, cell, createHash("sha256").update(`${cell}:${nowMs()}:${Math.random()}`).digest("hex").slice(0, 32));
+      ).run(SEED_SCOPE, cell, createHash("sha256").update(`${cell}:${nowMs()}:${Math.random()}`).digest("hex").slice(0, 32));
     }
     const keys = (Object.keys(patch) as (keyof DeploymentPatch)[]).filter((k) => patch[k] !== undefined);
     for (const k of keys) if (!Object.hasOwn(DEPLOYMENT_COLUMNS, k)) throw new Error(`unknown deployment column: ${k}`);
     const sets = [...keys.map((k) => `${DEPLOYMENT_COLUMNS[k]} = ?`), "revision = revision + 1"].join(", ");
     const r = db
       .prepare(`UPDATE achl_deployment SET ${sets} WHERE scope = ? AND cell = ? AND revision = ?`)
-      .run(...keys.map((k) => patch[k] as string | number | null), RELEASE_SCOPE, cell, expectedRevision);
+      .run(...keys.map((k) => patch[k] as string | number | null), SEED_SCOPE, cell, expectedRevision);
     if (Number(r.changes) !== 1) return { ok: false, conflict: true };
     return { ok: true, revision: expectedRevision + 1 };
   });
@@ -581,7 +580,7 @@ export function authorizeGeneral(db: DatabaseSync, cell: string, releaseId: stri
   if (rel.cell !== GENERAL_CELL) throw new Error("not a general release");
   const bad = manifestMismatch(rel.manifest, ident);
   if (bad) throw new Error(`general release does not match cell: ${bad}`);
-  const tpl = (db.prepare("SELECT body FROM achl_template WHERE scope = ? AND revision = ?").all(RELEASE_SCOPE, ident.templateRevision) as { body: string }[]).some((r) => {
+  const tpl = (db.prepare("SELECT body FROM achl_template WHERE scope = ? AND revision = ?").all(SEED_SCOPE, ident.templateRevision) as { body: string }[]).some((r) => {
     const b = JSON.parse(r.body) as { family?: string; language?: string };
     return b.family === ident.family && b.language === ident.language;
   });
@@ -662,7 +661,7 @@ export function qualifiedRoutes(db: DatabaseSync): QualifiedRoute[] {
           AND r.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)
         ORDER BY r.provider_id`,
     )
-    .all(RELEASE_SCOPE) as { provider_id: string; route_revision: number; model: string }[];
+    .all(SEED_SCOPE) as { provider_id: string; route_revision: number; model: string }[];
   return rows.map((r) => ({ providerId: r.provider_id, revision: r.route_revision, profile: routeProfile(r.provider_id, r.model, r.route_revision) }));
 }
 
@@ -680,7 +679,7 @@ export interface SeedEnv {
 }
 
 export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">, env: SeedEnv & { profile: string }): CellIdentity {
-  return { scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: env.profile, image: env.image, policy: env.policy ?? ACHL_POLICY };
+  return { scope: SEED_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: env.profile, image: env.image, policy: env.policy ?? ACHL_POLICY };
 }
 
 const DEFAULT_SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
@@ -693,7 +692,7 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
   const texts = new Map<string, string>();
   for (const e of SEED_CATALOG) {
     const buf = readFileSync(join(rootDir, "catalog", e.family, e.file));
-    const have = row.get(RELEASE_SCOPE, e.ref) as { sha256: string } | undefined;
+    const have = row.get(SEED_SCOPE, e.ref) as { sha256: string } | undefined;
     if (!have) throw new Error(`seed item missing from catalog: ${e.ref}`);
     if (have.sha256 !== sha256Hex(buf)) throw new Error(`seed fragment sha256 mismatch: ${e.ref}`);
     storeFragment(dataDir, buf);

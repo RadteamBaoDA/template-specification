@@ -3,7 +3,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { PackageManifest } from "../../app/achl/packages.js";
-import { RELEASE_SCOPE, cellKey, createRelease, registerCell, type CellIdentity, type ReleaseDraft, type ReleaseRow } from "../../app/achl/releases.js";
+import { SEED_SCOPE } from "../../app/achl/fixtures.js";
+import { cellKey, createRelease, registerCell, type CellIdentity, type ReleaseDraft, type ReleaseRow } from "../../app/achl/releases.js";
 
 export const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 export const itemText = (id: string): string => `text:${id}`;
@@ -12,10 +13,10 @@ export const digestOf = (m: unknown): string => sha(JSON.stringify(m));
 export function addItem(db: DatabaseSync, id: string, kind: string, status = "approved"): void {
   db.prepare(
     "INSERT OR REPLACE INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, language, triggers, status, origin_study) VALUES (?, ?, ?, ?, 1, 'any', 'en', '[]', ?, NULL)",
-  ).run(RELEASE_SCOPE, id, kind, sha(itemText(id)), status);
+  ).run(SEED_SCOPE, id, kind, sha(itemText(id)), status);
 }
 
-export const OFFICE: CellIdentity = { scope: RELEASE_SCOPE, family: "workbuddy_office", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
+export const OFFICE: CellIdentity = { scope: SEED_SCOPE, family: "workbuddy_office", templateRevision: 1, language: "en", profile: "production", image: "img", policy: "p" };
 export const OFFICE_CELL = cellKey(OFFICE);
 export function registerOffice(db: DatabaseSync): void {
   registerCell(db, OFFICE_CELL, OFFICE);

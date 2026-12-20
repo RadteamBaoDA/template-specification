@@ -15,14 +15,15 @@ import { createInternalApi } from "./achl/internal-api.js";
 import { seedAchl } from "./achl/fixtures.js";
 import { OneShot, type Bridge, type UserRunInput } from "./achl/oneshot.js";
 import { seedBaselineReleases } from "./achl/releases.js";
-import { achlAdminRouter, applyPersistedEmergency } from "./achl/admin.js";
+import { achlAdminRouter } from "./achl/admin.js";
 import { startProjector } from "./achl/projector.js";
 import { enforce as enforceRetention } from "./achl/retention.js";
-import { startRollout, type Fence } from "./achl/rollout.js";
+import { achlOn, startRollout, type Fence } from "./achl/rollout.js";
 import { achlRouter, rawUpload } from "./achl/routes.js";
 import { achlPolicy } from "./achl/routes-policy.js";
 import { errorHandler, providerRouter } from "./providers.js";
-import { createCheckerSandbox, createSandboxClient, type CheckerSandbox, type SandboxClient } from "./sandbox.js";
+import { createCheckerSandbox, type CheckerSandbox } from "./achl/checker.js";
+import { createSandboxClient, type SandboxClient } from "./sandbox.js";
 import type { SocketFactory } from "./agent.js";
 import { isLiveRun, RunLifecycle, RunService, sessionRouter } from "./runs.js";
 import { seedEnvModels } from "./env-seed.js";
@@ -179,15 +180,13 @@ export function startServers(
     store.assertEnvNamesFree(settings.envModels?.models.map((m) => m.name) ?? []);
     // ACHL_ENABLED=0 at boot: an existing ACHL database is still opened, so receipts and audit stay readable through the
     // read-only admin router. No writer (seed, rollout, one-shot, learner API) starts.
-    const envEnabled = settings.achlEnabled;
-    achlDb = envEnabled || hasAchlSchema(settings.dbPath) ? openAchlDb(settings.dbPath) : null;
-    // A runtime emergency switch survives a restart: the database is still opened so receipts and audit stay readable.
-    if (achlDb) applyPersistedEmergency(achlDb, settings);
+    achlDb = settings.achlEnabled || hasAchlSchema(settings.dbPath) ? openAchlDb(settings.dbPath) : null;
+    // A runtime emergency switch survives a restart (achlOn reads it from the database): the database stays open so receipts and audit stay readable.
     let envSeeded = false; // AGENT_MODELS: with ACHL on, seeded after the catalog (routes, editor role, budget need it); otherwise providers only
     // Every seed runs before anything listens, so a throw here leaves no port bound.
     // A persisted emergency (set from the admin UI before this restart) stops the boot-time writers too: the seeds already
     // exist from the earlier boot that set the switch, and the timers below idle until an approver turns ACHL back on.
-    if (achlDb && envEnabled && settings.achlEnabled) {
+    if (achlDb && achlOn(achlDb, settings)) {
       seedAchl(achlDb, SEED_ROOT);
       // The configured profile seeds a deployment row only when it is first created; later changes go through casDeployment.
       seedEnvModels(store, achlDb, settings);
@@ -208,7 +207,7 @@ export function startServers(
             grants,
             // Default production fence: revoke the grant, then kill the attempt.
             fence: { revoke: (id) => grants.revoke(id), stop: (id) => { if (oneshot?.isLive(id)) oneshot.stop(id, "killed"); } },
-            readOnly: !envEnabled,
+            readOnly: !settings.achlEnabled,
           }
         : undefined,
     });
@@ -228,13 +227,13 @@ export function startServers(
     // Interrupted runs are settled and admission stays closed for their slots before anything listens.
     void lifecycle.recover().catch(() => undefined);
     servers.push(app.listen(settings.mgmtPort, "127.0.0.1"));
-    if (achlDb && envEnabled) {
+    if (achlDb && settings.achlEnabled) {
       const db = achlDb; // a const for the closures below
-      const active = (): boolean => settings.achlEnabled;
+      const active = (): boolean => achlOn(db, settings);
       stopRollout = startRollout(db, undefined, active);
       stopProjector = startProjector(db, undefined, active); // the 5 s catch-up pass behind commitReceipt's inline projection
       const sweepRetention = (): void => {
-        if (!settings.achlEnabled) return; // runtime emergency switch (persisted or set by the admin): no writes
+        if (!active()) return; // runtime emergency switch (persisted or set by the admin): no writes
         try {
           enforceRetention(db, Date.now(), settings.dataDir);
         } catch {

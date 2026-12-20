@@ -6,11 +6,11 @@ import { ApiError } from "../store.js";
 import { nowMs, tx } from "./db.js";
 import { FAMILIES, CHECK_CODES, type Family, type FixtureTask } from "./templates.js";
 import { listFixtures, SEED_SCOPE } from "./fixtures.js";
-import { setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
+import { MICRO, setBudget, setRoutePrice, reconcileUnknown } from "./budget.js";
 import { setRole, type ModelRole } from "./model-roles.js";
 import { cancelHolder } from "./learning-slot.js";
-import { checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
-import { getRelease, getDeployment, listDeployments, casDeployment, setReleaseStatus, audit, RELEASE_SCOPE, reactivateRelease, restorable, servableContent, revokeItem, routeProfile, seedBaselineReleases } from "./releases.js";
+import { achlOn, checkLedger, ledgerFor, applySafety, isEmergencyOff, EMERGENCY_KEY, STAGES, revertDeployments, type Fence } from "./rollout.js";
+import { getRelease, getDeployment, listDeployments, casDeployment, setReleaseStatus, audit, reactivateRelease, restorable, servableContent, revokeItem, routeProfile, seedBaselineReleases } from "./releases.js";
 import type { GrantStore } from "../proxy.js";
 import { needsFixture, type Profile } from "./triggers.js";
 
@@ -18,7 +18,7 @@ import { needsFixture, type Profile } from "./triggers.js";
 const FEEDBACK_MIN = 10;
 export function feedbackDownHigh(db: DatabaseSync, cell: string, nowMs_: number): boolean {
   const since = new Date(nowMs_ - 7 * 86_400_000).toISOString().slice(0, 10);
-  const rows = db.prepare("SELECT vote, SUM(n) AS n FROM achl_feedback_daily WHERE scope = ? AND cell = ? AND day >= ? GROUP BY vote").all(RELEASE_SCOPE, cell, since) as {
+  const rows = db.prepare("SELECT vote, SUM(n) AS n FROM achl_feedback_daily WHERE scope = ? AND cell = ? AND day >= ? GROUP BY vote").all(SEED_SCOPE, cell, since) as {
     vote: string;
     n: number;
   }[];
@@ -59,11 +59,6 @@ export function roleOf(req: Request): Role {
 }
 
 export { isEmergencyOff };
-
-// Startup: a switch thrown at runtime stays thrown until an approver turns it back on.
-export function applyPersistedEmergency(db: DatabaseSync, settings: Settings): void {
-  if (isEmergencyOff(db)) settings.achlEnabled = false;
-}
 
 export interface AdminDeps {
   db: DatabaseSync;
@@ -120,7 +115,7 @@ export function applyRoute(db: DatabaseSync, settings: Settings, providerId: str
   });
   // The qualified route's profile gets its cells (idempotent). Without a seeded catalog there is nothing to build from.
   const profile = routeProfile(providerId, prov.model, rev);
-  if (b.qualified && settings.achlEnabled && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
+  if (b.qualified && achlOn(db, settings) && db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? LIMIT 1").get(SEED_SCOPE)) {
     seedBaselineReleases(db, settings.dataDir, { image: settings.achlImage, profile, thresholdProfile: settings.thresholdProfile });
   }
   return { providerId, qualification, routeRevision: rev, profile };
@@ -166,7 +161,6 @@ export function achlAdminRouter(deps: AdminDeps): Router {
       }
       audit(db, { actor: "admin", reasons: [enabled ? "EMERGENCY_ENABLED" : "EMERGENCY_DISABLED"] });
     });
-    settings.achlEnabled = enabled;
     if (!enabled) {
       deps.grants?.revokeAchl();
       // Stop the learning slot holder, then end every live study: no new adaptive work until re-enabled.
@@ -194,7 +188,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
         rates: { candidate: rate(d.candidate_digest), stable: rate(d.stable_digest) },
         // Labelled apart so operator traffic (synthetic_traffic) and sweeps are never mistaken for user runs.
         runsByOrigin: Object.fromEntries(
-          (db.prepare("SELECT origin, SUM(runs) AS n FROM achl_bucket WHERE scope = ? AND cell = ? GROUP BY origin").all(RELEASE_SCOPE, d.cell) as { origin: string; n: number }[]).map((r) => [r.origin, r.n]),
+          (db.prepare("SELECT origin, SUM(runs) AS n FROM achl_bucket WHERE scope = ? AND cell = ? GROUP BY origin").all(SEED_SCOPE, d.cell) as { origin: string; n: number }[]).map((r) => [r.origin, r.n]),
         ),
         flags: { needs_fixture: needs.has(d.cell), feedback_down_high: feedbackDownHigh(db, d.cell, t) },
       };
@@ -459,7 +453,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const unreconciled = db
       .prepare("SELECT study_id AS studyId, COUNT(*) AS n FROM achl_charge_unknown u WHERE u.scope = ? AND NOT EXISTS (SELECT 1 FROM achl_charge_reconcile r WHERE r.unknown_id = u.id) GROUP BY study_id ORDER BY study_id")
       .all(SEED_SCOPE);
-    res.json({ limitUsd: ceil ? ceil.ceiling_micro / 1_000_000 : null, spentUsd: spent / 1_000_000, unreconciled });
+    res.json({ limitUsd: ceil ? ceil.ceiling_micro / MICRO : null, spentUsd: spent / MICRO, unreconciled });
   });
 
   // Reconciles a study's unknown charges: `usd` is the real cost, or null to write them off without a charge.
@@ -487,7 +481,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
   router.post("/items/:id/revoke", (req, res) => {
     if (!gate(req, res, "emergency", undefined)) return;
     const id = String(req.params.id);
-    if (!ID.test(id) || !db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(RELEASE_SCOPE, id)) throw new ApiError(404, "not_found");
+    if (!ID.test(id) || !db.prepare("SELECT 1 FROM achl_catalog_item WHERE scope = ? AND item_ref = ?").get(SEED_SCOPE, id)) throw new ApiError(404, "not_found");
     tx(db, () => {
       revokeItem(db, id);
       revertDeployments(db);
@@ -522,7 +516,7 @@ export function achlAdminRouter(deps: AdminDeps): Router {
     const limit = Number.isInteger(raw) ? Math.min(Math.max(raw, 1), 500) : 100;
     const rows = db
       .prepare("SELECT id, actor, policy, reasons, digests, revision, created_at FROM achl_audit WHERE scope = ? ORDER BY id DESC LIMIT ?")
-      .all(RELEASE_SCOPE, limit) as Record<string, unknown>[];
+      .all(SEED_SCOPE, limit) as Record<string, unknown>[];
     res.json(rows.map((r) => ({ ...r, reasons: r.reasons ? JSON.parse(r.reasons as string) : null, digests: r.digests ? JSON.parse(r.digests as string) : null })));
   });
 

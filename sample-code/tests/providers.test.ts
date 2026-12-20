@@ -14,6 +14,10 @@ import {
   type Fixture,
 } from "./fixtures.js";
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { vi } from "vitest";
 type Client = ReturnType<typeof request.agent>;
 
 describe("provider settings", () => {
@@ -318,5 +322,33 @@ describe("provider settings", () => {
       .set("Authorization", "Bearer " + fx.settings.operatorToken)
       .set("Host", "evil.test");
     expect(res.status).toBe(403);
+  });
+});
+
+describe("provider listing", () => {
+  const dirs: string[] = [];
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "achl-wp4-"));
+    dirs.push(dir);
+    return dir;
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+
+  // ---- B24: the public provider says whether the boot seed owns it ---------------------------------------------------
+  describe("B24 provider listing marks env-managed rows", () => {
+    it("envManaged is true for an env-seeded provider and false for a UI-created one", () => {
+      const dir = tempDir();
+      const store = new ProviderStore(join(dir, "p.sqlite"), randomBytes(32), { allowedBaseUrls: [ALLOWED_URL], trustedLocalUrls: [] });
+      store.upsertEnvProvider({ name: "env-model", baseUrl: ALLOWED_URL, model: "m", apiKey: null });
+      store.create({ name: "ui-model", baseUrl: ALLOWED_URL, model: "m", apiKey: null });
+      const byName = Object.fromEntries(store.listPublic().map((p) => [p.name, p]));
+      expect(byName["env-model"]).toMatchObject({ envManaged: true });
+      expect(byName["ui-model"]).toMatchObject({ envManaged: false });
+      store.close();
+    });
   });
 });

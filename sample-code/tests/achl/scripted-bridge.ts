@@ -1,7 +1,8 @@
 import type { AchlMetrics, BridgeEvent } from "../../app/achl/bridge-client.js";
 import type { CheckerOutput } from "../../app/achl/checker.js";
 import type { Bridge } from "../../app/achl/oneshot.js";
-import type { CheckerRunInput, CheckerSandbox, RunSandbox, SandboxClient } from "../../app/sandbox.js";
+import type { CheckerRunInput, CheckerSandbox } from "../../app/achl/checker.js";
+import type { RunSandbox, SandboxClient } from "../../app/sandbox.js";
 
 // ---- tar like the bridge's: a "." root entry and "./name" files ----------------------------------------------------
 function entry(name: string, body: Buffer, type: "0" | "5"): Buffer {

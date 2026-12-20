@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
 import { CHECK_CODES, FAMILIES, SEED_CATALOG, type Family, type FixtureTask, type Template } from "./templates.js";
 
+// ponytail: the one scope of every ACHL table (single-scope deployment); real multi-scope isolation means threading a scope parameter through releases, rollout and oneshot first.
 export const SEED_SCOPE = "local";
 export const SEED_FIXTURE_COUNT = 12;
 
@@ -269,8 +270,6 @@ export function seedAchl(db: DatabaseSync, rootDir: string): void {
          WHEN json_extract(excluded.body, '$.userChecks') IS NULL THEN json_remove(achl_template.body, '$.userChecks')
          ELSE json_set(achl_template.body, '$.userChecks', json(json_extract(excluded.body, '$.userChecks'))) END`);
     for (const t of doc.templates) insTemplate.run(SEED_SCOPE, t.id, t.revision, JSON.stringify(t), nowMs());
-    const insCode = db.prepare("INSERT OR IGNORE INTO achl_check_code(check_id, error_code, position) VALUES (?, ?, ?)");
-    for (const c of CHECK_CODES) insCode.run(c.checkId, c.code, c.order);
     const insFixture = db.prepare(
       "INSERT OR IGNORE INTO achl_fixture(scope, id, revision, family, codes, grp, split, digest, generator_seed, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );

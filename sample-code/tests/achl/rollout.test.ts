@@ -20,7 +20,7 @@ import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { onCancel } from "../../app/achl/learning-slot.js";
 import { enforce } from "../../app/achl/retention.js";
 import { erase } from "../../app/achl/retention.js";
-import { admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
+import { EMERGENCY_KEY, achlOn, admitCandidate, applySafety, checkLedger, evaluateStage, ledgerFor, revertDeployments, tick, type Fence } from "../../app/achl/rollout.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
 import { authorize, roleOf, ROLE_ACTIONS } from "../../app/achl/admin.js";
 import { OFFICE, OFFICE_CELL, addItem, create, mkDraft, registerOffice } from "./release-helpers.js";
@@ -905,6 +905,17 @@ describe("R1-7 emergency switch", () => {
     const legacy = grants.lookup(grants.issue("run-l", "sb", "prov", "m", Date.now() + HOUR))!;
     expect(achlPolicy(db, { achlEnabled: false } as Settings)(legacy, {})).toEqual({ ok: true });
   });
+
+  it("achlOn reads the persisted switch, so a copy of settings sees it", () => {
+    const db = openDb();
+    const settings = { achlEnabled: true };
+    const copy = { ...settings };
+    expect(achlOn(db, copy)).toBe(true);
+    db.prepare("INSERT INTO achl_meta(key, value) VALUES (?, '1')").run(EMERGENCY_KEY);
+    expect(achlOn(db, copy)).toBe(false);
+    expect(settings.achlEnabled).toBe(true);
+    expect(achlOn(db, { achlEnabled: false })).toBe(false);
+  });
 });
 
 describe("R1-8 ACHL_ENABLED=0 keeps audit readable", () => {
@@ -1321,5 +1332,23 @@ describe("F-1 pending projection freezes, stale pending is missing", () => {
     okBuckets(db, cand, stable);
     tick(db, NOW);
     expect(dep(db).percent).toBe(20);
+  });
+});
+
+describe("pending projection", () => {
+  const REL = "b".repeat(64);
+
+  describe("B9 pending projection is not a missing one", () => {
+    it("counts a receipt as receipted only once its outbox row is processed", () => {
+      const db = openAchlDb(":memory:");
+      for (const id of ["r-done", "r-pending"]) {
+        db.prepare("INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('local', ?, 'c', ?, 'candidate', 0, 'user', 1000)").run(id, REL);
+        db.prepare("INSERT INTO achl_receipt(scope, run_id, accepted_attempt, generation, outcome, code, first_code, projection, idempotency_key, created_at) VALUES ('local', ?, 1, 1, 'verified', NULL, NULL, NULL, ?, 1000)").run(id, `k-${id}`);
+      }
+      db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at, processed_at) VALUES ('local', 'r-done', 1, 2)").run();
+      db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at, processed_at) VALUES ('local', 'r-pending', 1, NULL)").run();
+      const c = ledgerFor(db, "c", REL, 0, 5000);
+      expect(c).toMatchObject({ assigned: 2, verified: 2, receipted: 1 });
+    });
   });
 });

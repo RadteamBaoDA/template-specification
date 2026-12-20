@@ -219,3 +219,16 @@ describe("fix round 1", () => {
     }
   });
 });
+
+describe("B39 fault-path cost validation", () => {
+  const profile = { profileId: "p" } as never;
+  it.each([-1, NaN, Infinity])("billedCostUsd %s becomes null", (c) => {
+    expect(judgeRoute({ profile, fault: "route_drift", billedCostUsd: c }).observedCounters.billedCostUsd).toBeNull();
+  });
+  it.each([-1, NaN, Infinity])("no-fault billedCostUsd %s is held", (c) => {
+    expect(judgeRoute({ profile, billedCostUsd: c })).toMatchObject({ disposition: "held", reasonCodes: ["MISSING_OR_OVERLAPPING_USAGE"] });
+  });
+  it("keeps a valid cost", () => {
+    expect(judgeRoute({ profile, fault: "route_drift", billedCostUsd: 0.5 }).observedCounters.billedCostUsd).toBe(0.5);
+  });
+});

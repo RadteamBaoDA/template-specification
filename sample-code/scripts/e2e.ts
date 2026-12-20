@@ -9,7 +9,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SANDBOX_IMAGE, loadSettings, proxyPortFor, sandboxClientConfig, type Settings } from "../app/config.js";
 import { startServers } from "../app/main.js";
-import { createSandboxClient, type CheckerSandbox, type SandboxClient } from "../app/sandbox.js";
+import type { CheckerSandbox } from "../app/achl/checker.js";
+import { SEED_SCOPE } from "../app/achl/fixtures.js";
+import { createSandboxClient, type SandboxClient } from "../app/sandbox.js";
 import { openAchlDb } from "../app/achl/db.js";
 import { seedBaselineReleases } from "../app/achl/releases.js";
 import { GrantStore } from "../app/proxy.js";
@@ -408,7 +410,7 @@ async function main(): Promise<number> {
       // Thumbs-down with missing_part must reach the daily feedback counter and nothing else (the card and receipts are unchanged).
       const achlDb = openAchlDb(settings.dbPath);
       try {
-        const rows = achlDb.prepare("SELECT vote, reason, SUM(n) AS n FROM achl_feedback_daily WHERE scope = 'local' GROUP BY vote, reason").all() as { vote: string; reason: string; n: number }[];
+        const rows = achlDb.prepare("SELECT vote, reason, SUM(n) AS n FROM achl_feedback_daily WHERE scope = ? GROUP BY vote, reason").all(SEED_SCOPE) as { vote: string; reason: string; n: number }[];
         summary.achlFeedback = rows;
         if (!rows.some((r) => r.vote === "down" && r.reason === "missing_part" && Number(r.n) === 1)) failures.push("feedback counter missing for down/missing_part");
       } finally {

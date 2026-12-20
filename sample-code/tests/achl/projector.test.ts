@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { openAchlDb } from "../../app/achl/db.js";
 import { drain, classify, projectorStats } from "../../app/achl/projector.js";
@@ -6,6 +6,10 @@ import { commitReceipt, EventLedger, type Lease } from "../../app/achl/receipt.j
 import { GrantStore } from "../../app/proxy.js";
 import { charge, reconcileUnknown, remaining, budgetFailures, setBudget, setRoutePrice, wireGrantUsage } from "../../app/achl/budget.js";
 import { erase, enforce, RETENTION_DAYS } from "../../app/achl/retention.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach } from "vitest";
 const DAY = 86_400_000;
 const PROJECTION = { schema: 1, turns: 2, toolCalls: 3, inputTokens: 900, outputTokens: 100, usageKnown: true };
 const REL = "b".repeat(64);
@@ -286,11 +290,10 @@ describe("retention and erasure", () => {
     expect(db.prepare("SELECT reason_code FROM achl_gap").all()).toEqual([{ reason_code: "RAW_EXPIRED_UNPROJECTED_GAP" }]);
   });
 
-  it("erasing a fixture suspends the whole lineage, audits each suspension and scrubs lesson refs", () => {
+  it("erasing a fixture suspends the whole lineage and audits each suspension", () => {
     db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', 'cell-a', ?, 'X', '2026-12-18', 1, 'completed')").run(REL);
     db.prepare("INSERT INTO achl_evaluation(scope, id, study_id, arm, fixture_id, seed, attempt, pinned_identities) VALUES ('local', 'e1', 'st1', 'candidate', 'f1', 1, 1, '{}')").run();
     db.prepare("INSERT INTO achl_catalog_item(scope, item_ref, kind, sha256, bytes, profile, status, origin_study) VALUES ('local', 'item1', 'lesson', 'x', 1, 'any', 'approved', 'st1')").run();
-    db.prepare("INSERT INTO achl_lesson(scope, item_ref, fixture_refs) VALUES ('local', 'item1', ?)").run(JSON.stringify(["f1", "f2"]));
     const rel = (d: string, parent: string | null, items: string[], study: string | null) =>
       db.prepare("INSERT INTO achl_release(scope, digest, parent, cell, manifest, item_ids, risk_class, status, study_id, created_at) VALUES ('local', ?, ?, 'cell-a', '{}', ?, 'low', 'candidate', ?, 0)").run(d, parent, JSON.stringify(items), study);
     rel("r1", null, [], "st1");
@@ -306,7 +309,6 @@ describe("retention and erasure", () => {
     ]);
     expect(db.prepare("SELECT status FROM achl_catalog_item").get()).toEqual({ status: "suspended" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_audit").get()).toEqual({ n: 4 }); // 3 releases + 1 item
-    expect(db.prepare("SELECT fixture_refs FROM achl_lesson").get()).toEqual({ fixture_refs: '["f2"]' });
   });
 
   it("erasing a study removes its unknown-charge rows", () => {
@@ -322,5 +324,49 @@ describe("retention and erasure", () => {
     enforce(db, Date.now() + 365 * DAY);
     expect(db.prepare("SELECT status FROM achl_release").get()).toEqual({ status: "candidate" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_study").get()).toEqual({ n: 1 });
+  });
+});
+
+describe("busy database", () => {
+  const REL = "b".repeat(64);
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  describe("B10 a busy database is not a projection failure", () => {
+    it("keeps the row unprocessed and records no gap", () => {
+      const dir = mkdtempSync(join(tmpdir(), "achl-b10-"));
+      dirs.push(dir);
+      const path = join(dir, "achl.db");
+      const db = openAchlDb(path);
+      const other = new DatabaseSync(path);
+      try {
+        db.prepare("INSERT INTO achl_run(scope, run_id, attempt, generation, epoch, lease_expires_at) VALUES ('local', 'r1', 1, 2, 1, 500)").run();
+        db.prepare("INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('local', 'r1', 'cell-a', ?, 'candidate', 0, 'user', 0)").run(REL);
+        const lease: Lease = { runId: "r1", attempt: 1, allocation: "a1", generation: 2, epoch: 1, policyRev: "p1", deploymentRev: "d1", templateId: "t" };
+        const ledger = new EventLedger(lease);
+        ledger.accept({ seq: 1, generation: 2, epoch: 1, digest: "d" });
+        commitReceipt(db, {
+          lease, ledger, outcome: "verified", code: "NONE", firstCode: null,
+          projection: { schema: 1, turns: 1, toolCalls: 1, inputTokens: 1, outputTokens: 1, usageKnown: true },
+          deletionConfirmed: true, cell: "cell-a", deferProcessing: true,
+        });
+        db.exec("PRAGMA busy_timeout=0");
+        other.exec("BEGIN IMMEDIATE");
+        drain(db);
+        drain(db); // two busy passes must not count toward MAX_ATTEMPTS (3)
+        other.exec("ROLLBACK");
+        db.exec("CREATE TRIGGER boom BEFORE INSERT ON achl_bucket BEGIN SELECT RAISE(ABORT, 'boom'); END");
+        drain(db); // one genuine failure: attempts is 1, not 3
+        db.exec("DROP TRIGGER boom");
+        expect((db.prepare("SELECT COUNT(*) AS n FROM achl_gap").get() as { n: number }).n).toBe(0);
+        expect((db.prepare("SELECT COUNT(*) AS n FROM achl_outbox WHERE processed_at IS NULL").get() as { n: number }).n).toBe(1);
+        expect(drain(db)).toBe(1);
+      } finally {
+        other.close();
+        db.close();
+      }
+    });
   });
 });
