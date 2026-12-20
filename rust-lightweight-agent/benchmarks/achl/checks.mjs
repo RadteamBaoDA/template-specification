@@ -153,6 +153,22 @@ function webShim(list, wide) {
   for (const proto of [Object.prototype, Function.prototype, Array.prototype, String.prototype]) freeze(proto);
 }
 
+// Shared by the web child programs: the bodies of <script> elements that are JavaScript (no type, a JS MIME or
+// "module"); data blocks such as application/ld+json are not run.
+const SCRIPT_BODIES_SRC = `
+const jsScripts = (html) => {
+  const out = [];
+  const re = /<script\\b([^>]*)>([\\s\\S]*?)<\\/script>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const t = /(?:^|\\s)type\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))/i.exec(m[1]);
+    const type = t ? (t[1] ?? t[2] ?? t[3]).trim() : "";
+    if (type === "" || /^module$|^(?:text|application)\\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(m[2]);
+  }
+  return out;
+};
+`;
+
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
 import fs from "node:fs";
@@ -174,9 +190,8 @@ const byId = (id) => list.find((e) => e.id === id);
 if (!byId(statusId) || !byId(clickId)) done(false, "missing interactive DOM elements");
 if (byId(statusId).text !== initialText) done(false, "initial status mismatch before interaction");
 
-const scripts = [];
-const scriptRe = /<script[^>]*>([\\s\\S]*?)<\\/script>/gi;
-while ((m = scriptRe.exec(html)) !== null) scripts.push(m[1]);
+${SCRIPT_BODIES_SRC}
+const scripts = jsScripts(html);
 if (scripts.length === 0) done(false, "no script handler present");
 
 // Null-prototype outer sandbox: the page's global has no outer prototype chain. Code generation from strings is off.
@@ -224,10 +239,11 @@ function webLoadShim() {
   def("window", globalThis);
   def("requestAnimationFrame", later);
   // Run to idle: a queue that still has work after 1000 callbacks never settles, which is a failure (throws).
+  let p = 0; // resumable: a second call only runs callbacks queued since the first
   def("__idle", () => {
-    for (let i = 0; i < q.length; i++) {
-      if (i >= 1000) throw 0;
-      q[i]();
+    for (; p < q.length; p++) {
+      if (p >= 1000) throw 0;
+      q[p]();
     }
   });
 }
@@ -246,15 +262,24 @@ process.on("unhandledRejection", () => done(false, "unhandled rejection during l
 process.on("uncaughtException", () => done(false, "uncaught error during load"));
 if (!/<html[\\s>]|<body[\\s>]|<[a-z][a-z0-9]*[\\s>]/i.test(html)) done(false, "page has no markup");
 if (/<(?:script|img|link|iframe|source|video|audio|embed|object|form)\\b[^>]*\\b(?:src|href|action|data)\\s*=\\s*["']?\\s*(?!data:)(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i.test(html)) done(false, "page references a network or external resource");
+// Other fetching attributes on any tag, <base>, SVG href, CSS url()/@import and import(): any scheme or // target.
+const EXT = "(?!data:)(?:[a-z][a-z0-9+.-]*:|\\\\/\\\\/)";
+if (new RegExp("<(?:base|use|image)\\\\b[^>]*\\\\bhref\\\\s*=\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
+  || new RegExp("\\\\b(?:poster|ping|background|formaction|xlink:href)\\\\s*=\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
+  || new RegExp("url\\\\(\\\\s*[\\"']?\\\\s*" + EXT, "i").test(html)
+  || new RegExp("@import\\\\s*[\\"']?\\\\s*(?:url\\\\(\\\\s*)?[\\"']?\\\\s*" + EXT, "i").test(html)
+  || new RegExp("\\\\bimport\\\\s*\\\\(\\\\s*[\\"']\\\\s*" + EXT, "i").test(html)) done(false, "page references a network or external resource");
+for (const sm of html.matchAll(/\\bsrcset\\s*=\\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+  if (new RegExp("(?:^|,)\\\\s*" + EXT, "i").test(sm[1] ?? sm[2])) done(false, "page references a network or external resource");
+}
 if (/<meta[^>]+http-equiv\\s*=\\s*["']?refresh/i.test(html)) done(false, "page redirects");
 const ids = new Set();
 const list = [];
 let m;
 const idRe = /<[a-z0-9]+\\b[^>]*?(?<![\\w-])id\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s"'>]+))/gi;
 while ((m = idRe.exec(html)) !== null) { const v = m[1] ?? m[2] ?? m[3]; if (!ids.has(v)) { ids.add(v); list.push({ id: v, text: "" }); } }
-const scripts = [];
-const scriptRe = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi;
-while ((m = scriptRe.exec(html)) !== null) scripts.push(m[1]);
+${SCRIPT_BODIES_SRC}
+const scripts = jsScripts(html);
 const handlerRe = /\\bon[a-z]+\\s*=\\s*("([^"]*)"|'([^']*)')/gi;
 const handlers = [];
 while ((m = handlerRe.exec(html)) !== null) handlers.push(m[2] ?? m[3]);
@@ -277,7 +302,15 @@ try {
 }
 // Promise jobs queued by the page run before the verdict: two immediates let the microtask queue and the
 // unhandled-rejection pass drain; a microtask loop never reaches them and is killed by the parent timeout (= fail).
-setImmediate(() => setImmediate(() => done(true, "page loaded to idle without errors")));
+// The first immediate also drains timers that promise jobs registered.
+setImmediate(() => {
+  try {
+    run("__idle()");
+  } catch {
+    done(false, "script error or timeout during load");
+  }
+  setImmediate(() => done(true, "page loaded to idle without errors"));
+});
 `;
 
 // Trusted preload for code.tests (passed as a data: URL, never read from the snapshot). Freezes node:assert and
@@ -1066,16 +1099,8 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
         xml = fs.readFileSync(xmlFile, "utf8").replace(/<!--[\s\S]*?-->/g, ""); // diagnostics could carry a forged <testcase/>
       } catch {}
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
-      passed = 0;
-      // Attributes parsed as name="value" pairs: node's reporter leaves ">" unescaped inside values (e.g. 'a => b').
-      // Self-closing only: a failed or skipped test carries a child element.
-      for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/>/g)) {
-        const raw = /\sfile="([^"]*)"/.exec(m[1]);
-        if (!raw) continue;
-        // exact inverse of node's attribute escape (& first on the way in, so &amp; is decoded before &quot; on the way out)
-        const file = raw[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
-        if (mine.has(file.toLowerCase())) passed++;
-      }
+      passed = countOwnPassed(xml, mine);
+      if (passed === null) return { verdict: "unavailable", errorCode: null, detail: "junit reporter carries no per-test file (Node < 24)" };
     }
     if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
       return {
@@ -1100,15 +1125,14 @@ function checkLegalPinpointInputs(template, snapshotDir) {
   const memoPath = safeResolve(snapshotDir, "memo.json");
   if (!memoPath || !fs.existsSync(memoPath)) return fail("memo.json missing");
   let memo;
-  const inputs = new Map(); // "in/<name>" -> normalized text
+  const inputs = new Map(); // "in/<name>" -> full path (read lazily, only when cited)
   try {
     memo = JSON.parse(readBoundedUtf8(memoPath));
-    for (const f of walkSnapshotFiles(snapshotDir)) {
-      if (f.rel.startsWith("in/")) inputs.set(f.rel, wsNorm(readBoundedUtf8(f.full)));
-    }
+    for (const f of walkSnapshotFiles(snapshotDir)) if (f.rel.startsWith("in/")) inputs.set(f.rel, f.full);
   } catch {
-    return fail("memo.json or an input file unreadable");
+    return fail("memo.json unreadable");
   }
+  const texts = new Map();
   const citations = memo?.citations;
   if (!Array.isArray(citations) || citations.length === 0) return fail("no citations supplied");
   if (inputs.size === 0) return fail("no input file attached");
@@ -1121,13 +1145,25 @@ function checkLegalPinpointInputs(template, snapshotDir) {
       rel = [...inputs.keys()].find((k) => k === want || k === `in/${want}`);
     }
     if (!rel) return fail("citation does not name an attached input file");
-    const text = inputs.get(rel);
+    if (!texts.has(rel)) {
+      try {
+        texts.set(rel, wsNorm(readBoundedUtf8(inputs.get(rel))));
+      } catch {
+        return fail("cited input file unreadable");
+      }
+    }
+    const text = texts.get(rel);
     const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
     if (!clause || clause.length > 64) return fail("missing or oversized clause pinpoint");
-    if (!new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").test(text)) return fail("cited clause not found in the input");
+    const head = new RegExp(`\\bClause\\s+${escapeRegExp(clause)}\\b`, "i").exec(text);
+    if (!head) return fail("cited clause not found in the input");
+    // The quote must sit in the cited clause: from its heading to the next "Clause <x>" (an inline "see Clause 2" ends it early).
+    const rest = text.slice(head.index + head[0].length);
+    const next = rest.search(/\bClause\s+\S/i);
+    const body = next < 0 ? rest : rest.slice(0, next);
     const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
     // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
-    if (quote.length < 12 || !text.includes(quote)) return fail("quote mismatch or too short");
+    if (quote.length < 12 || !body.includes(quote)) return fail("quote mismatch or too short");
   }
   return { verdict: "pass", errorCode: null, detail: "every citation resolves to an attached input and a verbatim quote" };
 }
@@ -1147,7 +1183,7 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     const k = j < 0 ? -1 : low.indexOf("</script", j + 1);
     const e = k < 0 ? -1 : low.indexOf(">", k);
     if (e < 0) break;
-    const sm = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(html.slice(i, j + 1));
+    const sm = /(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(html.slice(i, j + 1));
     const src = sm ? (sm[1] ?? sm[2] ?? sm[3]) : null;
     let rep = html.slice(i, e + 1);
     if (src !== null && /^\s*$/.test(html.slice(j + 1, k)) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
@@ -1255,6 +1291,23 @@ function checkWebLoad(template, snapshotDir, env) {
 // detached grandchild), so nothing untrusted can mutate the snapshot before a non-executing check reads it.
 // Returns indices into `ids`; results stay in request order.
 const EXEC_RANK = { "web.action": 1, "web.load": 1, "code.tests": 2, "code.tests_workspace": 2 };
+// Passed self-closing testcases whose file is in `mine`; null when the junit has testcases but none carries `file=`
+// (Node < 24 emits none), i.e. the count is unavailable rather than 0.
+export function countOwnPassed(xml, mine) {
+  if (/<testcase\b/.test(xml) && !/\sfile="/.test(xml)) return null;
+  let passed = 0;
+  // Attributes parsed as name="value" pairs: node's reporter leaves ">" unescaped inside values (e.g. 'a => b').
+  // Self-closing only: a failed or skipped test carries a child element.
+  for (const m of xml.matchAll(/<testcase\b((?:\s+[\w:.-]+="[^"]*")*)\s*\/>/g)) {
+    const raw = /\sfile="([^"]*)"/.exec(m[1]);
+    if (!raw) continue;
+    // exact inverse of node's attribute escape (& first on the way in, so &amp; is decoded before &quot; on the way out)
+    const file = raw[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
+    if (mine.has(file.toLowerCase())) passed++;
+  }
+  return passed;
+}
+
 export function executionOrder(ids) {
   return ids
     .map((id, i) => i)

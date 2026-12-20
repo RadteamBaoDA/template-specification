@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
-import { executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
+import { countOwnPassed, executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-t10-"));
@@ -807,5 +807,80 @@ test("code.tests_workspace: a forged <testcase/> inside an XML comment does not 
     put(dir, "in/calc.test.mjs", WS_TEST + `console.log(${JSON.stringify(`<!-- <testcase name="x" file="${self}"/> -->`)});\n`);
     put(dir, "src/calc.mjs", GOOD);
     assert.equal((await one(dir, "code.tests_workspace", { minTests: 2 })).verdict, "fail");
+  });
+});
+
+test("web.load: network references beyond src/href (srcset, poster, <base>, SVG href, CSS url, import()) fail", async () => {
+  const bad = {
+    srcset: '<html><body><img srcset="https://x/a.png 1x, b.png 2x"></body></html>',
+    poster: '<html><body><video poster="//x/p.png"></video></body></html>',
+    ping: '<html><body><a ping="https://x/p" id="a">x</a></body></html>',
+    background: '<html><body background="http://x/b.png"></body></html>',
+    formaction: '<html><body><button formaction="https://x/s">x</button></body></html>',
+    base: '<html><head><base href="https://x/"></head><body></body></html>',
+    svg: '<html><body><svg><use xlink:href="https://x/s.svg#a"></use></svg></body></html>',
+    css: '<html><body><div style="background:url(https://x/a.png)"></div></body></html>',
+    cssImport: '<html><head><style>@import "https://x/a.css";</style></head><body></body></html>',
+    dynImport: '<html><body><script>import("https://x/a.js")</script></body></html>',
+  };
+  for (const [label, html] of Object.entries(bad)) {
+    await withTempDir(async (dir) => {
+      put(dir, "index.html", html);
+      const r = await one(dir, "web.load");
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    });
+  }
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><img srcset="a.png 1x, data:image/png;base64,AAA 2x"><div style="background:url(#f)"></div></body></html>');
+    assert.equal((await one(dir, "web.load")).verdict, "pass");
+  });
+});
+
+test("web.load / web.action ignore non-JS <script> types (ld+json), run module/JS types", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><div id="a"></div><script type="application/ld+json">{"a":1}</script><script type="text/javascript">document.getElementById("a");</script></body></html>');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("inlineLocalScripts: data-src does not hide the real src", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><div id="a"></div><script data-src="lazy" src="a.js"></script></body></html>');
+    put(dir, "a.js", 'document.getElementById("a");');
+    const r = await one(dir, "web.load");
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("web.load: a throwing timer registered by a promise job fails", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", '<html><body><script>Promise.resolve().then(function(){ setTimeout(function(){ null.x }, 1) })</script></body></html>');
+    assert.equal((await one(dir, "web.load")).verdict, "fail");
+  });
+});
+
+test("countOwnPassed: junit without file attributes (Node < 24) is unavailable, not zero", () => {
+  const mine = new Set(["/w/a.test.mjs"]);
+  assert.equal(countOwnPassed('<testsuite><testcase name="x" time="0"/></testsuite>', mine), null);
+  assert.equal(countOwnPassed('<testsuite><testcase name="x" file="/w/a.test.mjs"/></testsuite>', mine), 1);
+  assert.equal(countOwnPassed('<testsuite><testcase name="x" file="/w/other.mjs"/></testsuite>', mine), 0);
+  assert.equal(countOwnPassed("<testsuite></testsuite>", mine), 0);
+});
+
+test("legal.pinpoint_inputs: quote must sit inside the cited clause; unrelated oversize input is ignored", async () => {
+  await withTempDir(async (dir) => {
+    put(dir, "in/c.txt", "Clause 1\nAlpha text is here.\nClause 2\nBeta text is over here.");
+    put(dir, "memo.json", memo([{ clause: "1", quote: "Beta text is over here." }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
+    put(dir, "memo.json", memo([{ clause: "2", quote: "Beta text is over here." }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "pass");
+    put(dir, "in/big.txt", "x".repeat(3 * 1024 * 1024));
+    put(dir, "in/bin.dat", "a\0b");
+    put(dir, "memo.json", memo([{ clause: "2", source: "c.txt", quote: "Beta text is over here." }]));
+    const r = await one(dir, "legal.pinpoint_inputs");
+    assert.equal(r.verdict, "pass", r.detail);
+    put(dir, "memo.json", memo([{ clause: "2", source: "big.txt", quote: "Beta text is over here." }]));
+    assert.equal((await one(dir, "legal.pinpoint_inputs")).verdict, "fail");
   });
 });
