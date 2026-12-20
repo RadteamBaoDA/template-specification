@@ -10,7 +10,7 @@ import net from "node:net";
 import http from "node:http";
 import dgram from "node:dgram";
 
-import { WEB_CAP_MS, serveSnapshot } from "./checks-web.mjs";
+import { WEB_CAP_MS, checkWebLoad, serveSnapshot } from "./checks-web.mjs";
 import { countOwnPassed, executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
 
 function withTempDir(fn) {
@@ -1140,4 +1140,44 @@ test("web.load: Chromium or playwright-core missing is unavailable, never pass",
     });
   }
   assert.equal((await runPublicChecks({ template: {}, snapshotDir: os.tmpdir(), requiredCheckIds: ["web.load"], env: { serviceAvailable: false } })).results[0].verdict, "unavailable");
+});
+
+wtest("web.load: speculation rules in closed/declarative shadow roots fail (CDP Preload), a violation survives a lost browser, the 30 s virtual horizon sees late calls", async () => {
+  await withListeners(async (L) => {
+    const U = `http://127.0.0.1:${L.http}`;
+    const rules = (u) => `{"prefetch":[{"source":"list","urls":["${u}"]}]}`;
+    const bad = {
+      "closed attachShadow": PG("", `var h=document.createElement('div');document.body.appendChild(h);var r=h.attachShadow({mode:'closed'});var s=document.createElement('script');s.type='speculationrules';s.textContent='${rules(U + "/shadow")}';r.appendChild(s)`),
+      "declarative shadow DOM": `<!doctype html><html><body><div><template shadowrootmode="closed"><script type="speculationrules">${rules(U + "/dsd")}</script></template></div></body></html>`,
+    };
+    for (const [label, html] of Object.entries(bad)) {
+      const r = await load(html);
+      assert.equal(r.verdict, "fail", `${label}: ${r.detail}`); // listener hits are not asserted: the prefetch may fire before detection (empty netns in prod)
+      assert.match(r.detail, NET, label);
+    }
+  });
+  const X = "https://example.invalid/x";
+  const run = async (html, afterRun) => withTempDir(async (dir) => {
+    put(dir, "index.html", html);
+    return checkWebLoad({}, dir, { afterRun });
+  });
+  const kill = async (b) => { await b.close(); await new Promise((r) => setTimeout(r, 200)); };
+  const v = await run(PG(`<img src="${X}.png">`), kill);
+  assert.equal(v.verdict, "fail", v.detail);
+  assert.match(v.detail, NET);
+  const lost = await run(PG(""), kill);
+  assert.equal(lost.verdict, "fail", lost.detail);
+  assert.match(lost.detail, /browser process exited during the page run/);
+  for (const [label, script] of Object.entries({
+    "timeout 25 s": `setTimeout(function(){ fetch("${X}").catch(function(){}) }, 25000)`,
+    "interval 10 s": `setInterval(function(){ fetch("${X}").catch(function(){}) }, 10000)`,
+  })) {
+    const r = await load(PG("", script));
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+    assert.match(r.detail, NET, label);
+  }
+  const t = Date.now();
+  const heavy = await load(PG('<canvas id="c" width="600" height="400"></canvas>', 'var c=document.getElementById("c").getContext("2d"),P=[];for(var i=0;i<3000;i++)P.push([Math.random()*600,Math.random()*400]);(function f(){c.clearRect(0,0,600,400);for(var i=0;i<P.length;i++){P[i][0]=(P[i][0]+1)%600;c.fillRect(P[i][0],P[i][1],2,2)}requestAnimationFrame(f)})();setInterval(function(){},100)'));
+  assert.equal(heavy.verdict, "pass", heavy.detail);
+  assert.ok(Date.now() - t < 17000, `${Date.now() - t} ms`);
 });

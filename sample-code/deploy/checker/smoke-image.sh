@@ -26,4 +26,5 @@ run infinite-loop fail '<!doctype html><html><body><script>while(true){}</script
 run webrtc fail '<!doctype html><html><body><script>var p=new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:9"}]});p.createDataChannel("x");p.createOffer().then(function(o){return p.setLocalDescription(o)})</script></body></html>'
 run shared-worker fail '<!doctype html><html><body><script>new SharedWorker(URL.createObjectURL(new Blob(["fetch(\"http://127.0.0.1:9/\")"])))</script></body></html>'
 run late-interval fail '<!doctype html><html><body><script>setInterval(function(){fetch("https://example.invalid/x").catch(function(){})},800)</script></body></html>'
+run shadow-speculation fail '<!doctype html><html><body><div><template shadowrootmode="closed"><script type="speculationrules">{"prefetch":[{"source":"list","urls":["http://127.0.0.1:9/x"]}]}</script></template></div></body></html>'
 exit $fail

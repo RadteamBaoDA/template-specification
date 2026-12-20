@@ -380,18 +380,23 @@ async function checkWebAction(template, snapshotDir, env) {
 // a loopback HTTP server, opens the entry file and routes EVERY request the page makes. Same-origin snapshot files are
 // served; anything else is aborted and fails the verdict. Channels the routing cannot see are closed separately: every
 // response carries a CSP (network origin control only: connect-src/default-src 'self', a violation report endpoint on the same
-// loopback server counts as a fail, which covers blob/shared workers, WebTransport and speculation-rules prefetch in every
-// realm), SharedWorker/WebRTC/WebTransport constructors are stubs that record a violation, WebRTC is pinned to no UDP.
-// Time is virtual (page.clock): after load the clock runs WEB_CAP_MS forward, so timers, intervals and rAF callbacks scheduled
-// up to the cap fire at once (their requests and errors are observed); idle = no request in flight for WEB_SETTLE_MS of real time.
+// loopback server counts as a fail, which covers blob/shared workers and WebTransport), SharedWorker/WebRTC/WebTransport
+// constructors are stubs that record a violation, WebRTC is pinned to no UDP. Speculation-rules prefetch is NOT covered by the
+// CSP ('unsafe-inline' permits inline rules, prefetch is a browser-process navigation fetch): a CDP Preload session counts
+// every rule set the browser registers (light DOM, closed shadow roots, declarative shadow DOM, any frame) as a violation.
+// Time is virtual (page.clock): after load the clock runs WEB_VIRTUAL_MS forward, so timers, intervals and rAF callbacks
+// scheduled up to that horizon fire at once (their requests and errors are observed); idle = no request in flight for
+// WEB_SETTLE_MS of real time. KNOWN LIMIT: timers the fake clock does not own run in real time and are only seen inside the
+// real quiet window: worker timers, scheduler.postTask delays and CSS animation/transition events.
 export const WEB_SETTLE_MS = 500;
-export const WEB_CAP_MS = 5000; // virtual-time horizon AND real wall-clock cap for load + settle (a blocked main thread fails by it)
+export const WEB_CAP_MS = 5000; // real wall-clock cap for load + settle (a blocked main thread fails by it)
+export const WEB_VIRTUAL_MS = 30000; // virtual-time horizon: a 25 s poll or a 10 s delayed call is seen (60 s measured: a 10k-particle rAF canvas then misses the wall cap)
 export const WEB_LAUNCH_TIMEOUT_MS = 8000; // launch 8 + cap 6 + close 3 stays well inside the runner's 30 s
 const WEB_CLOSE_TIMEOUT_MS = 3000;
 const WEB_ROUNDS = 3; // clock rounds: a round that issued new requests lets their continuations (timers set in .then) run too
 const CSP_PATH = "/__achl_csp";
-// Network origin control only (inline script/style/eval stay allowed: agent pages are normal pages). No script-src
-// 'inline-speculation-rules', so inline speculation rules are blocked (and reported) too.
+// Network origin control only (inline script/style/eval stay allowed: agent pages are normal pages). Does NOT stop
+// speculation rules ('unsafe-inline' allows them): those are caught through CDP Preload events (see checkWebLoad).
 const CSP = `default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' data: blob:; frame-src 'self' data: blob: about:; report-uri ${CSP_PATH}`;
 // Launch flags. --no-sandbox: the checker runs Chromium inside deploy/checker/netns-exec.sh (fresh user+net namespace whose
 // seccomp filter forbids new user namespaces), so Chromium's own sandbox cannot start; the checker sandbox (container +
@@ -529,7 +534,8 @@ async function checkWebLoad(template, snapshotDir, env) {
   const origin = `http://127.0.0.1:${port}`;
   let browser;
   let closing = false;
-  let lost = false; // the browser process itself went away: an infrastructure fault, not the page's
+  let lost = false; // the browser process itself went away
+  let started = false; // page code may have run: from here on a lost browser is a fail, never "unavailable" (a page could kill it)
   try {
     const external = [];
     const errors = [];
@@ -559,6 +565,10 @@ async function checkWebLoad(template, snapshotDir, env) {
       context.on("response", (r) => { pending.delete(r.request()); });
       for (const ev of ["requestfinished", "requestfailed"]) context.on(ev, (r) => { pending.delete(r); });
       page = await context.newPage();
+      // Speculation-rules prefetch bypasses routing and CSP: count every rule set the browser registers (any frame/shadow root).
+      const cdp = await context.newCDPSession(page);
+      cdp.on("Preload.ruleSetUpdated", () => { external.push("speculation rules"); });
+      await cdp.send("Preload.enable");
       // Popups are not supported: any extra window is a violation and is closed (its requests are routed like the page's).
       context.on("page", (p) => { if (p !== page) { external.push("popup window"); p.close().catch(() => {}); } });
       page.on("pageerror", (e) => errors.push(short(e?.message ?? e)));
@@ -572,6 +582,7 @@ async function checkWebLoad(template, snapshotDir, env) {
       return unavailable(e);
     }
 
+    started = true;
     const deadline = Date.now() + WEB_CAP_MS;
     const bad = () => crashed || external.length || log.refused.length || log.csp.length;
     const quiet = async () => {
@@ -597,7 +608,7 @@ async function checkWebLoad(template, snapshotDir, env) {
       for (let round = 0; round < WEB_ROUNDS && !bad(); round++) {
         const before = requests;
         // an error thrown by a timer callback comes back as the rejection of runFor: it is the page's uncaught error
-        await page.clock.runFor(WEB_CAP_MS).catch((e) => { if (!crashed && !lost) errors.push(short(String(e?.message).replace(/^clock\.runFor: (Error: )?/, ""))); });
+        await page.clock.runFor(WEB_VIRTUAL_MS).catch((e) => { if (!crashed && !lost) errors.push(short(String(e?.message).replace(/^clock\.runFor: (Error: )?/, ""))); });
         await quiet();
         if (requests === before) break;
       }
@@ -609,20 +620,22 @@ async function checkWebLoad(template, snapshotDir, env) {
     clearTimeout(timer);
     await sleep(100); // CSP reports and late page errors are delivered asynchronously
 
-    if (lost) return unavailable("the browser process exited");
+    await env.afterRun?.(browser); // test seam (in-process callers only)
     const frames = (() => { try { return page.frames().map((f) => f.url()); } catch { return []; } })();
     for (const u of frames) if (!(u.startsWith(origin + "/") || /^(?:data|blob|about):/i.test(u))) external.push(short(u) || "blocked navigation");
     if (external.length) return fail("page references a network or external resource: " + external[0]);
     if (log.csp.length) return fail("page references a network or external resource: blocked by CSP: " + log.csp[0]);
     if (log.refused.length) return fail("page requests a path outside the snapshot: " + log.refused[0]);
     if (crashed) return fail("page crashed");
+    if (lost || !browser.isConnected()) return fail("browser process exited during the page run");
     if (errors.length) return fail("uncaught error during load: " + errors[0]);
     if (outcome) return fail(outcome);
     const missing = log.missing.filter((m) => m !== "/favicon.ico");
     if (missing.length) return fail("page references a missing local file: " + missing[0]);
     return { verdict: "pass", errorCode: null, detail: "page loaded to idle without errors in headless Chromium" };
   } catch (e) {
-    return lost || (browser && !browser.isConnected()) ? unavailable(e) : fail("headless Chromium run failed: " + short(e?.message));
+    if (!started) return unavailable(e);
+    return fail(lost || (browser && !browser.isConnected()) ? "browser process exited during the page run" : "headless Chromium run failed: " + short(e?.message));
   } finally {
     // Never leave the browser behind: close() ends the process (a renderer stuck in a loop does not block the browser
     // process); if it does not return in time the whole runner is killed by run-checks (process group) anyway.
