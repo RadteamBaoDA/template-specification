@@ -21,7 +21,7 @@ services:
     image: agent-sample-firewall:local
     build:
       dockerfile_inline: |
-        FROM alpine:3.21
+        FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
         RUN apk add --no-cache iptables
     network_mode: host
     cap_add: [NET_ADMIN]
@@ -44,7 +44,7 @@ services:
     command: ["sh", "/sandbox-firewall.sh", "off"]
 
   opensandbox-server:
-    image: opensandbox/server:release-1.3.1
+    image: opensandbox/server:release-1.3.1@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985
     network_mode: host
     restart: "no" # see the firewall comment: never auto-restart without the firewall
     depends_on:
@@ -234,7 +234,7 @@ services:
   # (Docker Desktop does not isolate bridges by itself). Re-check: README section 5 (Manual testing on Docker Desktop).
   mgmt-bridge:
     profiles: ["app"]
-    image: alpine/socat:1.8.0.3
+    image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
     network_mode: host
     restart: "no"
     depends_on:
@@ -246,7 +246,7 @@ services:
 
   mgmt-gateway:
     profiles: ["app"]
-    image: alpine/socat:1.8.0.3
+    image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
     restart: "no"
     depends_on:
       - mgmt-bridge

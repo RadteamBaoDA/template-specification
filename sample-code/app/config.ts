@@ -36,6 +36,13 @@ export interface Settings {
   dataDir: string;
 }
 
+// The BE and the checker need Node 24 (node:sqlite, package.json engines). Pure so it can be tested; main.ts calls it at startup.
+export function assertNodeMajor(version: string = process.versions.node, min = 24): void {
+  if (!(Number(version.split(".")[0]) >= min)) throw new Error(`Node ${min} or newer is required (running ${version})`);
+}
+
+const DIGEST_REF = /@sha256:[0-9a-f]{64}$/;
+
 export const DEFAULT_SANDBOX_IMAGE = "agent-sample-rust:local";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -143,6 +150,14 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
   }
   const thresholdProfile = env.ACHL_THRESHOLD_PROFILE || "local";
   if (thresholdProfile !== "production" && thresholdProfile !== "local") throw new Error("ACHL_THRESHOLD_PROFILE must be production or local");
+  const achlImage = env.ACHL_SANDBOX_IMAGE || "agent-sample-achl:local";
+  const checkerImage = env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local";
+  // Production fails closed on a mutable tag: each release records the exact images it was evaluated with (scripts/pin-image-env.sh writes them).
+  if (thresholdProfile === "production") {
+    for (const [name, ref] of [["AGENT_SANDBOX_IMAGE", sandbox.image], ["ACHL_SANDBOX_IMAGE", achlImage], ["ACHL_CHECKER_IMAGE", checkerImage]] as const) {
+      if (!DIGEST_REF.test(ref)) throw new Error(`${name} must be pinned by digest (<repo>@sha256:<64 hex>) when ACHL_THRESHOLD_PROFILE=production`);
+    }
+  }
   const dbPath = env.AGENT_DB_PATH ?? "./data/agent.sqlite";
   // Env models extend the allowlists automatically: https frontier endpoints and private local endpoints, exactly as written.
   const envModels = parseEnvModels(env);
@@ -169,8 +184,8 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     learnerPort: port("AGENT_LEARNER_PORT", 8789),
     learnerToken,
     thresholdProfile,
-    achlImage: env.ACHL_SANDBOX_IMAGE || "agent-sample-achl:local",
-    checkerImage: env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local",
+    achlImage,
+    checkerImage,
     checkerNetworkPolicy: env.ACHL_CHECKER_NETWORK_POLICY !== "off",
     checkerIsolation: env.ACHL_CHECKER_ISOLATION !== "0",
     envModels,

@@ -3,7 +3,7 @@
 #     --build-context harness2=<path-to-harness2-clone> learner
 # harness2 is installed from the named build context (no network git fetch), and only
 # at the pinned commit.
-FROM python:3.12-slim AS src
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS src
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
@@ -17,7 +17,7 @@ RUN cd /opt/harness2-ctx \
 RUN mkdir /opt/harness2 \
  && git -c safe.directory='*' -C /opt/harness2-ctx archive 6868817518876de8fd170c6a8354daca273b6191 | tar -x -C /opt/harness2
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 RUN groupadd -g 1001 learner && useradd -u 1001 -g 1001 -m learner
 COPY --from=src /opt/harness2 /opt/harness2
 RUN pip install --no-cache-dir /opt/harness2

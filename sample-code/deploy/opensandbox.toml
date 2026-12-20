@@ -30,6 +30,17 @@ drop_capabilities = ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_ADMIN", "NET_BIND_SE
 no_new_privileges = true
 pids_limit = 4096
 
+# OPTIONAL, UNVERIFIED (gVisor cannot run on the Windows/Docker Desktop dev host; never tested here). The OpenSandbox create API has no
+# per-request runtime, read-only rootfs, tmpfs or pids field: the OCI runtime is one server-wide choice (server/configuration.md, release-1.3.1:
+# [secure_runtime], "set per server process, not per request"), so it covers EVERY sandbox, not only the checker. On a Linux host:
+#   1. install gVisor and register it in /etc/docker/daemon.json: {"runtimes": {"runsc": {"path": "/usr/local/bin/runsc"}}}, restart dockerd;
+#   2. uncomment the block below, restart opensandbox-server;
+#   3. re-run `npx tsx scripts/checker-live.ts` (README section 11): the checker needs `unshare -Urn` (bootstrap.execd.isolation), which
+#      gVisor may or may not allow. Do not keep runsc if a checker run no longer passes.
+# [secure_runtime]
+# type = "gvisor"
+# docker_runtime = "runsc"
+
 [ingress]
 mode = "direct"
 

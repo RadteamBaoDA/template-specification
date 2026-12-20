@@ -18,8 +18,9 @@
 
 # resolved by compose additional_contexts (service:agent-base); standalone: --build-context agent-base=docker-image://agent-sample-rust:local
 FROM agent-base AS agent
-FROM node:22-bookworm-slim AS node
-FROM python:3.12-slim-bookworm
+# node:22 on purpose: mirrors the LAB task toolchain (harvey-labs sandbox); only the solver sandbox, not the checker/app (those need Node 24).
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 # libreoffice component packages instead of the full libreoffice metapackage (smaller image).
 RUN apt-get update && apt-get install -y --no-install-recommends \
