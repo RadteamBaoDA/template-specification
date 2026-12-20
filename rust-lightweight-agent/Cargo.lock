@@ -1571,6 +1571,7 @@ dependencies = [
  "futures-util",
  "ignore",
  "jsonschema",
+ "libc",
  "pdf-extract",
  "rcgen",
  "regex",
