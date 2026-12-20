@@ -538,11 +538,36 @@ const WEB_INIT_SCRIPT = `(() => {
   for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
     if (!first || !(name in window)) continue;
     lock(name, new Proxy(window[name], { construct(t, a, nt) {
-      const pc = Reflect.construct(t, [ice(a[0]), ...a.slice(1)], nt);
-      const set = pc.setConfiguration;
-      pc.setConfiguration = function (cfg) { return set.call(this, ice(cfg)); };
-      return pc;
+      return Reflect.construct(t, [ice(a[0]), ...a.slice(1)], nt);
     } }));
+  }
+  // A peer connection must not reach anything off-box: setConfiguration is held to no iceServers, and every remote candidate
+  // (fabricated SDP or addIceCandidate) must be loopback or an mDNS .local name. Wrapped on the prototype before page code
+  // runs (an instance wrapper is bypassed by RTCPeerConnection.prototype.x.call(pc)); webkitRTCPeerConnection shares it.
+  const RP = first && window.RTCPeerConnection && RTCPeerConnection.prototype;
+  if (RP) {
+    const LF = String.fromCharCode(10);
+    const localHost = (h) => { h = String(h).toLowerCase(); return h.endsWith(".local") || h.startsWith("127.") || h === "::1" || h === "[::1]"; };
+    const checkCand = (line) => {
+      const p = String(line).trim().split(" ");
+      const k = p[0] && p[0].startsWith("a=") ? p[0].slice(2) : p[0];
+      if (k && k.startsWith("candidate:") && (p.length < 6 || !localHost(p[4]))) bad("RTCPeerConnection with a remote candidate");
+    };
+    const wrapRtc = (key, make) => { const o = RP[key]; if (typeof o === "function") Object.defineProperty(RP, key, { value: make(o), writable: false, configurable: false }); };
+    wrapRtc("setConfiguration", (o) => function setConfiguration(cfg) { return o.call(this, ice(cfg)); });
+    wrapRtc("setRemoteDescription", (o) => function setRemoteDescription(d, ...r) {
+      if (d == null) return o.call(this, d, ...r);
+      const type = d.type, sdp = d.sdp == null ? "" : String(d.sdp); // one read each: what is checked is what is used
+      for (const line of sdp.split(LF)) checkCand(line);
+      return o.call(this, { type, sdp }, ...r);
+    });
+    wrapRtc("addIceCandidate", (o) => function addIceCandidate(c, ...r) {
+      if (c == null) return o.call(this, c, ...r);
+      if (typeof c === "string") { checkCand(c); return o.call(this, c, ...r); }
+      const init = { candidate: c.candidate == null ? "" : String(c.candidate), sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment };
+      checkCand(init.candidate);
+      return o.call(this, init, ...r);
+    });
   }
   const fix = (e) => {
     if (e.localName === "script" && String(e.type).toLowerCase() === "speculationrules") { try { window.__achlViolation("speculation rules"); } catch {} e.remove(); }
