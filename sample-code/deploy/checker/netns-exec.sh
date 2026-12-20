@@ -3,7 +3,7 @@
 #   1. bring loopback up (the checks and the host probe's own positive control need it),
 #   2. install a seccomp filter (no_new_privs + SECCOMP_MODE_FILTER, stdlib ctypes only) that forbids creating any further user namespace
 #      or touching the mount surface: unshare/setns/mount/pivot_root/umount2/open_tree/move_mount/fsopen/fsconfig/fsmount/fspick/
-#      mount_setattr/open_tree_attr -> EPERM, clone with CLONE_NEWUSER -> EPERM, clone3 -> ENOSYS (glibc falls back to clone, so threads
+#      mount_setattr/open_tree_attr, ptrace/process_vm_readv/process_vm_writev/pidfd_getfd/kcmp -> EPERM, clone with CLONE_NEWUSER -> EPERM, clone3 -> ENOSYS (glibc falls back to clone, so threads
 #      still work); also EPERM for add_key/request_key/keyctl/perf_event_open/bpf/userfaultfd/io_uring_* (Docker default-profile parity).
 #      On x86_64 any syscall nr with the x32 bit (0x40000000) set -> EPERM, so the x32 ABI cannot bypass the compares.
 #      Needed because the container is seccomp-unconfined (bootstrap.execd.isolation) and untrusted code could otherwise `unshare -U`
@@ -37,9 +37,11 @@ if os.uname().machine not in ("x86_64", "aarch64"):
     raise SystemExit(1)
 # (AUDIT_ARCH, unshare, setns, mount, pivot_root, umount2, clone); the rest are arch-independent.
 ARCHS = ((0xC000003E, 272, 308, 165, 155, 166, 56), (0xC00000B7, 97, 268, 40, 41, 39, 220))
-GENERIC = (428, 429, 430, 431, 432, 433, 442, 467, 425, 426, 427)  # + io_uring_setup/enter/register (libuv falls back)
-# Per-arch EPERM set (parity with Docker's default profile): add_key, request_key, keyctl, perf_event_open, bpf, userfaultfd.
-EXTRA = {0xC000003E: (248, 249, 250, 298, 321, 323), 0xC00000B7: (217, 218, 219, 241, 280, 282)}
+GENERIC = (428, 429, 430, 431, 432, 433, 442, 467, 425, 426, 427, 438)  # + io_uring_setup/enter/register (libuv falls back), pidfd_getfd
+# Per-arch EPERM set (parity with Docker's default profile): add_key, request_key, keyctl, perf_event_open, bpf, userfaultfd;
+# plus the cross-process surface (ptrace, process_vm_readv/writev, kcmp) so a same-uid process outside this sandbox's PID namespace
+# can never be poked even on a host where Yama is off (pidfd_getfd is in GENERIC).
+EXTRA = {0xC000003E: (248, 249, 250, 298, 321, 323, 101, 310, 311, 312), 0xC00000B7: (217, 218, 219, 241, 280, 282, 117, 270, 271, 272)}
 LD, JEQ, JGE, JSET, RET = 0x20, 0x15, 0x35, 0x45, 0x06
 prog, labels = [], {}
 def ins(c, k, jt=0, jf=0):
