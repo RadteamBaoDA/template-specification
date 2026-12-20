@@ -131,8 +131,18 @@ const seedText = (file: string): string => readFileSync(join(SEED_ROOT, "catalog
 const ELIGIBLE = { decision: "eligible", policyValid: true, evidenceSource: "internal_only", reasonCodes: ["SCOPED_INTERNAL_ONLY_ELIGIBLE"] };
 const SUITES = { L0: "PASS", L1: "PASS", L2: "PASS", L3: "UNSUPPORTED_DOMAIN" };
 
-const reproduce = (s: StudyReply) => call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
 let bridgeTurn = 0;
+// A BE-run parent rollout on a dev fixture tagged with the study code that returns the code (the reproduction evidence).
+const parentFailure = async (s: StudyReply) => {
+  const fid = s.devFixtureIds.find((id) => (JSON.parse((db.prepare("SELECT codes FROM achl_fixture WHERE id = ?").get(id) as { codes: string }).codes) as string[]).includes(CODE))!;
+  bridges.push(new ScriptedBridge([turn({ "report.md": `r${bridgeTurn++}\n` })]));
+  pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+  return call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, releaseDigest: s.parentRelease.digest });
+};
+const reproduce = async (s: StudyReply) => {
+  if ((db.prepare("SELECT status FROM achl_study WHERE id = ?").get(s.studyId) as { status: string }).status === "leased") expect((await parentFailure(s)).status).toBe(200);
+  return call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+};
 const rollout = async (s: StudyReply, fid: string, pkg: object) => {
   bridges.push(new ScriptedBridge([turn({ "report.md": `x${bridgeTurn++}\n` })]));
   pushChecker(checkerOut(PASS));
@@ -278,7 +288,7 @@ describe("triggers and studies", () => {
     const s = await startStudy();
     const p = (status: string) => call("patch", `/internal/achl/studies/${s.studyId}`, { status });
     expect((await p("bogus")).status).toBe(400);
-    expect((await p("reproduced")).status).toBe(200);
+    expect((await reproduce(s)).status).toBe(200);
     expect((await p("done")).status).toBe(200);
     expect((await p("done")).status).toBe(200); // idempotent
     expect((await p("failed")).status).toBe(409);
@@ -808,5 +818,62 @@ describe("listener", () => {
         await r.close();
       }
     }
+  });
+});
+
+describe("OW2 integrity: reproduction evidence and holdout aggregation", () => {
+  const reconcile = (s: StudyReply): Item[] => unchanged(s).map((i) => (i.kind === "skill" ? { id: "workbook-reconcile@1", kind: "skill", text: seedText("skill-reconcile.md") } : i));
+  it("4a: the learner cannot claim reproduced without a BE-recorded parent failure carrying the study code", async () => {
+    const s = await startStudy();
+    const p = () => call("patch", `/internal/achl/studies/${s.studyId}`, { status: "reproduced" });
+    expect((await p()).body).toEqual({ error: "reproduction_unverified" });
+    // a parent rollout that passed (code OK) is not a reproduction either
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    expect((await p()).status).toBe(409);
+    // nor is a failure on a holdout fixture that carries the code but ran a candidate arm
+    expect((await parentFailure(s)).status).toBe(200);
+    expect((await p()).status).toBe(200);
+  });
+
+  it("4b: a candidate failure in any attempt is a regression; eligible is refused with server_regression", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    await reproduce(s);
+    const fid = s.holdoutFixtureIds[0]!;
+    const digest = await runHoldouts(s, items);
+    // a second, failing candidate attempt on the same fixture: the latest attempt fails, an earlier one passed
+    bridges.push(new ScriptedBridge([turn({ "report.md": "again\n" })]));
+    pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+    expect((await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, packageDraft: { items, manifest: {} } })).status).toBe(200);
+    const ev = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-r", packageDigest: digest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: fixtureId !== fid })), costs: { usd: 0 },
+    });
+    expect(ev.status).toBe(200);
+    const r = await call("post", "/internal/achl/candidates", { studyId: s.studyId, items, manifest: {}, evaluationId: "eval-r", evidence: ELIGIBLE, suiteResults: SUITES });
+    expect(r.status).toBe(409);
+    expect(r.body).toEqual({ error: "server_regression" });
+  });
+
+  it("4b: an earlier failing attempt cannot be hidden by a later passing one", async () => {
+    const s = await startStudy();
+    const items = reconcile(s);
+    await reproduce(s);
+    const fid = s.holdoutFixtureIds[0]!;
+    expect((await rollout(s, fid, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    bridges.push(new ScriptedBridge([turn({ "report.md": "f\n" })]));
+    pushChecker(checkerOut({ "office.safety": "pass", "office.coverage": "fail" }));
+    const first = await call("post", "/internal/achl/rollouts", { studyId: s.studyId, fixtureId: fid, packageDraft: { items, manifest: {} } });
+    const digest = first.body.packageDigest as string;
+    expect((await rollout(s, fid, { packageDraft: { items, manifest: {} } })).status).toBe(200); // later attempt passes
+    for (const other of s.holdoutFixtureIds.filter((f) => f !== fid)) {
+      await rollout(s, other, { releaseDigest: s.parentRelease.digest });
+      await rollout(s, other, { packageDraft: { items, manifest: {} } });
+    }
+    const ev = await call("post", "/internal/achl/evaluations", {
+      studyId: s.studyId, evaluationId: "eval-h", packageDigest: digest, parentDigest: s.parentRelease.digest, scoreStatus: "UNSUPPORTED_DOMAIN",
+      verdicts: s.holdoutFixtureIds.map((fixtureId) => ({ fixtureId, baseline: true, candidate: fixtureId !== fid })), costs: { usd: 0 },
+    });
+    expect(ev.status).toBe(200);
   });
 });
