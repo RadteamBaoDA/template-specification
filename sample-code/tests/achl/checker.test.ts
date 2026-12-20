@@ -9,7 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
 import { generateVariants } from "../../app/achl/fixtures.js";
 import { CHECK_CODES } from "../../app/achl/templates.js";
-import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox, type SdkFacade, type SdkHandle } from "../../app/sandbox.js";
+import { CHECKER_BUDGET, CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, type CheckerRunInput, type CheckerSandbox } from "../../app/achl/checker.js";
+import type { SdkFacade, SdkHandle } from "../../app/sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const RUN_CHECKS = fileURLToPath(new URL("../../deploy/checker/run-checks.mjs", import.meta.url));

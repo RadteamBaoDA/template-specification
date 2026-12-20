@@ -13,7 +13,8 @@ import { openAchlDb } from "../../app/achl/db.js";
 import { storeUpload } from "../../app/achl/files.js";
 import { judgeRoute } from "../../app/achl/routes-policy.js";
 import { GrantStore } from "../../app/proxy.js";
-import { CHECKER_PROBE_SCRIPT, splitHostPort, type RunSandbox } from "../../app/sandbox.js";
+import { CHECKER_PROBE_SCRIPT } from "../../app/achl/checker.js";
+import { splitHostPort, type RunSandbox } from "../../app/sandbox.js";
 import { zip } from "./zip.js";
 
 const certs = join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), "tests/fixtures/certs");

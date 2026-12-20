@@ -7,7 +7,8 @@
 //   C. the real createCheckerSandbox (isolation on) runs the pinned checks end to end and returns a trusted result.
 import { Sandbox } from "@alibaba-group/opensandbox";
 import { loadSettings, sandboxClientConfig } from "../app/config.js";
-import { CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox, createRealSdk } from "../app/sandbox.js";
+import { CHECKER_PROBE_SCRIPT, NETNS_PREFIX, createCheckerSandbox } from "../app/achl/checker.js";
+import { createRealSdk } from "../app/sandbox.js";
 
 const settings = loadSettings(process.env);
 const cfg = sandboxClientConfig(settings);
