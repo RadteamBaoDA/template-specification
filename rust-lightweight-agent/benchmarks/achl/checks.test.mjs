@@ -811,12 +811,20 @@ test("web.action: <svg/>, closed svg icons and MathML before scripts with < and 
 // (e.g. <repo>/sample-code/web/node_modules/playwright-core, installed by @playwright/test 1.66.1); browsers come from
 // PLAYWRIGHT_BROWSERS_PATH or Playwright's default cache. Without a browser these tests skip, visibly.
 process.env.ACHL_PLAYWRIGHT_CORE ??= path.resolve(import.meta.dirname, "../../../sample-code/web/node_modules/playwright-core");
-const chromiumSkip = (() => {
+// Probed by a real launch: chromium.executablePath() names the full Chromium, while web.load runs the headless shell
+// (the checker image ships only that one).
+const chromiumSkip = await (async () => {
+  let chromium;
   try {
-    const { chromium } = createRequire(import.meta.url)(path.resolve(process.env.ACHL_PLAYWRIGHT_CORE));
-    return fs.existsSync(chromium.executablePath()) ? false : "headless Chromium is not installed (npx playwright-core install chromium-headless-shell)";
+    ({ chromium } = createRequire(import.meta.url)(path.resolve(process.env.ACHL_PLAYWRIGHT_CORE)));
   } catch (e) {
     return "playwright-core not found: set ACHL_PLAYWRIGHT_CORE to its module directory (" + e.code + ")";
+  }
+  try {
+    await (await chromium.launch({ headless: true, args: ["--no-sandbox"] })).close();
+    return false;
+  } catch (e) {
+    return "headless Chromium does not launch (npx playwright-core install chromium-headless-shell): " + String(e?.message ?? e).split("\n")[0];
   }
 })();
 // chrome-headless-shell pids, to prove no browser outlives a verdict (Windows: tasklist CSV; elsewhere: ps)

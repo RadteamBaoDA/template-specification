@@ -16,8 +16,8 @@ RUN=(docker run --rm --user 0 --security-opt seccomp=unconfined --security-opt a
 echo "== code.tests: /a vs /opt/checker =="
 "${RUN[@]}" -v "$MOUNT:/a:ro" --entrypoint sh "$IMAGE" -c 'cmp /a/checks.mjs /opt/checker/checks.mjs && cmp /a/checks-web.mjs /opt/checker/checks-web.mjs && echo identical'
 
-echo "== code.tests: root-gated tests (a skipped root test is a failure) =="
-"${RUN[@]}" -e ACHL_REQUIRE_ROOT_ISO=1 -v "$MOUNT:/a:ro" --entrypoint node "$IMAGE" --test /a/checks.test.mjs
+echo "== checks.test.mjs in the image: root-gated and Chromium-gated tests must run, not skip =="
+"${RUN[@]}" -e ACHL_REQUIRE_ROOT_ISO=1 -e ACHL_REQUIRE_CHROMIUM=1 -e ACHL_PLAYWRIGHT_CORE=/opt/checker/node_modules/playwright-core -e PLAYWRIGHT_BROWSERS_PATH=/opt/checker/browsers -v "$MOUNT:/a:ro" --entrypoint node "$IMAGE" --test /a/checks.test.mjs
 
 echo "== code.tests: run-checks.mjs --netns e2e (pos / neg / forge) =="
 "${RUN[@]}" -i --entrypoint node "$IMAGE" --input-type=module - <<'JS'
