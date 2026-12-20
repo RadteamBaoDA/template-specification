@@ -56,7 +56,7 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | n
 
 const one = <T>(db: DatabaseSync, sql: string, ...p: (string | number)[]): T | undefined => db.prepare(sql).get(...p) as T | undefined;
 
-const pricedRoutes = (db: DatabaseSync, only?: string) =>
+export const pricedRoutes = (db: DatabaseSync, only?: string) =>
   qualifiedRoutes(db).filter((r) => (!only || r.providerId === only) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
 
 /** `only` pins the loop to one provider (--local: the seeded scripted double, never a real route). */
@@ -181,11 +181,11 @@ export async function seedLocal(api: Api, env: NodeJS.ProcessEnv = process.env, 
   };
   const list = await api("GET", "/api/providers");
   must("list providers", list, [200]);
-  let id = (list.json as { id: string; name: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME)?.id;
+  let id = (list.json as { id: string; name: string; baseUrl?: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME && p.baseUrl === url)?.id;
   // Refuse before any write when the operator already has real config: --local must never drive a paid route or overwrite state.
   const routes = await api("GET", "/api/achl/admin/routes");
   must("list routes", routes, [200]);
-  const real = (routes.json as { providerId: string; qualification: string }[]).filter((r) => r.qualification === "live-qualified" && r.providerId !== id);
+  const real = (routes.json as { providerId: string; qualification: string }[]).filter((r) => ["live-qualified", "mocked", "mocked_ok"].includes(r.qualification) && r.providerId !== id);
   if (real.length) throw new Error(`a qualified route other than the scripted provider exists (${real.map((r) => r.providerId).join(", ")}); --local refuses to run next to real config (use a fresh stack: docker compose down -v)`);
   const limitUsd = Number(env.ACHL_LOCAL_BUDGET_USD || 1);
   const budget = await api("GET", "/api/achl/admin/budget");

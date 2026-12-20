@@ -277,7 +277,7 @@ const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
 const ACHL_DIR = "/achl";
 const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
-const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside the root-owned /achl
+const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside /achl (agent-owned, created at image build time)
 const ACHL_PREFIXES = [ACHL_DIR, ACHL_SECRET_DIR, WORKSPACE];
 // The SDK/server read mode as the decimal digits of an octal mode (default 755), not a numeric 0o value.
 

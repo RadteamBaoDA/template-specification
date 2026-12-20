@@ -430,12 +430,20 @@ describe("round 2 hardening", () => {
     const sh = readFileSync(fileURLToPath(new URL("../../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
     const lines = sh.split("\n").filter((l) => !l.startsWith("#"));
     const iCd = lines.findIndex((l) => l === "cd / || exit 1");
-    const iPy = lines.findIndex((l) => l.startsWith("/usr/bin/python3 -I -S -c"));
-    const iUserns = lines.findIndex((l) => l === "echo 0 > /proc/sys/user/max_user_namespaces || exit 1");
+    const iPy = lines.findIndex((l) => l.startsWith("/usr/bin/python3 -I -S - <<"));
+    const iUserns = lines.findIndex((l) => l.includes("libc.prctl(22, 2,")); // PR_SET_SECCOMP, SECCOMP_MODE_FILTER
     const iExec = lines.findIndex((l) => l.startsWith("exec /usr/bin/setpriv "));
     expect(iCd).toBeGreaterThanOrEqual(0);
     expect([iCd, iPy, iUserns, iExec].every((x, i, a) => x >= 0 && (i === 0 || x > a[i - 1]))).toBe(true); // cd, python, userns limit, then the cap drop
     expect(sh).not.toMatch(/^python3 /m);
+    expect(sh).not.toMatch(/^[^#\n]*max_user_namespaces/m); // N-1: no /proc/sys write (read-only under Docker); only comments mention it
+    expect(lines.findIndex((l) => l.includes("libc.prctl(38, 1,"))).toBeLessThan(iUserns); // no_new_privs first
+    expect(sh).toContain("0xC000003E"); // x86_64
+    expect(sh).toContain("0xC00000B7"); // aarch64
+    expect(sh).toContain("0x10000000"); // CLONE_NEWUSER
+    expect(sh).toMatch(/"enosys"/); // clone3 -> ENOSYS
+    expect(sh).toContain("0x80000000"); // unknown arch is killed, not allowed
+    expect(sh).toMatch(/not in \("x86_64", "aarch64"\):\s*raise SystemExit\(1\)/); // fail closed on an unsupported arch
     const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
     expect(m.netnsPrefix(1000)).toEqual(NETNS_PREFIX);
     expect(NETNS_PREFIX.every((a, i) => i === 0 || a === "--" || !a.startsWith("/") || a.startsWith("/usr/bin/") || a.startsWith("/bin/") || a.startsWith("/opt/checker/"))).toBe(true);
@@ -448,6 +456,19 @@ describe("round 2 hardening", () => {
     expect([cmd, ...args].slice(0, 9)).toEqual([...m.netnsPrefix(1001)]);
     expect(args.slice(-3)).toEqual([expect.any(String), expect.stringMatching(/scan\.py$/), "/check/out"]);
     expect(m.scanCommand(false, "/check/out")[0]).not.toContain("setpriv");
+  });
+
+  it("m-3: scanSpawn strips uid/gid only when wrapped (setpriv needs root); unwrapped root keeps the SCAN_UID drop", async () => {
+    const m = await import(new URL("../../deploy/checker/run-checks.mjs", import.meta.url).href);
+    const [wCmd, , wOpts] = m.scanSpawn(true, true, "/tmp/x", "/check/out");
+    expect(wCmd).toBe("/usr/bin/setpriv");
+    expect(wOpts).not.toHaveProperty("uid");
+    expect(wOpts).not.toHaveProperty("gid");
+    expect(wOpts.cwd).toBe("/tmp/x");
+    const [pCmd, , pOpts] = m.scanSpawn(false, true, "/tmp/x", "/check/out");
+    expect(pCmd).not.toContain("setpriv");
+    expect(pOpts).toMatchObject({ uid: m.SCAN_UID, gid: m.SCAN_UID });
+    expect(m.scanSpawn(false, false, "/tmp/x", "/check/out")[2]).not.toHaveProperty("uid");
   });
 
   it("OW4: a reachable execd still fails closed in isolation mode", async () => {

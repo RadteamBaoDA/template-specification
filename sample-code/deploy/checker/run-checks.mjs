@@ -114,6 +114,13 @@ export function scanCommand(wrap, outDir) {
   return [argv[0], argv.slice(1)];
 }
 
+// The spawn triple for the scan. Wrapped: setpriv in the wrapper needs root for --reuid/--clear-groups, so uid/gid are not set on the spawn.
+export function scanSpawn(wrap, root, tmp, outDir) {
+  const { uid, gid, ...opts } = scanSpawnOptions(root, tmp);
+  const [cmd, args] = scanCommand(wrap, outDir);
+  return [cmd, args, wrap ? opts : { ...opts, ...(root ? { uid, gid } : {}) }];
+}
+
 // Scan output is parsed as JSON; spawn error, timeout or non-JSON output all become scan_failed. Runs as SCAN_UID
 // with a private tmp dir; any leftover SCAN_UID process is swept afterwards.
 function runScan(outDir, netns = false) {
@@ -123,9 +130,7 @@ function runScan(outDir, netns = false) {
     if (isRoot) fs.chownSync(tmp, SCAN_UID, SCAN_UID);
     // netns: the scan parses hostile bytes, so it gets the same empty-netns wrapper as the checks (execd unreachable, no caps, no nested userns).
     const wrap = netns && isRoot;
-    const { uid, gid, ...opts } = scanSpawnOptions(isRoot, tmp);
-    const [cmd, args] = scanCommand(wrap, outDir);
-    const r = spawnSync(cmd, args, wrap ? opts : { ...opts, ...(isRoot ? { uid, gid } : {}) });
+    const r = spawnSync(...scanSpawn(wrap, isRoot, tmp, outDir));
     if (r.error || r.status === null) return { status: "scan_failed" };
     const parsed = JSON.parse(r.stdout.trim().split("\n").pop() ?? "");
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) && SCAN_STATUSES.includes(parsed.status) ? parsed : { status: "scan_failed" };

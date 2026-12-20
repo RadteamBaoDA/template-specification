@@ -3,7 +3,7 @@
 // Creates disposable checker sandboxes (killed at the end) and prints one PASS/FAIL line per fact; exit 1 on any FAIL.
 //   A. positive control: execd 127.0.0.1:44772 IS reachable from uid 1000 in the plain checker sandbox.
 //   B. mitigation: the same probe through the empty user+network namespace wrapper reports it blocked (the control listener still works).
-//   D. the wrapper forbids nested user namespaces: `unshare -U true` fails inside it (max_user_namespaces=0), and a planted socket.py in the cwd is not imported.
+//   D. the wrapper forbids nested user namespaces: `unshare -U true` fails inside it (seccomp filter), a planted socket.py in the cwd is not imported, and ordinary threads still start (D3).
 //   C. the real createCheckerSandbox (isolation on) runs the pinned checks end to end and returns a trusted result.
 import { Sandbox } from "@alibaba-group/opensandbox";
 import { loadSettings, sandboxClientConfig } from "../app/config.js";
@@ -48,8 +48,14 @@ await withSandbox({ "bootstrap.execd.isolation": "enable" }, async (h) => {
   // D1: untrusted code inside the wrapper must not be able to create a nested user namespace (positive control: it can outside the wrapper).
   const outside = await h.run(["sh", "-c", "unshare -U true && echo nested_ok"], uid1000, signal);
   report(outside.exitCode === 0 && outside.stdout.includes("nested_ok"), "D0. unshare -U works outside the wrapper (positive control)", `exit=${outside.exitCode} ${outside.stdout.trim()}`);
-  const inside = await h.run([...NETNS_PREFIX, "sh", "-c", "unshare -U true && echo nested_ok"], root, signal);
-  report(inside.exitCode !== 0 && !inside.stdout.includes("nested_ok"), "D1. unshare -U fails inside the wrapper (max_user_namespaces=0)", `exit=${inside.exitCode} ${inside.stdout.trim()}`);
+  // "inside" must be printed: a wrapper that itself exits 1 (e.g. the seccomp install failed) must not count as PASS.
+  const inside = await h.run([...NETNS_PREFIX, "sh", "-c", "echo inside; unshare -U true && echo nested_ok"], root, signal);
+  report(inside.stdout.includes("inside") && inside.exitCode !== 0 && !inside.stdout.includes("nested_ok"), "D1. unshare -U fails inside the wrapper (seccomp filter)", `exit=${inside.exitCode} ${inside.stdout.trim()}`);
+  // D3: the same filter must not break ordinary threads (clone3 -> ENOSYS -> clone fallback).
+  const threads = await h.run([...NETNS_PREFIX, "node", "-e", "const {Worker}=require('node:worker_threads');new Worker('process.exit(0)',{eval:true}).on('exit',c=>{console.log('worker_ok',c);process.exit(c)})"], root, signal);
+  report(threads.exitCode === 0 && threads.stdout.includes("worker_ok"), "D3. a node worker thread still starts inside the wrapper", `exit=${threads.exitCode} ${threads.stdout.trim()}`);
+  const pyThr = await h.run([...NETNS_PREFIX, "/usr/bin/python3", "-c", "import threading;t=threading.Thread(target=lambda:print('thread_ok'));t.start();t.join()"], root, signal);
+  report(pyThr.exitCode === 0 && pyThr.stdout.includes("thread_ok"), "D3b. a python thread still starts inside the wrapper", `exit=${pyThr.exitCode} ${pyThr.stdout.trim()}`);
   // D2: a socket.py planted in the cwd must not run (python -I -S, cwd /). A wrapper that imported it would print PWNED and/or exit non-zero.
   const planted = await h.run(["sh", "-c", "mkdir -p /tmp/plant && echo 'print(\"PWNED\")' > /tmp/plant/socket.py && cd /tmp/plant && " + NETNS_PREFIX.map((a) => `'${a}'`).join(" ") + " echo ran"], root, signal);
   report(planted.exitCode === 0 && !planted.stdout.includes("PWNED") && planted.stdout.includes("ran"), "D2. a planted socket.py in the cwd is not imported by the wrapper", `exit=${planted.exitCode} ${planted.stdout.trim()}`);
