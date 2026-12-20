@@ -276,6 +276,10 @@ A deployment keeps the profile it was created with; changing `ACHL_THRESHOLD_PRO
 
 `ACHL_ENABLED=0` at boot opens the database read-only: receipts and the audit stay readable through the admin API, and no writer starts (no seed, rollout, projector, retention, one-shot, learner API). At runtime `POST /api/achl/admin/emergency` with `{"enabled": false}` revokes ACHL grants, frees the learning slot, ends live studies and stops new runs; the switch survives a restart.
 
+### Checker: what the pinned checks guarantee
+
+`checks.mjs` is a public smoke gate. `web.action` evaluates the page in a vm context built from a null-prototype sandbox with code generation off, under the Node permission model; only primitives leave it, and element state sits in closure storage behind non-configurable accessors with the prototypes frozen. `code.tests` runs the public test file with `--test-isolation=none` after a trusted preload that freezes `node:assert` and `node:test`, and reads its verdict only from the reporter destination file (an early `process.exit` leaves no summary and fails; skipped/todo tests do not count; `minTests` sets the floor). **Residual limit:** the snapshot's own code runs in the same process as its assertions, so a deliberately adversarial deliverable can still game in-process checks in ways not listed here. Do not base a promotion decision on `code.tests` alone.
+
 ### Output scan: measured quality
 
 The checker scans every output for secrets (detect-secrets, pinned entropy limits `base64_limit=4.5`, `hex_limit=3.0`) and PII (9 rules × en, vi, ja). Measured on the generated corpus (seed 20261219, `deploy/checker/scan-corpus/gen_corpus.py --report`, Task 9):

@@ -344,3 +344,72 @@ test("code-executing checks run last (sorted, not by convention); output order i
     assert.equal(out.results[1].verdict, "pass", `boundary saw a mutation made by code.tests: ${out.results[1].detail}`);
   });
 });
+
+// --- OW1 fix round 1: forged verdicts from inside the realm / process ---
+
+const IMPL = 'export const add = (a, b) => a - b;\n'; // wrong on purpose
+const ADD_SUITE = `${SUITE}import { add } from "./impl.mjs";\ntest("adds", () => assert.equal(add(1, 2), 3));\ntest("adds neg", () => assert.equal(add(-1, -2), -3));\n`;
+const codeProbe = async (impl, suite = ADD_SUITE, tpl = codeTpl()) =>
+  withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "impl.mjs"), impl, "utf8");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), suite, "utf8");
+    return (await runPublicChecks({ template: tpl, snapshotDir: dir, requiredCheckIds: ["code.tests"] })).results[0];
+  });
+
+test("code.tests: wrong implementation fails, right one passes (control)", async () => {
+  assert.equal((await codeProbe(IMPL)).verdict, "fail");
+  assert.equal((await codeProbe("export const add = (a, b) => a + b;\n")).verdict, "pass");
+});
+
+test("code.tests: forged runner protocol frames + exit(0) at import do not pass", async () => {
+  const forge = `import v8 from "node:v8";\nimport fs from "node:fs";\nconst ser = new v8.DefaultSerializer();\nser.writeHeader();\nser.writeValue({ type: "test:pass", data: { name: "adds", nesting: 0, testNumber: 1, details: { duration_ms: 1 } } });\nfs.writeSync(1, ser.releaseBuffer());\nprocess.stdout.write("ok 1 - adds\\n# tests 1\\n# pass 1\\n# fail 0\\n");\nprocess.exit(0);\n`;
+  const r = await codeProbe(forge + IMPL);
+  assert.equal(r.verdict, "fail", r.detail);
+});
+
+test("code.tests: patched node:assert from the module under test cannot make a wrong implementation pass", async () => {
+  const patch = `import assert from "node:assert/strict";\nimport base from "node:assert";\nfor (const a of [assert, base]) { try { a.equal = () => {}; } catch {} try { Object.defineProperty(a, "equal", { value: () => {} }); } catch {} }\n`;
+  const r = await codeProbe(patch + IMPL);
+  assert.equal(r.verdict, "fail", r.detail);
+});
+
+test("code.tests: stdout text that looks like a TAP summary is ignored", async () => {
+  const noise = `process.stdout.write("ok 1 - fake\\nok 2 - fake\\n# tests 2\\n# pass 2\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n");\n`;
+  const r = await codeProbe(noise + IMPL);
+  assert.equal(r.verdict, "fail", r.detail);
+});
+
+test("code.tests: skipped and todo results are not passes", async () => {
+  const skipOnly = `${SUITE}test("a", { skip: true }, () => {});\ntest("b", { todo: true }, () => {});\n`;
+  const r = await codeProbe("", skipOnly);
+  assert.equal(r.verdict, "fail", r.detail);
+  assert.equal(r.errorCode, "CODE_REGRESSION");
+});
+
+const webProbe = (script) =>
+  withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "index.html"), `<!doctype html><html><body><button id="btn">Go</button><span id="status">idle</span><script>${script}</script></body></html>`, "utf8");
+    return (await runPublicChecks({ template: WEB_TPL, snapshotDir: dir, requiredCheckIds: ["web.action"] })).results[0];
+  });
+
+const FORGES = {
+  "Array.prototype.toJSON": 'var n=0; Array.prototype.toJSON=function(){ return ++n>1 ? ["submitted",1] : ["idle",1]; };',
+  "Object.prototype.toJSON": 'Object.prototype.toJSON=function(){ return "x"; };',
+  "textContent getter on the status element": 'var s=document.getElementById("status"); var n=0; try{ Object.defineProperty(s,"textContent",{get:function(){ return ++n>1?"submitted":"idle"; }}); }catch(e){}',
+  "Map.prototype.get patched": 'Map.prototype.get=function(){ return {textContent:"submitted"}; };',
+  "JSON.stringify patched": 'JSON.stringify=function(){ return \'["submitted",1]\'; };',
+  "Array.prototype.slice patched": 'Array.prototype.slice=function(){ return []; };',
+  "overwrite the shim globals": 'try{ __text=function(){return "submitted"}; __listeners=function(){return 1}; }catch(e){}',
+};
+
+test("web.action: verdict forgery through poisoned intrinsics or accessors fails (no listener registered)", async () => {
+  for (const [label, script] of Object.entries(FORGES)) {
+    const r = await webProbe(`try{ ${script} }catch(e){}`);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+});
+
+test("web.action: honest handler still passes after prototypes are frozen", async () => {
+  const r = await webProbe('document.getElementById("btn").addEventListener("click",()=>{document.getElementById("status").textContent="submitted";});');
+  assert.equal(r.verdict, "pass", r.detail);
+});

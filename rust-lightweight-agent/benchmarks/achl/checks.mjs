@@ -7,6 +7,7 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,30 +22,55 @@ const DANGEROUS_FORMULA_RE =
 
 // Runs INSIDE the vm context (its source is passed to the child as a string). Everything the page can reach is
 // created here, in the context's own realm, so no outer-realm object (and no outer Function/process) is reachable.
-// Only primitives (strings/numbers) cross the boundary. Intrinsics are captured before page code runs.
+// Only primitives (strings/numbers) cross the boundary. Element text and listeners live in private closure arrays
+// (no Map/JSON/prototype methods are used after page code starts), intrinsics are captured first, the element
+// accessors are non-configurable, and the prototypes the page could poison are frozen before any page script runs.
 function webShim(list) {
-  const stringify = JSON.stringify;
-  const els = new Map();
-  const listeners = new Map();
-  for (const { id, text } of list) {
-    listeners.set(id, []);
-    els.set(id, {
-      id,
-      textContent: text,
-      addEventListener(type, fn) {
-        if (type === "click" && typeof fn === "function") listeners.get(id).push(fn);
+  const S = String;
+  const defProp = Object.defineProperty;
+  const freeze = Object.freeze;
+  const ids = [];
+  const texts = [];
+  const handlers = [];
+  const els = [];
+  const n = list.length;
+  for (let i = 0; i < n; i++) {
+    ids[i] = S(list[i].id);
+    texts[i] = S(list[i].text);
+    handlers[i] = [];
+  }
+  const find = (id) => {
+    for (let i = 0; i < n; i++) if (ids[i] === id) return i;
+    return -1;
+  };
+  for (let i = 0; i < n; i++) {
+    const el = {};
+    defProp(el, "id", { value: ids[i], enumerable: true });
+    defProp(el, "textContent", {
+      get: () => texts[i],
+      set: (v) => {
+        texts[i] = S(v);
+      },
+      enumerable: true,
+    });
+    defProp(el, "addEventListener", {
+      value: (type, fn) => {
+        if (type === "click" && typeof fn === "function") handlers[i][handlers[i].length] = fn;
       },
     });
+    els[i] = freeze(el);
   }
-  const def = (k, v) => Object.defineProperty(globalThis, k, { value: v });
-  def("document", Object.freeze({ getElementById: (id) => els.get(id) ?? null }));
+  const def = (k, v) => defProp(globalThis, k, { value: v });
+  def("document", freeze({ getElementById: (id) => { const i = find(S(id)); return i < 0 ? null : els[i]; } }));
   def("__click", (id) => {
-    for (const fn of listeners.get(id).slice()) fn();
+    const i = find(id);
+    const arr = handlers[i];
+    const len = arr.length;
+    for (let j = 0; j < len; j++) arr[j]();
   });
-  def("__state", (statusId, clickId) => {
-    const t = els.get(statusId)?.textContent;
-    return stringify([typeof t === "string" ? t : null, listeners.get(clickId)?.length ?? 0]);
-  });
+  def("__text", (id) => { const i = find(id); return i < 0 ? null : texts[i]; });
+  def("__listeners", (id) => { const i = find(id); return i < 0 ? -1 : handlers[i].length; });
+  for (const proto of [Object.prototype, Function.prototype, Array.prototype, String.prototype]) freeze(proto);
 }
 
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
@@ -75,24 +101,44 @@ if (scripts.length === 0) done(false, "no script handler present");
 
 // Null-prototype outer sandbox: the page's global has no outer prototype chain. Code generation from strings is off.
 const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
-const state = () => JSON.parse(vm.runInContext("__state(" + JSON.stringify(statusId) + "," + JSON.stringify(clickId) + ")", ctx, { timeout: 1000 }));
+const q = (expr) => vm.runInContext(expr, ctx, { timeout: 1000 });
+const textOf = () => q("__text(" + JSON.stringify(statusId) + ")");
+const listenersOf = () => q("__listeners(" + JSON.stringify(clickId) + ")");
 try {
   vm.runInContext("(" + shimSource + ")(" + JSON.stringify(list) + ")", ctx, { timeout: 1000 });
   for (const code of scripts) vm.runInContext(code, ctx, { timeout: 1000 });
 } catch {
   done(false, "script load error or timeout");
 }
-let [text, clicks] = state();
+let text = textOf();
+let clicks = listenersOf();
+if (typeof text !== "string" || typeof clicks !== "number" || !Number.isInteger(clicks)) done(false, "interaction state unreadable");
 if (text !== initialText) done(false, "status mutated on load without click interaction");
-if (clicks === 0) done(false, "no click listener registered on control");
+if (clicks < 1) done(false, "no click listener registered on control");
 try {
   vm.runInContext("__click(" + JSON.stringify(clickId) + ")", ctx, { timeout: 1000 });
 } catch {
   done(false, "click handler error or timeout");
 }
-[text] = state();
-if (text !== expectedTextAfterClick) done(false, "status did not reach the expected text after click");
+text = textOf();
+if (typeof text !== "string" || text !== expectedTextAfterClick) done(false, "status did not reach the expected text after click");
 done(true, "DOM interaction transitioned to the expected text");
+`;
+
+// Trusted preload for code.tests (passed as a data: URL, never read from the snapshot). Freezes node:assert and
+// node:test (and what hangs off them) before any snapshot module loads, so a snapshot cannot patch assert.equal etc.
+const CODE_TESTS_PRELOAD = `
+const seen = new Set();
+const freeze = (o, depth) => {
+  if ((typeof o !== "object" && typeof o !== "function") || o === null || seen.has(o) || depth > 3) return;
+  seen.add(o);
+  for (const k of Reflect.ownKeys(o)) {
+    const d = Object.getOwnPropertyDescriptor(o, k);
+    if (d && "value" in d) freeze(d.value, depth + 1);
+  }
+  Object.freeze(o);
+};
+for (const name of ["node:assert", "node:assert/strict", "node:test"]) freeze(process.getBuiltinModule(name), 0);
 `;
 
 function isolatedSubprocessEnv() {
@@ -797,39 +843,61 @@ function checkCodeTests(template, snapshotDir) {
       };
     }
   }
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-tap-"));
+  const tapFile = path.join(outDir, "report.tap");
   try {
-    const out = execFileSync(process.execPath, ["--test", "--test-reporter=tap", testFile], {
-      cwd: snapshotDir,
-      env: isolatedSubprocessEnv(),
-      shell: false,
-      timeout: 5000,
-      maxBuffer: 1024 * 1024,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    // Parse the TAP ourselves. Plugin stdout is rendered by node as "# ..." comments, so only the runner emits
-    // "ok"/"not ok" lines. A file whose process ended early (process.exit(0) at import) is reported only as a
-    // file-level entry named after the file; that is never a pass.
-    const base = path.basename(testFile);
+    // --test-isolation=none: the snapshot runs inside the runner process, so process.exit(0) at import or mid-run
+    // kills the reporter before it writes its summary (=> no summary => fail) instead of looking like a file-level
+    // pass. The trusted preload (not from the snapshot) freezes node:assert and node:test before any snapshot module
+    // loads. The verdict is read only from the reporter destination file, never from stdout (which snapshot code
+    // can write to freely).
+    // RESIDUAL (author's call, accepted): code running in the same process can always game in-process assertions
+    // (e.g. a module under test that detects the runner and does its own tampering of other globals). This check is a
+    // public smoke gate, not tamper-proof; no promotion decision may rest on code.tests alone.
+    const preload = "data:text/javascript;base64," + Buffer.from(CODE_TESTS_PRELOAD).toString("base64");
+    try {
+      execFileSync(
+        process.execPath,
+        ["--import", preload, "--test", "--test-isolation=none", "--test-reporter=tap", `--test-reporter-destination=${tapFile}`, testFile],
+        {
+          cwd: snapshotDir,
+          env: isolatedSubprocessEnv(),
+          shell: false,
+          timeout: 5000,
+          maxBuffer: 1024 * 1024,
+          encoding: "utf8",
+          stdio: ["ignore", "ignore", "ignore"],
+        },
+      );
+    } catch {
+      return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test failed" };
+    }
+    let tap = "";
+    try {
+      tap = fs.readFileSync(tapFile, "utf8");
+    } catch {}
     let passed = 0;
     let failed = 0;
-    let fileLevel = false;
-    for (const line of out.split(/\r?\n/)) {
-      const t = /^(\s*)(not )?ok \d+ - (.*)$/.exec(line);
+    const summary = {};
+    for (const line of tap.split(/\r?\n/)) {
+      const sm = /^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$/.exec(line);
+      if (sm) summary[sm[1]] = Number(sm[2]);
+      const t = /^\s*(not )?ok \d+ - (.*)$/.exec(line);
       if (!t) continue;
-      if (t[1] === "" && t[3].split(/[\\/]+/).pop() === base) fileLevel = true;
-      else if (t[2]) failed++;
-      else passed++;
+      if (t[1]) failed++;
+      else if (!/ # (?:SKIP|TODO)\b/i.test(t[2])) passed++;
     }
-    if (fileLevel) {
-      return {
-        verdict: "fail",
-        errorCode: "CODE_TESTS_FILE_LEVEL_ONLY",
-        detail: "test file reported only a file-level result (no subtests ran to completion)",
-      };
+    for (const k of ["tests", "pass", "fail", "cancelled", "skipped", "todo"]) {
+      if (summary[k] === undefined) {
+        return {
+          verdict: "fail",
+          errorCode: "CODE_TESTS_FILE_LEVEL_ONLY",
+          detail: "test run ended without a complete reporter summary (process exited early)",
+        };
+      }
     }
     const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
-    if (failed !== 0 || passed < minTests) {
+    if (failed !== 0 || summary.fail !== 0 || summary.cancelled !== 0 || passed < minTests) {
       return {
         verdict: "fail",
         errorCode: "CODE_REGRESSION",
@@ -837,8 +905,8 @@ function checkCodeTests(template, snapshotDir) {
       };
     }
     return { verdict: "pass", errorCode: null, detail: `isolated public tests passed (${passed} subtests)` };
-  } catch {
-    return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test failed" };
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 }
 
