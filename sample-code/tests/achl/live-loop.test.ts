@@ -2,6 +2,8 @@ import { expect, it } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Settings } from "../../app/config.js";
+import { ProviderStore } from "../../app/store.js";
 import { LOCAL_PROVIDER_NAME, buildSteps, main, pricedRoutes, runSteps, seedLocal, type Step } from "../../scripts/achl-live-loop.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
@@ -37,85 +39,76 @@ it("BLOCKED (exit 2) without opening the DB: no file and no ACHL schema is left 
   }
 });
 
-it("--local seeds provider, priced route, editor role and budget through the operator API, idempotently", async () => {
-  const calls: string[] = [];
-  const api = async (method: string, path: string, body?: unknown) => {
-    calls.push(`${method} ${path} ${JSON.stringify(body ?? null)}`);
-    if (path.endsWith("/routes")) return { status: 200, json: [] };
-    if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
-    if (method === "GET") return { status: 200, json: calls.filter((c) => c.startsWith("POST /api/providers")).length ? [{ id: "p1", name: LOCAL_PROVIDER_NAME, baseUrl: LOCAL_URL }] : [] };
-    if (method === "POST") return { status: 201, json: { id: "p1" } };
-    return { status: 200, json: {} };
-  };
-  const lines: string[] = [];
-  expect(await seedLocal(api, {} as NodeJS.ProcessEnv, (l) => lines.push(l))).toBe("p1");
-  expect(calls[3]).toContain(`"name":"${LOCAL_PROVIDER_NAME}"`);
-  expect(calls.slice(4)).toEqual([
-    'PUT /api/achl/admin/routes/p1 {"qualified":true,"inputUsdPerMtok":3,"outputUsdPerMtok":15}',
-    'PUT /api/achl/admin/roles/editor {"providerId":"p1"}',
-    'PUT /api/achl/admin/budget {"limitUsd":1}',
-  ]);
-  expect(lines).toHaveLength(4);
-  // second run: the provider exists, so it is reused and not created again
-  const again = calls.length;
-  await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined);
-  expect(calls.slice(again).some((c) => c.startsWith("POST"))).toBe(false);
+const seedSettings = (dir: string): Settings => ({
+  operatorToken: "o".repeat(40), masterKey: Buffer.alloc(32, 1), dbPath: join(dir, "app.sqlite"), allowedBaseUrls: [], trustedLocalUrls: [LOCAL_URL], proxyHost: "127.0.0.1", proxyPort: 0, mgmtPort: 0, mgmtProbeExtra: [],
+  openSandboxDomain: "127.0.0.1:8080", openSandboxProtocol: "http", sandboxImage: "img", proxyPublicUrl: "http://host.docker.internal:8788/v1", achlEnabled: true, learnerPort: 0, learnerToken: null,
+  thresholdProfile: "local", achlImage: "achl-img", checkerImage: "chk", dataDir: dir,
 });
+function seedDb() {
+  const dir = mkdtempSync(join(tmpdir(), "achl-live-"));
+  const settings = seedSettings(dir);
+  new ProviderStore(settings.dbPath, settings.masterKey, settings).close(); // the app creates its providers table first
+  const db = openAchlDb(settings.dbPath);
+  seedAchl(db, fileURLToPath(new URL("../../achl-seed/", import.meta.url)));
+  return { dir, settings, db };
+}
+const count = (db: ReturnType<typeof seedDb>["db"], sql: string) => (db.prepare(sql).get() as { n: number }).n;
 
-it("--local reuses a provider whose stored base URL differs only by normalisation (trailing slash, host case)", async () => {
-  const calls: string[] = [];
-  const api = async (method: string, path: string, body?: unknown) => {
-    calls.push(`${method} ${path} ${JSON.stringify(body ?? null)}`);
-    if (path.endsWith("/routes")) return { status: 200, json: [] };
-    if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
-    if (method === "GET") return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME, baseUrl: "http://127.0.0.1:8799/v1" }] };
-    return { status: 200, json: {} };
-  };
-  const env = { ACHL_LOCAL_PROVIDER_URL: "HTTP://127.0.0.1:8799/v1/" } as NodeJS.ProcessEnv;
-  expect(await seedLocal(api, env, () => undefined)).toBe("p1");
-  expect(calls.some((c) => c.startsWith("POST /api/providers"))).toBe(false);
-});
-
-it("I-5: --local refuses with zero writes next to a real qualified route or a different budget", async () => {
-  const run = async (routes: unknown[], budget: number | null) => {
-    const writes: string[] = [];
-    const api = async (method: string, path: string) => {
-      if (method !== "GET") writes.push(`${method} ${path}`);
-      if (path.endsWith("/routes")) return { status: 200, json: routes };
-      if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: budget } };
-      return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME, baseUrl: LOCAL_URL }] };
-    };
-    return { err: await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined).then(() => null, (e: Error) => e.message), writes };
-  };
-  const real = await run([{ providerId: "real", qualification: "live-qualified" }], null);
-  expect(real.err).toMatch(/qualified route other than the scripted provider/);
-  expect(real.writes).toEqual([]);
-  const budget = await run([{ providerId: "p1", qualification: "live-qualified" }], 25);
-  expect(budget.err).toMatch(/already set/);
-  expect(budget.writes).toEqual([]);
-  expect((await run([{ providerId: "p1", qualification: "live-qualified" }], 1)).err).toBeNull(); // own route and same budget: idempotent re-run
-});
-
-it("m-2: mocked/mocked_ok routes of another provider also refuse --local; a same-named provider at another URL is not the double", async () => {
-  const run = async (routes: unknown[], baseUrl = LOCAL_URL) => {
-    const writes: string[] = [];
-    const api = async (method: string, path: string) => {
-      if (method !== "GET") writes.push(`${method} ${path}`);
-      if (path.endsWith("/routes")) return { status: 200, json: routes };
-      if (path.endsWith("/budget")) return { status: 200, json: { limitUsd: null } };
-      return { status: 200, json: [{ id: "p1", name: LOCAL_PROVIDER_NAME, baseUrl }] };
-    };
-    return { err: await seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined).then(() => null, (e: Error) => e.message), writes };
-  };
-  for (const q of ["mocked", "mocked_ok"]) {
-    const r = await run([{ providerId: "real", qualification: q }]);
-    expect(r.err).toMatch(/qualified route other than the scripted provider/);
-    expect(r.writes).toEqual([]);
+it("--local seeds the scripted provider as an env model: priced qualified route, editor role, budget; idempotent", () => {
+  const { dir, settings, db } = seedDb();
+  try {
+    const lines: string[] = [];
+    const id = seedLocal(db, settings, (l) => lines.push(l));
+    expect(lines).toEqual(["env model scripted (local) seeded"]);
+    expect(db.prepare("SELECT name, base_url, env_managed FROM providers WHERE id = ?").get(id)).toMatchObject({ name: LOCAL_PROVIDER_NAME, base_url: LOCAL_URL, env_managed: 1 });
+    expect(pricedRoutes(db).map((r) => r.providerId)).toEqual([id]);
+    expect(db.prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE provider_id = ?").get(id)).toMatchObject({ i: 3, o: 15 });
+    expect(db.prepare("SELECT provider_id FROM achl_model_role WHERE role = 'editor'").get()).toMatchObject({ provider_id: id });
+    expect(db.prepare("SELECT ceiling_micro AS c FROM achl_budget WHERE kind = 'study'").get()).toMatchObject({ c: 1_000_000 });
+    const before = count(db, "SELECT COUNT(*) AS n FROM achl_audit");
+    expect(seedLocal(db, settings, () => undefined)).toBe(id);
+    expect(count(db, "SELECT COUNT(*) AS n FROM providers")).toBe(1);
+    expect(count(db, "SELECT COUNT(*) AS n FROM achl_audit")).toBe(before);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
-  // a real provider that merely carries the double's name has a different baseUrl: its qualified route is another provider's
-  const imposter = await run([{ providerId: "p1", qualification: "live-qualified" }], "https://api.example.com/v1");
-  expect(imposter.err).toMatch(/qualified route other than the scripted provider/);
-  expect(imposter.writes).toEqual([]);
+});
+
+it("I-5: --local refuses with zero writes next to a real qualified route (mocked too) or a different budget", () => {
+  for (const q of ["live-qualified", "mocked", "mocked_ok"]) {
+    const { dir, settings, db } = seedDb();
+    try {
+      db.prepare("INSERT INTO providers(id, name, base_url, model) VALUES ('real', 'real', 'https://api.example.com/v1', 'm')").run();
+      db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', 'real', 1, '[]', 0, 'remote', 1, ?)").run(q);
+      expect(() => seedLocal(db, settings, () => undefined)).toThrow(/qualified route other than the scripted provider/);
+      expect(count(db, "SELECT COUNT(*) AS n FROM providers")).toBe(1);
+      expect(count(db, "SELECT COUNT(*) AS n FROM achl_budget")).toBe(0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const { dir, settings, db } = seedDb();
+  try {
+    db.prepare("INSERT INTO achl_budget(scope, kind, ceiling_micro) VALUES ('local', 'study', 25000000)").run();
+    expect(() => seedLocal(db, settings, () => undefined)).toThrow(/already set/);
+    expect(count(db, "SELECT COUNT(*) AS n FROM providers")).toBe(0);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("--local refuses a same-named provider that is not env-managed", () => {
+  const { dir, settings, db } = seedDb();
+  try {
+    db.prepare("INSERT INTO providers(id, name, base_url, model, env_managed) VALUES ('x', 'scripted', 'https://api.example.com/v1', 'm', 0)").run();
+    expect(() => seedLocal(db, settings, () => undefined)).toThrow(/not env-managed/);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function liveDb() {
@@ -165,11 +158,6 @@ it("m-3: buildSteps(only) pins the loop: a priced route of another provider is n
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-it("--local reports a refused call instead of continuing", async () => {
-  const api = async (method: string, path = "") => (method === "GET" ? { status: 200, json: path.endsWith("/budget") ? { limitUsd: null } : [] } : { status: 400, json: { error: "url_not_allowed" } });
-  await expect(seedLocal(api, {} as NodeJS.ProcessEnv, () => undefined)).rejects.toThrow(/AGENT_TRUSTED_LOCAL_URLS/);
 });
 
 it("N-9b: a qualified route without a price is BLOCKED on Q-1 (exit 2) and names the price", async () => {
