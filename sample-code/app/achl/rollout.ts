@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { nowMs, tx } from "./db.js";
-import { TOKEN_EDGES } from "./projector.js";
+import { HIST_BINS, TOKEN_EDGES, normalizeHist } from "./projector.js";
 import { GENERAL_CELL, RELEASE_SCOPE, audit, casDeployment, getRelease, restorable, servableContent, setReleaseStatus } from "./releases.js";
 
 // The runtime emergency switch (admin API) is persisted here; while set, nothing in this module writes.
@@ -16,8 +16,8 @@ const QUALITY_DECLINE = 0.03;
 const RATIO_LIMIT = 1.1;
 const HOUR = 3_600_000;
 export const TICK_MS = 60_000;
-// Representative token count per histogram bin; the open last bin is taken as 128 000.
-const BIN_TOKENS = [...TOKEN_EDGES, 128_000];
+// Representative token count per histogram bin (its upper bound); the open last bin is taken as the last edge.
+const BIN_TOKENS = [...TOKEN_EDGES, TOKEN_EDGES[TOKEN_EDGES.length - 1]!];
 
 export interface StageInput {
   hoursAtStage: number;
@@ -112,8 +112,8 @@ interface ArmSignal {
 // Live signals from the day buckets of the stage window. Buckets are day-granular, so the window starts at its UTC day
 // (runs from earlier that day are included: an accepted approximation). Only user-origin traffic counts: eval and sweep
 // runs of the stable release must not stand in for contemporaneous user traffic.
-// tokenRatio is the ratio of mean tokens per usage-known run (bucket sums). p95 stays histogram-based: the bins are
-// 1k/4k/16k/64k/128k, so p95Ratio only moves when the p95 bin changes (open point: finer bins).
+// tokenRatio is the ratio of mean tokens per usage-known run (bucket sums). p95 stays histogram-based: bins are geometric
+// (x1.05, 64..256k tokens), so p95Ratio resolves finer than the 1.1 gate; a legacy 5-bin row counts at its coarse upper bound.
 function bucketSignals(
   db: DatabaseSync, cell: string, cand: string, stable: string | null, sinceMs: number, completed: { candidate: number; stable: number },
 ): { p95Ratio: number; tokenRatio: number; missingCheckDelta: number; monitoringMissing: boolean } {
@@ -132,14 +132,14 @@ function bucketSignals(
     histogram: string | null;
   }[];
   const arm = (digest: string | null): ArmSignal => {
-    const a: ArmSignal = { hist: new Array<number>(BIN_TOKENS.length).fill(0), known: 0, sum: 0, missing: 0, runs: 0 };
+    const a: ArmSignal = { hist: new Array<number>(HIST_BINS).fill(0), known: 0, sum: 0, missing: 0, runs: 0 };
     for (const r of rows) {
       if (r.release_digest !== digest) continue;
       a.runs += r.runs;
       if (r.code === "CHECK_UNAVAILABLE") a.missing += r.runs;
       a.known += r.usage_known_runs;
       a.sum += r.sum_value;
-      if (r.histogram) (JSON.parse(r.histogram) as number[]).forEach((v, i) => (a.hist[i] = (a.hist[i] ?? 0) + v));
+      if (r.histogram) normalizeHist(JSON.parse(r.histogram) as number[]).forEach((v, i) => (a.hist[i] = (a.hist[i] ?? 0) + v));
     }
     return a;
   };

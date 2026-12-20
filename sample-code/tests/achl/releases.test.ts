@@ -21,8 +21,10 @@ import {
   registerCell,
   revokeItem,
   ACHL_POLICY,
-  ACHL_PROFILE,
   seedBaselineReleases,
+  qualifiedRoutes,
+  cellSolver,
+  getCellIdentity,
   seedCellIdentity,
   setReleaseStatus,
   storeFragment,
@@ -491,7 +493,7 @@ describe("storeFragment", () => {
 });
 
 describe("seed baseline releases", () => {
-  const ENV = { image: loadSettings({ AGENT_OPERATOR_TOKEN: "t".repeat(32), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64") } as NodeJS.ProcessEnv).achlImage };
+  const ENV = { image: loadSettings({ AGENT_OPERATOR_TOKEN: "t".repeat(32), AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64") } as NodeJS.ProcessEnv).achlImage, profile: "prov-1/m1@1" };
   const templates = (JSON.parse(readFileSync(join(SEED_ROOT, "templates.json"), "utf8")) as { templates: Template[] }).templates;
 
   it("seed tool lists and limits: narrowed within the template ceiling, only Rust-accepted tools", () => {
@@ -536,13 +538,36 @@ describe("seed baseline releases", () => {
     seedBaselineReleases(db, tmp(), ENV, SEED_ROOT);
     expect(ENV.image).toBe("agent-sample-achl:local");
     for (const t of templates) {
-      const key = cellKey({ scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: ACHL_PROFILE, image: ENV.image, policy: ACHL_POLICY });
+      const key = cellKey({ scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: ENV.profile, image: ENV.image, policy: ACHL_POLICY });
       expect(resolveRelease(db, key, "run-1")).toMatchObject({ arm: "stable" });
       const rel = getRelease(db, (resolveRelease(db, key, "run-1") as { digest: string }).digest)!;
-      expect(rel.manifest).toMatchObject({ image: ENV.image, profile: ACHL_PROFILE, policy: ACHL_POLICY });
+      expect(rel.manifest).toMatchObject({ image: ENV.image, profile: ENV.profile, policy: ACHL_POLICY });
     }
-    const other = { image: "achl-image:1" };
+    const other = { image: "achl-image:1", profile: ENV.profile };
     expect(cellKey(seedCellIdentity(templates[0], other))).not.toBe(cellKey(seedCellIdentity(templates[0], ENV)));
+  });
+
+  it("without an explicit profile every qualified route seeds its own cells; with none nothing is seeded", () => {
+    const db = openDb();
+    seedAchl(db, SEED_ROOT);
+    db.exec("CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, base_url TEXT, model TEXT NOT NULL, created_at INTEGER)");
+    db.prepare("INSERT INTO providers(id, name, base_url, model, created_at) VALUES ('pa', 'a', 'http://x', 'ma', 0), ('pb', 'b', 'http://x', 'mb', 0)").run();
+    const cells = () => (db.prepare("SELECT COUNT(*) AS n FROM achl_deployment").get() as { n: number }).n;
+    seedBaselineReleases(db, tmp(), { image: ENV.image }, SEED_ROOT);
+    expect(cells()).toBe(0);
+    const route = db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, ?, '[]', 0, 'local', 1, ?)");
+    route.run("pa", 1, "live-qualified");
+    route.run("pb", 1, "live-qualified");
+    route.run("pb", 2, "unqualified"); // latest revision of pb is not qualified
+    seedBaselineReleases(db, tmp(), { image: ENV.image }, SEED_ROOT);
+    expect(cells()).toBe(templates.length);
+    expect(qualifiedRoutes(db).map((r) => r.profile)).toEqual(["pa/ma@1"]);
+    route.run("pb", 3, "live-qualified");
+    seedBaselineReleases(db, tmp(), { image: ENV.image }, SEED_ROOT);
+    expect(cells()).toBe(templates.length * 2);
+    const ident = getCellIdentity(db, cellKey(seedCellIdentity(templates[0], { image: ENV.image, profile: "pb/mb@3" })))!;
+    expect(cellSolver(db, cellKey(ident))).toBe("pb");
+    expect(cellSolver(db, cellKey({ ...ident, profile: "pb/mb@2" }))).toBeNull();
   });
 
   it("an approved alternative-skill / narrowed-tools arm built from the seed diffs as R0/R1", () => {

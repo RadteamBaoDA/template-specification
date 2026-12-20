@@ -14,7 +14,7 @@ import { storeUpload } from "../../app/achl/files.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { recordFeedback } from "../../app/achl/feedback.js";
 import { NAMES_NOT_CHECKED, OneShot } from "../../app/achl/oneshot.js";
-import { ACHL_POLICY, ACHL_PROFILE, cellKey, casDeployment, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { ACHL_POLICY, cellKey, routeProfile, casDeployment, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { readTar } from "../../app/achl/tarpack.js";
 import { loadTemplate } from "../../app/achl/suggest.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -57,9 +57,9 @@ function setup(): H {
   const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   const db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage });
   const provider = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY });
   db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(provider.id);
+  seedBaselineReleases(db, dir, { image: settings.achlImage });
   const hub = new EventHub(store, 60_000);
   const grants = new GrantStore();
   const sandbox = fakeSandbox();
@@ -130,7 +130,7 @@ describe("OneShot user run", () => {
     expect(paths).not.toContain("/achl/env.json");
     expect(paths).toEqual(expect.arrayContaining(["/achl/package/manifest.json", "/achl/assignment.json", "/workspace/in/ledger.csv"]));
     const asg = JSON.parse(String(h.sandbox.provisioned[0]!.files.find((f) => f.path === "/achl/assignment.json")!.data));
-    expect(asg.route).toMatchObject({ profileId: ACHL_PROFILE, policy: ACHL_POLICY, scopedGrantEnv: "ACHL_GRANT" });
+    expect(asg.route).toMatchObject({ profileId: routeProfile(h.providerId, "m1", 1), policy: ACHL_POLICY, scopedGrantEnv: "ACHL_GRANT" });
     expect(asg.image).toBe("agent-sample-achl:local");
     expect(asg.limits).toMatchObject({ maxRepairs: 1, maxDelegates: 0 });
     expect(bridge.launched?.mode).toBe("achl");
@@ -238,7 +238,7 @@ describe("OneShot user run", () => {
 
   const moveRelease = (times: number) => {
     const t = loadTemplate(h.db, "jobbench_professional")!;
-    const cell = cellKey(seedCellIdentity(t, { image: h.settings.achlImage }));
+    const cell = cellKey(seedCellIdentity(t, { image: h.settings.achlImage, profile: routeProfile(h.providerId, "m1", 1) }));
     let moved = 0;
     h.sandbox.onProvision = () => {
       if (moved >= times) return;

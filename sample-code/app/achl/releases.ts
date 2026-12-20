@@ -611,21 +611,47 @@ export const SEED_LIMITS: Record<Family, { turns: number; repairs: 0 | 1; delega
   workbuddy_code: { turns: 30, repairs: 1, delegates: 0, toolCalls: 100 },
 };
 
-// Author's call: solver profile id and policy rev. No runtime source exists yet (the RouteBinding is built at launch,
-// Rust checks route.profileId == manifest.profile and route.policy == manifest.policy), so these two constants are the
-// single pair the seed and the launch-time route binding must both use. The image always comes from Settings.achlImage.
-export const ACHL_PROFILE = "production";
+// Author's call: policy rev. The solver profile is no constant: it is `<providerId>/<modelId>@<routeRevision>` of a
+// qualified achl_route (SPEC-ACHL-001 §465), and the same string is manifest.profile and the launch RouteBinding.profileId
+// (Rust: route.profile_id == manifest.profile). The image always comes from Settings.achlImage.
 export const ACHL_POLICY = "default-policy";
+
+export const routeProfile = (providerId: string, model: string, revision: number | string): string => `${providerId}/${model}@${revision}`;
+
+export interface QualifiedRoute {
+  providerId: string;
+  revision: number;
+  profile: string;
+}
+
+/** Latest-revision routes that are qualified, with the provider's current model. No qualified route = nothing to learn on. */
+export function qualifiedRoutes(db: DatabaseSync): QualifiedRoute[] {
+  const rows = db
+    .prepare(
+      `SELECT r.provider_id, r.route_revision, p.model FROM achl_route r JOIN providers p ON p.id = r.provider_id
+        WHERE r.scope = ? AND r.qualification IN ('live-qualified', 'mocked', 'mocked_ok')
+          AND r.route_revision = (SELECT MAX(route_revision) FROM achl_route WHERE scope = r.scope AND provider_id = r.provider_id)
+        ORDER BY r.provider_id`,
+    )
+    .all(RELEASE_SCOPE) as { provider_id: string; route_revision: number; model: string }[];
+  return rows.map((r) => ({ providerId: r.provider_id, revision: r.route_revision, profile: routeProfile(r.provider_id, r.model, r.route_revision) }));
+}
+
+/** The solver of a cell = the provider whose qualified latest route is the cell's pinned profile; null when the route was un-qualified, revised or its model changed. */
+export function cellSolver(db: DatabaseSync, cell: string): string | null {
+  const ident = getCellIdentity(db, cell);
+  return (ident && qualifiedRoutes(db).find((r) => r.profile === ident.profile)?.providerId) ?? null;
+}
 
 export interface SeedEnv {
   image: string; // Settings.achlImage
-  profile?: string;
+  profile?: string; // seed this profile only; omitted = every qualified route
   policy?: string;
   thresholdProfile?: string; // only used when a deployment row is first created
 }
 
-export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">, env: SeedEnv): CellIdentity {
-  return { scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: env.profile ?? ACHL_PROFILE, image: env.image, policy: env.policy ?? ACHL_POLICY };
+export function seedCellIdentity(t: Pick<Template, "family" | "revision" | "language">, env: SeedEnv & { profile: string }): CellIdentity {
+  return { scope: RELEASE_SCOPE, family: t.family, templateRevision: t.revision, language: t.language, profile: env.profile, image: env.image, policy: env.policy ?? ACHL_POLICY };
 }
 
 const DEFAULT_SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
@@ -644,8 +670,9 @@ export function seedBaselineReleases(db: DatabaseSync, dataDir: string, env: See
     storeFragment(dataDir, buf);
     texts.set(e.ref, buf.toString("utf8"));
   }
-  for (const t of doc.templates) {
-    const ident = seedCellIdentity(t, env);
+  const profiles = env.profile ? [env.profile] : qualifiedRoutes(db).map((r) => r.profile);
+  for (const profile of profiles) for (const t of doc.templates) {
+    const ident = seedCellIdentity(t, { ...env, profile });
     const cell = cellKey(ident);
     registerCell(db, cell, ident);
     const prompt = SEED_CATALOG.find((e) => e.family === t.family && e.kind === "prompt")!;

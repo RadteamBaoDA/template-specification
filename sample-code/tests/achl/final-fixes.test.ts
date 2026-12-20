@@ -11,7 +11,7 @@ import { ProviderStore } from "../../app/store.js";
 import { openAchlDb } from "../../app/achl/db.js";
 import { seedAchl } from "../../app/achl/fixtures.js";
 import { charge } from "../../app/achl/budget.js";
-import { cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { achlPolicy } from "../../app/achl/routes-policy.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -38,10 +38,11 @@ beforeEach(() => {
   store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
   providerId = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY }).id;
+  const profile = routeProfile(providerId, "m1", 1);
+  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local", profile });
   const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage }));
+  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage, profile }));
   app = createApp(settings, store, { staticDir: false, achl: { db, start: async () => undefined } });
 });
 afterEach(() => {
@@ -72,6 +73,27 @@ describe("A-I3 / B-I4: qualify, price and reconcile without SQL", () => {
     expect(achlPolicy(db)(grant, { model: "m1" })).toEqual({ ok: true });
     await put(`/routes/${providerId}`, { qualified: false });
     expect(achlPolicy(db)(grant, { model: "m1" })).toMatchObject({ ok: false, code: "route_not_qualified" });
+  });
+
+  it("N-5: omitted fields merge, term changes open a new revision, a qualification toggle edits in place, several providers qualify, bad input is 422", async () => {
+    const rows = () => db.prepare("SELECT route_revision AS r, qualification AS q FROM achl_route WHERE provider_id = ? ORDER BY r").all(providerId);
+    const first = await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2, capabilities: ["json_object"], region: "eu", localOnly: true });
+    expect(first.body).toMatchObject({ routeRevision: 1, profile: `${providerId}/m1@1` });
+    const toggle = await put(`/routes/${providerId}`, { qualified: false });
+    expect(toggle.body).toMatchObject({ routeRevision: 1 }); // toggle: in place, nothing else reset
+    const list = (await request(app).get("/api/achl/admin/routes").set(AUTH)).body as Record<string, unknown>[];
+    expect(list[0]).toMatchObject({ capabilities: ["json_object"], region: "eu", localOnly: true, inputUsdPerMtok: 1, outputUsdPerMtok: 2, qualification: "unqualified" });
+    const price = await put(`/routes/${providerId}`, { qualified: true, inputUsdPerMtok: 3 }); // price change: new revision, other fields merged
+    expect(price.body).toMatchObject({ routeRevision: 2, profile: `${providerId}/m1@2` });
+    expect(((await request(app).get("/api/achl/admin/routes").set(AUTH)).body as Record<string, unknown>[])[0]).toMatchObject({ routeRevision: 2, capabilities: ["json_object"], region: "eu", localOnly: true, inputUsdPerMtok: 3, outputUsdPerMtok: 2 });
+    expect(rows()).toEqual([{ r: 1, q: "unqualified" }, { r: 2, q: "live-qualified" }]);
+    const cells = (profile: string) => (db.prepare("SELECT COUNT(*) AS n FROM achl_meta WHERE key LIKE 'cell:%' AND value LIKE ?").get(`%"profile":"${profile}"%`) as { n: number }).n;
+    expect(cells(`${providerId}/m1@2`)).toBeGreaterThan(0); // the new profile has its own cells
+    const other = store.create({ name: "q", baseUrl: ALLOWED_URL, model: "m2", apiKey: SYNTHETIC_KEY }).id;
+    expect((await put(`/routes/${other}`, { qualified: true, inputUsdPerMtok: 1, outputUsdPerMtok: 1 })).status).toBe(200); // a second solver is allowed
+    expect(cells(`${other}/m2@1`)).toBeGreaterThan(0);
+    expect((await put(`/routes/${providerId}`, { qualified: false, inputUsdPerMtok: -1 })).status).toBe(422); // invalid price, even unqualified
+    expect((await put(`/routes/${providerId}`, { qualified: false, capabilities: Array.from({ length: 33 }, () => "x") })).status).toBe(422);
   });
 
   it("a priced route lets a study charge; an unknown charge is listed and POST /studies/:id/reconcile clears it", async () => {

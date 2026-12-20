@@ -14,10 +14,30 @@ export const EXCLUDED_CODES: ReadonlySet<string> = new Set([
   "UNKNOWN",
 ]);
 
-// Fixed histogram edges over total tokens (inclusive upper bounds); the last bin is open-ended.
-export const TOKEN_EDGES = [1_000, 4_000, 16_000, 64_000] as const;
+// Geometric histogram over total tokens: edge i = 64 * 1.05^i (inclusive upper bound) up to 256k, the last bin is
+// open-ended. Adjacent bins are 5 % apart, finer than the 1.1 p95 gate. Counts only (AR-1).
+export const TOKEN_EDGES: readonly number[] = Array.from({ length: Math.ceil(Math.log(4096) / Math.log(1.05)) + 1 }, (_, i) => 64 * 1.05 ** i);
+export const HIST_BINS = TOKEN_EDGES.length + 1;
+const LEGACY_EDGES = [1_000, 4_000, 16_000, 64_000]; // rows written before the geometric bins have 5 counts
 
 export type BucketOutcome = "verified" | "failed" | "excluded";
+
+/** Bin index of a token count. */
+export function binOf(tokens: number): number {
+  const i = TOKEN_EDGES.findIndex((edge) => tokens <= edge);
+  return i === -1 ? TOKEN_EDGES.length : i;
+}
+
+/** A stored histogram as HIST_BINS counts. A legacy 5-bin row is coarse: each count moves to the bin of its upper bound. */
+export function normalizeHist(h: number[]): number[] {
+  if (h.length === HIST_BINS) return h;
+  const out = new Array<number>(HIST_BINS).fill(0);
+  h.forEach((n, i) => {
+    const j = i < LEGACY_EDGES.length ? binOf(LEGACY_EDGES[i]!) : HIST_BINS - 1;
+    out[j] = (out[j] ?? 0) + n;
+  });
+  return out;
+}
 
 // Maps a receipt to bucket enums only. Any code outside the fixed sets is recorded as UNKNOWN (AR-1: no free text).
 export function classify(outcome: string, code: string | null): { outcome: BucketOutcome; code: string } {
@@ -27,11 +47,6 @@ export function classify(outcome: string, code: string | null): { outcome: Bucke
     return { outcome: outcome === "incomplete" || outcome === "failed" ? "failed" : "excluded", code };
   }
   return { outcome: "excluded", code: code !== null && EXCLUDED_CODES.has(code) ? code : "UNKNOWN" };
-}
-
-function binOf(tokens: number): number {
-  const i = TOKEN_EDGES.findIndex((edge) => tokens <= edge);
-  return i === -1 ? TOKEN_EDGES.length : i;
 }
 
 interface ProjectRow {
@@ -80,7 +95,7 @@ export function projectOutboxRow(db: DatabaseSync, id: number): number {
       "SELECT histogram FROM achl_bucket WHERE scope = ? AND cell = ? AND release_digest = ? AND cohort = ? AND origin = ? AND day = ? AND code = ? AND outcome = ?",
     )
     .get(...key) as { histogram: string | null } | undefined;
-  const hist: number[] = cur?.histogram ? (JSON.parse(cur.histogram) as number[]) : new Array<number>(TOKEN_EDGES.length + 1).fill(0);
+  const hist = cur?.histogram ? normalizeHist(JSON.parse(cur.histogram) as number[]) : new Array<number>(HIST_BINS).fill(0);
   if (tokens !== null) hist[binOf(tokens)] = (hist[binOf(tokens)] ?? 0) + 1;
 
   db.prepare(

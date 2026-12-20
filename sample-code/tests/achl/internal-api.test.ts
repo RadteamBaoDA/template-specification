@@ -18,7 +18,7 @@ import { createInternalApi } from "../../app/achl/internal-api.js";
 import { acquire, cancelHolder, release, SLOT_LEASE_MS } from "../../app/achl/learning-slot.js";
 import { setRole } from "../../app/achl/model-roles.js";
 import { OneShot } from "../../app/achl/oneshot.js";
-import { casDeployment, cellKey, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
+import { casDeployment, cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from "../../app/achl/releases.js";
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { readTar } from "../../app/achl/tarpack.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
@@ -72,11 +72,11 @@ beforeEach(() => {
   store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
   db = openAchlDb(settings.dbPath);
   seedAchl(db, SEED_ROOT);
-  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" });
   providerId = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY }).id;
   db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+  seedBaselineReleases(db, dir, { image: settings.achlImage, thresholdProfile: "local" }); // every qualified route's cells
   const tpl = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage }));
+  cell = cellKey(seedCellIdentity(tpl, { image: settings.achlImage, profile: routeProfile(providerId, "m1", 1) }));
   sandbox = fakeSandbox();
   grants = new GrantStore();
   wireGrantUsage(db, grants);
@@ -641,24 +641,23 @@ describe("review round 1: evaluation binding, gates, atomic decisions", () => {
     // a new deployment row is seeded from the settings
     const fresh = openAchlDb(join(dir, "fresh.sqlite"));
     seedAchl(fresh, SEED_ROOT);
-    seedBaselineReleases(fresh, join(dir, "fresh-data"), { image: settings.achlImage, thresholdProfile: "local" });
+    seedBaselineReleases(fresh, join(dir, "fresh-data"), { image: settings.achlImage, thresholdProfile: "local", profile: routeProfile(providerId, "m1", 1) });
     expect((fresh.prepare("SELECT threshold_profile AS p FROM achl_deployment WHERE cell = ?").get(cell) as { p: string }).p).toBe("local");
     fresh.close();
   });
 
-  it("I-5: the solver is the one qualified route, otherwise 412 solver_unpinned", async () => {
+  it("I-5: the solver is the cell's pinned profile; several qualified providers are fine, an un-qualified or revised route pins nothing", async () => {
     const s = await startStudy();
     const other = store.create({ name: "q", baseUrl: ALLOWED_URL, model: "m2", apiKey: SYNTHETIC_KEY }).id;
     db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(other);
-    const two = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
-    expect(two.status).toBe(412);
-    expect(two.body).toEqual({ error: "solver_unpinned" });
-    expect(sandbox.created).toHaveLength(0);
-    db.prepare("DELETE FROM achl_route WHERE provider_id = ?").run(other);
-    db.prepare("UPDATE achl_route SET qualification = 'unqualified'").run();
-    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).body).toEqual({ error: "solver_unpinned" });
-    db.prepare("UPDATE achl_route SET qualification = 'live-qualified'").run();
-    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200);
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(200); // a second solver does not unpin this cell
+    db.prepare("UPDATE achl_route SET qualification = 'unqualified' WHERE provider_id = ?").run(providerId);
+    const gone = await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest });
+    expect(gone.status).toBe(412);
+    expect(gone.body).toEqual({ error: "solver_unpinned" });
+    db.prepare("UPDATE achl_route SET qualification = 'live-qualified' WHERE provider_id = ?").run(providerId);
+    db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 2, '[]', 0, 'local', 1, 'live-qualified')").run(providerId);
+    expect((await rollout(s, s.devFixtureIds[0]!, { releaseDigest: s.parentRelease.digest })).status).toBe(412); // revised route: the cell's profile is the old revision
   });
 
   it("B: the budget is re-checked inside the slot, so a request queued behind the one that spent it never runs", async () => {
