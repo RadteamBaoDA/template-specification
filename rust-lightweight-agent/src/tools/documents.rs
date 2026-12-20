@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 const EXPANDED_LIMIT: u64 = 32 * 1024 * 1024;
 const PDF_LIMIT_MSG: &str = "PDF exceeds expanded size limit";
 
-const PDF_UNSUPPORTED_MSG: &str = "Unsupported PDF encoding (encrypted, multi-filter or non-Flate streams are refused)";
+const PDF_UNSUPPORTED_MSG: &str =
+    "Unsupported PDF encoding (encrypted, multi-filter or non-Flate streams are refused)";
 const PDF_DECODE_MSG: &str = "PDF could not be parsed";
 
 // The lopdf load filter is a plain fn pointer, so the per-load budget lives in statics. `PDF_LOAD` serialises loads
@@ -34,7 +35,8 @@ fn pdf_has_encrypt_name(data: &[u8]) -> bool {
         let mut name = Vec::new();
         while j < data.len() && !b" \t\r\n\0\x0c()<>[]{}/%".contains(&data[j]) && name.len() < 16 {
             if data[j] == b'#' && j + 2 < data.len() {
-                if let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&data[j + 1..j + 3]), 16) {
+                if let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&data[j + 1..j + 3]), 16)
+                {
                     name.push(v);
                     j += 3;
                     continue;
@@ -53,14 +55,19 @@ fn pdf_has_encrypt_name(data: &[u8]) -> bool {
 
 /// lopdf load filter: every stream is decoded here through a bounded decoder (before lopdf's own unbounded one
 /// runs, including for object streams) and rewritten without `/Filter`. Anything unexpected sets PDF_REJECT.
-fn pdf_filter(id: (u32, u16), obj: &mut pdf_extract::Object) -> Option<((u32, u16), pdf_extract::Object)> {
+fn pdf_filter(
+    id: (u32, u16),
+    obj: &mut pdf_extract::Object,
+) -> Option<((u32, u16), pdf_extract::Object)> {
     use pdf_extract::Object;
     use std::sync::atomic::Ordering::SeqCst;
     if let Object::Stream(s) = obj {
         let flate = match s.dict.get(b"Filter") {
             Err(_) => None,
             Ok(Object::Name(n)) if n == b"FlateDecode" => Some(()),
-            Ok(Object::Array(a)) if matches!(a.as_slice(), [Object::Name(n)] if n == b"FlateDecode") => Some(()),
+            Ok(Object::Array(a)) if matches!(a.as_slice(), [Object::Name(n)] if n == b"FlateDecode") => {
+                Some(())
+            }
             Ok(_) => {
                 PDF_REJECT.store(2, SeqCst);
                 return None;
@@ -114,7 +121,13 @@ fn pdf_load_bounded(data: &[u8], cap: u64) -> Result<pdf_extract::Document, Stri
     let _guard = PDF_LOAD.lock().unwrap_or_else(|e| e.into_inner());
     PDF_BUDGET.store(cap, SeqCst);
     PDF_REJECT.store(0, SeqCst);
-    let doc = Document::load_mem_with_options(data, LoadOptions { filter: Some(pdf_filter), ..Default::default() });
+    let doc = Document::load_mem_with_options(
+        data,
+        LoadOptions {
+            filter: Some(pdf_filter),
+            ..Default::default()
+        },
+    );
     match PDF_REJECT.load(SeqCst) {
         0 => {}
         1 => return Err(PDF_LIMIT_MSG.into()),
@@ -140,12 +153,27 @@ fn pdf_load_bounded(data: &[u8], cap: u64) -> Result<pdf_extract::Document, Stri
 
 fn pdf_text(data: &[u8], cap: u64) -> Result<String, String> {
     let doc = pdf_load_bounded(data, cap)?;
-    let mut text = String::new();
-    pdf_extract::output_doc(&doc, &mut pdf_extract::PlainTextOutput::new(&mut text)).map_err(err)?;
-    if text.len() as u64 > cap {
+    let pages = doc.get_pages();
+    if pages.len() > 512 {
         return Err(PDF_LIMIT_MSG.into());
     }
-    Ok(text)
+    let mut result = vec![];
+    let mut bytes = 0;
+    for page in pages.keys() {
+        let mut text = String::new();
+        pdf_extract::output_doc_page(
+            &doc,
+            &mut pdf_extract::PlainTextOutput::new(&mut text),
+            *page,
+        )
+        .map_err(err)?;
+        bytes += text.len() as u64;
+        if bytes > cap {
+            return Err(PDF_LIMIT_MSG.into());
+        }
+        result.push(text);
+    }
+    serde_json::to_string(&result).map_err(err)
 }
 
 // lopdf inflates /Type /XRef streams itself before any load hook and Form XObjects can multiply output per draw, so
@@ -157,11 +185,20 @@ const CHILD_MAGIC: &[u8] = b"ACHL-PDF-OK\n";
 /// Hidden entry point (`<exe> __pdf-extract-child`): PDF on stdin, magic line + text on stdout, error on stderr.
 pub fn pdf_child_main() -> std::process::ExitCode {
     let mut data = Vec::new();
-    let r = io::stdin().take(MAX_PDF_INPUT).read_to_end(&mut data).map_err(err).and_then(|_| pdf_text(&data, EXPANDED_LIMIT));
+    let r = io::stdin()
+        .take(MAX_PDF_INPUT)
+        .read_to_end(&mut data)
+        .map_err(err)
+        .and_then(|_| pdf_text(&data, EXPANDED_LIMIT));
     match r {
         Ok(text) => {
             let mut out = io::stdout().lock();
-            if out.write_all(CHILD_MAGIC).and_then(|_| out.write_all(text.as_bytes())).and_then(|_| out.flush()).is_ok() {
+            if out
+                .write_all(CHILD_MAGIC)
+                .and_then(|_| out.write_all(text.as_bytes()))
+                .and_then(|_| out.flush())
+                .is_ok()
+            {
                 return std::process::ExitCode::SUCCESS;
             }
             std::process::ExitCode::from(3)
@@ -249,7 +286,9 @@ fn run_bounded(
         }
     };
     let out = out_t.join().unwrap_or_default();
-    let msg = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).trim().to_string();
+    let msg = String::from_utf8_lossy(&err_t.join().unwrap_or_default())
+        .trim()
+        .to_string();
     if over.load(SeqCst) {
         return Err(PDF_LIMIT_MSG.into());
     }
@@ -260,7 +299,9 @@ fn run_bounded(
             "PDF extraction was terminated (resource limit exceeded or crashed)".into()
         });
     }
-    let text = out.strip_prefix(CHILD_MAGIC).ok_or("PDF extractor returned invalid output")?;
+    let text = out
+        .strip_prefix(CHILD_MAGIC)
+        .ok_or("PDF extractor returned invalid output")?;
     String::from_utf8(text.to_vec()).map_err(|_| "PDF extractor returned invalid output".into())
 }
 
@@ -283,8 +324,15 @@ fn pdf_text_sandboxed(data: &[u8], cancel: &CancellationToken) -> Result<String,
     unsafe {
         cmd.pre_exec(|| {
             let set = |res, v: u64| {
-                let l = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
-                if libc::setrlimit(res, &l) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+                let l = libc::rlimit {
+                    rlim_cur: v as libc::rlim_t,
+                    rlim_max: v as libc::rlim_t,
+                };
+                if libc::setrlimit(res, &l) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
             };
             #[cfg(any(target_os = "linux", target_os = "android"))]
             set(libc::RLIMIT_AS, CHILD_AS_BYTES)?;
@@ -301,7 +349,7 @@ fn pdf_text_sandboxed(data: &[u8], _cancel: &CancellationToken) -> Result<String
     pdf_text(data, EXPANDED_LIMIT)
 }
 
-fn xlsx_read(
+pub(crate) fn xlsx_read(
     data: &[u8],
     sheet: Option<&str>,
     cancel: &CancellationToken,
@@ -345,7 +393,28 @@ fn xlsx_read(
         }
         cells.push(json!({"row":u64::from(r)+1,"column":u64::from(c)+1,"value":value}));
     }
-    Ok(json!({"sheet":name,"sheets":sheets,"cells":cells}))
+    drop(reader);
+    let metadata=book.sheets_metadata().iter().map(|sheet|json!({"name":sheet.name,"hidden":sheet.visible!=calamine::SheetVisible::Visible})).collect::<Vec<_>>();
+    let mut reader = book.worksheet_cells_reader(name).map_err(err)?;
+    let mut formulas = vec![];
+    while let Some(cell) = reader.next_formula().map_err(err)? {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let formula = cell.get_value();
+        if formula.is_empty() {
+            continue;
+        }
+        size += formula.len();
+        if size > 65536 || formulas.len() >= 1500 {
+            return Err("Formula limit exceeded".into());
+        }
+        let (r, c) = cell.get_position();
+        formulas.push(json!({"row":u64::from(r)+1,"column":u64::from(c)+1,"formula":formula}));
+    }
+    Ok(
+        json!({"sheet":name,"sheets":sheets,"sheetsMetadata":metadata,"cells":cells,"formulas":formulas}),
+    )
 }
 
 fn xlsx_write(rows: &[Value]) -> Result<Vec<u8>, String> {
@@ -367,6 +436,99 @@ fn xlsx_write(rows: &[Value]) -> Result<Vec<u8>, String> {
         }
     }
     book.save_to_buffer().map_err(err)
+}
+
+fn docx_read(data: &[u8], cancel: &CancellationToken) -> Result<Value, String> {
+    use quick_xml::{Reader, events::Event};
+    let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(err)?;
+    if zip.len() > 1024 {
+        return Err("Too many archive entries".into());
+    }
+    let mut xml = String::new();
+    zip.by_name("word/document.xml")
+        .map_err(err)?
+        .take(EXPANDED_LIMIT + 1)
+        .read_to_string(&mut xml)
+        .map_err(err)?;
+    if xml.len() as u64 > EXPANDED_LIMIT {
+        return Err("DOCX exceeds size limit".into());
+    }
+    let mut reader = Reader::from_str(&xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut rows = vec![];
+    let mut text = String::new();
+    let mut in_text = false;
+    let (mut table, mut row, mut column, mut depth, mut total) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut inside_table = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        match reader.read_event().map_err(err)? {
+            Event::Start(e) => {
+                depth += 1;
+                if depth > 128 {
+                    return Err("DOCX nesting limit".into());
+                }
+                match e.local_name().as_ref() {
+                    "tbl" if inside_table => return Err("Nested tables unsupported".into()),
+                    "tbl" => {
+                        table += 1;
+                        inside_table = true;
+                        row = 0;
+                    }
+                    "tr" => {
+                        row += 1;
+                        column = 0;
+                    }
+                    "tc" => column += 1,
+                    "t" => in_text = true,
+                    "tab" => text.push('\t'),
+                    "br" => text.push('\n'),
+                    "del" | "ins" | "altChunk" => {
+                        return Err("Unresolved Word revisions or embedded content".into());
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(e) => {
+                depth = depth.checked_sub(1).ok_or("Unbalanced XML")?;
+                match e.local_name().as_ref() {
+                    "t" => in_text = false,
+                    "tbl" => inside_table = false,
+                    "p" => {
+                        total += text.len();
+                        if total > 65536 || rows.len() >= 1500 {
+                            return Err("DOCX output limit".into());
+                        }
+                        let mut item = json!({"paragraph":rows.len()+1,"text":text});
+                        if inside_table {
+                            item["table"] = json!(table);
+                            item["row"] = json!(row);
+                            item["column"] = json!(column);
+                        }
+                        rows.push(item);
+                        text.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(e) if in_text => text.push_str(&e),
+            Event::CData(e) if in_text => text.push_str(&*e),
+            Event::GeneralRef(e) if in_text => {
+                let escaped = format!("&{};", &*e);
+                text.push_str(&quick_xml::escape::unescape(&escaped).map_err(err)?);
+            }
+            Event::DocType(_) => return Err("DTD not supported".into()),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if depth != 0 || rows.is_empty() {
+        return Err("Incomplete or empty DOCX".into());
+    }
+    Ok(json!({"paragraphs":rows}))
 }
 
 fn docx_write(paragraphs: &[Value]) -> Result<Vec<u8>, String> {
@@ -417,12 +579,26 @@ pub(super) fn execute(
     }
     match name {
         "pdf_extract" => {
-            let text = pdf_text_sandboxed(&load(ws, path)?, cancel)?;
+            let encoded = pdf_text_sandboxed(&load(ws, path)?, cancel)?;
+            let parts: Vec<String> = serde_json::from_str(&encoded).map_err(err)?;
+            let text = parts.join("\n");
+            let mut start = 0;
+            let pages = parts
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let end = start + s.len();
+                    let page = json!({"page":i+1,"startByte":start,"endByte":end});
+                    start = end + 1;
+                    page
+                })
+                .collect::<Vec<_>>();
             if text.trim().is_empty() {
                 return Err("No embedded PDF text found".into());
             }
-            Ok(json!({"text":text}))
+            Ok(json!({"text":text,"pages":pages}))
         }
+        "docx_read" => docx_read(&load(ws, path)?, cancel),
         "xlsx_read" => xlsx_read(&load(ws, path)?, args["sheet"].as_str(), cancel),
         "xlsx_write" | "docx_write" => {
             let target = ws.resolve_for_write(path)?;
@@ -451,7 +627,13 @@ mod tests {
 
     /// Hand-assembled PDF (correct xref) so stream layout quirks stay under test control.
     /// `contents` lists the object ids of /Contents (repeats allowed); `stream` is the raw object-4 body.
-    fn pdf(dict_extra: &str, ws_after_stream: &str, data: &[u8], contents: &str, trailer_extra: &str) -> Vec<u8> {
+    fn pdf(
+        dict_extra: &str,
+        ws_after_stream: &str,
+        data: &[u8],
+        contents: &str,
+        trailer_extra: &str,
+    ) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offs = vec![];
         let mut obj = |out: &mut Vec<u8>, body: Vec<u8>| {
@@ -461,19 +643,38 @@ mod tests {
             out.extend_from_slice(b"\nendobj\n");
         };
         obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-        obj(&mut out, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
-        obj(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [{contents}] >>").into_bytes());
-        let mut body = format!("<< /Length {} {dict_extra} >>\nstream{ws_after_stream}\n", data.len()).into_bytes();
+        obj(
+            &mut out,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        );
+        obj(
+            &mut out,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [{contents}] >>"
+            )
+            .into_bytes(),
+        );
+        let mut body = format!(
+            "<< /Length {} {dict_extra} >>\nstream{ws_after_stream}\n",
+            data.len()
+        )
+        .into_bytes();
         body.extend_from_slice(data);
         body.extend_from_slice(b"\nendstream");
         obj(&mut out, body);
         let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes(),
+        );
         for o in &offs {
             out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
         }
         out.extend_from_slice(
-            format!("trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n", offs.len() + 1).as_bytes(),
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n",
+                offs.len() + 1
+            )
+            .as_bytes(),
         );
         out
     }
@@ -492,7 +693,13 @@ mod tests {
 
     #[test]
     fn small_flate_pdf_loads() {
-        let ok = pdf(F, "", &flate(b"BT ET", flate2::Compression::best()), "4 0 R", "");
+        let ok = pdf(
+            F,
+            "",
+            &flate(b"BT ET", flate2::Compression::best()),
+            "4 0 R",
+            "",
+        );
         let doc = pdf_load_bounded(&ok, CAP).unwrap();
         // Rewritten: decoded content, no /Filter left for pdf-extract to inflate.
         let s = doc.get_object((4, 0)).unwrap().as_stream().unwrap();
@@ -527,7 +734,13 @@ mod tests {
         // Stored (level 0) blocks keep the literal text in the data; total decoded size is past the cap.
         let mut raw = b"endstream".to_vec();
         raw.extend(vec![b'a'; 200 * 1024]);
-        let b = pdf(F, "", &flate(&raw, flate2::Compression::none()), "4 0 R", "");
+        let b = pdf(
+            F,
+            "",
+            &flate(&raw, flate2::Compression::none()),
+            "4 0 R",
+            "",
+        );
         assert_eq!(pdf_text(&b, CAP).unwrap_err(), PDF_LIMIT_MSG);
     }
 
@@ -541,7 +754,11 @@ mod tests {
 
     #[test]
     fn ascii85_lzw_and_filter_chains_are_refused() {
-        for f in ["/Filter [/ASCII85Decode /FlateDecode]", "/Filter /LZWDecode", "/Filter [/FlateDecode /FlateDecode]"] {
+        for f in [
+            "/Filter [/ASCII85Decode /FlateDecode]",
+            "/Filter /LZWDecode",
+            "/Filter [/FlateDecode /FlateDecode]",
+        ] {
             let e = pdf_text(&pdf(f, "", b"x~>", "4 0 R", ""), CAP).unwrap_err();
             assert_eq!(e, PDF_UNSUPPORTED_MSG, "{f}");
         }
@@ -549,7 +766,11 @@ mod tests {
 
     #[test]
     fn encrypted_pdfs_are_refused_even_with_escaped_names() {
-        for t in ["/Encrypt 9 0 R", "/Encr#79pt 9 0 R", "/#45ncrypt << /Filter /Standard >>"] {
+        for t in [
+            "/Encrypt 9 0 R",
+            "/Encr#79pt 9 0 R",
+            "/#45ncrypt << /Filter /Standard >>",
+        ] {
             let e = pdf_text(&pdf("", "", b"x", "4 0 R", t), CAP).unwrap_err();
             assert_eq!(e, PDF_UNSUPPORTED_MSG, "{t}");
         }
@@ -567,10 +788,18 @@ mod tests {
     fn child_output_over_cap_is_killed() {
         let w = std::time::Duration::from_secs(10);
         let c = CancellationToken::new();
-        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; yes | head -c 5000000"), b"x", 1000, w, &c).unwrap_err();
+        let e = run_bounded(
+            sh("printf 'ACHL-PDF-OK\\n'; yes | head -c 5000000"),
+            b"x",
+            1000,
+            w,
+            &c,
+        )
+        .unwrap_err();
         assert_eq!(e, PDF_LIMIT_MSG);
         // Endless producer: must be killed, not drained.
-        let e = run_bounded(sh("printf 'ACHL-PDF-OK\\n'; exec yes"), b"x", 1000, w, &c).unwrap_err();
+        let e =
+            run_bounded(sh("printf 'ACHL-PDF-OK\\n'; exec yes"), b"x", 1000, w, &c).unwrap_err();
         assert_eq!(e, PDF_LIMIT_MSG);
     }
 
@@ -579,12 +808,34 @@ mod tests {
     fn child_ok_failure_timeout_and_bad_magic() {
         let w = std::time::Duration::from_secs(10);
         let c = CancellationToken::new();
-        assert_eq!(run_bounded(sh("printf 'ACHL-PDF-OK\\nhello'"), b"x", 1000, w, &c).unwrap(), "hello");
-        assert_eq!(run_bounded(sh("echo nope >&2; exit 1"), b"x", 1000, w, &c).unwrap_err(), "nope");
-        assert!(run_bounded(sh("printf 'ACHL-PDF-OK\\npartial'; kill -9 $$"), b"x", 1000, w, &c).is_err());
+        assert_eq!(
+            run_bounded(sh("printf 'ACHL-PDF-OK\\nhello'"), b"x", 1000, w, &c).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            run_bounded(sh("echo nope >&2; exit 1"), b"x", 1000, w, &c).unwrap_err(),
+            "nope"
+        );
+        assert!(
+            run_bounded(
+                sh("printf 'ACHL-PDF-OK\\npartial'; kill -9 $$"),
+                b"x",
+                1000,
+                w,
+                &c
+            )
+            .is_err()
+        );
         assert!(run_bounded(sh("printf garbage"), b"x", 1000, w, &c).is_err());
         let t = std::time::Instant::now();
-        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_millis(300), &c).unwrap_err();
+        let e = run_bounded(
+            sh("sleep 30"),
+            b"x",
+            1000,
+            std::time::Duration::from_millis(300),
+            &c,
+        )
+        .unwrap_err();
         assert!(e.contains("timed out") && t.elapsed().as_secs() < 5);
     }
 
@@ -598,11 +849,25 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_secs(30), &c).unwrap_err();
+        let e = run_bounded(
+            sh("sleep 30"),
+            b"x",
+            1000,
+            std::time::Duration::from_secs(30),
+            &c,
+        )
+        .unwrap_err();
         assert_eq!(e, "Operation aborted");
         assert!(t.elapsed().as_secs() < 2);
         // Already cancelled: no child is spawned at all.
-        let e = run_bounded(sh("sleep 30"), b"x", 1000, std::time::Duration::from_secs(30), &c).unwrap_err();
+        let e = run_bounded(
+            sh("sleep 30"),
+            b"x",
+            1000,
+            std::time::Duration::from_secs(30),
+            &c,
+        )
+        .unwrap_err();
         assert_eq!(e, "Operation aborted");
     }
 }

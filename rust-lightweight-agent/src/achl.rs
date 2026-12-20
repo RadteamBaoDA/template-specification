@@ -687,7 +687,7 @@ pub(crate) fn validate_relative_path(raw: &str) -> Result<String, LaunchError> {
     Ok(parts.join("/"))
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -710,7 +710,10 @@ fn reject_reparse_or_symlink(path: &Path) -> Result<(), LaunchError> {
     Ok(())
 }
 
-fn walk_and_check_no_links(root: &Path, posix_rel: &str) -> Result<PathBuf, LaunchError> {
+pub(crate) fn walk_and_check_no_links(
+    root: &Path,
+    posix_rel: &str,
+) -> Result<PathBuf, LaunchError> {
     let mut cur = root.to_path_buf();
     for part in posix_rel.split('/') {
         cur.push(part);

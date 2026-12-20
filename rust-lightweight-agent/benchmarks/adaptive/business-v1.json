@@ -1,0 +1,326 @@
+{
+  "schema": 1,
+  "revision": "business-v1",
+  "workflows": {
+    "professional": {
+      "signals": [
+        "net revenue"
+      ],
+      "workflow": "Read sales.csv. Exclude cancelled transactions. Return JSON with net equal to amount less refund.",
+      "tools": [
+        "read"
+      ],
+      "required": [
+        "read"
+      ],
+      "lessons": [],
+      "response": "json_object",
+      "verificationPlan": {
+        "version": 1,
+        "operations": [
+          {
+            "id": "valid",
+            "op": "filter_ne",
+            "args": [
+              "@source.sales.csv",
+              "status",
+              "cancelled"
+            ]
+          },
+          {
+            "id": "gross",
+            "op": "sum",
+            "args": [
+              "$valid",
+              "amount"
+            ]
+          },
+          {
+            "id": "refund",
+            "op": "sum",
+            "args": [
+              "$valid",
+              "refund"
+            ]
+          },
+          {
+            "id": "net",
+            "op": "subtract",
+            "args": [
+              "$gross",
+              "$refund"
+            ]
+          }
+        ],
+        "assertions": [
+          {
+            "id": "total",
+            "op": "eq",
+            "args": [
+              "@answer.net",
+              "$net"
+            ]
+          }
+        ]
+      }
+    },
+    "legal": {
+      "signals": [
+        "notice period"
+      ],
+      "workflow": "Read contract.json and amendment.json as arrays of scoped versions. Return notice and clause ID as of 2026-03-01.",
+      "tools": [
+        "read"
+      ],
+      "required": [
+        "read"
+      ],
+      "lessons": [],
+      "response": "json_object",
+      "verificationPlan": {
+        "version": 1,
+        "operations": [
+          {
+            "id": "versions",
+            "op": "concat",
+            "args": [
+              "@source.contract.json",
+              "@source.amendment.json"
+            ]
+          },
+          {
+            "id": "current",
+            "op": "effective_at",
+            "args": [
+              "$versions",
+              "2026-03-01"
+            ]
+          },
+          {
+            "id": "notice",
+            "op": "get",
+            "args": [
+              "$current",
+              "value"
+            ]
+          },
+          {
+            "id": "clause",
+            "op": "get",
+            "args": [
+              "$current",
+              "id"
+            ]
+          }
+        ],
+        "assertions": [
+          {
+            "id": "value",
+            "op": "eq",
+            "args": [
+              "@answer.notice",
+              "$notice"
+            ]
+          },
+          {
+            "id": "citation",
+            "op": "eq",
+            "args": [
+              "@answer.clause",
+              "$clause"
+            ]
+          }
+        ]
+      }
+    },
+    "office": {
+      "signals": [
+        "worksheet totals"
+      ],
+      "workflow": "Read rows.csv exported from all worksheets. Return JSON total for detail rows only and the number of distinct sheets.",
+      "tools": [
+        "read"
+      ],
+      "required": [
+        "read"
+      ],
+      "lessons": [],
+      "response": "json_object",
+      "verificationPlan": {
+        "version": 1,
+        "operations": [
+          {
+            "id": "sheets",
+            "op": "column",
+            "args": [
+              "@source.rows.csv",
+              "sheet"
+            ]
+          },
+          {
+            "id": "names",
+            "op": "distinct",
+            "args": [
+              "$sheets"
+            ]
+          },
+          {
+            "id": "count",
+            "op": "count",
+            "args": [
+              "$names"
+            ]
+          },
+          {
+            "id": "detail",
+            "op": "filter_eq",
+            "args": [
+              "@source.rows.csv",
+              "kind",
+              "detail"
+            ]
+          },
+          {
+            "id": "total",
+            "op": "sum",
+            "args": [
+              "$detail",
+              "amount"
+            ]
+          }
+        ],
+        "assertions": [
+          {
+            "id": "sheets_covered",
+            "op": "eq",
+            "args": [
+              "@answer.sheets",
+              "$count"
+            ]
+          },
+          {
+            "id": "sum",
+            "op": "eq",
+            "args": [
+              "@answer.total",
+              "$total"
+            ]
+          }
+        ]
+      }
+    },
+    "web": {
+      "signals": [
+        "cart change"
+      ],
+      "workflow": "Read before.json and after.json. Return the signed change in cart quantity as JSON change.",
+      "tools": [
+        "read"
+      ],
+      "required": [
+        "read"
+      ],
+      "lessons": [],
+      "response": "json_object",
+      "verificationPlan": {
+        "version": 1,
+        "operations": [
+          {
+            "id": "before",
+            "op": "get",
+            "args": [
+              "@source.before.json",
+              "quantity"
+            ]
+          },
+          {
+            "id": "after",
+            "op": "get",
+            "args": [
+              "@source.after.json",
+              "quantity"
+            ]
+          },
+          {
+            "id": "delta",
+            "op": "subtract",
+            "args": [
+              "$after",
+              "$before"
+            ]
+          }
+        ],
+        "assertions": [
+          {
+            "id": "change",
+            "op": "eq",
+            "args": [
+              "@answer.change",
+              "$delta"
+            ]
+          }
+        ]
+      }
+    },
+    "code": {
+      "signals": [
+        "test summary"
+      ],
+      "workflow": "Read results.json. Return number of tests and failures from reported statuses.",
+      "tools": [
+        "read"
+      ],
+      "required": [
+        "read"
+      ],
+      "lessons": [],
+      "response": "json_object",
+      "verificationPlan": {
+        "version": 1,
+        "operations": [
+          {
+            "id": "tests",
+            "op": "count",
+            "args": [
+              "@source.results.json"
+            ]
+          },
+          {
+            "id": "failed",
+            "op": "filter_eq",
+            "args": [
+              "@source.results.json",
+              "status",
+              "failed"
+            ]
+          },
+          {
+            "id": "failures",
+            "op": "count",
+            "args": [
+              "$failed"
+            ]
+          }
+        ],
+        "assertions": [
+          {
+            "id": "tests_run",
+            "op": "eq",
+            "args": [
+              "@answer.tests",
+              "$tests"
+            ]
+          },
+          {
+            "id": "failures_reported",
+            "op": "eq",
+            "args": [
+              "@answer.failures",
+              "$failures"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

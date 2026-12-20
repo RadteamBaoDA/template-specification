@@ -3549,7 +3549,7 @@ fn semantic_turn(text: &str) -> Vec<Value> {
 async fn adaptive_semantic_pipeline_rechecks_a_targeted_repair() {
     let tmp = TempDir::new("semantic-review");
     let mut cfg = semantic_config(
-        "--task-analysis hybrid --semantic-verification required --max-analysis-calls 1 --max-verification-calls 2 --max-repair-attempts 1",
+        "--task-analysis hybrid --semantic-verification required --max-analysis-calls 1 --max-verification-calls 2 --max-repair-attempts 1 --reviewer-model critic",
     );
     cfg.cwd = tmp.path.clone();
     let proposal = json!({"primaryDomain":"legal","secondaryDomains":["office"],"intent":"verify","complexity":"high","inputs":["xlsx"],"deliverables":[],"requiredCapabilities":["calculator"],"verification":["numeric","coverage"]});
@@ -3577,6 +3577,8 @@ async fn adaptive_semantic_pipeline_rechecks_a_targeted_repair() {
         .unwrap()
         .unwrap();
     assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3]["model"], "critic");
+    assert_eq!(requests[0]["model"], "mock");
     for i in [0, 2, 3] {
         assert!(requests[i]["tools"].as_array().is_none_or(Vec::is_empty));
     }
@@ -3593,6 +3595,7 @@ async fn adaptive_semantic_pipeline_rechecks_a_targeted_repair() {
     assert_eq!(m["semantic"]["verificationCalls"], 1);
     assert_eq!(m["semantic"]["semanticVerified"], true);
     assert_eq!(m["semantic"]["supported"], 1);
+    assert_eq!(m["semantic"]["learningEligible"], false);
     assert_eq!(m["requests"], 4);
     assert_eq!(m["repairs"], 1);
     assert!(!m.to_string().contains("27.3"));
@@ -3624,23 +3627,35 @@ async fn adaptive_semantic_required_rejects_unresolved_claims() {
 
 #[tokio::test]
 async fn adaptive_semantic_invalid_proposal_falls_back_without_grant() {
-    let tmp=TempDir::new("semantic-fallback");
-    let mut cfg=semantic_config("--task-analysis hybrid --semantic-verification off");
-    cfg.cwd=tmp.path.clone();
-    let proposal=json!({"primaryDomain":"code","secondaryDomains":[],"intent":"modify","complexity":"high","inputs":[],"deliverables":[],"requiredCapabilities":["bash"],"verification":[]});
-    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&proposal.to_string()),done_turn()]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    let (tx,mut events)=mpsc::unbounded_channel();
-    h.prompt("Please help me with this decision",&mut provider,Some(tx),CancellationToken::new()).await.unwrap();
-    let requests=rx.await.unwrap();
+    let tmp = TempDir::new("semantic-fallback");
+    let mut cfg = semantic_config("--task-analysis hybrid --semantic-verification off");
+    cfg.cwd = tmp.path.clone();
+    let proposal = json!({"primaryDomain":"code","secondaryDomains":[],"intent":"modify","complexity":"high","inputs":[],"deliverables":[],"requiredCapabilities":["bash"],"verification":[]});
+    let (url, rx) =
+        start_mock_openai_server(vec![semantic_turn(&proposal.to_string()), done_turn()]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    h.prompt(
+        "Please help me with this decision",
+        &mut provider,
+        Some(tx),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = rx.await.unwrap();
     assert!(requests[1].to_string().contains("family=general"));
     assert!(!requests[1]["tools"].to_string().contains("bash"));
-    let mut rejected=false;
-    while let Some(ev)=events.recv().await{
-        if let AgentEvent::AdaptiveMetrics{semantic:Some(stats),..}=ev{
-            rejected=stats.failure_codes.contains(&"INVALID_TASK_SPEC".into());
-            assert_eq!(stats.semantic_verified,None);
+    let mut rejected = false;
+    while let Some(ev) = events.recv().await {
+        if let AgentEvent::AdaptiveMetrics {
+            semantic: Some(stats),
+            ..
+        } = ev
+        {
+            rejected = stats.failure_codes.contains(&"INVALID_TASK_SPEC".into());
+            assert_eq!(stats.semantic_verified, None);
         }
     }
     assert!(rejected);
@@ -3648,118 +3663,992 @@ async fn adaptive_semantic_invalid_proposal_falls_back_without_grant() {
 
 #[tokio::test]
 async fn adaptive_semantic_auto_keeps_simple_tasks_on_fast_path() {
-    let tmp=TempDir::new("semantic-fast");
-    let mut cfg=semantic_config("--task-analysis hybrid --semantic-verification auto");
-    cfg.cwd=tmp.path.clone();
-    let (url,rx)=start_mock_openai_server(vec![done_turn()]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    h.prompt("Hello",&mut provider,None,CancellationToken::new()).await.unwrap();
-    assert_eq!(rx.await.unwrap().len(),1);
+    let tmp = TempDir::new("semantic-fast");
+    let mut cfg = semantic_config("--task-analysis hybrid --semantic-verification auto");
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![done_turn()]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    h.prompt("Hello", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn adaptive_semantic_missing_budget_does_not_accept_unchecked_output() {
-    let tmp=TempDir::new("semantic-budget");
-    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 0");
-    cfg.cwd=tmp.path.clone();
-    let (url,rx)=start_mock_openai_server(vec![done_turn()]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    let err=h.prompt("Verify the report",&mut provider,None,CancellationToken::new()).await.unwrap_err();
+    let tmp = TempDir::new("semantic-budget");
+    let mut cfg = semantic_config("--semantic-verification required --max-verification-calls 0");
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![done_turn()]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt(
+            "Verify the report",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
     assert!(err.contains("VERIFICATION_BUDGET"));
-    assert_eq!(rx.await.unwrap().len(),1);
+    assert_eq!(rx.await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn adaptive_semantic_reads_two_sources_and_refuses_conflicting_claim() {
-    let tmp=TempDir::new("semantic-evidence");
-    let mut cfg=semantic_config("--semantic-verification required --max-repair-attempts 0");
-    cfg.cwd=tmp.path.clone();
-    fs::write(tmp.path.join("first.txt"),"notice: 30 days").unwrap();
-    fs::write(tmp.path.join("second.txt"),"notice: 60 days").unwrap();
-    let read=|path:&str| vec![
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":path,"type":"function","function":{"name":"read","arguments":json!({"path":path}).to_string()}}]}}]}),
-        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
-    ];
-    let (url,rx)=start_mock_openai_server(vec![read("first.txt"),read("second.txt"),semantic_turn("notice: 30 days")]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    let err=h.prompt("Read first.txt and second.txt. Review contract notice.",&mut provider,None,CancellationToken::new()).await.unwrap_err();
-    assert!(err.contains("SOURCE_CONFLICT"),"{err}");
-    assert_eq!(rx.await.unwrap().len(),3);
+    let tmp = TempDir::new("semantic-evidence");
+    let mut cfg = semantic_config("--semantic-verification required --max-repair-attempts 0");
+    cfg.cwd = tmp.path.clone();
+    fs::write(tmp.path.join("first.txt"), "notice: 30 days").unwrap();
+    fs::write(tmp.path.join("second.txt"), "notice: 60 days").unwrap();
+    let read = |path: &str| {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":path,"type":"function","function":{"name":"read","arguments":json!({"path":path}).to_string()}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ]
+    };
+    let (url, rx) = start_mock_openai_server(vec![
+        read("first.txt"),
+        read("second.txt"),
+        semantic_turn("notice: 30 days"),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt(
+            "Read first.txt and second.txt. Review contract notice.",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("SOURCE_CONFLICT"), "{err}");
+    assert_eq!(rx.await.unwrap().len(), 3);
 }
 
 #[tokio::test]
 async fn adaptive_semantic_invalid_review_is_not_repaired_or_accepted() {
-    let tmp=TempDir::new("semantic-invalid");
-    let mut cfg=semantic_config("--semantic-verification required");
-    cfg.cwd=tmp.path.clone();
-    let (url,rx)=start_mock_openai_server(vec![done_turn(),semantic_turn(r#"{"claims":[],"claims":[],"covered":[0]}"#)]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    let err=h.prompt("Check this",&mut provider,None,CancellationToken::new()).await.unwrap_err();
+    let tmp = TempDir::new("semantic-invalid");
+    let mut cfg = semantic_config("--semantic-verification required");
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![
+        done_turn(),
+        semantic_turn(r#"{"claims":[],"claims":[],"covered":[0]}"#),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt("Check this", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(err.contains("INVALID_RESPONSE"));
-    assert_eq!(rx.await.unwrap().len(),2);
+    assert_eq!(rx.await.unwrap().len(), 2);
 }
 
 #[test]
 fn adaptive_semantic_flags_require_opt_in_and_enforce_limits() {
     use rust_lightweight_agent::cli::parse_args;
-    for flags in ["--task-analysis hybrid","--adaptive auto --task-analysis anything","--adaptive auto --max-analysis-calls 2","--adaptive auto --max-repair-attempts 2","--adaptive auto --max-verification-calls 4","--adaptive auto --semantic-verification yes"] {
-        let cmd=format!("run --api-url http://127.0.0.1:1234/v1 {flags} task");
-        assert!(parse_args(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>()).is_err(),"{flags}");
+    for flags in [
+        "--task-analysis hybrid",
+        "--adaptive auto --task-analysis anything",
+        "--adaptive auto --max-analysis-calls 2",
+        "--adaptive auto --max-repair-attempts 2",
+        "--adaptive auto --max-verification-calls 4",
+        "--adaptive auto --semantic-verification yes",
+        "--adaptive auto --max-candidates 0",
+        "--adaptive auto --max-candidates 4",
+        "--adaptive auto --refinement other",
+        "--adaptive auto --max-auxiliary-cost NaN",
+        "--adaptive auto --max-auxiliary-cost -1",
+        "--adaptive auto --max-auxiliary-tokens -1",
+    ] {
+        let cmd = format!("run --api-url http://127.0.0.1:1234/v1 {flags} task");
+        assert!(
+            parse_args(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>()).is_err(),
+            "{flags}"
+        );
     }
 }
 
-
 #[tokio::test]
 async fn adaptive_semantic_large_answer_is_checked_in_bounded_groups() {
-    let tmp=TempDir::new("semantic-groups");
-    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 2");
-    cfg.cwd=tmp.path.clone();
-    let answer=(0..17).map(|i|format!("Item {i} is covered")).collect::<Vec<_>>().join("\n");
-    let verdict=|count:usize|semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":"all items are covered"})).collect::<Vec<_>>(),"covered":[0]}).to_string());
-    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&answer),verdict(16),verdict(1)]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    h.prompt("Confirm all items are covered",&mut provider,None,CancellationToken::new()).await.unwrap();
-    assert_eq!(rx.await.unwrap().len(),3);
+    let tmp = TempDir::new("semantic-groups");
+    let mut cfg = semantic_config("--semantic-verification required --max-verification-calls 2");
+    cfg.cwd = tmp.path.clone();
+    let answer = (0..17)
+        .map(|i| format!("Item {i} is covered"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let verdict = |count: usize, start: usize| {
+        semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":format!("Item {} is covered",start+id)})).collect::<Vec<_>>(),"covered":[0]}).to_string())
+    };
+    let (url, rx) =
+        start_mock_openai_server(vec![semantic_turn(&answer), verdict(16, 0), verdict(1, 16)])
+            .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    h.prompt(
+        &format!("Facts: {}", answer.replace('\n', ", ")),
+        &mut provider,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 3);
 }
 
 #[tokio::test]
 async fn adaptive_semantic_requirement_coverage_is_the_union_of_groups() {
-    let tmp=TempDir::new("semantic-union");
-    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 2");
-    cfg.cwd=tmp.path.clone();
-    let answer=(0..17).map(|i|format!("Item {i} is covered")).collect::<Vec<_>>().join("\n");
-    let verdict=|count:usize,covered:serde_json::Value|semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":"all items are covered"})).collect::<Vec<_>>(),"covered":covered}).to_string());
+    let tmp = TempDir::new("semantic-union");
+    let mut cfg = semantic_config("--semantic-verification required --max-verification-calls 2");
+    cfg.cwd = tmp.path.clone();
+    let answer = (0..17)
+        .map(|i| format!("Item {i} is covered"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let verdict = |count: usize, start: usize, covered: serde_json::Value| {
+        semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":format!("Item {} is covered",start+id)})).collect::<Vec<_>>(),"covered":covered}).to_string())
+    };
     // The second group (one claim) covers no requirement itself; the first group already covered it.
-    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&answer),verdict(16,json!([0])),verdict(1,json!([]))]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    h.prompt("Confirm all items are covered",&mut provider,None,CancellationToken::new()).await.unwrap();
-    assert_eq!(rx.await.unwrap().len(),3);
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn(&answer),
+        verdict(16, 0, json!([0])),
+        verdict(1, 16, json!([])),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    h.prompt(
+        &format!("Facts: {}", answer.replace('\n', ", ")),
+        &mut provider,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 3);
 }
 
 #[tokio::test]
 async fn adaptive_semantic_corrects_only_the_agent_written_artifact() {
     use rust_lightweight_agent::adaptive::Adaptive;
-    let tmp=TempDir::new("semantic-artifact");
-    let path=tmp.path.join("catalog.json");
+    let tmp = TempDir::new("semantic-artifact");
+    let path = tmp.path.join("catalog.json");
     fs::write(&path,json!({"legal":{"signals":["legal"],"workflow":"write memo","required":["write"],"tools":["write"],"lessons":[],"artifacts":["memo.txt"],"repair":true}}).to_string()).unwrap();
-    let mut cfg=semantic_config("--semantic-verification required");
-    let mut adaptive=Adaptive::from_file("auto",&path).unwrap();
-    adaptive.options=cfg.adaptive.take().unwrap().options;
-    cfg.adaptive=Some(adaptive);
-    cfg.selected_tools=vec!["write".into()];
-    cfg.cwd=tmp.path.clone();
-    let report=json!({"claims":[{"id":0,"status":"supported","source":0,"quote":"memo"},{"id":1,"status":"supported","source":0,"quote":"27.3% < 30%"}],"covered":[0]});
-    let (url,rx)=start_mock_openai_server(vec![adaptive_write("one","memo.txt","27.3% > 30%"),done_turn(),adaptive_write("two","memo.txt","27.3% < 30%"),done_turn(),semantic_turn(&report.to_string())]).await;
-    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
-    let mut h=Harness::new(cfg).unwrap();
-    h.prompt("Legal memo on 27.3% < 30%",&mut provider,None,CancellationToken::new()).await.unwrap();
-    assert_eq!(rx.await.unwrap().len(),5);
-    assert_eq!(fs::read_to_string(tmp.path.join("memo.txt")).unwrap(),"27.3% < 30%");
+    let mut cfg = semantic_config("--semantic-verification required");
+    let mut adaptive = Adaptive::from_file("auto", &path).unwrap();
+    adaptive.options = cfg.adaptive.take().unwrap().options;
+    cfg.adaptive = Some(adaptive);
+    cfg.selected_tools = vec!["write".into()];
+    cfg.cwd = tmp.path.clone();
+    let report = json!({"claims":[{"id":0,"status":"supported","source":0,"quote":"memo"},{"id":1,"status":"supported","source":0,"quote":"27.3% < 30%"}],"covered":[0]});
+    let (url, rx) = start_mock_openai_server(vec![
+        adaptive_write("one", "memo.txt", "27.3% > 30%"),
+        done_turn(),
+        adaptive_write("two", "memo.txt", "27.3% < 30%"),
+        done_turn(),
+        semantic_turn(&report.to_string()),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    h.prompt(
+        "Legal memo on 27.3% < 30%",
+        &mut provider,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 5);
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("memo.txt")).unwrap(),
+        "27.3% < 30%"
+    );
 }
 
+#[tokio::test]
+async fn adaptive_semantic_adversarial_approvals_cannot_bypass_evidence() {
+    let mut accepted = vec![];
+    for (task, answer, quote, expected) in [
+        (
+            "Read agreement.txt and amendment.txt. Verify the current legal notice.",
+            "notice: 60 days",
+            "Read",
+            "MISSING_SOURCE",
+        ),
+        (
+            "Given facts:\nnotice: 30 days",
+            "notice: 60 days",
+            "notice: 30 days",
+            "FACT_MISMATCH",
+        ),
+        (
+            "Check revenue: 10 million USD",
+            "Revenue: 10 billion USD",
+            "10 million USD",
+            "FACT_MISMATCH",
+        ),
+        (
+            "Check calculation",
+            "2 + 3 = 4",
+            "Check",
+            "NUMERIC_CONTRADICTION",
+        ),
+        (
+            "Check total",
+            "1,000 USD < 900 USD",
+            "Check",
+            "NUMERIC_CONTRADICTION",
+        ),
+        (
+            "Check notice",
+            "notice: 30 days",
+            "Check",
+            "UNSUPPORTED_CLAIM",
+        ),
+        (
+            "Alpha may not terminate",
+            "Alpha may terminate",
+            "Alpha may not terminate",
+            "UNSUPPORTED_CLAIM",
+        ),
+        (
+            "Alpha notice: 30 days",
+            "Beta notice: 30 days",
+            "Alpha notice: 30 days",
+            "UNSUPPORTED_CLAIM",
+        ),
+        (
+            "Confirm notice and fee",
+            "notice: 30 days",
+            "notice",
+            "UNSUPPORTED_CLAIM",
+        ),
+    ] {
+        let tmp = TempDir::new("adversarial");
+        let mut cfg = semantic_config("--semantic-verification required --max-repair-attempts 0");
+        cfg.cwd = tmp.path.clone();
+        let report = json!({"claims":[{"id":0,"status":"supported","source":0,"quote":quote}],"covered":[0]});
+        let (url, _rx) = start_mock_openai_server(vec![
+            semantic_turn(answer),
+            semantic_turn(&report.to_string()),
+        ])
+        .await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let err = h
+            .prompt(task, &mut provider, None, CancellationToken::new())
+            .await
+            .err();
+        if !err.as_deref().is_some_and(|e| e.contains(expected)) {
+            accepted.push((answer, err));
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[tokio::test]
+async fn adaptive_semantic_auto_enforces_requested_checks() {
+    let tmp = TempDir::new("auto-checks");
+    let mut cfg = semantic_config(
+        "--task-analysis hybrid --semantic-verification auto --max-repair-attempts 0",
+    );
+    cfg.cwd = tmp.path.clone();
+    let proposal = json!({"primaryDomain":"office","secondaryDomains":[],"intent":"analyze","complexity":"low","inputs":[],"deliverables":[],"requiredCapabilities":[],"verification":["numeric","consistency"]});
+    let (url, _rx) = start_mock_openai_server(vec![
+        semantic_turn(&proposal.to_string()),
+        semantic_turn("27.3% > 30%"),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt(
+            "Consider these two reported figures",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("NUMERIC_CONTRADICTION"), "{err}");
+}
+
+#[tokio::test]
+async fn adaptive_semantic_rejects_unaccounted_or_exhausted_usage() {
+    for (flag, code) in [
+        ("--max-auxiliary-tokens 1", "TOKEN_BUDGET"),
+        ("--max-auxiliary-cost 0.1", "USAGE_UNAVAILABLE"),
+    ] {
+        let tmp = TempDir::new("aux-budget");
+        let mut cfg = semantic_config(&format!("--semantic-verification required {flag}"));
+        cfg.cwd = tmp.path.clone();
+        let (url,_rx)=start_mock_openai_server(vec![semantic_turn("notice: 30 days"),semantic_turn(r#"{"claims":[{"id":0,"status":"supported","source":0,"quote":"notice: 30 days"}],"covered":[0]}"#)]).await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let err = h
+            .prompt(
+                "notice: 30 days",
+                &mut provider,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains(code), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn adaptive_semantic_rejects_unlinked_coverage_and_cross_batch_conflict() {
+    let conflict = format!("{}notice: 60 days", "notice: 30 days\n".repeat(16));
+    for (task, answer, code) in [
+        (
+            "notice: 30 days\nfee: 25 USD",
+            "notice: 30 days",
+            "MISSING_REQUIREMENT",
+        ),
+        ("notice: 30 days", conflict.as_str(), "CONTRADICTED_CLAIM"),
+    ] {
+        let tmp = TempDir::new("unlinked");
+        let mut cfg = semantic_config("--semantic-verification required --max-repair-attempts 0");
+        cfg.cwd = tmp.path.clone();
+        let (url,_rx)=start_mock_openai_server(vec![semantic_turn(answer),semantic_turn(r#"{"claims":[{"id":0,"status":"supported","source":0,"quote":"notice: 30 days"}],"covered":[0,1]}"#)]).await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let err = h
+            .prompt(task, &mut provider, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains(code), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn adaptive_semantic_large_source_checks_each_partition() {
+    let tmp = TempDir::new("large-source");
+    let mut cfg = semantic_config(
+        "--semantic-verification required --max-verification-calls 3 --max-repair-attempts 0",
+    );
+    cfg.cwd = tmp.path.clone();
+    fs::write(
+        tmp.path.join("terms.txt"),
+        format!("{}notice: 30 days", "background material\n".repeat(1750)),
+    )
+    .unwrap();
+    let read = vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read","type":"function","function":{"name":"read","arguments":r#"{"path":"terms.txt"}"#}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ];
+    let (url,rx)=start_mock_openai_server(vec![read,semantic_turn("notice: 30 days"),
+ semantic_turn(r#"{"claims":[{"id":0,"status":"unsupported"}],"covered":[]}"#),
+ semantic_turn(r#"{"claims":[{"id":0,"status":"supported","source":1,"quote":"notice: 30 days","requirements":[0]}],"covered":[0]}"#)]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    h.prompt(
+        "Read terms.txt and confirm notice",
+        &mut provider,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn adaptive_semantic_auto_fast_path_still_checks_local_arithmetic() {
+    let tmp = TempDir::new("auto-local");
+    let mut cfg = semantic_config("--semantic-verification auto --max-repair-attempts 0");
+    cfg.cwd = tmp.path.clone();
+    let (url, _rx) = start_mock_openai_server(vec![semantic_turn("2 + 3 = 4")]).await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let err = h
+        .prompt(
+            "Add these values",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert!(err.is_some_and(|e| e.contains("NUMERIC_CONTRADICTION")));
+}
+
+#[tokio::test]
+async fn adaptive_semantic_cost_receipt_and_token_usage_are_enforced() {
+    for (flag, code) in [
+        ("--max-auxiliary-tokens 5000", "TOKEN_BUDGET"),
+        ("--max-auxiliary-cost 0.1", "COST_BUDGET"),
+    ] {
+        let tmp = TempDir::new("usage-receipt");
+        let mut cfg = semantic_config(&format!("--semantic-verification required {flag}"));
+        cfg.cwd = tmp.path.clone();
+        let mut report = semantic_turn(
+            r#"{"claims":[{"id":0,"status":"supported","source":0,"quote":"notice: 30 days"}],"covered":[0]}"#,
+        );
+        report[0]["usage"] = json!({"prompt_tokens":4900,"completion_tokens":200,"cost":0.2});
+        let (url, _rx) =
+            start_mock_openai_server(vec![semantic_turn("notice: 30 days"), report]).await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let err = h
+            .prompt(
+                "notice: 30 days",
+                &mut provider,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains(code), "{err}");
+    }
+}
+
+fn business_catalog(plan: Value) -> Value {
+    json!({"schema":1,"revision":"business-v1","workflows":{"professional":{"signals":["revenue"],"workflow":"Compute net revenue","tools":["read"],"lessons":[],"verificationPlan":plan}}})
+}
+
+fn sales_rules() -> Value {
+    json!({"version":1,"operations":[
+ {"id":"valid","op":"filter_ne","args":["@source.sales.csv","status","cancelled"]},
+ {"id":"gross","op":"sum","args":["$valid","amount"]},
+ {"id":"refund","op":"sum","args":["$valid","refund"]},
+ {"id":"net","op":"subtract","args":["$gross","$refund"]}],
+ "assertions":[{"id":"correct","op":"eq","args":["@answer.net","$net"]}]})
+}
+
+#[tokio::test]
+async fn adaptive_business_contract_rejects_mismatch_and_unknown_without_llm() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    for (answer, code) in [
+        (r#"{"net":28}"#, ""),
+        (r#"{"net":30}"#, "BUSINESS_RULE_FAILED"),
+        (r#"{"other":28}"#, "RULE_UNKNOWN"),
+    ] {
+        let tmp = TempDir::new("sales-contract");
+        fs::write(
+            tmp.path.join("sales.csv"),
+            "status,amount,refund\nok,10,0\ncancelled,42,0\nok,20,2",
+        )
+        .unwrap();
+        let path = tmp.path.join("catalog.json");
+        fs::write(&path, business_catalog(sales_rules()).to_string()).unwrap();
+        let mut cfg = semantic_config("--max-repair-attempts 0");
+        let mut adaptive = Adaptive::from_file("auto", &path).unwrap();
+        adaptive.options = cfg.adaptive.take().unwrap().options;
+        cfg.adaptive = Some(adaptive);
+        cfg.cwd = tmp.path.clone();
+        let read = vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read","type":"function","function":{"name":"read","arguments":r#"{"path":"sales.csv"}"#}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let (url, rx) = start_mock_openai_server(vec![read, semantic_turn(answer)]).await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let result = h
+            .prompt(
+                "Compute revenue from sales.csv",
+                &mut provider,
+                Some(tx),
+                CancellationToken::new(),
+            )
+            .await;
+        if code.is_empty() {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains(code));
+        }
+        let mut metrics = Value::Null;
+        while let Some(e) = events.recv().await {
+            if matches!(e, AgentEvent::AdaptiveMetrics { .. }) {
+                metrics = serde_json::to_value(e).unwrap();
+            }
+        }
+        assert_eq!(
+            metrics["semantic"]["rulesPassed"],
+            usize::from(code.is_empty())
+        );
+        assert_eq!(
+            metrics["semantic"]["rulesUnknown"],
+            usize::from(code == "RULE_UNKNOWN")
+        );
+        assert_eq!(
+            metrics["semantic"]["qualityScore"],
+            if code.is_empty() { 100 } else { 0 }
+        );
+        assert_eq!(metrics["semantic"]["hardGatesPassed"], code.is_empty());
+        assert_eq!(metrics["semantic"]["plannedAssertions"], 1);
+        assert_eq!(metrics["semantic"]["factsObserved"], 9);
+        assert!(!metrics.to_string().contains("sales.csv"));
+        assert_eq!(rx.await.unwrap().len(), 2);
+    }
+}
+#[tokio::test]
+async fn adaptive_business_refinement_prefers_correct_repair() {
+    for mode in ["parallel", "sequential"] {
+        let tmp = TempDir::new("refinement");
+        let mut cfg = semantic_config(&format!(
+            "--semantic-verification auto --refinement {mode} --max-candidates 2"
+        ));
+        cfg.cwd = tmp.path.clone();
+        let (url, rx) = start_mock_openai_server(vec![
+            semantic_turn("2+3=6"),
+            semantic_turn("2+3=4"),
+            semantic_turn("2+3=5"),
+        ])
+        .await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(cfg).unwrap();
+        let result = h
+            .prompt(
+                "Add two numbers",
+                &mut provider,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(result.last().unwrap())
+                .unwrap()
+                .contains("2+3=5")
+        );
+        let requests = rx.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].to_string().contains("2+3=4"),
+            mode == "sequential"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_business_hybrid_plan_from_task_is_enforced_and_private() {
+    let tmp = TempDir::new("dynamic-rules");
+    let mut cfg = semantic_config("--task-analysis hybrid --max-repair-attempts 0");
+    cfg.cwd = tmp.path.clone();
+    fs::write(
+        tmp.path.join("sales.csv"),
+        "status,amount,refund\nok,10,0\ncancelled,42,0\nok,20,2",
+    )
+    .unwrap();
+    let proposal = json!({"primaryDomain":"professional","secondaryDomains":[],"intent":"analyze","complexity":"low","inputs":["csv"],"deliverables":["json"],"requiredCapabilities":["read"],"verification":["numeric"],"verificationPlan":sales_rules()});
+    let read = vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read","type":"function","function":{"name":"read","arguments":r#"{"path":"sales.csv"}"#}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ];
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn(&proposal.to_string()),
+        read,
+        semantic_turn(r#"{"net":30}"#),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(cfg).unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let err=h.prompt("Compute net amount less refund except cancelled status from sales.csv. Return JSON net.",&mut provider,Some(tx),CancellationToken::new()).await.unwrap_err();
+    assert!(err.contains("BUSINESS_RULE_FAILED"), "{err}");
+    assert_eq!(rx.await.unwrap().len(), 3);
+    while let Some(event) = events.recv().await {
+        if matches!(
+            event,
+            AgentEvent::AdaptiveSelection { .. } | AgentEvent::AdaptiveMetrics { .. }
+        ) {
+            let data = serde_json::to_string(&event).unwrap();
+            assert!(!data.contains("sales.csv") && !data.contains("cancelled"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase_llm_required_for_short_task_and_adversary_can_veto() {
+    let mut cfg = semantic_config(
+        "--task-analysis llm --analyzer-model router --semantic-verification required --adversarial-model skeptic --max-repair-attempts 0",
+    );
+    let tmp = TempDir::new("llm-veto");
+    cfg.cwd = tmp.path.clone();
+    let proposal = json!({"primaryDomain":"legal","secondaryDomains":[],"intent":"verify","complexity":"low","inputs":[],"deliverables":[],"requiredCapabilities":[],"verification":["semantic"]});
+    let ok = json!({"claims":[{"id":0,"status":"supported","source":0,"quote":"notice required"}],"covered":[0]});
+    let no = json!({"claims":[{"id":0,"status":"conflict"}],"covered":[]});
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn(&proposal.to_string()),
+        semantic_turn("notice required"),
+        semantic_turn(&ok.to_string()),
+        semantic_turn(&no.to_string()),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let err = Harness::new(cfg)
+        .unwrap()
+        .prompt(
+            "notice required",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("SOURCE_CONFLICT"), "{err}");
+    let r = rx.await.unwrap();
+    assert_eq!(r[0]["model"], "router");
+    assert_eq!(r[3]["model"], "skeptic");
+}
+#[tokio::test]
+async fn phase_classify_authorized_document_before_answer() {
+    let tmp = TempDir::new("doc-role");
+    fs::write(tmp.path.join("notice.txt"), "notice required").unwrap();
+    let mut cfg = semantic_config("--document-analysis required");
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![
+        read_call_turn("read", "notice.txt"),
+        semantic_turn(r#"{"documents":[{"id":1,"role":"amendment","quote":"notice required"}]}"#),
+        semantic_turn("notice required"),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt(
+            "Read notice.txt",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let r = rx.await.unwrap();
+    assert!(r[1].to_string().contains("notice required"));
+    assert!(r[2].to_string().contains("amendment"));
+}
+fn phase_call(name: &str, args: Value) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"private","type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+}
+#[tokio::test]
+async fn phase_readonly_candidate_can_compute_but_never_write() {
+    let tmp = TempDir::new("candidate-tool");
+    let mut cfg = semantic_config(
+        "--semantic-verification auto --refinement parallel --max-candidates 2 --refinement-scope readonly",
+    );
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn("2+3=6"),
+        phase_call("calculator", json!({"op":"add","a":"2","b":"3"})),
+        phase_call("write", json!({"path":"leak","content":"bad"})),
+        semantic_turn("2+3=5"),
+    ])
+    .await;
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let out = Harness::new(cfg)
+        .unwrap()
+        .prompt(
+            "Add two numbers",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(out.last().unwrap())
+            .unwrap()
+            .contains("2+3=5")
+    );
+    assert!(!tmp.path.join("leak").exists());
+    let r = rx.await.unwrap();
+    assert!(r[3]["messages"].to_string().contains("result"));
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn phase_vision_uses_image_model_and_returns_text() {
+    use base64::Engine;
+    let tmp = TempDir::new("vision-model");
+    let mut cfg = semantic_config("--vision-model eyes");
+    cfg.selected_tools = vec!["chart_extract".into()];
+    cfg.cwd = tmp.path.clone();
+    fs::write(tmp.path.join("graph.png"),base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD5kAAAAASUVORK5CYII=").unwrap()).unwrap();
+    let (url,rx)=start_mock_openai_server(vec![phase_call("chart_extract",json!({"path":"graph.png"})),semantic_turn(r#"{"text":"sales chart","points":[{"label":"May","value":"12","unit":"USD","uncertainty":"estimated"}]}"#),semantic_turn("sales chart")]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt("Inspect graph.png", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let r = rx.await.unwrap();
+    assert_eq!(r[1]["model"], "eyes");
+    assert!(r[1].to_string().contains("data:image/png"));
+    assert!(r[2].to_string().contains("estimated"));
+    assert!(!r[2].to_string().contains("data:image/png"));
+}
+
+#[tokio::test]
+async fn phase_isolated_selects_checked_write_without_touching_loser() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("promotion");
+    let path = tmp.path.join("contract.json");
+    fs::write(&path,json!({"schema":1,"revision":"r1","workflows":{"professional":{"signals":["report"],"workflow":"write report","required":["write"],"tools":["write"],"lessons":[],"milestones":["write"],"artifacts":["report.json"],"repair":true,"checks":[{"kind":"json_fields","file":"report.json","required":["total"]}]}}}).to_string()).unwrap();
+    let mut cfg =
+        semantic_config("--refinement parallel --max-candidates 2 --refinement-scope isolated");
+    let mut a = Adaptive::from_file("auto", &path).unwrap();
+    a.options = cfg.adaptive.take().unwrap().options;
+    cfg.adaptive = Some(a);
+    cfg.cwd = tmp.path.clone();
+    cfg.selected_tools = vec!["write".into()];
+    let (url, rx) = start_mock_openai_server(vec![
+        adaptive_write("first", "report.json", "{}"),
+        done_turn(),
+        adaptive_write("bad", "leak.json", "{}"),
+        adaptive_write("good", "report.json", r#"{"total":42}"#),
+        done_turn(),
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt("report", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap().len(), 5);
+    assert!(!tmp.path.join("leak.json").exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path.join("report.json")).unwrap(),
+        r#"{"total":42}"#
+    );
+}
+#[tokio::test]
+async fn phase_zero_candidate_budget_blocks_fork() {
+    let tmp = TempDir::new("fork-budget");
+    let mut cfg = semantic_config(
+        "--semantic-verification auto --refinement parallel --max-candidates 2 --max-candidate-tokens 0",
+    );
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![semantic_turn("2+3=6")]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let err = Harness::new(cfg)
+        .unwrap()
+        .prompt("Add two numbers", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("TOKEN_BUDGET"), "{err}");
+    assert_eq!(rx.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn phase_document_rule_rejects_wrong_sum_and_invented_quotes() {
+    for (quote, expected) in [
+        ("amount", "BUSINESS_RULE_FAILED"),
+        ("fiction", "INVALID_DOCUMENT_ROLE"),
+    ] {
+        let tmp = TempDir::new("dynamic-doc");
+        fs::write(tmp.path.join("sales.csv"), "amount\n5\n7").unwrap();
+        let mut cfg = semantic_config("--document-analysis required --max-repair-attempts 0");
+        cfg.cwd = tmp.path.clone();
+        let proposal = json!({"documents":[{"id":1,"role":"dataset","quote":quote}],"verificationPlan":{"version":1,"operations":[{"id":"total","op":"sum","args":["@source.sales.csv","amount"]}],"assertions":[{"id":"check","op":"eq","args":["@answer.total","$total"]}]}});
+        let mut turns = vec![
+            read_call_turn("document", "sales.csv"),
+            semantic_turn(&proposal.to_string()),
+        ];
+        if quote == "amount" {
+            turns.push(semantic_turn(r#"{"total":99}"#))
+        }
+        let (url, _rx) = start_mock_openai_server(turns).await;
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let e = Harness::new(cfg)
+            .unwrap()
+            .prompt(
+                "Read sales.csv and return JSON total",
+                &mut p,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.contains(expected), "{e}");
+    }
+}
+#[tokio::test]
+async fn phase_isolated_python_has_private_scratch_and_no_host_mounts() {
+    let Ok(image) = std::env::var("RLA_DOCUMENT_IMAGE") else {
+        return;
+    };
+    let tmp = TempDir::new("scratch");
+    let mut cfg = semantic_config(&format!(
+        "--semantic-verification auto --refinement sequential --max-candidates 2 --refinement-scope isolated --candidate-image {}",
+        image.trim_start_matches("sha256:")
+    ));
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn("2+3=6"),
+        phase_call(
+            "sandbox_python",
+            json!({"code":"open('private.txt','w').write('5')"}),
+        ),
+        phase_call(
+            "sandbox_python",
+            json!({"code":"print('scratch='+open('private.txt').read())"}),
+        ),
+        semantic_turn("2+3=4"),
+        phase_call(
+            "sandbox_python",
+            json!({"code":"import os; print('exists='+str(os.path.exists('private.txt')))"}),
+        ),
+        semantic_turn("2+3=5"),
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt("Add two numbers", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let r = rx.await.unwrap();
+    assert!(r[3].to_string().contains("scratch=5"));
+    assert!(r[5].to_string().contains("exists=False"));
+    assert!(!tmp.path.join("private.txt").exists());
+}
+#[tokio::test]
+async fn phase_review_budget_covers_two_independent_passes_after_repair() {
+    let tmp = TempDir::new("review-budget");
+    let mut cfg = semantic_config(
+        "--semantic-verification required --adversarial-model challenger --max-verification-calls 6",
+    );
+    cfg.cwd = tmp.path.clone();
+    let good = semantic_turn(
+        r#"{"claims":[{"id":0,"status":"supported","source":0,"quote":"notice required"}],"covered":[0]}"#,
+    );
+    let bad = semantic_turn(r#"{"claims":[{"id":0,"status":"unsupported"}],"covered":[]}"#);
+    let (url, rx) = start_mock_openai_server(vec![
+        semantic_turn("notice required"),
+        good.clone(),
+        bad,
+        semantic_turn("notice required"),
+        good.clone(),
+        good,
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt("notice required", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let r = rx.await.unwrap();
+    assert_eq!(r.len(), 6);
+    assert_eq!(r[5]["model"], "challenger");
+}
+
+#[tokio::test]
+async fn phase_total_cost_requires_receipts_for_solver() {
+    let tmp = TempDir::new("task-limit");
+    let mut cfg = semantic_config("--max-task-cost 1");
+    cfg.cwd = tmp.path.clone();
+    let (url, _rx) = start_mock_openai_server(vec![semantic_turn("ok")]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let e = Harness::new(cfg)
+        .unwrap()
+        .prompt("say ok", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(e.contains("USAGE_UNAVAILABLE"), "{e}");
+}
+
+#[tokio::test]
+async fn phase_rank_prefers_observed_claim_to_short_unsupported_answer() {
+    let tmp = TempDir::new("evidence-ranking");
+    let mut cfg = semantic_config(
+        "--semantic-verification required --refinement parallel --max-candidates 2",
+    );
+    cfg.cwd = tmp.path.clone();
+    let good = semantic_turn(
+        r#"{"claims":[{"id":0,"status":"supported","source":0,"quote":"notice required"}],"covered":[0]}"#,
+    );
+    let bad = semantic_turn(r#"{"claims":[{"id":0,"status":"unsupported"}],"covered":[]}"#);
+    let (url, _rx) = start_mock_openai_server(vec![
+        semantic_turn("unsure"),
+        bad,
+        semantic_turn("no"),
+        semantic_turn("notice required"),
+        good,
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let result = Harness::new(cfg)
+        .unwrap()
+        .prompt("notice required", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(result.last().unwrap())
+            .unwrap()
+            .contains("notice required")
+    );
+}
+#[tokio::test]
+async fn phase_cli_rejects_invalid_llm_proposal_instead_of_silent_fallback() {
+    let tmp = TempDir::new("strict-analyzer");
+    let mut cfg = semantic_config("--task-analysis llm");
+    cfg.cwd = tmp.path.clone();
+    let (url, rx) = start_mock_openai_server(vec![semantic_turn("{}")]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let e = Harness::new(cfg)
+        .unwrap()
+        .prompt("short", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(e.contains("INVALID_RESPONSE"), "{e}");
+    assert_eq!(rx.await.unwrap().len(), 1);
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn office_skill_vision_checks_rendered_page_before_report() {
+    if std::env::var_os("RLA_SKILL_IMAGE").is_none() {
+        return;
+    }
+    let tmp = TempDir::new("office-vision");
+    let mut cfg = semantic_config("--vision-model eyes");
+    cfg.cwd = tmp.path.clone();
+    cfg.selected_tools = vec!["skill_validate_output".into()];
+    let mut book = rust_xlsxwriter::Workbook::new();
+    book.add_worksheet()
+        .write_string(0, 0, "Quarterly revenue")
+        .unwrap();
+    book.save(tmp.path.join("sales.xlsx")).unwrap();
+    let (url, rx) = start_mock_openai_server(vec![
+        phase_call(
+            "skill_validate_output",
+            json!({"path":"sales.xlsx","visionPage":1}),
+        ),
+        semantic_turn(r#"{"issues":["clipped heading"]}"#),
+        semantic_turn("Fix clipped heading"),
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    Harness::new(cfg)
+        .unwrap()
+        .prompt("Review layout", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(8), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r[1]["model"], "eyes");
+    assert!(r[1].to_string().contains("image/png"));
+    assert!(r[2].to_string().contains("clipped heading"));
+    assert!(r[2].to_string().contains("visualPassed"));
+    assert!(!r[2].to_string().contains("image/png"));
+}

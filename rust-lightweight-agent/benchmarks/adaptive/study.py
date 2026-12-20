@@ -252,6 +252,11 @@ def promote_candidate(samples, family):
     known_cost = True
     for sample in samples:
         base, candidate, target = sample["base"], sample["candidate"], sample["target"]
+        # A semantic run is never a learning label without independent clearance.
+        for result in (base, candidate):
+            semantic = (result.get("metrics") or {}).get("semantic")
+            if semantic is not None and semantic.get("learningEligible") is not True:
+                return False
         if target is None or not completed(base) or not grade(candidate, target, family):
             return False
         accuracy_gain |= not grade(base, target, family)

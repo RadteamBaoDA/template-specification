@@ -2,6 +2,8 @@ pub mod achl;
 pub mod adaptive;
 pub mod agent;
 pub mod cli;
+mod documents;
+mod execution;
 pub mod harness;
 pub mod mcp_client;
 pub mod mcp_stdio;
@@ -9,6 +11,7 @@ pub mod net;
 pub mod plan;
 pub mod provider;
 pub mod session;
+mod skills;
 pub mod tools;
 pub mod verification;
 #[cfg(windows)]

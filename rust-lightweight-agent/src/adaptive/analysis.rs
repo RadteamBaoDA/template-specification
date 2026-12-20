@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Profile {
     pub max_visible: Option<usize>,
+    pub max_candidates: Option<usize>,
     pub response_reserve: Option<u64>,
     pub observation_reserve: Option<u64>,
     pub compact: Option<bool>,
@@ -101,7 +102,7 @@ impl Adaptive {
             }
             let (format, tool) = match word {
                 "xlsx" | "excel" => ("xlsx", if writing { "xlsx_write" } else { "xlsx_read" }),
-                "docx" | "word" => ("docx", if writing { "docx_write" } else { "read" }),
+                "docx" | "word" => ("docx", if writing { "docx_write" } else { "docx_read" }),
                 "csv" => ("csv", if writing { "write" } else { "csv_aggregate" }),
                 "pdf" => ("pdf", if writing { "write" } else { "pdf_extract" }),
                 "json" => ("json", "json_schema"),

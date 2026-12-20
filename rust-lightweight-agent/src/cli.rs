@@ -110,6 +110,7 @@ SUBCOMMANDS:
 COMMON HARNESS OPTIONS:
   --cwd <DIR>                  Workspace root (default: .)
   --agent-dir <DIR>            Global agent config directory for user skills/AGENTS.md
+  --skill-tools                Enable standalone skill tools plus read when --tools is absent
   --skill-dir <DIR>            Additional skill file or directory (repeatable)
   --no-skills                  Disable default skill discovery
   --no-instructions            Disable AGENTS.md / CLAUDE.md discovery
@@ -118,16 +119,29 @@ COMMON HARNESS OPTIONS:
   --adaptive-catalog <FILE>    Trusted workflow JSON (requires --adaptive)
   --adaptive-sha256 <HEX>      Pin the selected catalog bytes
   --adaptive-fallback          Use built-in workflows only for an absent local catalog
-  --task-analysis <MODE>       local (default) or hybrid, requires --adaptive
+  --task-analysis <MODE>       local (default), hybrid or llm, requires --adaptive
+  --analyzer-model <ID>        Task and document analysis model
+  --document-analysis <MODE>   off or required, classify authorized observations
+  --vision-model <ID>          OCR and chart model
+  --adversarial-model <ID>     Additional independent review (requires required verification)
+  --refinement-scope <SCOPE>   answer, readonly or isolated
+  --max-task-cost <USD>        Shared solver, candidate and auxiliary receipt limit
+  --max-candidate-tokens <N>   Aggregate repair token allowance
+  --candidate-image <SHA256>   Local Docker image digest for isolated Python
   --semantic-verification <MODE> off (default), auto or required
+  --refinement <MODE>          sequential (default) or parallel repairs
+  --max-candidates <N>         1 to 3 repair candidates (default 1)
+  --reviewer-model <ID>        Review model on the same provider
+  --max-auxiliary-tokens <N>   Shared analysis and review token budget
+  --max-auxiliary-cost <USD>   Shared analysis and review usage cost limit
   --max-analysis-calls <N>     0 or 1 per run (default 1)
-  --max-verification-calls <N> 0 to 3 per run (default 3)
+  --max-verification-calls <N> 0 to 3, up to 12 with adversarial review (default 3)
   --max-repair-attempts <N>    0 or 1 per run (default 1)
   --adaptive-json              Require a JSON object, allow one tool-free correction
   --append-system-prompt <TXT> Append text to system prompt
   --tools <LIST>               Comma-separated tools (read,bash,powershell,edit,write,grep,find,ls,update_plan,tool_search,delegate_agent)
                  Business tools: calculator,csv_aggregate,json_schema,citation_check,html_extract
-                 With documents feature: xlsx_read,xlsx_write,docx_write,pdf_extract)
+                 With documents feature: xlsx_read,xlsx_write,docx_read,docx_write,pdf_extract,document_inspect,document_render,vision_extract,vision_analyze,chart_extract,spreadsheet_recalculate,spreadsheet_validate)
   --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
   --agent-path <PATH>          Additional custom subagent markdown dir/file (repeatable)
   --mcp-config <JSON|PATH>     MCP servers JSON config or file path (or AGENT_MCP_SERVERS_JSON)
@@ -537,6 +551,7 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
     let mut fallback = false;
     let mut adaptive_json = false;
     let mut semantic: Option<crate::adaptive::semantic::Options> = None;
+    let mut skill_tools = false;
     let mut permission_explicit = false;
     let mut trust_explicit = false;
     let mut harness = HarnessConfig::default();
@@ -736,6 +751,10 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                 harness.agent_dir = Some(PathBuf::from(next(i)?));
                 i += 2;
             }
+            "--skill-tools" => {
+                skill_tools = true;
+                i += 1;
+            }
             "--skill-dir" => {
                 harness.skill_paths.push(PathBuf::from(next(i)?));
                 i += 2;
@@ -773,7 +792,20 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                 i += 1;
             }
             flag @ ("--task-analysis"
+            | "--analyzer-model"
+            | "--document-analysis"
+            | "--vision-model"
+            | "--adversarial-model"
+            | "--refinement-scope"
+            | "--max-task-cost"
+            | "--max-candidate-tokens"
+            | "--candidate-image"
             | "--semantic-verification"
+            | "--refinement"
+            | "--max-candidates"
+            | "--reviewer-model"
+            | "--max-auxiliary-tokens"
+            | "--max-auxiliary-cost"
             | "--max-analysis-calls"
             | "--max-verification-calls"
             | "--max-repair-attempts") => {
@@ -1005,6 +1037,17 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
         provider: provider_name.clone(),
     };
 
+    if skill_tools {
+        if harness.selected_tools.is_empty() {
+            harness.selected_tools.push("read".into());
+        }
+        harness.selected_tools.extend(
+            crate::tools::ALL_TOOL_NAMES
+                .iter()
+                .filter(|n| n.starts_with("skill_"))
+                .map(|n| n.to_string()),
+        );
+    }
     if let Some(mode) = adaptive_mode {
         let mut cfg = match adaptive_path {
             Some(path) => crate::adaptive::Adaptive::load(&mode, &path, pin.as_deref(), fallback)?,
@@ -1015,6 +1058,7 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
         };
         cfg.require_json = adaptive_json;
         cfg.options = semantic.unwrap_or_default();
+        cfg.options.validate()?;
         harness.adaptive = Some(cfg);
     } else if semantic.is_some()
         || adaptive_path.is_some()

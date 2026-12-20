@@ -234,8 +234,79 @@ The common flags also work in chat and on a standalone WSS server. WSS flags are
 * A trusted UTF-8 catalog (64 KiB maximum) replaces the [built-in catalog](src/harnesses.json). Keep it outside writable task directories. Use a plain workflow map as below or wrap it in `{"schema":1,"revision":"r4","profiles":{"local":{"compact":true,"maxVisible":3}},"workflows":{...}}`. Profiles match exact model IDs. Pin bytes with `--adaptive-sha256 HEX`. With `--adaptive-fallback`, only an absent file selects the built-in map. The digest check applies to the selected map.
 * `tools` sets preferences. `required` must be active. `steps` are advisory. `milestones` requires successful calls to required tools in order. Compact mode reserves space for answers and observations and can defer optional schemas to tool_search. At most one lesson matches by trigger, language and optional model. Discovery and lesson selection reset per task. Conversation history can persist.
 * Enable business tools explicitly via `--tools`. Available names include `calculator,csv_aggregate,json_schema,citation_check,html_extract`. Build with `cargo build --release --locked --features documents` for `xlsx_read,xlsx_write,docx_write,pdf_extract`. Writers create new documents. Reading cached spreadsheet values and embedded PDF text does not recalculate formulas or perform OCR.
-* `--adaptive-json` requires one JSON object with unique keys. Answer correction allows one tool-free retry. Declared artifacts must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). Add [checks](src/verification.rs) for business constraints. By default a failed artifact check stops the run. Standalone `"repair":true` requires a declared artifact and required write tool. One replacement of an unchanged agent-written draft can be checked in memory before writing and checked again on disk. Missing outputs and changed sources fail closed. Connected repair remains host-controlled.
+* `--adaptive-json` requires one JSON object with unique keys. Answer correction allows one retry, tool-free by default. Declared artifacts must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). Add [checks](src/verification.rs) for business constraints. By default a failed artifact check stops the run. Standalone `"repair":true` requires a declared artifact and required write tool. One replacement of an unchanged agent-written draft can be checked in memory before writing and checked again on disk. Missing outputs and changed sources fail closed. Connected repair remains host-controlled.
 * Consume the whole JSONL stream, including `adaptive_selection`, `adaptive_progress` and `adaptive_metrics`, and check the process exit status. Earlier text deltas may be drafts. Local checks do not establish independent worker verification.
+
+#### Standalone task contracts and rule packs
+
+The [business-v1 catalog](benchmarks/adaptive/business-v1.json) contains five example verification plans. The examples cover net revenue, effective contract versions, worksheet exports, before/after cart snapshots and a test summary. Select the relevant family explicitly when a contract is mandatory. In auto mode the selected family determines which workflow is active.
+
+For a local trial, put the following data in `sales.csv` in the working directory and provide an authorized OpenAI-compatible endpoint and model.
+
+```csv
+status,amount,refund
+ok,10,0
+cancelled,42,0
+ok,20,2
+```
+
+```sh
+rust-lightweight-agent run --adaptive professional --adaptive-catalog benchmarks/adaptive/business-v1.json --tools read --format jsonl --api-url http://127.0.0.1:1234/v1 --model local "Compute net revenue from sales.csv excluding cancelled transactions and deduct refunds. Return JSON with a numeric net field."
+```
+
+The expected result is `{"net":28}`. Review the catalog before use and pin its SHA-256 when deploying. A configured workflow's rules execute locally even with semantic review off. A hybrid classifier may also propose extra rules in the existing analysis call. Proposals cannot remove checks or select additional tools. Invalid proposals record a failure code and retain local policy. Generated checks are supplementary and cannot authorize learning.
+
+Each `verificationPlan` has version 1, up to 48 ordered operations and 1–32 assertions. Each node requires a unique ID, an allowed operator and an argument list. Inputs include `@source.sales.csv` (the observed file), `@documents` (parsed document count), `@answer`, `@answer.net`, literals and earlier results such as `$gross`. Earlier references form an acyclic graph. Only catalog assertions support a conditional `when` referencing a prior boolean node. False means skipped. Missing data, type errors, overflow and division by zero produce unknown and block completion. An explicit false assertion can trigger repair. A previously passing assertion must continue to pass. Rule evaluation has bounded storage and cannot invoke scripts or perform I/O.
+
+[Rule operators](src/verification/rules.rs) include checked decimals, date comparisons, sets, table filters, aggregations and explicit amendment resolution. Use decimal strings for high precision. The `effective_at` operator consumes a dated array with id, entity, field, effectiveDate and optional unit, scope and supersedes. It requires a single applicable chain with explicit parent links. The task must supply the correct cutoff and scope. Automatic legal interpretation is outside this guarantee.
+
+The optional `documents` feature adds `docx_read` for body paragraphs and table coordinates, page byte ranges in `pdf_extract`, and sheet visibility and formula metadata in `xlsx_read`. Spreadsheet values are cached and formulas are not recalculated. A DOCX with unresolved revisions or nested tables is rejected. For scans, charts and formula recalculation see [document and candidate workers](docs/adaptive-runtime.md#isolated-workers). Binary draft certification remains separate.
+
+For response repair, `--max-candidates 1` retains the normal behavior. Values 2–3 enable extra solver requests. Use --refinement-scope answer (default), readonly or isolated. `--refinement sequential` passes the previous draft back as data and stops at the first locally valid candidate. `--refinement parallel` uses independent provider streams. A model profile can lower this ceiling via `maxCandidates`. Only the selected response enters history and goes through final verification. Only the winning proposal can reach the normal host write checks. The candidate calls are solver requests, outside the auxiliary usage limits. Discarded usage is tracked separately. These modes refine a response within one task. The Python study's `--mode` and `--k` control offline workflow refinement.
+
+`adaptive_metrics.semantic` includes planned assertions, passed/failed/unknown/skipped counts, observed facts, indexed lines, failure categories and discarded tokens. A failed gate sets `qualityScore` to zero. Passing runs weight applicable source coverage (20), grounded claims (20), business rules (25), consistency (15), requirement coverage (10), completion (5) and candidate efficiency (5). An unmeasured score stays null. This internal score is not a calibrated probability or a benchmark grade. Metrics do not carry raw plans or evidence.
+
+The module boundaries are documented in [the Rust runtime map](docs/adaptive-runtime.md).
+
+#### Hybrid analysis and semantic review
+
+These features are opt-in for the standalone Rust runtime. Existing commands use local routing and leave semantic review off. Extra calls use the operator-selected provider. Review can use a separate model on that endpoint. They can incur costs. The authenticated ACHL assignment path retains its separate authority and rejects local adaptive configuration.
+
+```sh
+rust-lightweight-agent run --adaptive auto --task-analysis hybrid --semantic-verification required --max-analysis-calls 1 --max-verification-calls 3 --max-repair-attempts 1 --tools read,calculator --format jsonl --api-url http://127.0.0.1:1234/v1 --model local "Read agreement.txt and amendment.txt. Verify the current notice period against both sources."
+```
+
+| Option | Values | Behavior |
+|---|---|---|
+| `--task-analysis` | `local` (default), `hybrid` or llm | LLM mode requires a validated proposal even for simple tasks. Hybrid consults the model for ambiguous, complex or multi-domain requests. A missing or invalid proposal falls back to local analysis. |
+| `--semantic-verification` | `off` (default), `auto`, `required` | Auto runs local consistency checks and adds model review for high complexity, multiple domains, legal or professional work, verification tasks, named input files, configured artifacts and requested checks. Required checks each final response. A required check that cannot finish fails the run. |
+| `--reviewer-model` | model ID | Select a review model on the existing endpoint. Analysis defaults to the solver model. See --analyzer-model. |
+| `--max-auxiliary-tokens` | nonnegative integer | Cumulative analysis and review tokens. Checks request size conservatively in bytes and verifies usage after each response. |
+| `--max-auxiliary-cost` | nonnegative USD | Cumulative reported cost or configured solver rates. A different review model needs a provider cost receipt. |
+| `--max-analysis-calls` | 0–1 (default 1) | Zero keeps analysis local. |
+| `--max-verification-calls` | 0–3 (default 3), up to 12 with an adversary | Shared by initial review and any correction. Zero cannot satisfy a required review. |
+| `--max-repair-attempts` | 0–1 (default 1) | Shared by format, artifact and semantic corrections. |
+
+Use --max-task-cost for a shared limit and --max-candidate-tokens for the candidate pool. The --max-auxiliary-* budgets cover auxiliary calls only. Missing required usage fails the run. A response can exceed the remaining budget before its receipt arrives. Use endpoint spending controls for hard billing limits.
+
+The analysis and review requests have no tools, disable thinking, use a 90-second timeout per call and inherit cancellation. Counts are logical provider calls. Provider transport retries can incur additional work. The analyzer receives the task text, available catalog families and candidate capability names. The reviewer receives the task, successful eligible tool observations and the candidate answer, including eligible declared text drafts. Only enable review when the selected provider is authorized to process that data.
+
+1. The client builds a local analysis. A hybrid proposal must match the allowed domains, intents, formats, complexity levels, capabilities and check IDs. A change of primary family clears the local confidence score. A proposal cannot override a pinned family or displace a local workflow with required tools, artifacts or an explicit response contract.
+2. `adaptive_selection.taskSpec` describes the primary and secondary domains, intent, complexity, input/output formats, active capabilities and check categories. The client merges relevant secondary steps and ranks tools within the selected registry. Only the primary workflow supplies enforceable artifact and milestone contracts.
+3. The client checks recognized input paths and catalog sources against successful unmodified observations. It checks file hashes around tool execution and review, requires contiguous read pages and tracks workbook sheets. PDF evidence uses embedded text. Instructions, directory listings, citation lookup results and known agent outputs cannot replace source reads. Filename inference is heuristic. Use explicit relative paths and quote names containing spaces.
+4. The reviewer splits text on line breaks, semicolons and sentence boundaries. Local checks use decimal arithmetic, supported currency and scale labels, ISO dates and explicit comparisons. Scalar facts can use `notice: 30 days` or a dated version such as `2026-01-01 | notice: 60 days`. Conflicting undated values require resolution. The latest applicable dated value supersedes earlier values for the same field.
+5. Each group of at most 16 claim segments must receive one verdict per segment. Support requires a source index and an exact quote with matching facts. Local checks reject detectable changes in quantities, actor order, polarity and exceptions. Computed integer JSON answers can include a checked arithmetic derivation in the review. Claims across batches are checked together for conflicting labelled values. Multi-part requests require claim-to-requirement links. Coverage must account for every request segment across the groups. A missing, malformed or duplicate verdict cannot pass. The local model can still misjudge entailment and omit nuances.
+6. Repair uses a fixed error code and an affected claim or requirement index. Response repair has no tools. An artifact correction requires the workflow's explicit repair authorization, an unchanged agent-written text draft and the existing single-write checks. The corrected result must pass review within the remaining budget.
+
+The review accepts up to 12,000 bytes of task text, 16 additional observations, 96,000 bytes of combined source text split at line boundaries into partitions of at most 32,000 bytes including the task, 16,000 bytes of answer and declared draft text, and 32 requirement segments. Each claim group is checked against each partition. A conflict in any partition blocks acceptance. Context limits and remaining call budget can lower these ceilings. Truncated observations, unverified binary drafts and excessive input fail closed. For office files, extract authorized source text and verify a text report before packaging. This path does not certify a rendered DOCX or workbook.
+
+`adaptive_metrics.semantic` records call counts, auxiliary token usage and completeness, final claim counts, missing requirements, review status and bounded failure codes. Earlier failures remain visible after repair. The metrics exclude quotes, source content, free-form critiques and prompts. `semanticVerified` is null when no verdict was produced, false for failed review and true after all checks pass. `businessPassed` stays null for the independent grader. Local review leaves `learningEligible` false. The synthetic study refuses to promote candidates from such records. A separate reviewer model still cannot grant an independent business verdict.
+
+Run the paired scripted smoke benchmark from the Rust directory after building the release binary. The adaptive flags apply only to the adaptive arm. The scripted reviewer uses the synthetic task rules. This measures integration, not live model performance.
+
+```sh
+python benchmarks/adaptive/run.py --business --task-analysis hybrid --semantic-verification required --output semantic-report.json
+```
 
 #### Response checks and learning signals
 
