@@ -19,99 +19,80 @@ const MACRO_EXT_RE = /\.(?:xlsm|docm|pptm|dotm|xltm)$/i;
 const DANGEROUS_FORMULA_RE =
   /^[\s\t\r\n']*(?:[=+\-@](?:CMD\||DDE\||WEBSERVICE\(|HYPERLINK\(|IMPORTXML\(|IMPORTDATA\(|RTD\(|CALL\(|EXEC\(|FILTERXML\(|SUM\())/i;
 
+// Runs INSIDE the vm context (its source is passed to the child as a string). Everything the page can reach is
+// created here, in the context's own realm, so no outer-realm object (and no outer Function/process) is reachable.
+// Only primitives (strings/numbers) cross the boundary. Intrinsics are captured before page code runs.
+function webShim(list) {
+  const stringify = JSON.stringify;
+  const els = new Map();
+  const listeners = new Map();
+  for (const { id, text } of list) {
+    listeners.set(id, []);
+    els.set(id, {
+      id,
+      textContent: text,
+      addEventListener(type, fn) {
+        if (type === "click" && typeof fn === "function") listeners.get(id).push(fn);
+      },
+    });
+  }
+  const def = (k, v) => Object.defineProperty(globalThis, k, { value: v });
+  def("document", Object.freeze({ getElementById: (id) => els.get(id) ?? null }));
+  def("__click", (id) => {
+    for (const fn of listeners.get(id).slice()) fn();
+  });
+  def("__state", (statusId, clickId) => {
+    const t = els.get(statusId)?.textContent;
+    return stringify([typeof t === "string" ? t : null, listeners.get(clickId)?.length ?? 0]);
+  });
+}
+
+// Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
 import fs from "node:fs";
 import vm from "node:vm";
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
-const { html, clickId, statusId, initialText, expectedTextAfterClick } = payload;
+const { html, clickId, statusId, initialText, expectedTextAfterClick, shimSource } = payload;
+const done = (ok, detail) => {
+  console.log(JSON.stringify({ ok, detail }));
+  process.exit(0);
+};
 
-const elements = new Map();
+const list = [];
 const tagRe = /<([a-z0-9]+)[^>]*\\bid=["']([^"']+)["'][^>]*>([^<]*)<\\/\\1>/gi;
 let m;
 while ((m = tagRe.exec(html)) !== null) {
-  const listeners = {};
-  elements.set(m[2], {
-    id: m[2],
-    textContent: m[3],
-    addEventListener(type, fn) {
-      if (typeof fn === "function") {
-        listeners[type] = listeners[type] ?? [];
-        listeners[type].push(fn);
-      }
-    },
-    _clickCount() {
-      return (listeners.click ?? []).length;
-    },
-    click() {
-      for (const fn of listeners.click ?? []) {
-        fn();
-      }
-    },
-  });
+  if (!list.some((e) => e.id === m[2])) list.push({ id: m[2], text: m[3] });
 }
-
-const statusEl = elements.get(statusId);
-const btnEl = elements.get(clickId);
-if (!statusEl || !btnEl) {
-  console.log(JSON.stringify({ ok: false, detail: "missing interactive DOM elements" }));
-  process.exit(0);
-}
-if (statusEl.textContent !== initialText) {
-  console.log(JSON.stringify({ ok: false, detail: "initial status mismatch before interaction" }));
-  process.exit(0);
-}
+const byId = (id) => list.find((e) => e.id === id);
+if (!byId(statusId) || !byId(clickId)) done(false, "missing interactive DOM elements");
+if (byId(statusId).text !== initialText) done(false, "initial status mismatch before interaction");
 
 const scripts = [];
 const scriptRe = /<script[^>]*>([\\s\\S]*?)<\\/script>/gi;
-while ((m = scriptRe.exec(html)) !== null) {
-  scripts.push(m[1]);
-}
-if (scripts.length === 0) {
-  console.log(JSON.stringify({ ok: false, detail: "no script handler present" }));
-  process.exit(0);
-}
+while ((m = scriptRe.exec(html)) !== null) scripts.push(m[1]);
+if (scripts.length === 0) done(false, "no script handler present");
 
-const sandbox = Object.create(null);
-sandbox.document = Object.freeze({
-  getElementById(id) {
-    return elements.get(id) ?? null;
-  },
-});
-sandbox.__triggerClick = () => {
-  btnEl.click();
-};
-const ctx = vm.createContext(sandbox);
-
+// Null-prototype outer sandbox: the page's global has no outer prototype chain. Code generation from strings is off.
+const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+const state = () => JSON.parse(vm.runInContext("__state(" + JSON.stringify(statusId) + "," + JSON.stringify(clickId) + ")", ctx, { timeout: 1000 }));
 try {
-  for (const code of scripts) {
-    vm.runInContext(code, ctx, { timeout: 1000 });
-  }
-} catch (err) {
-  console.log(JSON.stringify({ ok: false, detail: "script load error: " + String(err?.message ?? err) }));
-  process.exit(0);
+  vm.runInContext("(" + shimSource + ")(" + JSON.stringify(list) + ")", ctx, { timeout: 1000 });
+  for (const code of scripts) vm.runInContext(code, ctx, { timeout: 1000 });
+} catch {
+  done(false, "script load error or timeout");
 }
-
-if (statusEl.textContent !== initialText) {
-  console.log(JSON.stringify({ ok: false, detail: "status mutated on load without click interaction" }));
-  process.exit(0);
-}
-if (btnEl._clickCount() === 0) {
-  console.log(JSON.stringify({ ok: false, detail: "no click listener registered on control" }));
-  process.exit(0);
-}
-
+let [text, clicks] = state();
+if (text !== initialText) done(false, "status mutated on load without click interaction");
+if (clicks === 0) done(false, "no click listener registered on control");
 try {
-  vm.runInContext("__triggerClick()", ctx, { timeout: 1000 });
-} catch (err) {
-  console.log(JSON.stringify({ ok: false, detail: "click handler error/timeout: " + String(err?.message ?? err) }));
-  process.exit(0);
+  vm.runInContext("__click(" + JSON.stringify(clickId) + ")", ctx, { timeout: 1000 });
+} catch {
+  done(false, "click handler error or timeout");
 }
-
-if (statusEl.textContent !== expectedTextAfterClick) {
-  console.log(JSON.stringify({ ok: false, detail: "status remained '" + statusEl.textContent + "', expected '" + expectedTextAfterClick + "'" }));
-  process.exit(0);
-}
-console.log(JSON.stringify({ ok: true, detail: "DOM interaction transitioned to '" + statusEl.textContent + "'" }));
+[text] = state();
+if (text !== expectedTextAfterClick) done(false, "status did not reach the expected text after click");
+done(true, "DOM interaction transitioned to the expected text");
 `;
 
 function isolatedSubprocessEnv() {
@@ -706,8 +687,9 @@ async function checkWebAction(template, snapshotDir, env) {
     };
   }
   try {
-    const out = execFileSync(process.execPath, ["--input-type=module", "-e", WEB_RUNNER_SCRIPT], {
+    const out = execFileSync(process.execPath, ["--permission", "--input-type=module", "-e", WEB_RUNNER_SCRIPT], {
       input: JSON.stringify({
+        shimSource: String(webShim),
         html: fetched.body,
         clickId: template.clickId,
         statusId: template.statusId,
@@ -825,23 +807,49 @@ function checkCodeTests(template, snapshotDir) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const testsMatch = out.match(/^# tests (\d+)/m);
-    const passMatch = out.match(/^# pass (\d+)/m);
-    const failMatch = out.match(/^# fail (\d+)/m);
-    const total = testsMatch ? Number(testsMatch[1]) : 0;
-    const passed = passMatch ? Number(passMatch[1]) : 0;
-    const failed = failMatch ? Number(failMatch[1]) : -1;
-    if (total === 0 || failed !== 0 || passed !== total) {
+    // Parse the TAP ourselves. Plugin stdout is rendered by node as "# ..." comments, so only the runner emits
+    // "ok"/"not ok" lines. A file whose process ended early (process.exit(0) at import) is reported only as a
+    // file-level entry named after the file; that is never a pass.
+    const base = path.basename(testFile);
+    let passed = 0;
+    let failed = 0;
+    let fileLevel = false;
+    for (const line of out.split(/\r?\n/)) {
+      const t = /^(\s*)(not )?ok \d+ - (.*)$/.exec(line);
+      if (!t) continue;
+      if (t[1] === "" && t[3].split(/[\\/]+/).pop() === base) fileLevel = true;
+      else if (t[2]) failed++;
+      else passed++;
+    }
+    if (fileLevel) {
+      return {
+        verdict: "fail",
+        errorCode: "CODE_TESTS_FILE_LEVEL_ONLY",
+        detail: "test file reported only a file-level result (no subtests ran to completion)",
+      };
+    }
+    const minTests = Number.isInteger(template.minTests) && template.minTests > 0 ? template.minTests : 1;
+    if (failed !== 0 || passed < minTests) {
       return {
         verdict: "fail",
         errorCode: "CODE_REGRESSION",
-        detail: `public tests did not all pass (tests=${total}, pass=${passed}, fail=${failed})`,
+        detail: `public tests did not all pass (pass=${passed}, fail=${failed}, minTests=${minTests})`,
       };
     }
-    return { verdict: "pass", errorCode: null, detail: `isolated public tests passed (${passed}/${total})` };
+    return { verdict: "pass", errorCode: null, detail: `isolated public tests passed (${passed} subtests)` };
   } catch {
     return { verdict: "fail", errorCode: "CODE_REGRESSION", detail: "public test failed" };
   }
+}
+
+// Code-executing checks run last, web.action (permission-sandboxed, cannot spawn) before code.tests (can leave a
+// detached grandchild), so nothing untrusted can mutate the snapshot before a non-executing check reads it.
+// Returns indices into `ids`; results stay in request order.
+const EXEC_RANK = { "web.action": 1, "code.tests": 2 };
+export function executionOrder(ids) {
+  return ids
+    .map((id, i) => i)
+    .sort((a, b) => (EXEC_RANK[ids[a]] ?? 0) - (EXEC_RANK[ids[b]] ?? 0) || a - b);
 }
 
 export async function runPublicChecks({
@@ -850,20 +858,21 @@ export async function runPublicChecks({
   requiredCheckIds = [],
   env = {},
 }) {
-  const results = [];
+  const results = new Array(requiredCheckIds.length);
   const limitations = [];
-  const seenIds = new Set();
-  for (const checkId of requiredCheckIds) {
-    if (seenIds.has(checkId)) {
-      results.push({
+  const firstIndex = new Map();
+  requiredCheckIds.forEach((id, i) => firstIndex.has(id) || firstIndex.set(id, i));
+  for (const i of executionOrder(requiredCheckIds)) {
+    const checkId = requiredCheckIds[i];
+    if (firstIndex.get(checkId) !== i) {
+      results[i] = {
         checkId,
         verdict: "fail",
         errorCode: "DUPLICATE_CHECK_ID",
         detail: `duplicate required checkId: ${checkId}`,
-      });
+      };
       continue;
     }
-    seenIds.add(checkId);
     let outcome;
     switch (checkId) {
       case "prof.artifacts":
@@ -898,7 +907,7 @@ export async function runPublicChecks({
           detail: `unregistered checkId: ${checkId}`,
         };
     }
-    results.push({ checkId, ...outcome });
+    results[i] = { checkId, ...outcome };
   }
   return { schema: 1, results, limitations };
 }

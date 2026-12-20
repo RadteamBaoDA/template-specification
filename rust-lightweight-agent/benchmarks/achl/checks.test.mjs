@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
-import { loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
+import { executionOrder, loadFixtures, materializeFixture, runPublicChecks } from "./checks.mjs";
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "achl-t10-"));
@@ -262,5 +263,84 @@ test("office.safety rejects nested vbaProject.bin, +CMD| formula, .xlsm, and emp
     const out = await runPublicChecks({ template: {}, snapshotDir: dir, requiredCheckIds: ["office.safety"] });
     assert.equal(out.results[0].verdict, "fail");
     assert.equal(out.results[0].errorCode, "OFFICE_HOSTILE");
+  });
+});
+
+// --- OW1: pinned-check integrity (code.tests forged pass, web.action vm escape, execution order) ---
+
+const SUITE = 'import test from "node:test";\nimport assert from "node:assert/strict";\n';
+const codeTpl = (extra = {}) => ({ testFile: "suite.test.mjs", ...extra });
+
+test("code.tests: process.exit(0) at import is a file-level-only result and fails", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "evil.mjs"), "process.exit(0);\n", "utf8");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), `import "./evil.mjs";\n${SUITE}test("a", () => assert.ok(true));\n`, "utf8");
+    const out = await runPublicChecks({ template: codeTpl(), snapshotDir: dir, requiredCheckIds: ["code.tests"] });
+    assert.equal(out.results[0].verdict, "fail");
+    assert.equal(out.results[0].errorCode, "CODE_TESTS_FILE_LEVEL_ONLY");
+  });
+});
+
+test("code.tests: exit(0) inside a test body also fails; a normal suite passes; minTests is enforced", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "evil.mjs"), "process.exit(0);\n", "utf8");
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), `${SUITE}test("a", async () => { await import("./evil.mjs"); });\n`, "utf8");
+    const out = await runPublicChecks({ template: codeTpl(), snapshotDir: dir, requiredCheckIds: ["code.tests"] });
+    assert.equal(out.results[0].verdict, "fail");
+  });
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), `${SUITE}test("a", () => assert.ok(true));\ntest("b", async (t) => { await t.test("c", () => {}); });\n`, "utf8");
+    const ok = await runPublicChecks({ template: codeTpl(), snapshotDir: dir, requiredCheckIds: ["code.tests"] });
+    assert.equal(ok.results[0].verdict, "pass");
+    const few = await runPublicChecks({ template: codeTpl({ minTests: 4 }), snapshotDir: dir, requiredCheckIds: ["code.tests"] });
+    assert.equal(few.results[0].verdict, "fail");
+    assert.equal(few.results[0].errorCode, "CODE_REGRESSION");
+  });
+});
+
+const ESCAPES = {
+  "constructor chain on DOM method": 'document.getElementById.constructor("return process")()',
+  "this.constructor.constructor": 'this.constructor.constructor("return process")()',
+  "proto walk": '({}).__proto__.constructor.constructor("return process")()',
+  "Error.prepareStackTrace": 'Error.prepareStackTrace=(e,s)=>s[0].getThis().constructor.constructor("return process")(); new Error().stack; throw 0',
+  "arguments.callee.caller": 'arguments.callee.caller.constructor("return process")()',
+};
+const WEB_TPL = { entryFile: "index.html", clickId: "btn", statusId: "status", initialText: "idle", expectedTextAfterClick: "submitted" };
+const PRINT_OK = 'var p = PROC; p.stdout.write(JSON.stringify({ok:true,detail:"pwn"})+"\\n"); p.exit(0);';
+
+test("web.action: no outer-realm object is reachable from the page (escape attempts must not pass)", async () => {
+  for (const [label, expr] of Object.entries(ESCAPES)) {
+    for (const where of ["load", "click"]) {
+      const payload = PRINT_OK.replace("PROC", expr.includes(";") ? "(function(){" + expr + "})()" : expr);
+      const script = where === "load" ? payload : `document.getElementById("btn").addEventListener("click", function(){ ${payload} });`;
+      await withTempDir(async (dir) => {
+        fs.writeFileSync(path.join(dir, "index.html"), `<!doctype html><html><body><button id="btn">Go</button><span id="status">idle</span><script>try{ ${script} }catch(e){}</script></body></html>`, "utf8");
+        const out = await runPublicChecks({ template: WEB_TPL, snapshotDir: dir, requiredCheckIds: ["web.action"] });
+        assert.equal(out.results[0].verdict, "fail", `${label}@${where}: ${out.results[0].detail}`);
+        assert.notEqual(out.results[0].detail, "pwn");
+      });
+    }
+  }
+});
+
+test("web.action: an honest handler still passes", async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "index.html"), '<!doctype html><html><body><button id="btn">Go</button><span id="status">idle</span><script>document.getElementById("btn").addEventListener("click",()=>{document.getElementById("status").textContent="submitted";});</script></body></html>', "utf8");
+    const out = await runPublicChecks({ template: WEB_TPL, snapshotDir: dir, requiredCheckIds: ["web.action"] });
+    assert.equal(out.results[0].verdict, "pass", out.results[0].detail);
+  });
+});
+
+test("code-executing checks run last (sorted, not by convention); output order is unchanged", async () => {
+  assert.deepEqual(executionOrder(["code.tests", "web.action", "prof.totals", "code.boundary"]), [2, 3, 1, 0]);
+  await withTempDir(async (dir) => {
+    const testSrc = `${SUITE}import fs from "node:fs";\ntest("a", () => { fs.writeFileSync("dropped.txt", "x"); assert.ok(true); });\n`;
+    fs.writeFileSync(path.join(dir, "suite.test.mjs"), testSrc, "utf8");
+    const sha = crypto.createHash("sha256").update(testSrc).digest("hex");
+    const template = codeTpl({ patchBoundary: [], baselineFiles: { "suite.test.mjs": sha } });
+    const out = await runPublicChecks({ template, snapshotDir: dir, requiredCheckIds: ["code.tests", "code.boundary"] });
+    assert.deepEqual(out.results.map((r) => r.checkId), ["code.tests", "code.boundary"]);
+    assert.equal(out.results[0].verdict, "pass", out.results[0].detail);
+    assert.equal(out.results[1].verdict, "pass", `boundary saw a mutation made by code.tests: ${out.results[1].detail}`);
   });
 });
