@@ -382,7 +382,7 @@ function noComments(c) {
 // Raw @import targets of a stylesheet; the caller resolves the local ones (external ones fail the CSS scan).
 function cssImports(c) {
   const out = [];
-  for (const m of noComments(unesc(c)).matchAll(/@import\s*(?:url\(\s*)?["']?([^"';)\s]{0,512})/gi)) out.push(decodeEnt(m[1]));
+  for (const m of noComments(unesc(c)).matchAll(/@import\s*(?:url\(\s*)?["']?([^"';)\s]{0,512})/gi)) out.push(m[1]); // CSS has no entity decoding
   return out;
 }
 
@@ -1533,14 +1533,33 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
 // (<link rel=stylesheet>, @import in <style> or in a stylesheet, scanned with the CSS scanner). Depth cap 3 (as srcdoc),
 // at most 256 reads and MAX_FILE_BYTES in total across the whole page. true = bad; throws (= fail) on a missing,
 // unresolvable or undecodable target; any <base href> fails closed (it would re-root every relative reference).
+const isHtmlName = (p) => /\.html?$/i.test(p.replace(/[?#].*$/s, ""));
+// A document a browser parses as XML (anything but .html/.htm): a processing instruction other than one leading <?xml ...?>
+// declaration (xml-stylesheet), an <!ENTITY, or a DOCTYPE internal subset can pull in the network while the HTML
+// tokenizer sees a comment, so they fail closed. Linear: indexOf/lastIndex only move forward.
+function xmlBad(t) {
+  const first = t.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (let k = t.indexOf("<?"); k >= 0; k = t.indexOf("<?", k + 2)) if (k !== first || !/^<\?xml[\t\n\r ]/.test(t.slice(k, k + 7))) return true;
+  if (/<!ENTITY/i.test(t)) return true;
+  const re = /<!DOCTYPE/gi;
+  for (let m; (m = re.exec(t)); ) {
+    const e = t.indexOf(">", m.index);
+    if (e < 0 || t.slice(m.index, e).includes("[")) return true;
+    re.lastIndex = e;
+  }
+  return false;
+}
+
 function localRefsBad(html, snapshotDir, baseDir, depth, st) {
-  const read = (ref, dir, d) => {
-    let p = decodeEnt(ref).replace(/[\t\n\r]/g, "").trim();
+  // ref is already entity-decoded exactly once by the caller (attr()); docOnly: only a document type is read (images are not).
+  const read = (ref, dir, d, docOnly) => {
+    let p = ref.replace(/[\t\n\r]/g, "").trim();
     if (/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(p)) return null; // external or data:/about: (hasExternalRef decides those)
     p = p.replace(/[?#].*$/s, "");
     if (p === "") return null;
-    if (d >= 3) throw new Error("sub-resource nesting too deep");
     p = decodeURIComponent(p).replaceAll("\\", "/");
+    if (docOnly && !/\.(?:svg|xml|xhtml|xht|xsl|xslt|mml|html?)$/i.test(p)) return null;
+    if (d >= 3) throw new Error("sub-resource nesting too deep");
     const relPath = p.startsWith("/") ? p : path.posix.join(dir, p);
     if (++st.n > 256) throw new Error("too many local sub-resources");
     const full = safeResolve(snapshotDir, relPath);
@@ -1551,7 +1570,21 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
     if (st.bytes > MAX_FILE_BYTES) throw new Error("local sub-resources exceed the size limit");
     return { text, relPath: normalizePosixRel(relPath) };
   };
+  const scanDoc = (r, d) => {
+    if (!isHtmlName(r.relPath) && xmlBad(r.text)) return true;
+    const inl = inlineLocalScripts(r.text, snapshotDir, r.relPath);
+    return hasExternalRef(inl, d + 1) || localRefsBad(inl, snapshotDir, path.posix.dirname(r.relPath), d + 1, st);
+  };
+  // url(...) pointing at a local document (filter/mask/marker/... load it as a resource document): scanned like an iframe target.
+  const cssUrls = (text, dir, d) => {
+    for (const m of noComments(unesc(text)).matchAll(/url\(\s*["']?([^"')]{0,512})/gi)) {
+      const r = read(m[1], dir, d, true);
+      if (r && scanDoc(r, d)) return true;
+    }
+    return false;
+  };
   const css = (text, dir, d) => {
+    if (cssUrls(text, dir, d)) return true;
     for (const imp of cssImports(text)) {
       const r = read(imp, dir, d);
       if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), d + 1))) return true;
@@ -1568,6 +1601,18 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
     }
     const sd = attr("srcdoc");
     if (sd !== null && (depth >= 3 || localRefsBad(sd, snapshotDir, baseDir, depth + 1, st))) return true;
+    for (const [name, raw] of t.attrs) {
+      if (raw === null || name === "srcdoc") continue;
+      const v = decodeEnt(raw);
+      if (/url\(/i.test(unesc(v)) && cssUrls(v, baseDir, depth)) return true; // style="" and presentation attributes
+    }
+    if (t.name === "use") {
+      for (const nm of ["href", "xlink:href"]) {
+        const u = attr(nm);
+        const r = u === null ? null : read(u, baseDir, depth, true);
+        if (r && scanDoc(r, depth)) return true;
+      }
+    }
     if (t.name === "link" && /(?:^|[\t\n\f\r ])stylesheet(?:$|[\t\n\f\r ])/i.test(attr("rel") ?? "") && attr("href") !== null) {
       const r = read(attr("href"), baseDir, depth);
       if (r && (hasExternalRef(r.text, 0, true) || css(r.text, path.posix.dirname(r.relPath), depth + 1))) return true;
@@ -1577,8 +1622,7 @@ function localRefsBad(html, snapshotDir, baseDir, depth, st) {
     if (ref === null) continue;
     const r = read(ref, baseDir, depth);
     if (!r) continue;
-    const inl = inlineLocalScripts(r.text, snapshotDir, r.relPath);
-    if (hasExternalRef(inl, depth + 1) || localRefsBad(inl, snapshotDir, path.posix.dirname(r.relPath), depth + 1, st)) return true;
+    if (scanDoc(r, depth)) return true;
   }
   return false;
 }
@@ -1649,6 +1693,7 @@ function checkWebLoad(template, snapshotDir, env) {
     html = readBoundedUtf8(entry);
     // Local <script src> is inlined (the child has no file access); network or unresolvable sources are left for the child to reject.
     html = inlineLocalScripts(html, snapshotDir, String(template.entryFile ?? "index.html"));
+    if (!isHtmlName(String(template.entryFile ?? "index.html")) && xmlBad(html)) return fail("entry document carries an XML processing instruction or entity");
     if (localRefsBad(html, snapshotDir, path.posix.dirname(String(template.entryFile ?? "index.html")), 0, { n: 0, bytes: 0 })) return fail("page loads a local sub-document or stylesheet that references the network");
   } catch {
     return fail("entry HTML, a local script, sub-document or stylesheet unreadable");

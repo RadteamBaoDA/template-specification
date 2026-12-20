@@ -1289,7 +1289,7 @@ test("R5: CDATA openers are linear; foreign title entities ok; data: sub-resourc
 
 // ---- TD web.load: SMIL, presentation url(), local sub-documents and stylesheets ----
 const PG = (body) => '<!doctype html><html><body><div id="a"></div>' + body + '<script>document.getElementById("a").textContent="ok";</script></body></html>';
-const loadV = async (files) => withTempDir(async (dir) => { for (const [k, v] of Object.entries(files)) put(dir, k, v); return (await one(dir, "web.load")).verdict; });
+const loadV = async (files, template = {}) => withTempDir(async (dir) => { for (const [k, v] of Object.entries(files)) put(dir, k, v); return (await one(dir, "web.load", template)).verdict; });
 
 test("web.load TD1: SMIL set/animate on href/src or with external/url( values fail; honest SMIL passes", async () => {
   const bad = [
@@ -1343,6 +1343,41 @@ test("web.load TD4: local stylesheets and @import chains are scanned", async () 
   assert.equal(await loadV({ "index.html": PG(L), "s.css": '@import "s.css";' }), "fail"); // cycle: depth cap
 });
 
+test("web.load TD5: entities decoded once; XML sub-documents; local url()/use documents", async () => {
+  // 1. double entity decoding
+  assert.equal(await loadV({ "index.html": PG('<iframe src="a&amp;#35;b.html"></iframe>'), "a.html": "<p>ok</p>", "a&#35;b.html": '<img src="https://e.com/x">' }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<link rel=stylesheet href="a&amp;#35;b.css">'), "a.css": "p{}", "a&#35;b.css": "p{background:url(https://e.com/i)}" }), "fail");
+  // (decode once: browser URL is a&#35;b.css, not a#b.css; @import text has no entity decoding)
+  assert.equal(await loadV({ "index.html": PG("<style>@import 'a&amp;b.css';</style>"), "a&b.css": "p{}", "a&amp;b.css": "p{background:url(https://e.com/i)}" }), "fail");
+  // 2. XML-parsed documents
+  const PI = '<?xml version="1.0"?><?xml-stylesheet href="https://e.com/s.css"?><svg xmlns="http://www.w3.org/2000/svg"/>';
+  const ENT = '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "<image href=\'https://e.com/i\'/>">]><svg xmlns="http://www.w3.org/2000/svg">&e;</svg>';
+  const OK = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1"/></svg>';
+  for (const tag of ['<object data="v.svg"></object>', '<embed src="v.svg">', '<iframe src="v.svg"></iframe>']) {
+    assert.equal(await loadV({ "index.html": PG(tag), "v.svg": PI }), "fail", tag + " PI");
+    assert.equal(await loadV({ "index.html": PG(tag), "v.svg": ENT }), "fail", tag + " entity");
+    assert.equal(await loadV({ "index.html": PG(tag), "v.svg": '<svg><!DOCTYPE x [ ]></svg>' }), "fail", tag + " subset");
+    assert.equal(await loadV({ "index.html": PG(tag), "v.svg": OK }), "pass", tag + " ok");
+  }
+  assert.equal(await loadV({ "index.html": PG('<iframe src="v.html"></iframe>'), "v.html": "<!--x--><?xml-stylesheet href='https://e.com/s.css'?><p>ok</p>" }), "pass"); // HTML ignores it
+  for (const [name, body, want] of [["e.svg", PI, "fail"], ["e.xml", ENT, "fail"], ["e.svg", OK, "pass"]])
+    assert.equal(await loadV({ [name]: body }, { entryFile: name }), want, "entry " + name);
+  // 3. local documents via <use> and url()
+  const EV = '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://e.com/i.png"/></svg>';
+  assert.equal(await loadV({ "index.html": PG('<svg><use href="evil.svg#x"/></svg>'), "evil.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<svg><use xlink:href="evil.svg#x"/></svg>'), "evil.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<svg><use href="evil.svg#x"/></svg>'), "evil.svg": OK }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<svg><use href="#x"/><use href="gone.svg#x"/></svg>') }), "fail"); // missing
+  assert.equal(await loadV({ "index.html": PG('<svg><use href="#x"/></svg>') }), "pass");
+  assert.equal(await loadV({ "index.html": PG('<p style="filter: url(evil.svg#f)">x</p>'), "evil.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<svg><rect filter="url(evil.svg#f)"/></svg>'), "evil.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "p{filter:url('evil.svg#f')}", "evil.svg": EV }), "fail");
+  assert.equal(await loadV({ "index.html": PG("<style>p{mask:url(d/evil.svg#m)}</style>"), "d/evil.svg": PI }), "fail");
+  assert.equal(await loadV({ "index.html": PG('<p style="background:url(a.png)">x</p>') }), "pass"); // raster allowed, not read
+  assert.equal(await loadV({ "index.html": PG('<p style="filter:url(gone.svg#f)">x</p>') }), "fail"); // missing
+  assert.equal(await loadV({ "index.html": PG('<p style="filter:url(a.svg#f)">x</p>'), "a.svg": '<svg><use href="b.svg#q"/></svg>', "b.svg": EV }), "fail"); // recursion
+});
+
 test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s", async () => {
   const MB = 2_000_000;
   const cases = {
@@ -1351,6 +1386,11 @@ test("timing: each new web.load scan finishes a 2 MB adversarial input in < 1 s"
     presSpaces: { "index.html": PG('<svg><rect fill="url(' + " ".repeat(MB) + '"/></svg>') },
     subdocs: { "index.html": PG('<iframe src="a.html"></iframe>'), "a.html": "<p>" + "<iframe src=a.html>".repeat(Math.floor(MB / 20)) + "</p>" },
     css: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "@import ".repeat(Math.floor(MB / 8)) },
+    xmlPi: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<?x ".repeat(Math.floor(MB / 4)) },
+    xmlDoctype: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<!DOCTYPE ".repeat(Math.floor(MB / 10)) },
+    xmlDoctype2: { "index.html": PG('<iframe src="v.svg"></iframe>'), "v.svg": "<!DOCTYPE x>".repeat(Math.floor(MB / 12)) },
+    attrUrls: { "index.html": PG("<svg>" + '<rect fill="url(a.svg"/>'.repeat(200) + "</svg>"), "a.svg": "<svg/>" },
+    useMany: { "index.html": PG("<svg>" + '<use href="a.svg#x"/>'.repeat(Math.floor(MB / 22)) + "</svg>"), "a.svg": "<svg/>" },
     cssUrl: { "index.html": PG('<link rel=stylesheet href="s.css">'), "s.css": "url(".repeat(Math.floor(MB / 4)) },
   };
   for (const [k, files] of Object.entries(cases)) {
