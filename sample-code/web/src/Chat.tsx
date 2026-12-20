@@ -528,6 +528,7 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
             {run.harness.active != null && <p>Tools available: {run.harness.active} · deferred: {run.harness.deferred ?? "unknown"}</p>}
             {run.harness.requests != null && <>
               <p>Model requests: {run.harness.requests} · tool calls: {run.harness.calls ?? "unknown"}</p>
+              {run.harness.semanticVerified != null && <p>Evidence review {run.harness.semanticVerified ? "passed" : "failed"} · reviewer calls: {run.harness.verificationCalls ?? "unknown"}</p>}
               <p>Tool errors: {run.harness.errors ?? "unknown"} · checks: {run.harness.checks ?? "unknown"} · repairs: {run.harness.repairs ?? "unknown"}</p>
             </>}
           </section>}

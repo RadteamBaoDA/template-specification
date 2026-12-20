@@ -10,10 +10,10 @@ describe("applyEvent", () => {
     const state = [delta,selected,selected,
       {seq:3,type:"adaptive.progress",data:{family:"code",stage:"repair"}},
       {seq:4,type:"message.completed",data:{messageId:"m2",contentIndex:0,text:"corrected"}},
-      {seq:5,type:"adaptive.metrics",data:{requests:2,calls:0,repairs:1,checks:2,errors:0}},
+      {seq:5,type:"adaptive.metrics",data:{requests:2,calls:0,repairs:1,checks:2,errors:0,semanticVerified:false,verificationCalls:1}},
     ].reduce(applyEvent,initialState);
     expect(state.text).toBe("corrected");
-    expect(state.harness).toMatchObject({family:"code",stages:["selected","repair"],repairs:1});
+    expect(state.harness).toMatchObject({family:"code",stages:["selected","repair"],repairs:1,semanticVerified:false,verificationCalls:1});
   });
   it("reconciles a duplicate delta and final snapshot", () => {
     const state = [delta, delta, completed].reduce(applyEvent, initialState);

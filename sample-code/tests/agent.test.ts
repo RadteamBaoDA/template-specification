@@ -256,14 +256,16 @@ describe("agent transport and interactions", () => {
       {type:"adaptive_progress", family:"office", stage:"selected", lesson:"PRIVATE"},
       {type:"adaptive_selection", active:4, deferred:2, analysis:"PRIVATE", steps:["PRIVATE"]},
       {type:"adaptive_progress", family:"office", stage:"PRIVATE"},
-      {type:"adaptive_metrics", requests:2, toolCalls:1, toolErrors:0, checks:1, repairs:0, raw:"PRIVATE"},
+      {type:"adaptive_progress", family:"office", stage:"semantic_check"},
+      {type:"adaptive_progress", family:"general", stage:"analyzing"},
+      {type:"adaptive_metrics", requests:2, toolCalls:1, toolErrors:0, checks:1, repairs:0, semantic:{semanticVerified:false,verificationCalls:2,quote:"PRIVATE"}, raw:"PRIVATE"},
       {type:"message_end",message:{role:"assistant",stopReason:"stop"}},
       {type:"agent_end"},
     ];
     events.forEach((event,i) => h.sockets[0].receive({seq:i+1,type:"event",event}));
     await done;
-    expect(ofType(sid,"adaptive.progress")).toHaveLength(1);
-    expect(ofType(sid,"adaptive.metrics")[0].data).toMatchObject({calls:1,errors:0});
+    expect(ofType(sid,"adaptive.progress")).toHaveLength(3);
+    expect(ofType(sid,"adaptive.metrics")[0].data).toMatchObject({calls:1,errors:0,semanticVerified:false,verificationCalls:2});
     expect(JSON.stringify(persisted(sid))).not.toContain("PRIVATE");
   });
 

@@ -110,7 +110,7 @@ class Mapper {
       case "adaptive_progress":
         if (!["professional","legal","office","web","code","general"].includes(ev.family)
           || typeof ev.stage !== "string"
-          || !/^(selected|assigned|checking|response_format_passed|repair|artifact_repair|change_strategy|repeated_failure|incomplete|milestone_\d{1,2})$/.test(ev.stage)) return [];
+          || !/^(analyzing|selected|assigned|checking|semantic_check|response_format_passed|repair|artifact_repair|change_strategy|repeated_failure|incomplete|milestone_\d{1,2})$/.test(ev.stage)) return [];
         return [event("adaptive.progress", { family: ev.family, stage: ev.stage, compact: ev.compact === true, lesson: ev.lesson === true })];
       case "adaptive_selection":
         return [event("adaptive.selection", { active: count(ev.active), deferred: count(ev.deferred) })];
@@ -118,6 +118,10 @@ class Mapper {
         return [event("adaptive.metrics", {
           requests: count(ev.requests), calls: count(ev.toolCalls), errors: count(ev.toolErrors),
           repairs: count(ev.repairs), checks: count(ev.checks),
+          ...(ev.semantic && {
+            verificationCalls: count(ev.semantic.verificationCalls),
+            semanticVerified: typeof ev.semantic.semanticVerified === "boolean" ? ev.semantic.semanticVerified : null,
+          }),
         })];
       case "message_start":
         if (ev.message?.role === "assistant") this.messageId = `m${++this.messageCount}`;

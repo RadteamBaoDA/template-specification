@@ -89,6 +89,8 @@ export interface UiState {
     errors?: number | null;
     repairs?: number | null;
     checks?: number | null;
+    verificationCalls?: number | null;
+    semanticVerified?: boolean | null;
     requests?: number | null;
   };
   status?: string;
@@ -145,6 +147,8 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
       return state.harness ? { ...base, harness: { ...state.harness, active: num(d.active), deferred: num(d.deferred) } } : base;
     case "adaptive.metrics":
       return state.harness ? { ...base, harness: { ...state.harness, requests: num(d.requests), calls: num(d.calls),
+        verificationCalls: num(d.verificationCalls),
+        semanticVerified: typeof d.semanticVerified === "boolean" ? d.semanticVerified : null,
         errors: num(d.errors), repairs: num(d.repairs), checks: num(d.checks) } } : base;
     case "message.delta": {
       // Partial text is keyed by message and content index; the final snapshot replaces it.
