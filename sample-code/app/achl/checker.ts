@@ -199,8 +199,9 @@ const connect = (host, port, ms) => new Promise((resolve) => {
 
 // Time budget (ms) for one run; the worst case of every stage must fit inside `total` with margin. The scan and run
 // values mirror SCAN_TIMEOUT_MS / RUNNER_TIMEOUT_MS_DEFAULT in deploy/checker/run-checks.mjs (a test pins both).
-//   create 15 + ready 20 + probe 5 + io (mkdir, writes, decode) 15 + scan 15 + run 30 = 100 s; 20 s margin.
-export const CHECKER_BUDGET = { total: 120_000, create: 15_000, ready: 20_000, probe: 5_000, io: 15_000, scan: 15_000, run: 30_000 } as const;
+//   create 15 + ready 20 + probe 5 + io (mkdir, writes, decode) 15 + scan 15 + run 30 + code 10 = 110 s; 10 s margin
+//   (code = the isolated code.tests phase after the runner; author's call: it uses half the old margin, the total stays 120 s).
+export const CHECKER_BUDGET = { total: 120_000, create: 15_000, ready: 20_000, probe: 5_000, io: 15_000, scan: 15_000, run: 30_000, code: 10_000 } as const;
 const CHECKER_TOTAL_TIMEOUT_MS = CHECKER_BUDGET.total;
 const CHECKER_TTL_SECONDS = 120;
 const CHECKER_READY_TIMEOUT_SECONDS = CHECKER_BUDGET.ready / 1000;
