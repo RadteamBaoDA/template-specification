@@ -3728,6 +3728,21 @@ async fn adaptive_semantic_large_answer_is_checked_in_bounded_groups() {
 }
 
 #[tokio::test]
+async fn adaptive_semantic_requirement_coverage_is_the_union_of_groups() {
+    let tmp=TempDir::new("semantic-union");
+    let mut cfg=semantic_config("--semantic-verification required --max-verification-calls 2");
+    cfg.cwd=tmp.path.clone();
+    let answer=(0..17).map(|i|format!("Item {i} is covered")).collect::<Vec<_>>().join("\n");
+    let verdict=|count:usize,covered:serde_json::Value|semantic_turn(&json!({"claims":(0..count).map(|id|json!({"id":id,"status":"supported","source":0,"quote":"all items are covered"})).collect::<Vec<_>>(),"covered":covered}).to_string());
+    // The second group (one claim) covers no requirement itself; the first group already covered it.
+    let (url,rx)=start_mock_openai_server(vec![semantic_turn(&answer),verdict(16,json!([0])),verdict(1,json!([]))]).await;
+    let mut provider=OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url,"mock"));
+    let mut h=Harness::new(cfg).unwrap();
+    h.prompt("Confirm all items are covered",&mut provider,None,CancellationToken::new()).await.unwrap();
+    assert_eq!(rx.await.unwrap().len(),3);
+}
+
+#[tokio::test]
 async fn adaptive_semantic_corrects_only_the_agent_written_artifact() {
     use rust_lightweight_agent::adaptive::Adaptive;
     let tmp=TempDir::new("semantic-artifact");

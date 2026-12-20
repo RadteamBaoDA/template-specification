@@ -83,6 +83,7 @@ fn assess(
     sources: &[String],
     count: usize,
     requirements: usize,
+    covered: &mut BTreeSet<usize>,
     metrics: &mut Metrics,
 ) -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
@@ -126,11 +127,16 @@ fn assess(
     if coverage.len() != report.covered.len() || coverage.iter().any(|id| *id >= requirements) {
         return Err(Failure::global("INVALID_REVIEW"));
     }
-    metrics.missing_requirements = requirements - coverage.len();
-    if let Some(i) = (0..requirements).find(|id| !coverage.contains(id)) {
-        failure.get_or_insert(Failure::at("MISSING_REQUIREMENT", i));
-    }
+    covered.extend(coverage);
     failure.map_or(Ok(()), Err)
+}
+
+/// Requirement coverage is the union over every review group (one group need not cover what another does).
+fn missing(requirements: usize, covered: &BTreeSet<usize>, metrics: &mut Metrics) -> Result<(), Failure> {
+    metrics.missing_requirements = requirements - covered.len();
+    (0..requirements)
+        .find(|id| !covered.contains(id))
+        .map_or(Ok(()), |i| Err(Failure::at("MISSING_REQUIREMENT", i)))
 }
 
 impl Review {
@@ -220,21 +226,20 @@ impl Review {
                 return Err(Failure::at(code, id));
             }
         }
-        // Bounded groups: each review call sees at most 16 claims; every group must pass.
+        // Bounded groups: each review call sees at most 16 claims; every group must pass, coverage is their union.
+        let mut covered = BTreeSet::new();
         for (n, group) in claims.chunks(16).enumerate() {
             if stats.verification_calls >= limit {
                 return Err(Failure::global("VERIFICATION_BUDGET"));
             }
             stats.verification_calls += 1;
             let report=aux.ask::<Report>(REVIEW,serde_json::json!({"requirements":requirements,"sources":self.sources,"claims":group}),stats).await.map_err(Failure::global)?;
-            assess(report, &self.sources, group.len(), requirements.len(), stats).map_err(|mut f| {
-                if f.code != "MISSING_REQUIREMENT" {
-                    f.index = f.index.map(|i| i + n * 16);
-                }
+            assess(report, &self.sources, group.len(), requirements.len(), &mut covered, stats).map_err(|mut f| {
+                f.index = f.index.map(|i| i + n * 16);
                 f
             })?;
         }
-        Ok(())
+        missing(requirements.len(), &covered, stats)
     }
 }
 
@@ -255,13 +260,16 @@ mod tests {
         let grade = |claims: serde_json::Value, covered: serde_json::Value| {
             let report =
                 serde_json::from_value(json!({"claims":claims,"covered":covered})).unwrap();
+            let (mut covered, mut metrics) = (BTreeSet::new(), Metrics::default());
             assess(
                 report,
                 &["notice due in thirty days".into()],
                 1,
                 1,
-                &mut Metrics::default(),
+                &mut covered,
+                &mut metrics,
             )
+            .and_then(|()| missing(1, &covered, &mut metrics))
             .err()
             .map(|e| e.code)
         };
