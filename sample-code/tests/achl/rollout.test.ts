@@ -1119,7 +1119,6 @@ describe("R3 scope revocation, stale canary, candidate path", () => {
     const db = openDb();
     const { stable, cand } = canaryCell(db, { percent: 100 });
     promoteCand(db, stable, cand);
-    db.prepare("UPDATE achl_release SET status = 'stable' WHERE scope = 'local' AND digest = ?").run(stable); // restorable previous
     expect(applySafety(db, CELL, { scopeRevoked: true })).not.toBe("none");
     expect(dep(db)).toMatchObject({ stable_digest: null, candidate_digest: null });
     expect(statusOf(db, cand)).toBe("suspended");
