@@ -243,7 +243,7 @@ describe("SandboxClient.provision", () => {
     const i = serve?.cmd.indexOf("--client-wrapper") ?? -1;
     expect(i).toBeGreaterThan(0);
     // C2: --keep-cwd, so commands run in /workspace (or the bash workdir) instead of /
-    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urn -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd");
+    expect(serve?.cmd[i + 1]).toBe("/usr/bin/unshare -Urnpf --kill-child --mount-proc -- /bin/sh /opt/sandbox/netns-exec.sh --keep-cwd");
   });
 
   it("I3a: wss-serve is started with --no-mcp (no project MCP env can reach the wrapper program)", async () => {
@@ -260,9 +260,9 @@ describe("SandboxClient.provision", () => {
     expect(iProbe).toBeGreaterThanOrEqual(0);
     expect(iProbe).toBeLessThan(iServe);
     const probe = log.runs[iProbe];
-    expect(probe.cmd.slice(4)).toEqual(["/usr/bin/unshare", "-Urn", "--", "/bin/sh", "/opt/sandbox/netns-exec.sh", "--keep-cwd"]);
+    expect(probe.cmd.slice(4)).toEqual(["/usr/bin/unshare", "-Urnpf", "--kill-child", "--mount-proc", "--", "/bin/sh", "/opt/sandbox/netns-exec.sh", "--keep-cwd"]);
     expect(probe.opts).toMatchObject({ uid: 1000, gid: 1000, workingDirectory: "/workspace" });
-    for (const needle of ["= /workspace", "44772", "unshare -U true"]) expect(probe.cmd[2]).toContain(needle);
+    for (const needle of ["= /workspace", "44772", "unshare -U true", "pidns=not_isolated", "pidns=outer_process_visible", "ptrace=allowed"]) expect(probe.cmd[2]).toContain(needle);
   });
 
   it("C1: a broken or missing wrapper fails provisioning (fail closed): wss-serve never starts, TLS material is removed", async () => {
@@ -282,6 +282,14 @@ describe("SandboxClient.provision", () => {
     expect(at("os.chdir(keep_cwd)")).toBeLessThan(at('os.execv("/usr/bin/setpriv"'));
     expect(at('os.environ.pop("NETNS_KEEP_CWD"')).toBeGreaterThanOrEqual(0); // never leaks into the command
     expect(sh).toContain('exec /usr/bin/python3 -I -S -c "$PY" "$@"'); // python still starts from / with -I -S
+  });
+
+  it("PID namespace: the wrapper has its own PID namespace + fresh /proc, and the filter denies the cross-process syscalls", () => {
+    const sh = readFileSync(fileURLToPath(new URL("../deploy/checker/netns-exec.sh", import.meta.url)), "utf8");
+    // GENERIC carries pidfd_getfd (438); EXTRA carries ptrace, process_vm_readv/writev, kcmp for x86_64 then aarch64
+    expect(sh).toMatch(/GENERIC = \([^)]*\b438\)/);
+    expect(sh).toContain("101, 310, 311, 312)");
+    expect(sh).toContain("117, 270, 271, 272)");
   });
 
   it("C1: the default sandbox image installs the wrapper script from the shared source file", () => {
