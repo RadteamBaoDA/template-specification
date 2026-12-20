@@ -23,7 +23,7 @@ import { cellKey, routeProfile, seedBaselineReleases, seedCellIdentity } from ".
 import { loadTemplates } from "../../app/achl/suggest.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
 import { END, ScriptedBridge, checkerOut, fakeSandbox } from "./scripted-bridge.js";
-import type { CheckerSandbox } from "../../app/sandbox.js";
+import type { CheckerSandbox } from "../../app/achl/checker.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const HARNESS2 = process.env.ACHL_HARNESS2 ?? "D:/Project/AIProject/template-specification/harness2";
