@@ -1252,3 +1252,37 @@ test("timing: raw fetch scan is linear on src= + 200k blanks; legal 1.8 MB x 300
     assert.equal(r.verdict, "pass", r.detail);
   });
 });
+
+test("R5: CDATA openers are linear; foreign title entities ok; data: sub-resources and odd encodings fail", async () => {
+  for (const unit of ["<![CDATA[]]a>", "<![CDATA[" + "]".repeat(20) + "a>"]) {
+    const html = unit.repeat(Math.ceil(2_000_000 / unit.length));
+    const t = Date.now();
+    await runWeb(B3(html));
+    const ms = Date.now() - t;
+    console.log(`R5 CDATA ${unit.length}-char unit: ${ms} ms`);
+    assert.ok(ms < 1000, `${ms} ms`);
+  }
+  for (const title of ["Terms &amp; Conditions", "What&#x27;s new"]) {
+    const r = await runWeb(B3(`<svg><title>${title}</title></svg><script>if (1 < 2 && true) document.title = "x";</script>`));
+    assert.equal(r.verdict, "pass", `${title}: ${r.detail}`);
+  }
+  const bad = {
+    scriptData: '<script src="data:text/javascript,throw new Error(1)"></script>',
+    svgScript: '<svg><script href="data:text/javascript,1"></script></svg>',
+    object: '<object data="data:text/html,x"></object>',
+    embed: '<embed src="data:text/html,x">',
+    iframe: '<iframe src="data:text/html,x"></iframe>',
+    charset: '<meta charset="iso-2022-jp"><p>x</p>',
+    nul: "<p>x\u0000</p>",
+    esc: "<p>x\u001b$B</p>",
+  };
+  for (const [label, body] of Object.entries(bad)) {
+    const r = await runWeb(B3(body));
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, "index.html"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("<html><body><p>x</p></body></html>", "utf16le")]));
+    assert.equal((await one(dir, "web.load")).verdict, "fail");
+  });
+  assert.equal((await runWeb(B3('<meta charset="utf-8"><p>x</p>'))).verdict, "pass");
+});

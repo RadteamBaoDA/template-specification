@@ -180,6 +180,7 @@ function tokenizeHtml(html) {
   const stack = []; // open foreign elements (lowercased names), root svg/math first
   let sticky = false; // the stack lost sync with the browser: treat the rest of the document as foreign
   let seen = false; // any svg/math start tag so far
+  let cd = -2; // cached next "]]>" position (-2 = unknown, -1 = none): keeps CDATA openers linear
   let i = 0;
   for (;;) {
     i = html.indexOf("<", i);
@@ -197,7 +198,8 @@ function tokenizeHtml(html) {
     }
     if (html.startsWith("<![CDATA[", i)) {
       const e = html.indexOf(">", i);
-      const k = html.indexOf("]]>", i + 9);
+      if (cd !== -1 && cd < i + 9) cd = html.indexOf("]]>", i + 9);
+      const k = cd;
       if (e < 0 && k < 0) return out; // both readings swallow the rest
       if (k >= 0 && e === k + 2) { i = e + 1; continue; } // CDATA and bogus comment agree
       if (seen) throw new Error("ambiguous CDATA section");
@@ -275,7 +277,7 @@ function tokenizeHtml(html) {
       const f = m.exec(html);
       if (!f) throw new Error("unterminated raw text element");
       const body = html.slice(i, f.index);
-      if ((sticky || stack.length > 0) && /[<&]/.test(body)) throw new Error("raw-text element in foreign content holds markup");
+      if ((sticky || stack.length > 0) && (name === "script" || name === "style" ? /[<&]/ : /</).test(body)) throw new Error("raw-text element in foreign content holds markup");
       if (name === "script" && body.includes("<!--") && /<script[\t\n\f\r />]/i.test(body)) throw new Error("script double escape");
       tok.bodyEnd = f.index;
       i = f.index;
@@ -401,9 +403,19 @@ function hasExternalRef(html, depth = 0) {
     if (t.name === "style" && css(unesc(html.slice(t.end, t.bodyEnd)), "gi")) return true;
     const attr = (nm) => { const a = t.attrs.find((x) => x[0] === nm); return a && a[1] !== null ? decodeEnt(a[1]) : null; };
     if (t.name === "meta" && (attr("http-equiv") ?? "").trim().toLowerCase() === "refresh") return true;
+    // ponytail: known static-scan residuals (not closed, owner's call): SMIL set/animate to/values/from/by, svg
+    // presentation url() (mask/filter/fill/clip-path/marker/cursor), local <iframe src>/<object data> sub-documents and
+    // local CSS @import recursion.
+    if (t.name === "meta") {
+      const cs = attr("charset") ?? /charset\s*=\s*["']?([^\s"';]+)/i.exec(attr("content") ?? "")?.[1];
+      if (cs != null && !/^(?:utf-?8|us-ascii)$/i.test(cs.trim())) return true;
+    }
     for (const [name, raw] of t.attrs) {
       if (raw === null) continue;
       const v = decodeEnt(raw);
+      if ((name === "src" && /^(?:script|embed|iframe|frame)$/.test(t.name)) || (name === "data" && t.name === "object") || ((name === "href" || name === "xlink:href") && t.name === "script")) {
+        if (/^[\s\u0000-\u001f]*(?:d[\t\n\r]*a[\t\n\r]*t[\t\n\r]*a)[\t\n\r]*:/i.test(v)) return true;
+      }
       if (name === "srcdoc") {
         if (depth >= 3 || hasExternalRef(v, depth + 1)) return true;
       } else if (name === "style") {
@@ -1466,7 +1478,9 @@ function checkLegalPinpointInputs(template, snapshotDir) {
 
 // Linear single pass over the shared tokenizer (so its tag spans agree with jsScripts/hasExternalRef); a page that
 // cannot be tokenized throws (= fail). Total inlined bytes are capped.
+const badEncoding = (t) => /[\u0000\u001b]/.test(t) || t.startsWith("\ufffd\ufffd"); // NUL, ESC, UTF-16 BOM: the browser would decode it differently
 function inlineLocalScripts(html, snapshotDir, entryFile) {
+  if (badEncoding(html)) throw new Error("unsupported encoding");
   const toks = tokenizeHtml(html);
   const dir = path.posix.dirname(entryFile);
   let out = "";
@@ -1484,6 +1498,7 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     const full = safeResolve(snapshotDir, path.posix.join(dir, src.replace(/[?#].*$/s, "")));
     if (!full || !fs.existsSync(full)) throw new Error("script source missing");
     const code = readBoundedUtf8(full);
+    if (badEncoding(code)) throw new Error("unsupported encoding");
     total += code.length;
     if (total > MAX_FILE_BYTES) throw new Error("inlined scripts exceed the size limit");
     // Keep the other attributes (type/module) so a non-JS typed script is still skipped by jsScripts.
