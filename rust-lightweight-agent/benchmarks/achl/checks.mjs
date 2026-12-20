@@ -154,70 +154,158 @@ function webShim(list, wide) {
 }
 
 // Shared by the web child programs (embedded via toString, so they must stay self-contained function declarations).
-// Attributes of one opening tag as [lowercased name, value|null] pairs; names need a real boundary (whitespace, not "-").
-function parseAttrs(src) {
+// ONE HTML tokenizer for every consumer. It follows the HTML5 tag/attribute states: a name runs to whitespace, "/", ">"
+// or "="; after "=" a value is quoted only when its first char is a quote, otherwise it runs to whitespace or ">"
+// (a quote inside a name or an unquoted value is an ordinary char). Raw-text elements end at "</name" + [\s/>].
+// Returns tokens {name, close, attrs:[[lowercased name, raw value|null]], start, end, bodyEnd?}; a raw-text start tag
+// has bodyEnd (its body is html.slice(end, bodyEnd), the end tag is the next token). Throws on an unterminated tag.
+function tokenizeHtml(html) {
   const out = [];
-  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-  let m;
-  while ((m = re.exec(src)) !== null) out.push([m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? null]);
-  return out;
+  const n = html.length;
+  const ws = /[\s]/;
+  const raw = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/;
+  let i = 0;
+  for (;;) {
+    i = html.indexOf("<", i);
+    if (i < 0 || i + 1 >= n) return out;
+    const c = html[i + 1];
+    if (html.startsWith("<!--", i)) {
+      const e = html.indexOf("-->", i + 4);
+      if (e < 0) return out; // unterminated comment swallows the rest: nothing in it is markup
+      i = e + 3;
+      continue;
+    }
+    if (c === "!" || c === "?") {
+      const e = html.indexOf(">", i);
+      if (e < 0) return out;
+      i = e + 1;
+      continue;
+    }
+    const close = c === "/";
+    let p = i + (close ? 2 : 1);
+    if (!/[a-zA-Z]/.test(html[p] ?? "")) { i++; continue; }
+    const start = i;
+    let q = p;
+    while (q < n && !ws.test(html[q]) && html[q] !== "/" && html[q] !== ">") q++;
+    const name = html.slice(p, q).toLowerCase();
+    const attrs = [];
+    for (;;) {
+      while (q < n && (ws.test(html[q]) || html[q] === "/")) q++;
+      if (q >= n) throw new Error("unterminated tag");
+      if (html[q] === ">") break;
+      let a = q++;
+      while (q < n && !ws.test(html[q]) && html[q] !== "/" && html[q] !== ">" && html[q] !== "=") q++;
+      const an = html.slice(a, q).toLowerCase();
+      let r = q;
+      while (r < n && ws.test(html[r])) r++;
+      let val = null;
+      if (html[r] === "=") {
+        r++;
+        while (r < n && ws.test(html[r])) r++;
+        if (r >= n) throw new Error("unterminated tag");
+        if (html[r] === '"' || html[r] === "'") {
+          const e = html.indexOf(html[r], r + 1);
+          if (e < 0) throw new Error("unterminated attribute");
+          val = html.slice(r + 1, e);
+          q = e + 1;
+        } else {
+          let e = r;
+          while (e < n && !ws.test(html[e]) && html[e] !== ">") e++;
+          val = html.slice(r, e);
+          q = e;
+        }
+      }
+      attrs.push([an, val]);
+    }
+    const tok = { name, close, attrs, start, end: q + 1 };
+    out.push(tok);
+    i = q + 1;
+    if (!close && raw.test(name)) {
+      const m = new RegExp("</" + name + "(?=[\\s/>])", "gi");
+      m.lastIndex = i;
+      const f = m.exec(html);
+      if (!f) throw new Error("unterminated raw text element");
+      tok.bodyEnd = f.index;
+      i = f.index;
+    }
+  }
+}
+
+// Numeric and the common named character references; unknown names are left as written.
+function decodeEnt(v) {
+  const named = { colon: ":", sol: "/", bsol: "\\", Tab: "\t", NewLine: "\n", amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", comma: ",", period: ".", semi: ";", equals: "=", nbsp: "\u00a0" };
+  return v.replace(/&#(x[0-9a-f]+|\d+);?|&([a-z][a-z0-9]*);/gi, (all, n, nm) => {
+    if (nm) return nm in named ? named[nm] : all;
+    const c = n[0] === "x" || n[0] === "X" ? parseInt(n.slice(1), 16) : parseInt(n, 10);
+    return c > 0 && c <= 0x10ffff ? String.fromCodePoint(c) : all;
+  });
 }
 
 // The bodies of <script> elements that are JavaScript (no type, a JS MIME or "module"); data blocks such as
-// application/ld+json are not run. Only the `type` attribute itself decides, never text inside another value.
+// application/ld+json are not run. Only the `type` attribute itself decides; it is entity-decoded first and an
+// undecodable one (still holding &name;) counts as JS, so it can never hide a script.
 function jsScripts(html) {
   const out = [];
-  const re = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script>/gi;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    const t = parseAttrs(m[1]).find((a) => a[0] === "type");
-    const type = t && t[1] !== null ? t[1].trim() : "";
-    if (type === "" || /^module$|^(?:text|application)\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(m[2]);
+  for (const t of tokenizeHtml(html)) {
+    if (t.name !== "script" || t.close) continue;
+    const ta = t.attrs.find((a) => a[0] === "type");
+    const type = ta && ta[1] !== null ? decodeEnt(ta[1]).trim() : "";
+    if (type === "" || /&[a-z][a-z0-9]*;/i.test(type) || /^module$|^(?:text|application)\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(html.slice(t.end, t.bodyEnd));
   }
   return out;
 }
 
 // True when the page would fetch something from outside: a scheme or protocol-relative URL (data: is fine) in a
-// fetching attribute, in <style>/style="" CSS, or in script code. Text nodes are never scanned.
-function hasExternalRef(html) {
-  const named = { colon: ":", sol: "/", bsol: "\\", Tab: "\t", NewLine: "\n", amp: "&" };
-  const decode = (v) =>
-    v.replace(/&#(x[0-9a-f]+|\d+);?|&([a-z]+);/gi, (all, n, nm) => {
-      if (nm) return nm in named ? named[nm] : all;
-      const c = n[0] === "x" || n[0] === "X" ? parseInt(n.slice(1), 16) : parseInt(n, 10);
-      return c <= 0x10ffff ? String.fromCodePoint(c) : all;
-    });
-  const ext = (v) => {
-    const u = decode(v).replace(/[\t\r\n]/g, "").replace(/^[\s\u0000-\u001f]+/, "").replace(/^[\\/]{2}/, "//");
+// URL-bearing attribute, in <style>/style="" CSS (escapes decoded), in srcdoc (scanned recursively) or in script code.
+// Text nodes are never scanned. An attribute value that still holds an undecodable &name; is treated as external.
+function hasExternalRef(html, depth = 0) {
+  const ext = (u) => {
+    u = u.replace(/[\t\r\n]/g, "").replace(/^[\s\u0000-\u001f]+/, "").replace(/^[\\/]{2}/, "//");
     return /^(?!data:)(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(u);
   };
+  const unesc = (c) =>
+    c.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([\s\S])/gi, (all, h, ch) => {
+      if (ch !== undefined) return ch;
+      const cp = parseInt(h, 16);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
+    });
   const css = (c, flags, urlOnly) => {
     const res = [/url\(\s*["']?([^"')]*)/, /@import\s*(?:url\(\s*)?["']?([^"';)\s]*)/, /image-set\(\s*["']([^"']*)/];
     for (const re of urlOnly ? res.slice(0, 1) : res) {
-      for (const m of c.matchAll(new RegExp(re.source, flags))) if (ext(m[1])) return true;
+      for (const m of c.matchAll(new RegExp(re.source, flags))) if (ext(decodeEnt(m[1]))) return true;
     }
     return false;
   };
-  const fetching = /^(?:script|img|link|iframe|source|video|audio|embed|object|form|input|track|frame)$/i;
-  for (const m of html.matchAll(/<([a-z][a-z0-9:-]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi)) {
-    const tag = m[1].toLowerCase();
-    for (const [name, value] of parseAttrs(m[2])) {
-      if (value === null) continue;
-      if (/^(?:src|href|action|data)$/.test(name) && fetching.test(tag)) { if (ext(value)) return true; }
-      else if (name === "href" && /^(?:base|use|image)$/.test(tag)) { if (ext(value)) return true; }
-      else if (/^(?:poster|ping|background|formaction|xlink:href)$/.test(name)) { if (ext(value)) return true; }
-      else if (name === "srcset" || name === "imagesrcset") { if (value.split(",").some((c) => ext(c))) return true; }
-      else if (name === "style" && css(decode(value), "gi")) return true;
+  const undecoded = /&[a-z][a-z0-9]*;/i;
+  const toks = tokenizeHtml(html);
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.close) continue;
+    if (t.name === "style" && css(unesc(html.slice(t.end, t.bodyEnd)), "gi")) return true;
+    const attr = (nm) => { const a = t.attrs.find((x) => x[0] === nm); return a && a[1] !== null ? decodeEnt(a[1]) : null; };
+    if (t.name === "meta" && (attr("http-equiv") ?? "").trim().toLowerCase() === "refresh") return true;
+    for (const [name, raw] of t.attrs) {
+      if (raw === null) continue;
+      const v = decodeEnt(raw);
+      if (name === "srcdoc") {
+        if (depth >= 3 || hasExternalRef(v, depth + 1)) return true;
+      } else if (name === "style") {
+        if (css(unesc(v), "gi")) return true;
+      } else if (name === "srcset" || name === "imagesrcset") {
+        if (undecoded.test(v) || v.split(",").some(ext)) return true;
+      } else if (name === "src" || name === "xlink:href" || (name === "href" && !/^(?:a|area)$/.test(t.name)) || /^(?:poster|ping|background|formaction)$/.test(name)
+        || (name === "action" && t.name === "form") || (name === "data" && t.name === "object")) {
+        if (undecoded.test(v) || ext(v)) return true;
+      }
     }
   }
-  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style/gi)) if (css(m[1], "gi")) return true;
   for (const code of jsScripts(html)) {
     if (css(code, "g", true)) return true; // case-sensitive: new URL("https://...") is not CSS
     for (const m of code.matchAll(/\bimport\s*\(\s*["'`]([^"'`]*)/g)) if (ext(m[1])) return true;
   }
   return false;
 }
-const SCRIPT_BODIES_SRC = [parseAttrs, jsScripts, hasExternalRef].map((f) => f.toString()).join("\n");
+const SCRIPT_BODIES_SRC = [tokenizeHtml, decodeEnt, jsScripts, hasExternalRef].map((f) => f.toString()).join("\n");
 
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
@@ -241,7 +329,8 @@ if (!byId(statusId) || !byId(clickId)) done(false, "missing interactive DOM elem
 if (byId(statusId).text !== initialText) done(false, "initial status mismatch before interaction");
 
 ${SCRIPT_BODIES_SRC}
-const scripts = jsScripts(html);
+let scripts;
+try { scripts = jsScripts(html); } catch { done(false, "page markup could not be tokenized"); }
 if (scripts.length === 0) done(false, "no script handler present");
 
 // Null-prototype outer sandbox: the page's global has no outer prototype chain. Code generation from strings is off.
@@ -1160,6 +1249,15 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
 
 const wsNorm = (t) => String(t).replace(/\s+/g, " ").trim();
 
+// Clause headings: a line that is optional decoration (Page n:, #, >, ** / __, "1." / "(a)" numbering) then "Clause <num>",
+// the number followed by . : ) whitespace or end of line (not , or ;). NBSP is a space, form feed and CR a line break.
+// Returns [{num (lowercased), start, len, text}] where text is the normalised input and len ends after the number.
+function clauseHeadings(raw) {
+  const text = raw.replace(/\u00a0/g, " ").replace(/\r\n?|\f/g, "\n");
+  const re = /^[ \t]*(?:(?:Page[ \t]+\d+[ \t]*:|#{1,6}|>|\*\*|__|\(?[0-9a-z]{1,3}[.)])[ \t]*)*Clause[ \t]+(\w+(?:\.\w+)*(?:\(\w+\))*)(?=[.:)*_\s]|$)/gim;
+  return [...text.matchAll(re)].map((m) => ({ num: m[1].toLowerCase(), start: m.index, len: m[0].length, text }));
+}
+
 // Inputs of a user run are staged under in/ (see oneshot.ts); the deliverable is memo.json at the root.
 function checkLegalPinpointInputs(template, snapshotDir) {
   const fail = (detail) => ({ verdict: "fail", errorCode: "LEGAL_SOURCE", detail });
@@ -1196,56 +1294,46 @@ function checkLegalPinpointInputs(template, snapshotDir) {
     const text = texts.get(rel);
     const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
     if (!clause || clause.length > 64) return fail("missing or oversized clause pinpoint");
-    // The quote must sit in the cited clause: sections are cut at line-anchored "Clause <x>" headings in the raw text
-    // (before whitespace normalisation), so an inline "Subject to Clause 5" does not end the clause.
-    const starts = [...text.matchAll(/^[ \t]*Clause[ \t]+\S/gim)].map((m) => m.index);
-    const headRe = new RegExp(`^Clause\\s+${escapeRegExp(clause)}(?![\\w]|\\.\\w)`, "i");
-    let body = null;
-    for (let n = 0; n < starts.length && body === null; n++) {
-      const sec = wsNorm(text.slice(starts[n], starts[n + 1]));
-      const head = headRe.exec(sec);
-      if (head) body = sec.slice(head[0].length);
-    }
-    if (body === null) return fail("cited clause not found in the input");
+    // The quote must sit in the cited clause. Headings are whole lines (see clauseHeadings), so an inline
+    // "Subject to Clause 5" or a wrapped "Clause 5," line never ends a clause; any section carrying the number may hold the quote.
+    const want = clause.replace(/^clause\s+/i, "").replace(/\.$/, "").toLowerCase();
+    const heads = clauseHeadings(text);
+    const bodies = [];
+    for (let n = 0; n < heads.length; n++) if (heads[n].num === want) bodies.push(wsNorm(heads[n].text.slice(heads[n].start + heads[n].len, heads[n + 1]?.start)));
+    if (bodies.length === 0) return fail("cited clause not found in the input");
     const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
     // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
-    if (quote.length < 12 || !body.includes(quote)) return fail("quote mismatch or too short");
+    if (quote.length < 12 || !bodies.some((b) => b.includes(quote))) return fail("quote mismatch or too short");
   }
   return { verdict: "pass", errorCode: null, detail: "every citation resolves to an attached input and a verbatim quote" };
 }
 
-// Linear single pass (no backtracking regex over attacker-sized input); total inlined bytes are capped.
+// Linear single pass over the shared tokenizer (so its tag spans agree with jsScripts/hasExternalRef); a page that
+// cannot be tokenized throws (= fail). Total inlined bytes are capped.
 function inlineLocalScripts(html, snapshotDir, entryFile) {
-  const low = html.replace(/[A-Z]+/g, (x) => x.toLowerCase()); // ASCII only: indices stay aligned with html
+  const toks = tokenizeHtml(html);
   const dir = path.posix.dirname(entryFile);
   let out = "";
   let pos = 0;
   let total = 0;
   let count = 0;
-  for (;;) {
-    const i = low.indexOf("<script", pos);
-    if (i < 0) break;
-    const j = low.indexOf(">", i);
-    const k = j < 0 ? -1 : low.indexOf("</script", j + 1);
-    const e = k < 0 ? -1 : low.indexOf(">", k);
-    if (e < 0) break;
-    const attrs = parseAttrs(html.slice(i + 7, j));
-    const sa = attrs.find((a) => a[0] === "src");
-    const src = sa && sa[1] !== null ? sa[1] : null;
-    let rep = html.slice(i, e + 1);
-    if (src !== null && /^\s*$/.test(html.slice(j + 1, k)) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
-      if (++count > 256) throw new Error("too many local scripts");
-      const full = safeResolve(snapshotDir, path.posix.join(dir, src.replace(/[?#].*$/s, "")));
-      if (!full || !fs.existsSync(full)) throw new Error("script source missing");
-      const code = readBoundedUtf8(full);
-      total += code.length;
-      if (total > MAX_FILE_BYTES) throw new Error("inlined scripts exceed the size limit");
-      // Keep the other attributes (type/module) so a non-JS typed script is still skipped by jsScripts.
-      const rest = attrs.filter((a) => a[0] !== "src").map((a) => (a[1] === null ? ` ${a[0]}` : ` ${a[0]}="${a[1].replaceAll('"', "&quot;")}"`));
-      rep = `<script${rest.join("")}>${code.replaceAll("</script", "<\\/script")}</script>`;
-    }
-    out += html.slice(pos, i) + rep;
-    pos = e + 1;
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.name !== "script" || t.close || t.bodyEnd === undefined) continue;
+    const sa = t.attrs.find((a) => a[0] === "src");
+    const src = sa && sa[1] !== null ? decodeEnt(sa[1]) : null;
+    if (src === null || !/^\s*$/.test(html.slice(t.end, t.bodyEnd)) || /^\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) continue;
+    if (++count > 256) throw new Error("too many local scripts");
+    const full = safeResolve(snapshotDir, path.posix.join(dir, src.replace(/[?#].*$/s, "")));
+    if (!full || !fs.existsSync(full)) throw new Error("script source missing");
+    const code = readBoundedUtf8(full);
+    total += code.length;
+    if (total > MAX_FILE_BYTES) throw new Error("inlined scripts exceed the size limit");
+    // Keep the other attributes (type/module) so a non-JS typed script is still skipped by jsScripts.
+    const rest = t.attrs.filter((a) => a[0] !== "src").map((a) => (a[1] === null ? ` ${a[0]}` : ` ${a[0]}="${a[1].replaceAll('"', "&quot;")}"`));
+    const closeEnd = toks[k + 1].end;
+    out += html.slice(pos, t.start) + `<script${rest.join("")}>${code.replaceAll("</script", "<\\/script")}</script>`;
+    pos = closeEnd;
   }
   return out + html.slice(pos);
 }
