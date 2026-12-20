@@ -384,3 +384,13 @@ describe("OneShot fixture rollout", () => {
     expect(r.omittedDeliverables).toBe(1);
   });
 });
+
+describe("N-2 shutdown", () => {
+  it("work that starts after shutdown began is refused", async () => {
+    const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+    const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+    const os = h.oneshot(new ScriptedBridge([]), new FakeChecker([]));
+    await os.shutdown(50);
+    await expect(os.runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: "m1", provider: h.providerId }, origin: "eval", studyId: "st1" })).rejects.toThrow("shutting_down");
+  });
+});

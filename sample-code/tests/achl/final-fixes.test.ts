@@ -113,3 +113,37 @@ describe("A-M2 / A-M3: revoke an item, resume a paused canary", () => {
     expect((await post(`/cells/${cell}/resume`, { expectedRevision: rev() })).body).toEqual({ error: "not_paused" });
   });
 });
+
+describe("OW2: admin audit, reconcile bound and emergency write lock (N-6, N-7, O-2)", () => {
+  const audits = (reason: string) => db.prepare("SELECT actor, digests FROM achl_audit WHERE reasons = ?").all(JSON.stringify([reason])) as { actor: string; digests: string }[];
+  it("N-6: an item revocation leaves an admin audit row naming the item", async () => {
+    const stable = (db.prepare("SELECT stable_digest FROM achl_deployment WHERE scope = 'local' AND cell = ?").get(cell) as { stable_digest: string }).stable_digest;
+    const id = (JSON.parse((db.prepare("SELECT item_ids FROM achl_release WHERE digest = ?").get(stable) as { item_ids: string }).item_ids) as string[])[0]!;
+    expect((await post(`/items/${id}/revoke`, {})).status).toBe(200);
+    expect(audits("ITEM_REVOKED")).toContainEqual({ actor: "admin", digests: JSON.stringify([id]) });
+  });
+
+  it("N-7: reconcile caps usd and audits in the same transaction as the write", async () => {
+    db.prepare("INSERT INTO achl_study(scope, id, cell, parent_digest, code, window_end, fixture_revision, status) VALUES ('local', 'st1', ?, '', 'OFFICE_COVERAGE', '2026-12-19', 1, 'leased')").run(cell);
+    charge(db, "st1", "solver", null);
+    expect((await post("/studies/st1/reconcile", { usd: 10_001 })).status).toBe(422);
+    expect(audits("CHARGE_RECONCILED")).toHaveLength(0);
+    expect((await post("/studies/st1/reconcile", { usd: 10_000 })).status).toBe(200);
+    expect(audits("CHARGE_RECONCILED")).toEqual([{ actor: "admin", digests: JSON.stringify(["st1"]) }]);
+    expect((await post("/studies/missing/reconcile", { usd: 1 })).status).toBe(404);
+    expect(audits("CHARGE_RECONCILED")).toHaveLength(1);
+  });
+
+  it("O-2: under the emergency switch admin writes answer 423 except re-enable, rollback and revoke", async () => {
+    expect((await post("/emergency", { enabled: false })).status).toBe(200);
+    expect((await put("/budget", { limitUsd: 5 })).status).toBe(423);
+    expect((await put(`/routes/${providerId}`, { qualified: false })).status).toBe(423);
+    expect((await post(`/cells/${cell}/pause`, { expectedRevision: 0 })).status).toBe(423);
+    expect((await post("/studies/x/reconcile", { usd: 1 })).status).toBe(423);
+    expect((await request(app).get("/api/achl/admin/audit").set(AUTH)).status).toBe(200);
+    expect((await post(`/cells/${cell}/rollback`, { expectedRevision: 0 })).status).not.toBe(423);
+    expect((await post("/items/nope/revoke", {})).status).toBe(404);
+    expect((await post("/emergency", { enabled: true })).status).toBe(200);
+    expect((await put("/budget", { limitUsd: 5 })).status).toBe(200);
+  });
+});

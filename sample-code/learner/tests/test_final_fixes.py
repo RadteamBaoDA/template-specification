@@ -2,6 +2,7 @@
 import copy
 import pathlib
 import sys
+from urllib.error import URLError
 
 import pytest
 
@@ -123,3 +124,32 @@ def test_m9_study_dir_is_removed_when_the_study_closes(tmp_path, monkeypatch):
 
     out, _ = _study_run(tmp_path, monkeypatch, work)
     assert out == "done" and not (tmp_path / "studies" / worker.slug("study-1")).exists()
+
+
+def test_n8_only_network_errors_leave_the_study_unpatched(tmp_path, monkeypatch):
+    class Be:
+        patched = []
+
+        def create_study(self, key):
+            return {"studyId": "st1"}
+
+        def patch_study(self, study_id, status):
+            self.patched.append(status)
+
+    for exc, patched in ((URLError("x"), []), (TimeoutError(), []), (ConnectionResetError(), []), (OSError(30, "read-only"), ["failed"])):
+        be = Be()
+        be.patched = []
+        monkeypatch.setattr(worker, "_work", lambda *a, exc=exc: (_ for _ in ()).throw(exc))
+        with pytest.raises(type(exc)):
+            worker.run_study(be, {"studyKey": "k"}, tmp_path)
+        assert be.patched == patched
+
+
+def test_n10_multi_line_parent_lesson_round_trips_to_the_same_text(tmp_path):
+    lesson = {"cue": "totals\ndiffer", "lesson": "Sum every sheet.\n\nThen recheck.", "evidence": "dev-1 failed", "confidence": "high"}
+    text = "".join(f"{k}: {lesson[k]}\n" for k in ("cue", "lesson", "evidence", "confidence"))
+    study = copy.deepcopy(STUDY)
+    study["parentRelease"]["items"].append({"id": "lesson-abc", "kind": "lesson", "text": text})
+    adapter = AchlFixtureAdapter(BeClient("http://127.0.0.1:1", TOKEN), study, tmp_path)
+    assert adapter.lesson == lesson
+    assert "".join(f"{k}: {adapter.lesson[k]}\n" for k in ("cue", "lesson", "evidence", "confidence")) == text

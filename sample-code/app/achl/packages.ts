@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Rust limits (rust-lightweight-agent/src/achl.rs HARD_MAX_*): package 4 MiB, manifest 64 KiB, assignment 256 KiB.
@@ -181,6 +181,9 @@ export function buildPackage(dataDir: string, input: PackageInput): { digest: st
     if (have.join("\n") !== want.join("\n") || want.some((f) => !readFileSync(join(dir, f)).equals(all.get(f)!))) {
       throw new Error("package dir exists with different content");
     }
+    // A reused draft is live again: refresh its mtime so the hourly draft prune (older than a day) cannot remove it mid-study.
+    const t = new Date();
+    utimesSync(dir, t, t);
     return { digest, dir, entries };
   }
   const parent = join(dataDir, "packages");

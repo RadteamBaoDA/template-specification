@@ -7,6 +7,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from urllib.error import URLError
 
 from harness2.core.library import has_experience
 from harness2.core.schedule import Namespace, run_domain
@@ -55,8 +56,9 @@ def run_study(be, trigger, root):
         if exc.status not in (429, 503):  # busy slot or full queue: transient, like a network error below
             be.patch_study(study["studyId"], "failed")
         raise
-    except OSError:
-        # URLError and timeouts: the lease lapses and the next cycle re-leases this study (cached runs are reused).
+    except (URLError, TimeoutError, ConnectionError):
+        # Network trouble only: the lease lapses and the next cycle re-leases this study (cached runs are reused).
+        # Local OSErrors (EROFS, ENOSPC, EACCES) fall through to `failed`.
         raise
     except Exception:
         be.patch_study(study["studyId"], "failed")
