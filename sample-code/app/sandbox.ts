@@ -37,7 +37,7 @@ export interface AchlProvisionOptions {
 export interface SandboxClient {
   create(runId: string, signal: AbortSignal): Promise<{ id: string }>;
   provision(id: string, opts: ProvisionOptions): Promise<RunSandbox>;
-  /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is root-owned (dirs 755, files 444); grant files go under /home/agent/.achl-secret (agent 700). */
+  /** ACHL: starts the TLS bridge (not wss-serve) after writing opts.files; /achl/** is read-only to the agent by mode only (dirs 755, files 444, owned by the execd user = uid 1000: the agent can still chmod/replace them, owner open point); grant files go under /home/agent/.achl-secret (agent 700). */
   provisionAchl(id: string, opts: AchlProvisionOptions): Promise<RunSandbox>;
   findByRun(runId: string): Promise<string[]>;
   destroy(id: string): Promise<void>;
@@ -86,7 +86,7 @@ export interface SdkFacade {
     skipHealthCheck: true;
     /** Explicit egress policy; omitted for agent sandboxes. */
     networkPolicy?: { defaultAction: "deny" | "allow" };
-    /** Server extensions, passed through (checker: bootstrap.execd.isolation unconfines seccomp/apparmor so uid 1000 may create a user+network namespace). */
+    /** Server extensions, passed through (checker: bootstrap.execd.isolation removes seccomp/apparmor confinement and adds SYS_ADMIN so uid 1000 may create a user+network namespace; netns-exec.sh then forbids nested userns). */
     extensions?: Record<string, string>;
   }): Promise<SdkHandle>;
   /** Waits for readiness (health check) within readyTimeoutSeconds. */
@@ -133,7 +133,7 @@ export function createRealSdk(cfg: SdkConfig): SdkFacade {
     close: () => s.close(),
   });
   return {
-    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o } as never)),
+    create: async (o) => wrap(await Sandbox.create({ connectionConfig, ...o } as Parameters<typeof Sandbox.create>[0] & { extensions?: Record<string, string> })),
     connect: async (id, o) =>
       wrap(await Sandbox.connect({ sandboxId: id, connectionConfig, skipHealthCheck: false, readyTimeoutSeconds: o.readyTimeoutSeconds, signal: o.signal })),
     getState: (id) =>
@@ -277,9 +277,8 @@ const TLS_DIR = "/home/agent/.agent-sample";
 const WORKSPACE = "/workspace";
 const ACHL_DIR = "/achl";
 const ACHL_BRIDGE = "/opt/achl/achl-bridge.py";
-const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside the root-owned /achl
+const ACHL_SECRET_DIR = "/home/agent/.achl-secret"; // agent-only; the grant lives here, outside /achl (agent-owned, created at image build time)
 const ACHL_PREFIXES = [ACHL_DIR, ACHL_SECRET_DIR, WORKSPACE];
-const ROOT = { owner: "root", group: "root" };
 // The SDK/server read mode as the decimal digits of an octal mode (default 755), not a numeric 0o value.
 
 export interface SandboxClientConfig {
@@ -401,17 +400,17 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
         const proxy = splitHostPort(cfg.proxyProbeHostPort);
         const mgmt = splitHostPort(cfg.managementHostPort);
         const under = (p: string, d: string) => p === d || p.startsWith(`${d}/`);
-        const inAchl = (p: string) => under(p, ACHL_DIR); // root-owned: the agent child cannot replace assignment or package
+        const inAchl = (p: string) => under(p, ACHL_DIR); // execd runs as the image user (agent), so these cannot be root-owned; /achl itself is created at image build time
         const skip = new Set(["/", "/home", "/home/agent", WORKSPACE]);
         const dirs = new Map<string, { path: string; mode: number; owner: string; group: string }>();
         dirs.set(TLS_DIR, { path: TLS_DIR, mode: 700, ...owner });
-        dirs.set(ACHL_DIR, { path: ACHL_DIR, mode: 755, ...ROOT });
+        dirs.set(ACHL_DIR, { path: ACHL_DIR, mode: 755, ...owner });
         dirs.set(ACHL_SECRET_DIR, { path: ACHL_SECRET_DIR, mode: 700, ...owner });
         for (const f of opts.files) {
           if (!f.path.startsWith("/") || f.path.split("/").includes("..")) throw new Error("achl file path must be absolute and normalized");
           if (!ACHL_PREFIXES.some((d) => f.path.startsWith(`${d}/`))) throw new Error("achl file path not allowed");
           for (let d = f.path.slice(0, f.path.lastIndexOf("/")); d && !skip.has(d); d = d.slice(0, d.lastIndexOf("/"))) {
-            if (!dirs.has(d)) dirs.set(d, inAchl(d) ? { path: d, mode: 755, ...ROOT } : { path: d, mode: 700, ...owner });
+            if (!dirs.has(d)) dirs.set(d, inAchl(d) ? { path: d, mode: 755, ...owner } : { path: d, mode: 700, ...owner });
           }
         }
         try {
@@ -421,7 +420,7 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
             { path: paths.key, data: tlsMaterial.key, mode: 600, ...owner },
             { path: paths.token, data: agentToken, mode: 600, ...owner },
             ...opts.files.map((f) =>
-              inAchl(f.path) ? { path: f.path, data: f.data, mode: 444, ...ROOT } : { path: f.path, data: f.data, mode: f.mode, ...owner },
+              inAchl(f.path) ? { path: f.path, data: f.data, mode: 444, ...owner } : { path: f.path, data: f.data, mode: f.mode, ...owner },
             ),
           ]);
           await handle.run(
@@ -502,7 +501,7 @@ export interface CheckerSandboxConfig {
   probeTargets: string[];
   /** Default true. False only where the server rejects a networkPolicy (docker user-defined network): egress is then enforced by the host firewall and the probe. */
   networkPolicy?: boolean;
-  /** Default false. True: untrusted code and the probe run in an empty user+network namespace (execd unreachable); needs the unconfined seccomp the server grants for bootstrap.execd.isolation. */
+  /** Default true (same as config.ts ACHL_CHECKER_ISOLATION; only an explicit false turns it off). True: untrusted code, the scan and the probe run in an empty user+network namespace (execd unreachable, no nested userns); needs the confinement-free container (no seccomp/apparmor, SYS_ADMIN) the server grants for bootstrap.execd.isolation. */
   isolation?: boolean;
   sdk?: SdkFacade;
 }
@@ -548,13 +547,14 @@ const EXECD_LOOPBACK = "127.0.0.1:44772";
 const CHECKER_UID = 1000; // `node` in the base image; only the probe and the checks themselves run as this uid
 const CHECKER_DIR = "/check";
 // Same wrapper run-checks.mjs puts around the runner: uid 1000, own user+network namespace, loopback only, no capabilities.
-export const NETNS_PREFIX = ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "unshare", "-Urn", "--", "sh", "/opt/checker/netns-exec.sh"];
+// Absolute paths; a test pins this to run-checks.mjs netnsPrefix(1000).
+export const NETNS_PREFIX = ["/usr/bin/setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "/usr/bin/unshare", "-Urn", "--", "/bin/sh", "/opt/checker/netns-exec.sh"];
 
 export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox {
   if (cfg.probeTargets.length === 0) throw new Error("checker sandbox needs at least one egress probe target");
   for (const t of cfg.probeTargets) splitHostPort(t);
   const probeTargets = [EXECD_LOOPBACK, ...cfg.probeTargets];
-  const isolation = cfg.isolation ?? false;
+  const isolation = cfg.isolation ?? true;
   const sdk = cfg.sdk ?? createRealSdk({ domain: cfg.domain, apiKey: cfg.apiKey, protocol: cfg.protocol });
   // Inputs are root-owned: run-checks.mjs runs as root and drops to uid 1000 only for the checks themselves.
   const owner = { owner: "root", group: "root" };
@@ -583,6 +583,13 @@ export function createCheckerSandbox(cfg: CheckerSandboxConfig): CheckerSandbox 
             ? await handle.run([...NETNS_PREFIX, "node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: 0, gid: 0 }, signal)
             : await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
           if (probe.exitCode !== 0) throw new Error(`checker sandbox egress probe failed: ${probe.stdout.trim()}`);
+          // Isolation: the probe above ran in an EMPTY netns, so it says nothing about the container's own netns (where root run-checks and
+          // execd live). Probe that too, as uid 1000 without the wrapper, against the egress targets only (execd is reachable there by
+          // design): with networkPolicy off, a missing host firewall must fail closed here instead of going unnoticed.
+          if (isolation) {
+            const outer = await handle.run(["node", "-e", CHECKER_PROBE_SCRIPT, ...probeTargets.slice(1)], { uid: CHECKER_UID, gid: CHECKER_UID }, signal);
+            if (outer.exitCode !== 0) throw new Error(`checker sandbox container egress probe failed: ${outer.stdout.trim()}`);
+          }
           await handle.createDirectories([{ path: CHECKER_DIR, mode: 755, ...owner }]);
           // The SDK file write takes text, so the tar travels base64-encoded and is decoded in the sandbox.
           await handle.writeFiles([

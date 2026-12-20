@@ -15,7 +15,7 @@ BUFFER_CAP = 64 * 1024 * 1024  # ponytail: replay buffer in memory; oldest lines
 # interaction_response); --untrusted/--no-mcp stop the uploaded workspace from loading .mcp.json, agents or skills.
 EDITOR_FLAGS = ["run", "--rpc", "--tools", "read,write,edit,ls,find,grep", "--cwd", "/workspace",
                 "--permission-mode", "auto-edit", "--untrusted", "--no-mcp"]
-SECRET_DIR = "/home/agent/.achl-secret"  # agent-owned 0700, outside the root-owned /achl; holds the one-shot env.json
+SECRET_DIR = "/home/agent/.achl-secret"  # agent-owned 0700, outside /achl (agent-owned, created at image build time); holds the one-shot env.json
 ENV_KEYS = {"achl": ("ACHL_GRANT",), "editor": ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL")}
 
 

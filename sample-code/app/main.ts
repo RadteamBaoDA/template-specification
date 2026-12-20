@@ -255,7 +255,7 @@ export function startServers(
           protocol: settings.openSandboxProtocol,
           image: settings.checkerImage,
           networkPolicy: settings.checkerNetworkPolicy ?? true,
-          isolation: settings.checkerIsolation ?? false,
+          isolation: settings.checkerIsolation ?? true,
           probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
         })).run(input, signal),
     };

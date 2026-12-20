@@ -146,7 +146,7 @@ function officeWrite(res: ServerResponse, messages: ChatMessage[]): void {
   try {
     content = officeWorkbook(raw, system.includes("Sum the amounts of the source tabs only"));
   } catch {
-    console.error(`scripted provider: unreadable read result: ${raw.slice(0, 200)}`);
+    console.error(`scripted provider: unreadable read result (${raw.length} chars, content not logged)`);
     content = "{}";
   }
   const id = "chatcmpl-office-write";
