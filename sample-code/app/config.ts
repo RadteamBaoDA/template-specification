@@ -25,6 +25,10 @@ export interface Settings {
   thresholdProfile: "production" | "local";
   achlImage: string;
   checkerImage: string;
+  /** ACHL_CHECKER_NETWORK_POLICY=off omits the sandbox networkPolicy (docker user-defined network rejects it). */
+  checkerNetworkPolicy?: boolean;
+  /** ACHL_CHECKER_ISOLATION=0 disables the empty network namespace for the checks (then execd reachable from uid 1000 fails closed). */
+  checkerIsolation?: boolean;
   // Directory holding dbPath; ACHL artefacts live beside the database.
   dataDir: string;
 }
@@ -159,6 +163,8 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     thresholdProfile,
     achlImage: env.ACHL_SANDBOX_IMAGE || "agent-sample-achl:local",
     checkerImage: env.ACHL_CHECKER_IMAGE || "agent-sample-checker:local",
+    checkerNetworkPolicy: env.ACHL_CHECKER_NETWORK_POLICY !== "off",
+    checkerIsolation: env.ACHL_CHECKER_ISOLATION !== "0",
     dataDir: dirname(dbPath),
   };
 }

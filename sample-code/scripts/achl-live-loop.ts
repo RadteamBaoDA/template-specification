@@ -3,6 +3,8 @@
 //   npm run achl:live
 // Prints one PASS/FAIL line per step and exits non-zero on the first failure. Never run in CI without those; an unmet
 // precondition is reported as "blocked on Q-1", never as a pass.
+//   npm run achl:live -- --local   seeds the scripted local provider (tests/scripted-provider.ts, no real model) as the qualified,
+//   priced solver route, assigns it the editor role and sets a small learning budget, then runs every step. Local profile only.
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
@@ -17,6 +19,7 @@ import { findTriggers } from "../app/achl/triggers.js";
 import { approvedDevFixtures, client, postFixtureRun, waitSession, type Api } from "./achl-lib.js";
 
 const DAY = 86_400_000;
+export const LOCAL_PROVIDER_NAME = "ACHL local scripted provider";
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface Step {
@@ -53,11 +56,15 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | n
 
 const one = <T>(db: DatabaseSync, sql: string, ...p: (string | number)[]): T | undefined => db.prepare(sql).get(...p) as T | undefined;
 
-export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = process.env): Step[] {
+export const pricedRoutes = (db: DatabaseSync, only?: string) =>
+  qualifiedRoutes(db).filter((r) => (!only || r.providerId === only) && one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
+
+/** `only` pins the loop to one provider (--local: the seeded scripted double, never a real route). */
+export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = process.env, only?: string): Step[] {
   const settings = loadSettings(env);
   const started = Date.now();
   const office = loadTemplates(db).find((t) => t.family === "workbuddy_office")!;
-  const route = qualifiedRoutes(db).find((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision))!; // the first priced qualified profile carries the loop
+  const route = pricedRoutes(db, only)[0]!; // the first priced qualified profile carries the loop
   const cell = cellKey(seedCellIdentity(office, { image: settings.achlImage, profile: route.profile }));
   const provider = route.providerId;
   const before = new Set((db.prepare("SELECT id FROM achl_study").all() as { id: string }[]).map((r) => r.id));
@@ -166,27 +173,81 @@ export function buildSteps(db: DatabaseSync, api: Api, env: NodeJS.ProcessEnv = 
   ];
 }
 
-export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+/** --local: the operator calls of README section 11 steps 2-3, against the scripted local provider. Idempotent; prints one SEED line each. */
+export async function seedLocal(api: Api, env: NodeJS.ProcessEnv = process.env, print: (line: string) => void = console.log): Promise<string> {
+  const url = env.ACHL_LOCAL_PROVIDER_URL || "http://127.0.0.1:8799/v1";
+  const must = (what: string, r: { status: number; json: unknown }, ok: number[]) => {
+    if (!ok.includes(r.status)) throw new Error(`${what} refused (${r.status}${r.json ? ` ${JSON.stringify(r.json).slice(0, 120)}` : ""})`);
+  };
+  const list = await api("GET", "/api/providers");
+  must("list providers", list, [200]);
+  let id = (list.json as { id: string; name: string; baseUrl?: string }[]).find((p) => p.name === LOCAL_PROVIDER_NAME && p.baseUrl === url)?.id;
+  // Refuse before any write when the operator already has real config: --local must never drive a paid route or overwrite state.
+  const routes = await api("GET", "/api/achl/admin/routes");
+  must("list routes", routes, [200]);
+  const real = (routes.json as { providerId: string; qualification: string }[]).filter((r) => ["live-qualified", "mocked", "mocked_ok"].includes(r.qualification) && r.providerId !== id);
+  if (real.length) throw new Error(`a qualified route other than the scripted provider exists (${real.map((r) => r.providerId).join(", ")}); --local refuses to run next to real config (use a fresh stack: docker compose down -v)`);
+  const limitUsd = Number(env.ACHL_LOCAL_BUDGET_USD || 1);
+  const budget = await api("GET", "/api/achl/admin/budget");
+  must("read budget", budget, [200]);
+  const cur = (budget.json as { limitUsd: number | null }).limitUsd;
+  if (cur !== null && cur !== limitUsd) throw new Error(`a learning budget of ${cur} USD is already set; --local refuses to overwrite it`);
+  if (!id) {
+    const made = await api("POST", "/api/providers", { name: LOCAL_PROVIDER_NAME, baseUrl: url, model: "scripted-model", apiKey: "sk-local-scripted-not-a-secret" });
+    must(`create provider ${url} (is it in AGENT_TRUSTED_LOCAL_URLS?)`, made, [201]);
+    id = made.json.id as string;
+  }
+  print(`SEED provider ${id} -> ${url}`);
+  must("qualify route", await api("PUT", `/api/achl/admin/routes/${id}`, { qualified: true, inputUsdPerMtok: 3, outputUsdPerMtok: 15 }), [200]);
+  print("SEED route qualified, priced 3/15 USD per Mtok");
+  must("editor role", await api("PUT", "/api/achl/admin/roles/editor", { providerId: id }), [200]);
+  print("SEED editor role assigned");
+  must("budget", await api("PUT", "/api/achl/admin/budget", { limitUsd }), [200]);
+  print(`SEED learning budget ${limitUsd} USD`);
+  return id;
+}
+
+export async function main(env: NodeJS.ProcessEnv = process.env, argv: string[] = process.argv.slice(2)): Promise<number> {
   const settings = loadSettings(env);
+  const local = argv.includes("--local");
+  let pinned: string | undefined;
   // Check before opening: openAchlDb creates the file and the ACHL schema, which a BLOCKED run must not leave behind.
   if (!settings.achlEnabled || !existsSync(settings.dbPath)) {
     console.error(`BLOCKED on Q-1: missing ${!settings.achlEnabled ? "ACHL_ENABLED=1" : "the app database (start the app once)"}`);
     return 2;
+  }
+  if (local) {
+    if (settings.thresholdProfile !== "local") {
+      console.error("--local needs ACHL_THRESHOLD_PROFILE=local");
+      return 1;
+    }
+    try {
+      const dbr = openAchlDb(settings.dbPath);
+      try {
+        const role = one<{ name: string }>(dbr, "SELECT p.name AS name FROM achl_model_role m JOIN providers p ON p.id = m.provider_id WHERE m.scope = 'local' AND m.role = 'editor'");
+        if (role && role.name !== LOCAL_PROVIDER_NAME) throw new Error(`the editor role is already assigned to "${role.name}"; --local refuses to overwrite it`);
+      } finally {
+        dbr.close();
+      }
+      pinned = await seedLocal(client(env), env);
+    } catch (e) {
+      console.error(`FAIL 0 seed --local: ${e instanceof Error ? e.message : "error"}`);
+      return 1;
+    }
   }
   const db = openAchlDb(settings.dbPath);
   try {
     const blocked: string[] = [];
     if (!settings.achlEnabled) blocked.push("ACHL_ENABLED=1");
     if (!settings.learnerToken) blocked.push("AGENT_LEARNER_TOKEN (learner service)");
-    const priced = qualifiedRoutes(db).filter((r) => one(db, "SELECT 1 AS x FROM achl_route_price WHERE scope = 'local' AND provider_id = ? AND route_revision = ?", r.providerId, r.revision));
-    if (priced.length === 0) blocked.push("a priced provider with a qualified route");
+    if (pricedRoutes(db, pinned).length === 0) blocked.push("a priced provider with a qualified route");
     if (!roleProvider(db, "editor")) blocked.push("the editor role (Q-1)");
     if (!one(db, "SELECT 1 AS x FROM achl_budget WHERE scope = 'local'")) blocked.push("a learning budget (Q-1)");
     if (blocked.length) {
       console.error(`BLOCKED on Q-1: missing ${blocked.join("; ")}`);
       return 2;
     }
-    return await runSteps(buildSteps(db, client(env), env));
+    return await runSteps(buildSteps(db, client(env), env, pinned));
   } finally {
     db.close();
   }

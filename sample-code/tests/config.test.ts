@@ -6,6 +6,16 @@ const base = {
   AGENT_MASTER_KEY_B64: Buffer.alloc(32, 1).toString("base64"),
 };
 
+describe("checker flags (M-2)", () => {
+  it("isolation defaults on, off only for ACHL_CHECKER_ISOLATION=0; network policy deny unless exactly off", () => {
+    expect(loadSettings(base)).toMatchObject({ checkerIsolation: true, checkerNetworkPolicy: true });
+    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "1" }).checkerIsolation).toBe(true);
+    expect(loadSettings({ ...base, ACHL_CHECKER_ISOLATION: "0" }).checkerIsolation).toBe(false);
+    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "off" }).checkerNetworkPolicy).toBe(false);
+    expect(loadSettings({ ...base, ACHL_CHECKER_NETWORK_POLICY: "deny" }).checkerNetworkPolicy).toBe(true);
+  });
+});
+
 describe("loadSettings OpenSandbox defaults (M1)", () => {
   it("defaults domain, protocol, image and proxy public URL in one place", () => {
     const s = loadSettings(base);

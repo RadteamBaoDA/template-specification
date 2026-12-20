@@ -244,11 +244,15 @@ export function startServers(
           apiKey: settings.openSandboxApiKey,
           protocol: settings.openSandboxProtocol,
           image: settings.checkerImage,
+          networkPolicy: settings.checkerNetworkPolicy ?? true,
+          isolation: settings.checkerIsolation ?? true,
           probeTargets: [base.managementHostPort, base.proxyProbeHostPort, ...base.managementProbeExtra],
         })).run(input, signal),
     };
+    // Verified runs start the TLS bridge, which only the ACHL image carries (live-verified: the plain agent image has no /opt/achl).
+    const achlSandbox = deps.sandbox ?? createSandboxClient({ ...base, image: settings.achlImage });
     oneshot = new OneShot({
-      db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
+      db: achlDb, store, hub: app.locals.hub as EventHub, grants, sandbox: achlSandbox, checker, settings, bridgeFactory: deps.bridgeFactory,
       clock: deps.clock, startupMs: deps.startupMs, totalMs: deps.totalMs, retryMs: deps.retryMs, retryCleanup: (id) => lifecycle.retryCleanup(id),
     });
   }

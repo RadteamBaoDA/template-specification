@@ -18,9 +18,21 @@ interface ChatMessage {
 
 // "slow" with no finish marker streams until the client disconnects (stop scenario).
 // "slow-finish" streams slowly and then completes (reload scenario).
-export function scenarioOf(messages: ChatMessage[]): "tool" | "question" | "length" | "final" | "slow" | "slow-finish" | "echo" {
+// read source-sheets.json (fixture rollouts put it at /workspace/, user runs at /workspace/in/) -> write workbook.json -> answer.
+function officeStep(messages: ChatMessage[]): "office-read" | "office-read-in" | "office-write" | "final" {
+  if (messages.some((m) => m.role === "assistant" && JSON.stringify((m as { tool_calls?: unknown }).tool_calls ?? "").includes("workbook.json"))) return "final";
+  const tools = messages.filter((m) => m.role === "tool");
+  if (tools.length === 0) return "office-read";
+  const c = tools[tools.length - 1]!.content;
+  const last = Array.isArray(c) ? c.map((p: { text?: string }) => p.text ?? "").join("") : String(c ?? "");
+  if (/^file not found/i.test(last)) return tools.length === 1 ? "office-read-in" : "final";
+  return "office-write";
+}
+
+export function scenarioOf(messages: ChatMessage[]): "tool" | "question" | "length" | "final" | "slow" | "slow-finish" | "echo" | "office-read" | "office-read-in" | "office-write" {
   const last = [...messages].reverse().find((m) => m.role === "user");
   const text = typeof last?.content === "string" ? last.content : "";
+  if (text.includes("source-sheets.json")) return officeStep(messages);
   if (messages.some((m) => m.role === "tool")) return "final";
   if (text.includes("Choose colour")) return "question";
   if (text.includes("Truncated reply")) return "length";
@@ -38,7 +50,7 @@ function base(id: string) {
   return { id, object: "chat.completion.chunk", created: 0, model: "scripted-model" };
 }
 
-export async function startScriptedProvider(): Promise<ScriptedProvider> {
+export async function startScriptedProvider(listenPort = 0): Promise<ScriptedProvider> {
   let count = 0;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
@@ -61,10 +73,12 @@ export async function startScriptedProvider(): Promise<ScriptedProvider> {
       if (scenario === "tool" || scenario === "question") return toolCall(res, scenario === "question");
       if (scenario === "final") return finalAnswer(res, body.messages ?? []);
       if (scenario === "echo") return echoAnswer(res);
+      if (scenario === "office-read" || scenario === "office-read-in") return officeRead(res, scenario === "office-read-in");
+      if (scenario === "office-write") return officeWrite(res, body.messages ?? []);
       return slowStream(res, scenario === "slow-finish");
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  await new Promise<void>((resolve) => server.listen(listenPort, "127.0.0.1", () => resolve()));
   const { port } = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
@@ -99,6 +113,46 @@ function finalAnswer(res: ServerResponse, messages: ChatMessage[]): void {
   sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", content: "hel" }, finish_reason: null }] });
   sse(res, { ...base(id), choices: [{ index: 0, delta: { content: "lo" }, finish_reason: null }] });
   sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 } });
+  res.end("data: [DONE]\n\n");
+}
+
+// ACHL live loop (--local): a deterministic workbook solver for the workbuddy_office fixtures. Not a model.
+// It reads /workspace/source-sheets.json, then writes /workspace/workbook.json. It counts the derived Summary tab as a source
+// (the OFFICE_COVERAGE failure) unless the system prompt carries the workbook-reconcile skill text ("Sum the amounts of the source tabs only"), so the failure is
+// cured exactly by the single_workflow arm that swaps the parent's skill for that approved alternate.
+function officeRead(res: ServerResponse, inDir: boolean): void {
+  const id = "chatcmpl-office-read";
+  const fn = { name: "read", arguments: JSON.stringify({ path: inDir ? "/workspace/in/source-sheets.json" : "/workspace/source-sheets.json" }) };
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_read", type: "function", function: fn }] }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 400, completion_tokens: 20, total_tokens: 420 } });
+  res.end("data: [DONE]\n\n");
+}
+
+export function officeWorkbook(sourceSheets: string, reconcile: boolean): string {
+  // read may number its lines; keep only the JSON object
+  const raw = sourceSheets.split("\n").map((l) => l.replace(/^\s*\d+[\t|:]\s?/, "")).join("\n");
+  const sheets = (JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1)) as { sheets: { name: string; derived: boolean; rows: { amount: number }[] }[] }).sheets;
+  const source = sheets.filter((x) => !x.derived);
+  const net = source.reduce((a, x) => a + x.rows.reduce((b, r) => b + r.amount, 0), 0);
+  const claimed = source.map((x) => x.name);
+  return JSON.stringify({ sheets, claimedSources: reconcile ? claimed : [...claimed, ...sheets.filter((x) => x.derived).map((x) => x.name)], reportedNet: net });
+}
+
+function officeWrite(res: ServerResponse, messages: ChatMessage[]): void {
+  const system = messages.filter((m) => m.role === "system").map((m) => String(m.content)).join("\n");
+  const tool = messages.filter((m) => m.role === "tool").pop();
+  const raw = Array.isArray(tool?.content) ? tool.content.map((p: { text?: string }) => p.text ?? "").join("") : String(tool?.content ?? "");
+  let content: string;
+  try {
+    content = officeWorkbook(raw, system.includes("Sum the amounts of the source tabs only"));
+  } catch {
+    console.error(`scripted provider: unreadable read result (${raw.length} chars, content not logged)`);
+    content = "{}";
+  }
+  const id = "chatcmpl-office-write";
+  const fn = { name: "write", arguments: JSON.stringify({ path: "/workspace/workbook.json", content }) };
+  sse(res, { ...base(id), choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_write", type: "function", function: fn }] }, finish_reason: null }] });
+  sse(res, { ...base(id), choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 600, completion_tokens: 120, total_tokens: 720 } });
   res.end("data: [DONE]\n\n");
 }
 
