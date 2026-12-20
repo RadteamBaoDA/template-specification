@@ -899,7 +899,8 @@ test("web.load: data-* look-alike attributes, new URL(), and prose are not netwo
   const good = [
     '<html><body><div data-background="https://x/a" data-poster="//x/p" data-ping="http://x"></div></body></html>',
     '<html><body><script>function URL(s) { this.s = s; } var u = new URL("https://x/a");</script></body></html>',
-    '<html><body><p>Docs: url(https://x/a) and import("https://x/b")</p></body></html>',
+    // prose import("https://...") is a deliberate false fail since round 4 (raw whole-document import( scan)
+    '<html><body><p>Docs: url(https://x/a) and import(x)</p></body></html>',
   ];
   for (const html of good) {
     await withTempDir(async (dir) => {
@@ -1183,4 +1184,71 @@ test("legal.pinpoint_inputs: 'Clause N shall ...' body lines are not headings; C
       assert.equal(r.verdict, exp, `${label}: ${r.detail}`);
     });
   }
+});
+
+// ---- fix round 4: foreign-content stack + sticky mode (R3-1), self-closing svg (R3-4), raw scans (R3-2), legal cache (R3-3) ----
+
+test("web.load: R3-1 foreign-content desyncs and <plaintext>/</svg> mismatches all fail", async () => {
+  const S = `<script>import("${M3}")</script>`;
+  const bad = {
+    "svg </math> style>script import": B3(`<svg></math><style>${S}</style></svg>`),
+    "svg </math> style>script throw": B3(`<svg></math><style><script>throw new Error("x")</script></style></svg>`),
+    "svg </math> style>img h&#9;ttps": B3(`<svg></math><style><img src="h&#9;ttps://evil.example/x.png"></style></svg>`),
+    "svg </math> style>img &#1;https": B3(`<svg></math><style><img src="&#1;https://evil.example/x.png"></style></svg>`),
+    "svg </math> style>meta refresh": B3(`<svg></math><style><meta http-equiv="refresh" content="0;url=https://evil.example/"></style></svg>`),
+    "math </svg> style>img h&#9;ttps": B3(`<math></svg><style><img src="h&#9;ttps://evil.example/x.png"></style></math>`),
+    "svg CDATA hides </svg>": B3(`<svg><![CDATA[ > </svg> ]]><style>${S}</style></svg>`),
+    "svg foreignObject ignored </svg>": B3(`<svg><foreignObject><div></svg></div></foreignObject><style>${S}</style></svg>`),
+    "foreignObject + svg script entity": B3(`<svg><foreignObject><div></svg></div></foreignObject><script>/* &#42;/ import(&quot;${M3}&quot;) /* */</script></svg>`),
+    "plaintext inside svg": B3(`<svg><plaintext><img src="h&#9;ttps://evil.example/x.png">`),
+    "plaintext inside math": B3(`<math><plaintext></math><style>${S}</style>`),
+    "</svg> inside math only": B3(`<math></svg><style><script>throw new Error("x")</script></style></math>`),
+    "breakout <b> then </svg>": B3(`<svg><b></b></svg><style>${S}</style>`),
+    "raw import( with tab in the scheme": B3(`<p>import("h\tttps://evil.example/m.js")</p>`),
+    "raw meta refresh via entities": B3(`<!-- <meta http-equiv=&quot;refresh&quot; content=0> -->`),
+  };
+  for (const [label, c] of Object.entries(bad)) {
+    const r = await runWeb(c);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+});
+
+test("web.load / web.action: <svg/>, closed svg icons and MathML before scripts with < and && still pass", async () => {
+  const lt = `<script>for (let i = 0; i < 2; i++) document.getElementById("a").textContent = "y";</script>`;
+  const good = {
+    "self-closing svg + script <": B3(`<svg class="spacer"/>${lt}`),
+    "self-closing svg + script &&": B3(`<svg width="0" height="0"/><script>if (1 && document.getElementById("a")) {}</script>`),
+    "self-closing math + script <": B3(`<math/>${lt}`),
+    "closed svg icon + script <": B3(`<svg viewBox="0 0 16 16"><title>Close</title><path d="M1 1L15 15"/></svg>${lt}`),
+    "unclosed path inside closed svg": B3(`<svg viewBox="0 0 16 16"><g><path d="M1 1"></svg>${lt}`),
+    "svg desc text + script <": B3(`<svg><desc>Logo &amp; mark</desc><path d="M0 0"/></svg>${lt}`),
+    "MathML formula + script <": B3(`<math><mrow><mi>x</mi><mo>&lt;</mo><mn>2</mn></mrow></math>${lt}`),
+    "svg CDATA without >": B3(`<svg><![CDATA[ a ]]></svg>${lt}`),
+  };
+  for (const [label, c] of Object.entries(good)) {
+    const r = await runWeb(c);
+    assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+  }
+  await withTempDir(async (dir) => {
+    put(dir, "index.html", `<!doctype html><html><body><svg width="0" height="0"/><span id="a">x</span><button id="b">go</button><script>document.getElementById("b").addEventListener("click", () => { for (let i = 0; i < 1 && true; i++) document.getElementById("a").textContent = "y"; });</script></body></html>`);
+    const r = await one(dir, "web.action", { clickId: "b", statusId: "a", initialText: "x", expectedTextAfterClick: "y" });
+    assert.equal(r.verdict, "pass", r.detail);
+  });
+});
+
+test("timing: raw fetch scan is linear on src= + 200k blanks; legal 1.8 MB x 3000 citations is fast", async () => {
+  for (const body of [" src=" + " ".repeat(200000) + "x", ' src="' + " ".repeat(200000) + "x", "<link href=" + "\t".repeat(200000) + ">"]) {
+    const t = Date.now();
+    await runWeb(B3(body));
+    assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+  }
+  const Q = "the Supplier shall indemnify the Customer against all losses.";
+  await withTempDir(async (dir) => {
+    put(dir, "in/c.txt", "Clause 1: A\nx\n" + "Clause 3: Fees\n" + `filler line ${"y".repeat(40)}\n`.repeat(33000) + `${Q}\n`);
+    put(dir, "memo.json", memo(Array.from({ length: 3000 }, () => ({ clause: "3", quote: Q }))));
+    const t = Date.now();
+    const r = await one(dir, "legal.pinpoint_inputs");
+    assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
+    assert.equal(r.verdict, "pass", r.detail);
+  });
 });

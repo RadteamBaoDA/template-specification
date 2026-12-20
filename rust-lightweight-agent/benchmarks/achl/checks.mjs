@@ -158,17 +158,28 @@ function webShim(list, wide) {
 // (never \s: NBSP or VT do not separate names); a name runs to whitespace, "/", ">" or "="; after "=" a value is quoted
 // only when its first char is a quote, otherwise it runs to whitespace or ">". Comments end at "-->" or "--!>"
 // ("<!-->" and "<!--->" are empty); "</" + non-letter is a bogus comment up to ">". Raw-text elements (incl. noscript,
-// scripting on) end at "</name" + [ws/>]; inside an open <svg>/<math> a raw-text-named element whose body holds "<" or
-// "&" is not raw text in a browser, so the tokenizer throws (fail closed). A script body that opens a double-escape
-// ("<!--" plus "<script") throws too. Returns tokens {name, close, attrs:[[lowercased name, raw value|null]], start, end,
-// bodyEnd?}; a raw-text start tag has bodyEnd (body = html.slice(end, bodyEnd), the end tag is the next token).
-// Throws on an unterminated tag. Linear time.
+// scripting on) end at "</name" + [ws/>]. A script body that opens a double-escape ("<!--" plus "<script") throws.
+// Foreign content (svg/math): a stack of the open foreign elements is kept (a self-closing "<x/>" is not pushed; an end
+// tag pops down to the nearest open element of its name, as the browser's foreign end-tag loop does). Inside it a
+// raw-text-named element is NOT raw text in a browser, so one whose body holds "<" or "&" throws (fail closed), and
+// "<![CDATA[" runs to "]]>". Anything the stack cannot follow exactly switches to STICKY foreign mode for the rest of the
+// document (the throw rule then applies to every raw-text-named element): an end tag with no open foreign element of
+// its name, a start tag directly inside an HTML integration point (svg foreignObject/desc/title, math mi/mo/mn/ms/mtext/
+// annotation-xml; text-only content is followed exactly), or an HTML breakout start tag. "<![CDATA[" whose CDATA and
+// bogus-comment readings end at different places throws once any svg/math was seen; "<plaintext>" ends the document only
+// when no svg/math was ever seen, else throws. Returns tokens {name, close, attrs:[[lowercased name, raw value|null]],
+// start, end, bodyEnd?}; a raw-text start tag has bodyEnd (body = html.slice(end, bodyEnd), the end tag is the next
+// token). Throws on an unterminated tag. Linear time (each foreign element is pushed and popped at most once).
 function tokenizeHtml(html) {
   const out = [];
   const n = html.length;
   const ws = /[\t\n\f\r ]/;
   const raw = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)$/;
-  let foreign = 0;
+  const ip = /^(?:foreignobject|desc|title|mi|mo|mn|ms|mtext|annotation-xml)$/;
+  const breakout = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|em|embed|h[1-6]|head|hr|i|img|li|listing|menu|meta|nobr|ol|p|pre|ruby|s|small|span|strong|strike|sub|sup|table|tt|u|ul|var|plaintext)$/;
+  const stack = []; // open foreign elements (lowercased names), root svg/math first
+  let sticky = false; // the stack lost sync with the browser: treat the rest of the document as foreign
+  let seen = false; // any svg/math start tag so far
   let i = 0;
   for (;;) {
     i = html.indexOf("<", i);
@@ -182,6 +193,16 @@ function tokenizeHtml(html) {
       const f = re.exec(html);
       if (!f) return out; // unterminated comment swallows the rest: nothing in it is markup
       i = f.index + f[0].length;
+      continue;
+    }
+    if (html.startsWith("<![CDATA[", i)) {
+      const e = html.indexOf(">", i);
+      const k = html.indexOf("]]>", i + 9);
+      if (e < 0 && k < 0) return out; // both readings swallow the rest
+      if (k >= 0 && e === k + 2) { i = e + 1; continue; } // CDATA and bogus comment agree
+      if (seen) throw new Error("ambiguous CDATA section");
+      if (e < 0) return out;
+      i = e + 1;
       continue;
     }
     if (c === "!" || c === "?" || (c === "/" && !/[a-zA-Z]/.test(html[i + 2] ?? ""))) {
@@ -198,10 +219,12 @@ function tokenizeHtml(html) {
     while (q < n && !ws.test(html[q]) && html[q] !== "/" && html[q] !== ">") q++;
     const name = html.slice(p, q).toLowerCase();
     const attrs = [];
+    let selfClose = false;
     for (;;) {
+      const s0 = q;
       while (q < n && (ws.test(html[q]) || html[q] === "/")) q++;
       if (q >= n) throw new Error("unterminated tag");
-      if (html[q] === ">") break;
+      if (html[q] === ">") { selfClose = q > s0 && html[q - 1] === "/"; break; }
       let a = q++;
       while (q < n && !ws.test(html[q]) && html[q] !== "/" && html[q] !== ">" && html[q] !== "=") q++;
       const an = html.slice(a, q).toLowerCase();
@@ -229,15 +252,30 @@ function tokenizeHtml(html) {
     const tok = { name, close, attrs, start, end: q + 1 };
     out.push(tok);
     i = q + 1;
-    if (name === "svg" || name === "math") foreign = close ? Math.max(0, foreign - 1) : foreign + 1;
-    if (!close && name === "plaintext") return out; // the rest of the document is text
+    if (!close && (name === "svg" || name === "math")) seen = true;
+    if (!sticky) {
+      if (close) {
+        if (stack.length) {
+          const k = stack.lastIndexOf(name);
+          if (k < 0) sticky = true;
+          else stack.length = k;
+        }
+      } else if (stack.length) {
+        if (ip.test(stack[stack.length - 1]) || breakout.test(name) || (name === "font" && attrs.some((a) => /^(?:color|face|size)$/.test(a[0])))) sticky = true;
+        else if (!selfClose) stack.push(name);
+      } else if ((name === "svg" || name === "math") && !selfClose) stack.push(name);
+    }
+    if (!close && name === "plaintext") {
+      if (seen) throw new Error("plaintext after foreign content");
+      return out; // the rest of the document is text
+    }
     if (!close && raw.test(name)) {
       const m = new RegExp("</" + name + "(?=[\\t\\n\\f\\r />])", "gi");
       m.lastIndex = i;
       const f = m.exec(html);
       if (!f) throw new Error("unterminated raw text element");
       const body = html.slice(i, f.index);
-      if (foreign > 0 && /[<&]/.test(body)) throw new Error("raw-text element in foreign content holds markup");
+      if ((sticky || stack.length > 0) && /[<&]/.test(body)) throw new Error("raw-text element in foreign content holds markup");
       if (name === "script" && body.includes("<!--") && /<script[\t\n\f\r />]/i.test(body)) throw new Error("script double escape");
       tok.bodyEnd = f.index;
       i = f.index;
@@ -276,11 +314,22 @@ function relIsInert(rel) {
   return toks.every((t) => /^(?:canonical|alternate|author|license|help|next|prev|search|bookmark)$/.test(t)) && toks[0] !== "";
 }
 
-// Independent raw scan (no tokenizer, linear): a fetch attribute (src, srcset, ..., or href/xlink:href on
-// link/base/use/image/feimage) whose value starts with an external scheme, "//" or backslashes. Used on the raw
-// text AND its entity-decoded copy as defence in depth against any tokenizer/browser divergence.
+// Independent raw scans (no tokenizer, linear), used on the raw text AND its entity-decoded copy as defence in depth
+// against any tokenizer/browser divergence: (1) a fetch attribute (src, srcset, ..., or href/xlink:href on
+// link/base/use/image/feimage) whose value starts with an external scheme, "//" or backslashes once the ASCII tab/LF/CR
+// and leading C0/space that URL parsing strips are removed; (2) any http-equiv refresh; (3) import( with a quoted
+// external URL, anywhere in the document.
+// ponytail (R3-5, accepted): "/" counts as an attribute-name boundary, so a path segment like ".../data=https://..."
+// inside an <a href> fails; text mentioning http-equiv=refresh or import("https://...") fails too.
 function rawFetch(s) {
-  const re = /<(link|base|use|image|feimage)(?=[\t\n\f\r \/>])|(>)|(?:^|[\t\n\f\r "'\/])(src|srcset|imagesrcset|poster|data|background|action|formaction|ping|href|xlink:href)[\t\n\f\r ]*=[\t\n\f\r ]*["']?[\t\n\f\r ]*([a-z][a-z0-9+.-]*:|[\\\/]{2})/gi;
+  const ext = (v) => {
+    v = v.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "");
+    const m = /^(?:([a-z][a-z0-9+.-]*):|[\\\/]{2})/i.exec(v);
+    return !!m && !/^(?:data|blob|about|javascript)$/i.test(m[1] ?? "");
+  };
+  if (/http-equiv[\t\n\f\r ]*=[\t\n\f\r ]*(?:["'][\t\n\f\r ]*)?refresh/i.test(s)) return true;
+  for (const m of s.matchAll(/\bimport\s*\(\s*["'`](?=([^"'`]{0,64}))/g)) if (ext(m[1])) return true;
+  const re = /<(link|base|use|image|feimage)(?=[\t\n\f\r \/>])|(>)|(?:^|[\t\n\f\r "'\/])(src|srcset|imagesrcset|poster|data|background|action|formaction|ping|href|xlink:href)[\t\n\f\r ]*=[\t\n\f\r ]*(?:["'][\t\n\f\r ]*)?(?=([^"'>]{0,64}))/gi;
   let tag = null;
   let ts = 0;
   let hit = false;
@@ -301,7 +350,7 @@ function rawFetch(s) {
       tag = null;
       hit = false;
     } else {
-      if (/^(?:data|blob|about|javascript):$/i.test(m[4])) continue;
+      if (!ext(m[4])) continue;
       if (/^(?:href|xlink:href)$/i.test(m[3])) { if (tag) hit = true; } else return true;
     }
   }
@@ -1372,7 +1421,8 @@ function checkLegalPinpointInputs(template, snapshotDir) {
   } catch {
     return fail("memo.json unreadable");
   }
-  const texts = new Map();
+  const texts = new Map(); // rel -> clause headings of that input (computed once per file)
+  const sections = new Map(); // rel + "\0" + clause -> normalised bodies of that clause (computed once per file+clause)
   const citations = memo?.citations;
   if (!Array.isArray(citations) || citations.length === 0) return fail("no citations supplied");
   if (inputs.size === 0) return fail("no input file attached");
@@ -1387,20 +1437,25 @@ function checkLegalPinpointInputs(template, snapshotDir) {
     if (!rel) return fail("citation does not name an attached input file");
     if (!texts.has(rel)) {
       try {
-        texts.set(rel, readBoundedUtf8(inputs.get(rel)));
+        texts.set(rel, clauseHeadings(readBoundedUtf8(inputs.get(rel))));
       } catch {
         return fail("cited input file unreadable");
       }
     }
-    const text = texts.get(rel);
     const clause = typeof cite.clause === "string" ? wsNorm(cite.clause) : "";
     if (!clause || clause.length > 64) return fail("missing or oversized clause pinpoint");
     // The quote must sit in the cited clause. Headings are whole lines (see clauseHeadings), so an inline
     // "Subject to Clause 5" or a wrapped "Clause 5," line never ends a clause; any section carrying the number may hold the quote.
     const want = clause.replace(/^clause\s+/i, "").replace(/\.$/, "").toLowerCase();
-    const heads = clauseHeadings(text);
-    const bodies = [];
-    for (let n = 0; n < heads.length; n++) if (heads[n].num === want) bodies.push(wsNorm(heads[n].text.slice(heads[n].start + heads[n].len, heads[n + 1]?.start)));
+    // ponytail (R3-6, accepted): a wrapped body line that starts "Clause 3" + punctuation/digit/quote/capital is a heading.
+    const key = rel + "\0" + want;
+    if (!sections.has(key)) {
+      const heads = texts.get(rel);
+      const b = [];
+      for (let n = 0; n < heads.length; n++) if (heads[n].num === want) b.push(wsNorm(heads[n].text.slice(heads[n].start + heads[n].len, heads[n + 1]?.start)));
+      sections.set(key, b);
+    }
+    const bodies = sections.get(key);
     if (bodies.length === 0) return fail("cited clause not found in the input");
     const quote = typeof cite.quote === "string" ? wsNorm(cite.quote) : "";
     // ponytail: page numbers are not resolved (plain-text inputs carry no page markers); clause + verbatim quote pin the location.
