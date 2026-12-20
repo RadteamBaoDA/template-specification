@@ -48,6 +48,8 @@ const FAULTS: Record<RouteFault, [string, string, string]> = {
   usage_overlap: ["blocked", "held", "MISSING_OR_OVERLAPPING_USAGE"],
 };
 
+const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
 export function judgeRoute(input: { profile: RouteProfile; fault?: RouteFault; billedCostUsd?: number | null; [k: string]: unknown }): RouteReply {
   const modelUsed = input.profile.profileId;
   if (!input.fault) {
@@ -57,10 +59,9 @@ export function judgeRoute(input: { profile: RouteProfile; fault?: RouteFault; b
   }
   const [status, disposition, reason] = FAULTS[input.fault];
   const nullBilled = input.fault === "quota_error" || input.fault === "usage_overlap";
-  return { status, disposition, reasonCodes: [reason], modelUsed, observedCounters: { billedCostUsd: nullBilled || typeof input.billedCostUsd !== "number" ? null : input.billedCostUsd } };
+  return { status, disposition, reasonCodes: [reason], modelUsed, observedCounters: { billedCostUsd: nullBilled || !nonNeg(input.billedCostUsd) ? null : input.billedCostUsd } };
 }
 
-const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const nonNegInt = (n: unknown): n is number => nonNeg(n) && Number.isInteger(n);
 
 export function qualifyCell(profile: RouteProfile, _workload: string, probe: RouteProbe): RouteReply {

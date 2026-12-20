@@ -104,17 +104,16 @@ export function remaining(db: DatabaseSync, studyId: string): number | null {
 export function wireGrantUsage(db: DatabaseSync, grants: GrantStore): void {
   grants.onUsage = (g: Grant, u: Usage) => {
     if (!g.studyId) return;
-    const scope = studyScope(db, g.studyId);
-    if (scope === null) return;
-    // eval grants are solver spend (design §4.2)
     const kind: ChargeKind = g.purpose === "editor" ? "editor" : "solver";
-    const price = g.achl
-      ? (db
-          .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
-          .get(scope, g.providerId, Number(g.achl.routeRevision)) as { i: number; o: number } | undefined)
-      : undefined;
-    const usd = u.known && price ? (u.input * price.i + u.output * price.o) / MICRO : null;
     try {
+      const scope = studyScope(db, g.studyId);
+      if (scope === null) return;
+      const price = g.achl
+        ? (db
+            .prepare("SELECT input_usd_per_mtok AS i, output_usd_per_mtok AS o FROM achl_route_price WHERE scope = ? AND provider_id = ? AND route_revision = ?")
+            .get(scope, g.providerId, Number(g.achl.routeRevision)) as { i: number; o: number } | undefined)
+        : undefined;
+      const usd = u.known && price ? (u.input * price.i + u.output * price.o) / MICRO : null;
       charge(db, g.studyId, kind, usd);
     } catch {
       // GrantStore swallows hook errors, so a lost charge would be free spend: fall back to unknown, which blocks paid work.
