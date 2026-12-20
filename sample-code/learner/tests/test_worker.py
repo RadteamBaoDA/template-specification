@@ -92,3 +92,19 @@ def test_be_client_reads_the_compose_env_names_first():
     assert be.base_url == "http://127.0.0.1:8789"
     old = worker.be_from_env({"ACHL_BE_URL": "http://old", "ACHL_LEARNER_TOKEN": "old"})
     assert old.base_url == "http://old"
+
+
+def test_held_release_conflict_ends_the_study_as_held(tmp_path, monkeypatch):
+    cand = tmp_path / "cand"
+    cand.mkdir()
+    (cand / "systemprompt.md").write_text("fixed\n", encoding="utf-8")
+    fake = FakeBE(token=TOKEN, study=STUDY, fixtures=FIXTURES, fail_codes={"d1": "BAD_BOUNDARY"}, triggers=[TRIGGER],
+                  errors={"/internal/achl/candidates": (409, {"error": "release_held"})})
+    client = BeClient(fake.start(), TOKEN)
+    monkeypatch.setattr(study_arms, "run_arm", lambda req: {"resolved": True, "tree": cand, "lesson": None}, raising=False)
+    monkeypatch.setattr(worker, "run_domain", lambda *a, **k: None)
+    try:
+        status = worker.run_cycle(client, tmp_path)
+    finally:
+        fake.stop()
+    assert status == "held" and fake.patches[-1] == "done" and "failed" not in fake.patches

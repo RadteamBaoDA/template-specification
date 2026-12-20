@@ -231,17 +231,25 @@ def _work(be, trigger, study, root):
         "verdicts": [{"fixtureId": f, "baseline": b, "candidate": c} for f, b, c in per_task],
         "costs": {"usd": spent()},
     })
-    result = be.candidate({
-        "studyId": study_id,
-        "items": draft["items"],
-        "manifest": draft["manifest"],
-        "diff": draft["diff"],
-        "lesson": lesson,
-        "evaluationId": evaluation_id,
-        "evidence": evidence,
-        "suiteResults": {"L0": internal["L0"], "L1": internal["L1"], "L2": internal["L2"],
-                         "L3": "UNSUPPORTED_DOMAIN"},
-    })
+    try:
+        result = be.candidate({
+            "studyId": study_id,
+            "items": draft["items"],
+            "manifest": draft["manifest"],
+            "diff": draft["diff"],
+            "lesson": lesson,
+            "evaluationId": evaluation_id,
+            "evidence": evidence,
+            "suiteResults": {"L0": internal["L0"], "L1": internal["L1"], "L2": internal["L2"],
+                             "L3": "UNSUPPORTED_DOMAIN"},
+        })
+    except BeError as exc:
+        # This exact package is already a held release; the BE never resurrects it (held -> candidate is refused).
+        # The study is finished, not broken: only a changed package makes a new release.
+        if exc.status == 409 and "release_held" in exc.body:
+            be.patch_study(study_id, "done")
+            return "held"
+        raise
 
     # 11. Done.
     be.patch_study(study_id, "done")
