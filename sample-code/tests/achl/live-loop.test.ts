@@ -10,6 +10,8 @@ import { seedAchl } from "../../app/achl/fixtures.js";
 import { fileURLToPath } from "node:url";
 import { vi } from "vitest";
 
+import { describe } from "vitest";
+import { readFileSync } from "node:fs";
 const LOCAL_URL = "http://127.0.0.1:8799/v1";
 const ok = (n: number): Step => ({ n, name: `s${n}`, run: async () => "fine" });
 
@@ -202,4 +204,12 @@ it("--model: unknown name and --local combination exit 1; a model missing from t
     err.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- B27: the live-loop step 9 name says what it checks ------------------------------------------------------------
+describe("B27 live-loop step 9 name", () => {
+  it("names the registered-provider and metered-spend check", () => {
+    const src = readFileSync(join(fileURLToPath(new URL("../../scripts/", import.meta.url)), "achl-live-loop.ts"), "utf8");
+    expect(src).toContain('name: "every loop run names a registered provider; study spend is metered"');
+  });
 });

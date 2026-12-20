@@ -253,3 +253,27 @@ describe("admitStudy", () => {
     expect(admitStudy(racy, t, { inCanary: false, activeStudy: false })).toEqual({ admitted: false, disposition: "suppressed", reason: "STUDY_ALREADY_RECORDED" });
   });
 });
+
+describe("inherited keys", () => {
+  const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
+  const REL = "b".repeat(64);
+
+  describe("B12 inherited object keys are not profiles", () => {
+    let db: DatabaseSync;
+    beforeEach(() => {
+      db = openAchlDb(":memory:");
+      seedAchl(db, SEED_ROOT);
+    });
+    it("falls back to the caller profile for threshold_profile='constructor'", () => {
+      const NOW = Date.UTC(2026, 11, 19, 12, 0, 0);
+      const day = new Date(NOW - 86_400_000).toISOString().slice(0, 10);
+      const ins = db.prepare("INSERT INTO achl_bucket(scope, cell, release_digest, cohort, origin, day, code, outcome, runs) VALUES ('default','cell-a',?,0,'user',?,?,?,?)");
+      ins.run(REL, day, "NONE", "verified", 190);
+      ins.run(REL, day, "PROF_TOTAL_MISMATCH", "failed", 10);
+      const t = findTriggers(db, "production", NOW)[0]!;
+      setBudget(db, "default", 5);
+      db.prepare("INSERT INTO achl_deployment(scope, cell, revision, cohort_salt, percent, threshold_profile) VALUES ('default', 'cell-a', 1, 's', 0, 'constructor')").run();
+      expect(admitStudy(db, t, { inCanary: false, activeStudy: false, profile: "production" }).admitted).toBe(true);
+    });
+  });
+});

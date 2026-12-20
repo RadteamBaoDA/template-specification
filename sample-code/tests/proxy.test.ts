@@ -495,3 +495,35 @@ describe("loadSettings ports", () => {
     expect(() => loadSettings({ ...base, AGENT_PROXY_PORT: "1.5" })).toThrow(/AGENT_PROXY_PORT/);
   });
 });
+
+describe("B3 GrantStore totals pruned after revoke", () => {
+  it("drops totals 10 minutes after revoke", () => {
+    vi.useFakeTimers();
+    try {
+      const g = new GrantStore();
+      g.issue("r1", "s", "p", "m", Date.now() + 3_600_000);
+      g.record({ runId: "r1" } as never, { input: 1, output: 1, known: true });
+      g.revoke("r1");
+      expect(g.usage("r1").known).toBe(true);
+      vi.advanceTimersByTime(10 * 60_000 + 1);
+      expect(g.usage("r1").known).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("does not drop totals of a re-issued run id", () => {
+    vi.useFakeTimers();
+    try {
+      const g = new GrantStore();
+      g.issue("r1", "s", "p", "m", Date.now() + 3_600_000);
+      g.revoke("r1");
+      g.issue("r1", "s", "p", "m", Date.now() + 3_600_000);
+      g.record({ runId: "r1" } as never, { input: 1, output: 1, known: true });
+      vi.advanceTimersByTime(10 * 60_000 + 1);
+      expect(g.usage("r1").known).toBe(true);
+      g.revoke("r1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

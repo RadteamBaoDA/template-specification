@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openAchlDb, tx } from "../../app/achl/db.js";
 import { ProviderStore } from "../../app/store.js";
 
+import { vi } from "vitest";
 const ACHL_TABLES = [
   "achl_template", "achl_fixture", "achl_catalog_item", "achl_release",
   "achl_deployment", "achl_assignment", "achl_run", "achl_receipt", "achl_outbox", "achl_gap", "achl_bucket",
@@ -191,5 +192,32 @@ describe("setAchlRun on a missing session", () => {
     const store = new ProviderStore(join(tempDir(), "m.sqlite"), Buffer.alloc(32, 7), { allowedBaseUrls: [], trustedLocalUrls: [] });
     expect(() => store.setAchlRun("ghost", "r")).toThrow("session_not_found");
     store.close();
+  });
+});
+
+describe("open failure", () => {
+  const dirs: string[] = [];
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "achl-wp4-"));
+    dirs.push(dir);
+    return dir;
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+
+  // ---- B19: a failing schema setup must not leak the open handle ------------------------------------------------------
+  describe("B19 openAchlDb closes the handle when setup throws", () => {
+    it("closes the connection once and rethrows", () => {
+      const path = join(tempDir(), "view.sqlite");
+      const raw = new DatabaseSync(path);
+      raw.exec("CREATE VIEW achl_route AS SELECT 1 AS x"); // the CREATE TABLE of the same name fails
+      raw.close();
+      const close = vi.spyOn(DatabaseSync.prototype, "close");
+      expect(() => openAchlDb(path)).toThrow();
+      expect(close).toHaveBeenCalledTimes(1);
+    });
   });
 });

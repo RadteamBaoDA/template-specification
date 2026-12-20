@@ -20,6 +20,8 @@ import { loadTemplate } from "../../app/achl/suggest.js";
 import { ALLOWED_URL, SYNTHETIC_KEY } from "../fixtures.js";
 import { END, FakeChecker, GOOD_METRICS, ScriptedBridge, checkerOut, cleanScan, fakeSandbox, type FakeSandbox, type Turn } from "./scripted-bridge.js";
 
+import { vi } from "vitest";
+import { cancelHolder } from "../../app/achl/learning-slot.js";
 const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
 const PASS = { "prof.artifacts": "pass", "prof.totals": "pass" } as const;
 const TOTALS_FAIL = { "prof.artifacts": "pass", "prof.totals": "fail" } as const;
@@ -470,5 +472,105 @@ describe("N-2 shutdown", () => {
     const os = h.oneshot(new ScriptedBridge([]), new FakeChecker([]));
     await os.shutdown(50);
     await expect(os.runFixture({ fixtureId: fx.id, packageDigest: digest, profile: { profileId: "m1", provider: h.providerId }, origin: "eval", studyId: "st1" })).rejects.toThrow("shutting_down");
+  });
+});
+
+describe("one-shot deliverables and shutdown", () => {
+  const SEED_ROOT = fileURLToPath(new URL("../../achl-seed/", import.meta.url));
+  const PASS = { "prof.artifacts": "pass", "prof.totals": "pass" } as const;
+
+  const dirs: string[] = [];
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "achl-wp4-"));
+    dirs.push(dir);
+    return dir;
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+
+  // ---- B21 / B22: one-shot run deliverables and shutdown --------------------------------------------------------------
+  interface H {
+    dir: string;
+    settings: Settings;
+    store: ProviderStore;
+    db: DatabaseSync;
+    hub: EventHub;
+    grants: GrantStore;
+    sandbox: FakeSandbox;
+    providerId: string;
+    oneshot: (bridge: ScriptedBridge, checker: FakeChecker) => OneShot;
+  }
+  let h: H;
+  function setup(): H {
+    const dir = tempDir();
+    const settings: Settings = {
+      operatorToken: randomBytes(32).toString("hex"), masterKey: randomBytes(32), dbPath: join(dir, "t.sqlite"), allowedBaseUrls: [ALLOWED_URL], trustedLocalUrls: [],
+      proxyHost: "127.0.0.1", proxyPort: 0, mgmtPort: 0, mgmtProbeExtra: [], openSandboxDomain: "127.0.0.1:8080", openSandboxProtocol: "http",
+      sandboxImage: "img", proxyPublicUrl: "http://host.docker.internal:8788/v1", achlEnabled: true, learnerPort: 0, learnerToken: null,
+      thresholdProfile: "local", achlImage: "agent-sample-achl:local", checkerImage: "chk", dataDir: dir,
+    };
+    const store = new ProviderStore(settings.dbPath, settings.masterKey, settings);
+    const db = openAchlDb(settings.dbPath);
+    seedAchl(db, SEED_ROOT);
+    const provider = store.create({ name: "p", baseUrl: ALLOWED_URL, model: "m1", apiKey: SYNTHETIC_KEY });
+    db.prepare("INSERT INTO achl_route(scope, provider_id, route_revision, capabilities, local_only, region, token_bound, qualification) VALUES ('local', ?, 1, '[]', 0, 'local', 1, 'live-qualified')").run(provider.id);
+    seedBaselineReleases(db, dir, { image: settings.achlImage });
+    const hub = new EventHub(store, 60_000);
+    const grants = new GrantStore();
+    const sandbox = fakeSandbox();
+    storeUpload(db, dir, { name: "ledger.csv", bytes: Buffer.from("quarter,amount\nq1,1\n"), templateId: "jobbench_professional" });
+    return {
+      dir, settings, store, db, hub, grants, sandbox, providerId: provider.id,
+      oneshot: (bridge, checker) => new OneShot({ db, store, hub, grants, sandbox, checker, settings, bridgeFactory: () => bridge }),
+    };
+  }
+  beforeEach(() => {
+    h = setup();
+  });
+  afterEach(() => {
+    h.db.close();
+    h.store.close();
+  });
+
+  describe("B21 one-shot deliverables", () => {
+    it("a binary file ahead of a text file in sort order does not hide the text file or the cap", async () => {
+      const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+      const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+      const big = Buffer.alloc(2 * 1024 * 1024, 0xff); // binary, over the 1 MiB deliverable cap
+      const bridge = new ScriptedBridge([{ lines: [END], files: { "a.bin": big, "b.txt": "hello\n" } }]);
+      const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({
+        fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1",
+      });
+      expect(Object.keys(r.deliverables)).toEqual(["b.txt"]);
+      expect(r.omittedDeliverables).toBe(1);
+    });
+  });
+
+  describe("B21 over-cap deliverable", () => {
+    it("a text file over the cap is counted as omitted and later files are still delivered", async () => {
+      const fx = h.db.prepare("SELECT id FROM achl_fixture WHERE family = 'jobbench_professional' LIMIT 1").get() as { id: string };
+      const digest = (h.db.prepare("SELECT digest FROM achl_release LIMIT 1").get() as { digest: string }).digest;
+      const huge = Buffer.from("x".repeat(1024 * 1024 + 1), "utf8"); // valid UTF-8, one byte over the 1 MiB cap
+      const bridge = new ScriptedBridge([{ lines: [END], files: { "a.txt": huge, "b.txt": "hello\n" } }]);
+      const r = await h.oneshot(bridge, new FakeChecker([checkerOut(PASS)])).runFixture({
+        fixtureId: fx.id, packageDigest: digest, profile: { profileId: routeProfile(h.providerId, "m1", 1), provider: h.providerId }, origin: "eval", studyId: "st1",
+      });
+      expect(Object.keys(r.deliverables)).toEqual(["b.txt"]);
+      expect(r.omittedDeliverables).toBe(1);
+    });
+  });
+
+  describe("B22 shutdown releases the emergency-switch hook", () => {
+    it("a stopped instance is not stopped again by cancelHolder", async () => {
+      const o = h.oneshot(new ScriptedBridge([]), new FakeChecker([]));
+      const stop = vi.spyOn(OneShot.prototype, "stop");
+      (o as unknown as { slotRun: string | null }).slotRun = "run-x";
+      await o.shutdown(50);
+      cancelHolder();
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 });

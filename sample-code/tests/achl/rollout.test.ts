@@ -1334,3 +1334,21 @@ describe("F-1 pending projection freezes, stale pending is missing", () => {
     expect(dep(db).percent).toBe(20);
   });
 });
+
+describe("pending projection", () => {
+  const REL = "b".repeat(64);
+
+  describe("B9 pending projection is not a missing one", () => {
+    it("counts a receipt as receipted only once its outbox row is processed", () => {
+      const db = openAchlDb(":memory:");
+      for (const id of ["r-done", "r-pending"]) {
+        db.prepare("INSERT INTO achl_assignment(scope, run_id, cell, release_digest, arm, bucket, origin, assigned_at) VALUES ('local', ?, 'c', ?, 'candidate', 0, 'user', 1000)").run(id, REL);
+        db.prepare("INSERT INTO achl_receipt(scope, run_id, accepted_attempt, generation, outcome, code, first_code, projection, idempotency_key, created_at) VALUES ('local', ?, 1, 1, 'verified', NULL, NULL, NULL, ?, 1000)").run(id, `k-${id}`);
+      }
+      db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at, processed_at) VALUES ('local', 'r-done', 1, 2)").run();
+      db.prepare("INSERT INTO achl_outbox(scope, receipt_run_id, created_at, processed_at) VALUES ('local', 'r-pending', 1, NULL)").run();
+      const c = ledgerFor(db, "c", REL, 0, 5000);
+      expect(c).toMatchObject({ assigned: 2, verified: 2, receipted: 1 });
+    });
+  });
+});

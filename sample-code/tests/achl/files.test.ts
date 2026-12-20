@@ -162,3 +162,66 @@ describe("N-4 retention file system errors", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM achl_file").get()).toEqual({ n: 0 });
   });
 });
+
+describe("B2 macro content type obfuscation", () => {
+  let dir: string;
+  const up = (bytes: Buffer) => {
+    dir = mkdtempSync(join(tmpdir(), "achl-wp1-"));
+    const db = openAchlDb(join(dir, "t.sqlite"));
+    try {
+      return storeUpload(db, dir, { name: "a.xlsx", bytes });
+    } finally {
+      db.close();
+    }
+  };
+  afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const base = (ct: string) => zip({ "[Content_Types].xml": ct, "xl/workbook.xml": "<w/>" });
+  it("decodes numeric character references", () => {
+    const ct = '<Types><Override ContentType="application/vnd.ms-office.&#x76;baProject"/></Types>';
+    expect(() => up(base(ct))).toThrow(expect.objectContaining({ code: "macro_refused" }));
+  });
+  it("decodes UTF-16LE with BOM", () => {
+    const txt = "<Types><Override ContentType='application/vnd.ms-office.vbaProject'/></Types>"; // even length ASCII
+    const pad = txt.length % 2 ? txt + " " : txt;
+    const body = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(pad, "utf16le")]);
+    const ph = "Q".repeat(body.length);
+    const zb = base(ph);
+    const at = zb.indexOf(ph);
+    body.copy(zb, at);
+    expect(() => up(zb)).toThrow(expect.objectContaining({ code: "macro_refused" }));
+  });
+  // raw bytes substituted into a stored entry (placeholder keeps the zip layout valid)
+  const raw = (body: Buffer) => {
+    const ph = "Q".repeat(body.length);
+    const zb = base(ph);
+    body.copy(zb, zb.indexOf(ph));
+    return zb;
+  };
+  const vba = "<Types><Override ContentType='application/vnd.ms-office.vbaProject'/></Types>";
+  const u32 = (be: boolean) => {
+    const b = Buffer.alloc(vba.length * 4);
+    [...vba].forEach((c, i) => (be ? b.writeUInt32BE(c.charCodeAt(0), i * 4) : b.writeUInt32LE(c.charCodeAt(0), i * 4)));
+    return b;
+  };
+  it.each([
+    ["BOM-less UTF-16LE", () => Buffer.from(vba, "utf16le")],
+    ["BOM-less UTF-16BE", () => Buffer.from(vba, "utf16le").swap16()],
+    ["BOM-less UTF-32LE", () => u32(false)],
+    ["UTF-32LE with BOM", () => Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), u32(false)])],
+  ])("refuses %s", (_n, mk) => {
+    expect(() => up(raw(mk()))).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
+  it("still accepts plain UTF-8", () => {
+    expect(up(base("<Types/>")).name).toBe("a.xlsx");
+  });
+  it("refuses duplicate entry names", () => {
+    const zb = zip({ "[Content_Types].xml": "<Types/>", "xl/workbook.xml": "<w/>", "xl/b.xml": "<b/>", "xl/a.xml": "<a/>" });
+    for (let at = zb.indexOf("xl/b.xml"); at >= 0; at = zb.indexOf("xl/b.xml", at + 1)) Buffer.from("xl/a.xml").copy(zb, at);
+    expect(() => up(zb)).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
+  it("refuses entry names that differ only in case (OPC part names are case-insensitive)", () => {
+    const zb = zip({ "[Content_Types].xml": "<Types/>", "xl/workbook.xml": "<w/>", "xl/b.xml": "<b/>", "xl/a.xml": "<a/>" });
+    for (let at = zb.indexOf("xl/b.xml"); at >= 0; at = zb.indexOf("xl/b.xml", at + 1)) Buffer.from("XL/A.xml").copy(zb, at);
+    expect(() => up(zb)).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
+});
