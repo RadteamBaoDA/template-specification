@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createServer } from "node:net";
+import { connect as connectNet, createServer } from "node:net";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { evaluate, parseCheckerStdout, type CheckerOutput } from "../../app/achl/checker.js";
@@ -539,7 +539,7 @@ describe("round 2 hardening", () => {
   const refusedTarget = async (): Promise<string> => {
     for (let i = 0; i < 20; i++) {
       const c = await listen();
-      c.close();
+      await c.close();
       const [host, port] = c.target.split(":");
       const refused = await new Promise<boolean>((res) => {
         const s = connectNet({ host, port: Number(port) });
@@ -556,9 +556,7 @@ describe("round 2 hardening", () => {
     const l = await listen();
     try {
       expect(await probeOnce(l.target)).toMatchObject({ code: 4 });
-      const closed = await listen();
-      await closed.close();
-      expect(await probeOnce(closed.target)).toMatchObject({ code: 0, out: expect.stringContaining("blocked") });
+      expect(await probeOnce(await refusedTarget())).toMatchObject({ code: 0, out: expect.stringContaining("blocked") });
     } finally {
       await l.close();
     }

@@ -372,6 +372,7 @@ Env only **seeds** the database at boot (`app/env-models.ts`, `app/env-seed.ts`)
 | `AGENT_MODEL_<NAME>_BASE_URL` | frontier: `https` (added to the provider allowlist automatically). local: `http` or `https` on a loopback or private host only (127/8, 10/8, 172.16/12, 192.168/16, `::1`, `localhost`, `host.docker.internal`; hostnames are not resolved), added to the trusted local URLs |
 | `AGENT_MODEL_<NAME>_MODEL`, `_API_KEY` | model id; key required for frontier, optional for local |
 | `AGENT_MODEL_<NAME>_PRICE_IN_USD_PER_MTOK`, `_OUT_` | required for frontier; local defaults to 0 |
+| `AGENT_MODEL_<NAME>_CONTEXT_WINDOW`, `_MAX_OUTPUT_TOKENS` | optional positive integers stored on the route (`achl_route.context_window` / `max_output_tokens`, also settable with `PUT /api/achl/admin/routes/:providerId`; `null` clears). The verified run launches the agent with them; unset = 128000 / 8192. Output must stay below the window; a change opens a new route revision |
 | `ACHL_EDITOR_MODEL` | name that takes the editor role |
 | `ACHL_BUDGET_USD` | total learning spend ceiling in USD (not a daily budget; spend is summed over all time), 0 to 1000000 |
 
