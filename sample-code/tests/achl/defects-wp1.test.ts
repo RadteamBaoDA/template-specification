@@ -91,6 +91,11 @@ describe("B2 macro content type obfuscation", () => {
     for (let at = zb.indexOf("xl/b.xml"); at >= 0; at = zb.indexOf("xl/b.xml", at + 1)) Buffer.from("xl/a.xml").copy(zb, at);
     expect(() => up(zb)).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
   });
+  it("refuses entry names that differ only in case (OPC part names are case-insensitive)", () => {
+    const zb = zip({ "[Content_Types].xml": "<Types/>", "xl/workbook.xml": "<w/>", "xl/b.xml": "<b/>", "xl/a.xml": "<a/>" });
+    for (let at = zb.indexOf("xl/b.xml"); at >= 0; at = zb.indexOf("xl/b.xml", at + 1)) Buffer.from("XL/A.xml").copy(zb, at);
+    expect(() => up(zb)).toThrow(expect.objectContaining({ code: "file_content_mismatch" }));
+  });
 });
 
 describe("B3 GrantStore totals pruned after revoke", () => {

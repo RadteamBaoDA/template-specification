@@ -88,6 +88,7 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
   if (count > MAX_ZIP_ENTRIES) throw new Error("too many entries");
   const names: string[] = [];
   const at = new Map<string, { local: number; method: number; csize: number; size: number }>();
+  const seen = new Set<string>();
   let uncompressed = 0;
   for (let n = 0; n < count; n++) {
     if (off + 46 > b.length || b.readUInt32LE(off) !== 0x02014b50) throw new Error("bad central directory");
@@ -97,7 +98,8 @@ function zipEntries(b: Buffer): { names: string[]; uncompressed: number; at: Map
     uncompressed += b.readUInt32LE(off + 24);
     if (off + 46 + nameLen > b.length) throw new Error("bad central directory");
     const name = b.subarray(off + 46, off + 46 + nameLen).toString("utf8");
-    if (at.has(name)) throw new Error("duplicate entry");
+    if (seen.has(name.toLowerCase())) throw new Error("duplicate entry"); // OPC part names are case-insensitive
+    seen.add(name.toLowerCase());
     names.push(name);
     at.set(name, { local: b.readUInt32LE(off + 42), method: b.readUInt16LE(off + 10), csize: b.readUInt32LE(off + 20), size: b.readUInt32LE(off + 24) });
     off += 46 + nameLen + extraLen + commentLen;
