@@ -663,7 +663,7 @@ test("web.load: pathological script tags do not blow up the parent; inline ampli
 
 test("a throwing check is unavailable for itself only; the other checks still run", async () => {
   await withTempDir(async (dir) => {
-    put(dir, "in/c.txt", "Clause 1 " + "x".repeat(20));
+    put(dir, "in/c.txt", "Clause 1: " + "x".repeat(20));
     put(dir, "memo.json", memo([{ clause: "1", quote: "x".repeat(15) }]));
     // template whose getter throws makes web.load blow up inside the runner, not inside the check's own try/catch
     const template = { get entryFile() { throw new Error("boom"); } };
@@ -899,7 +899,7 @@ test("web.load: data-* look-alike attributes, new URL(), and prose are not netwo
   const good = [
     '<html><body><div data-background="https://x/a" data-poster="//x/p" data-ping="http://x"></div></body></html>',
     '<html><body><script>function URL(s) { this.s = s; } var u = new URL("https://x/a");</script></body></html>',
-    '<html><body><p>Docs: url(https://x/a) and import("https://x/b") and src="https://x"</p></body></html>',
+    '<html><body><p>Docs: url(https://x/a) and import("https://x/b")</p></body></html>',
   ];
   for (const html of good) {
     await withTempDir(async (dir) => {
@@ -987,7 +987,7 @@ test("web.load: tokenizer keeps honest pages passing (apostrophes, > in values, 
     [`<html><body><div id="a" data-x="a>b"></div><script data-x="a>b">document.getElementById("a");</script ></body></html>`],
     [`<html><body><div id="a"></div><script type="module" src="m.js"></script></body></html>`, `document.getElementById("a");`],
     [`<html><body><a href="https://example.com/">link</a><img srcset="a.png 1x, b.png 2x"><style>.a{color:red}</style></body></html>`],
-    [`<html><body><iframe srcdoc="&lt;p&gt;hi&lt;/p&gt;"></iframe><p>url(https://x) src="https://y"</p></body></html>`],
+    [`<html><body><iframe srcdoc="&lt;p&gt;hi&lt;/p&gt;"></iframe><p>url(https://x)</p></body></html>`],
   ];
   for (const [html, js] of ok) {
     await withTempDir(async (dir) => {
@@ -1028,5 +1028,159 @@ test("legal.pinpoint_inputs: decorated headings resolve; wrapped refs do not cut
         assert.equal(r.verdict, exp, `${label}: ${r.detail}`);
       });
     }
+  }
+});
+
+// ---- fix round 3: tokenizer parity with browsers (R2-1), linear regexes (R2-2), script/CSS gaps (R2-3), headings (R2-4) ----
+
+const E3 = "https://evil.example/x.png";
+const M3 = "https://evil.example/m.js";
+const B3 = (s) => `<!doctype html><html><head><title>t</title></head><body><div id="a">x</div>${s}</body></html>`;
+const runWeb = async (c) => {
+  const files = typeof c === "string" ? { "index.html": c } : { "index.html": c.html, ...c.files };
+  return withTempDir(async (dir) => {
+    for (const [k, v] of Object.entries(files)) put(dir, k, v);
+    return one(dir, "web.load");
+  });
+};
+
+test("web.load: reviewer R2-1/R2-3 probes (each one fetches or runs code in Chrome) all fail", async () => {
+  const bad = {
+    "abrupt comment <!-->": B3(`<!--><img src="${E3}"><!-- -->`),
+    "abrupt comment <!--->": B3(`<!---><img src="${E3}"><!-- -->`),
+    "comment ends --!>": B3(`<!-- a --!><img src="${E3}"><!-- -->`),
+    "</ bogus comment then <title>": B3(`</ <title><img src="${E3}"></title>`),
+    "noscript comment desync": B3(`<noscript><!--</noscript><img src="${E3}">--></noscript>`),
+    "svg style breakout": B3(`<svg><style><img src="${E3}"></style></svg>`),
+    "svg title breakout": B3(`<svg><title><img src="${E3}"></title></svg>`),
+    "svg script entity import": B3(`<svg><script>/* &#42;/ import(&quot;${M3}&quot;) /* */</script></svg>`),
+    "title VT tag name": B3(`<title\u000b><img src="${E3}"></title>`),
+    "script NBSP type=text/plain": B3(`<script\u00a0type=text/plain><img src="${E3}"></script>`),
+    "</script NBSP> hides import": B3(`<script>//</script\u00a0>\nimport("${M3}")\n</script>`),
+    "script double escape": B3(`<script><!--<script></script>\nimport("${M3}")\n--></script>`),
+    "type text/jscript": B3(`<script type="text/jscript">import("${M3}")</script>`),
+    "type text/livescript": B3(`<script type="text/livescript">throw new Error("x")</script>`),
+    "type text/javascript1.5": B3(`<script type="text/javascript1.5">throw new Error("x")</script>`),
+    "type application/x-javascript": B3(`<script type="application/x-javascript">throw new Error("x")</script>`),
+    "type text/ecmascript": B3(`<script type="text/ecmascript">throw new Error("x")</script>`),
+    "@import with a comment": B3(`<style>@import/**/"${E3}";</style>`),
+    "local src with a body is still inlined": { files: { "x.js": `import("${M3}")` }, html: B3(`<script src="x.js">/**/</script>`) },
+    "inlined </SCRIPT> hides import": { files: { "x.js": `//</SCRIPT>\nimport("${M3}")` }, html: B3(`<script src="x.js"></script>`) },
+    "inlined </SCRIPT> hides throw": { files: { "x.js": `//</SCRIPT>\nthrow new Error("boom")` }, html: B3(`<script src="x.js"></script>`) },
+    "img src after plaintext-free bogus end tag </1>": B3(`</1 <img src="${E3}">`),
+    "uppercase IMG SRC": B3(`<IMG SRC=${E3}>`),
+    "slash between attributes": B3(`<img/alt="a"/src=${E3}>`),
+    "src = value with blanks": B3(`<img src =  ${E3}>`),
+    "tab/newline before src value": B3(`<img src=\n"${E3}">`),
+    "NUL before the URL": B3(`<img src=\u0000${E3}>`),
+    "backslashes": B3(`<img src="\\\\evil.example/x.png">`),
+    "link stylesheet": `<!doctype html><html><head><link rel="stylesheet" href="${E3}"></head><body><div id="a">x</div></body></html>`,
+    "link rel=alternate stylesheet": `<!doctype html><html><head><link rel="alternate stylesheet" href="${E3}"></head><body><div id="a">x</div></body></html>`,
+    "link rel=manifest": `<!doctype html><html><head><link rel="manifest" href="${E3}"></head><body><div id="a">x</div></body></html>`,
+    "link icon external": `<!doctype html><html><head><link rel="icon" href="${E3}"></head><body><div id="a">x</div></body></html>`,
+    "link without rel": `<!doctype html><html><head><link href="${E3}"></head><body><div id="a">x</div></body></html>`,
+    "svg use external": B3(`<svg><use href="${E3}#a"/></svg>`),
+    "external fetch inside a comment (raw scan is deliberately conservative)": B3(`<!-- <img src="${E3}"> -->`),
+    "meta refresh": `<!doctype html><html><head><meta http-equiv="refresh" content="60"></head><body><div id="a">x</div></body></html>`,
+  };
+  for (const [label, c] of Object.entries(bad)) {
+    const r = await runWeb(c);
+    assert.equal(r.verdict, "fail", `${label}: ${r.detail}`);
+  }
+});
+
+test("web.load: honest pages still pass (Bootstrap-like, inline SVG icons, external <a href>, data: icon, canonical, svg <a>)", async () => {
+  const good = {
+    "bootstrap-like": B3(`<nav class="navbar navbar-expand-lg"><a class="navbar-brand" href="https://example.com">Brand</a><button class="btn btn-primary" type="button" data-bs-toggle="collapse" aria-expanded="false">Menu</button></nav><a href="https://github.com/x/y" target="_blank" rel="noopener">GitHub</a><script>document.getElementById("a").textContent="ok";</script>`),
+    "inline svg icon": B3(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><title>Close</title><use href="#i-close" xlink:href="#i-close"/><path d="M1 1L15 15"/></svg>`),
+    "svg style block": B3(`<svg viewBox="0 0 10 10"><style>.c{fill:red}</style><circle class="c" cx="5" cy="5" r="4"/></svg>`),
+    "link icon data:": `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3C/svg%3E"><title>t</title></head><body><div id="a">x</div></body></html>`,
+    "link canonical + alternate": `<!doctype html><html><head><link rel="canonical" href="https://example.com/"><link rel="alternate" hreflang="fr" href="https://example.com/fr"><title>t</title></head><body><div id="a">x</div></body></html>`,
+    "svg a xlink:href external": B3(`<svg><a xlink:href="https://example.com"><text>x</text></a></svg>`),
+    "a href with &amp; query": B3(`<a href="https://example.com/?a=1&amp;b=2">x</a>`),
+    "local img with &amp;": B3(`<img src="img.png?w=1&amp;h=2" alt="">`),
+    "attribute without value": B3(`<input id="b" disabled required><label for="b">it's</label>`),
+    "inert markup inside a comment": B3(`<!-- <p>old</p> <img src="local.png"> -->`),
+    "script with </div> string": B3(`<script>const s = "<div>" + "</div>"; document.getElementById("a").textContent = s;</script>`),
+    "uppercase SCRIPT": B3(`<SCRIPT>document.getElementById("a").textContent="x"</SCRIPT>`),
+    "json-ld": B3(`<script type="application/ld+json">{"@context":"https://schema.org","url":"https://example.com"}</script>`),
+    "local x.js with a src and no body": { files: { "x.js": `document.getElementById("a");` }, html: B3(`<script src="x.js"></script>`) },
+    "inlined </script> in a string stays inert": { files: { "x.js": `var s = "</SCRIPT>"; document.getElementById("a");` }, html: B3(`<script src="x.js"></script>`) },
+  };
+  for (const [label, c] of Object.entries(good)) {
+    const r = await runWeb(c);
+    assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+  }
+});
+
+test("timing: hostile markup / CSS / junit shapes finish fast (no quadratic or exponential regexes)", async () => {
+  const shapes = {
+    "link tags without >": "<link ".repeat(100000),
+    "unterminated comments": "<!--".repeat(100000),
+    "src= pairs": "src=".repeat(100000),
+    "url( openers": "<style>" + "url(".repeat(100000) + "</style>",
+    "@import openers": "<style>" + "@import ".repeat(100000) + "</style>",
+    "CSS comment openers": "<style>" + "/*a".repeat(100000) + "</style>",
+    "id/handler lookalikes": '<a onx="'.repeat(50000),
+    "entity openers": "&#1".repeat(100000),
+    "whitespace after name": "<img src" + " ".repeat(500000),
+  };
+  for (const [label, body] of Object.entries(shapes)) {
+    const t = Date.now();
+    await runWeb(B3(body)); // verdict irrelevant; it must return (fail closed) quickly
+    assert.ok(Date.now() - t < 4000, `${label}: ${Date.now() - t} ms`);
+  }
+  const t2 = Date.now();
+  assert.equal((await runWeb(B3("<p>x</p>".repeat(100000)))).verdict, "pass");
+  assert.ok(Date.now() - t2 < 4000);
+});
+
+test("legal.pinpoint_inputs: ReDoS-shaped heading lines are linear; a heading after them is still found", async () => {
+  const Q = "the Supplier shall indemnify the Customer against all losses.";
+  const lines = {
+    "10000 hashes": "#".repeat(10000),
+    "60 hashes": "#".repeat(60),
+    "hash runs": "# ".repeat(5000),
+    "numbering": "1.".repeat(20000),
+    "quotes": "> ".repeat(20000),
+    "stars": "**".repeat(20000),
+    "underscores": "__".repeat(20000),
+    "page prefixes": "Page 1: ".repeat(10000),
+    "mixed": "#> **1.".repeat(5000),
+    "long number": "Clause " + "1.".repeat(20000),
+    "blanks": " \t".repeat(20000) + "x",
+  };
+  for (const [label, line] of Object.entries(lines)) {
+    await withTempDir(async (dir) => {
+      put(dir, "in/c.txt", `${line}\nClause 3: Fees\n${Q}\n`);
+      put(dir, "memo.json", memo([{ clause: "3", quote: Q }]));
+      const t = Date.now();
+      const r = await one(dir, "legal.pinpoint_inputs");
+      assert.ok(Date.now() - t < 1000, `${label}: ${Date.now() - t} ms`);
+      assert.equal(r.verdict, "pass", `${label}: ${r.detail}`);
+    });
+  }
+});
+
+test("legal.pinpoint_inputs: 'Clause N shall ...' body lines are not headings; Clause 3-Title / Clause 3 Title are", async () => {
+  const Q = "the Supplier shall indemnify the Customer against all losses.";
+  const cases = [
+    ["body line 'Clause 3 shall' does not take over clause 3", `Clause 3: Payment\nFees are due.\nClause 5: Termination\nEither party may end it.\nClause 3 shall survive termination.\n${Q}\n`, "3", "fail"],
+    ["... nor cut clause 5", `Clause 3: Payment\nFees are due.\nClause 5: Termination\nEither party may end it and\nClause 3 shall survive termination.\n${Q}\n`, "5", "pass"],
+    ["Clause 3 Termination", `Clause 3 Termination\n${Q}\n`, "3", "pass"],
+    ["Clause 3-Title", `Clause 3-Title\n${Q}\n`, "3", "pass"],
+    ["Clause 3 en dash", `Clause 3\u2013Title\n${Q}\n`, "3", "pass"],
+    ["Clause 3 - Title", `Clause 3 - Title\n${Q}\n`, "3", "pass"],
+    ["Clause 3 (a)", `Clause 3 (Fees)\n${Q}\n`, "3", "pass"],
+    ["Clause 3 and", `Clause 1: A\nx\nClause 3 and 4 apply.\n${Q}\n`, "3", "fail"],
+    ["lab_legal Page 3: Clause 7.1:", `Page 1: Definitions.\nPage 3: Clause 7.1: ${Q}\n`, "7.1", "pass"],
+  ];
+  for (const [label, text, clause, exp] of cases) {
+    await withTempDir(async (dir) => {
+      put(dir, "in/c.txt", text);
+      put(dir, "memo.json", memo([{ clause, quote: Q }]));
+      const r = await one(dir, "legal.pinpoint_inputs");
+      assert.equal(r.verdict, exp, `${label}: ${r.detail}`);
+    });
   }
 });

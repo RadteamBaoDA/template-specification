@@ -154,28 +154,37 @@ function webShim(list, wide) {
 }
 
 // Shared by the web child programs (embedded via toString, so they must stay self-contained function declarations).
-// ONE HTML tokenizer for every consumer. It follows the HTML5 tag/attribute states: a name runs to whitespace, "/", ">"
-// or "="; after "=" a value is quoted only when its first char is a quote, otherwise it runs to whitespace or ">"
-// (a quote inside a name or an unquoted value is an ordinary char). Raw-text elements end at "</name" + [\s/>].
-// Returns tokens {name, close, attrs:[[lowercased name, raw value|null]], start, end, bodyEnd?}; a raw-text start tag
-// has bodyEnd (its body is html.slice(end, bodyEnd), the end tag is the next token). Throws on an unterminated tag.
+// ONE HTML tokenizer for every consumer. It follows the HTML5 tag/attribute states: whitespace is ONLY [\t\n\f\r ]
+// (never \s: NBSP or VT do not separate names); a name runs to whitespace, "/", ">" or "="; after "=" a value is quoted
+// only when its first char is a quote, otherwise it runs to whitespace or ">". Comments end at "-->" or "--!>"
+// ("<!-->" and "<!--->" are empty); "</" + non-letter is a bogus comment up to ">". Raw-text elements (incl. noscript,
+// scripting on) end at "</name" + [ws/>]; inside an open <svg>/<math> a raw-text-named element whose body holds "<" or
+// "&" is not raw text in a browser, so the tokenizer throws (fail closed). A script body that opens a double-escape
+// ("<!--" plus "<script") throws too. Returns tokens {name, close, attrs:[[lowercased name, raw value|null]], start, end,
+// bodyEnd?}; a raw-text start tag has bodyEnd (body = html.slice(end, bodyEnd), the end tag is the next token).
+// Throws on an unterminated tag. Linear time.
 function tokenizeHtml(html) {
   const out = [];
   const n = html.length;
-  const ws = /[\s]/;
-  const raw = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/;
+  const ws = /[\t\n\f\r ]/;
+  const raw = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)$/;
+  let foreign = 0;
   let i = 0;
   for (;;) {
     i = html.indexOf("<", i);
     if (i < 0 || i + 1 >= n) return out;
     const c = html[i + 1];
     if (html.startsWith("<!--", i)) {
-      const e = html.indexOf("-->", i + 4);
-      if (e < 0) return out; // unterminated comment swallows the rest: nothing in it is markup
-      i = e + 3;
+      if (html.startsWith("<!-->", i)) { i += 5; continue; }
+      if (html.startsWith("<!--->", i)) { i += 6; continue; }
+      const re = /--!?>/g;
+      re.lastIndex = i + 4;
+      const f = re.exec(html);
+      if (!f) return out; // unterminated comment swallows the rest: nothing in it is markup
+      i = f.index + f[0].length;
       continue;
     }
-    if (c === "!" || c === "?") {
+    if (c === "!" || c === "?" || (c === "/" && !/[a-zA-Z]/.test(html[i + 2] ?? ""))) {
       const e = html.indexOf(">", i);
       if (e < 0) return out;
       i = e + 1;
@@ -220,11 +229,16 @@ function tokenizeHtml(html) {
     const tok = { name, close, attrs, start, end: q + 1 };
     out.push(tok);
     i = q + 1;
+    if (name === "svg" || name === "math") foreign = close ? Math.max(0, foreign - 1) : foreign + 1;
+    if (!close && name === "plaintext") return out; // the rest of the document is text
     if (!close && raw.test(name)) {
-      const m = new RegExp("</" + name + "(?=[\\s/>])", "gi");
+      const m = new RegExp("</" + name + "(?=[\\t\\n\\f\\r />])", "gi");
       m.lastIndex = i;
       const f = m.exec(html);
       if (!f) throw new Error("unterminated raw text element");
+      const body = html.slice(i, f.index);
+      if (foreign > 0 && /[<&]/.test(body)) throw new Error("raw-text element in foreign content holds markup");
+      if (name === "script" && body.includes("<!--") && /<script[\t\n\f\r />]/i.test(body)) throw new Error("script double escape");
       tok.bodyEnd = f.index;
       i = f.index;
     }
@@ -250,9 +264,48 @@ function jsScripts(html) {
     if (t.name !== "script" || t.close) continue;
     const ta = t.attrs.find((a) => a[0] === "type");
     const type = ta && ta[1] !== null ? decodeEnt(ta[1]).trim() : "";
-    if (type === "" || /&[a-z][a-z0-9]*;/i.test(type) || /^module$|^(?:text|application)\/(?:x-)?(?:java|ecma)script$/i.test(type)) out.push(html.slice(t.end, t.bodyEnd));
+    if (type === "" || /&[a-z][a-z0-9]*;/i.test(type) || /^(?:module|(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/(?:jscript|livescript))$/i.test(type)) out.push(html.slice(t.end, t.bodyEnd));
   }
   return out;
+}
+
+// rel values whose <link href> is not fetched by a load (navigation hints / metadata). icon, stylesheet, preload,
+// prefetch, preconnect, dns-prefetch, modulepreload and manifest are NOT here.
+function relIsInert(rel) {
+  const toks = rel.trim().toLowerCase().split(/[\t\n\f\r ]+/);
+  return toks.every((t) => /^(?:canonical|alternate|author|license|help|next|prev|search|bookmark)$/.test(t)) && toks[0] !== "";
+}
+
+// Independent raw scan (no tokenizer, linear): a fetch attribute (src, srcset, ..., or href/xlink:href on
+// link/base/use/image/feimage) whose value starts with an external scheme, "//" or backslashes. Used on the raw
+// text AND its entity-decoded copy as defence in depth against any tokenizer/browser divergence.
+function rawFetch(s) {
+  const re = /<(link|base|use|image|feimage)(?=[\t\n\f\r \/>])|(>)|(?:^|[\t\n\f\r "'\/])(src|srcset|imagesrcset|poster|data|background|action|formaction|ping|href|xlink:href)[\t\n\f\r ]*=[\t\n\f\r ]*["']?[\t\n\f\r ]*([a-z][a-z0-9+.-]*:|[\\\/]{2})/gi;
+  let tag = null;
+  let ts = 0;
+  let hit = false;
+  const fin = (end) => {
+    if (!tag || !hit) return false;
+    if (tag !== "link") return true;
+    const m = /(?:^|[\t\n\f\r "'\/])rel[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]*))/i.exec(s.slice(ts, end));
+    return !m || !relIsInert(m[1] ?? m[2] ?? m[3]);
+  };
+  for (const m of s.matchAll(re)) {
+    if (m[1]) {
+      if (fin(m.index)) return true;
+      tag = m[1].toLowerCase();
+      ts = m.index;
+      hit = false;
+    } else if (m[2]) {
+      if (fin(m.index)) return true;
+      tag = null;
+      hit = false;
+    } else {
+      if (/^(?:data|blob|about|javascript):$/i.test(m[4])) continue;
+      if (/^(?:href|xlink:href)$/i.test(m[3])) { if (tag) hit = true; } else return true;
+    }
+  }
+  return fin(s.length);
 }
 
 // True when the page would fetch something from outside: a scheme or protocol-relative URL (data: is fine) in a
@@ -269,14 +322,29 @@ function hasExternalRef(html, depth = 0) {
       const cp = parseInt(h, 16);
       return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "\ufffd";
     });
+  const noComments = (c) => {
+    let o = "";
+    let p = 0;
+    for (;;) {
+      const a = c.indexOf("/*", p);
+      if (a < 0) return o + c.slice(p);
+      const e = c.indexOf("*/", a + 2);
+      o += c.slice(p, a);
+      if (e < 0) return o; // unterminated comment runs to the end
+      p = e + 2;
+    }
+  };
+  // Captures are capped (only the URL prefix matters): an unbounded [^"')]* rescans to the end for every "url(".
   const css = (c, flags, urlOnly) => {
-    const res = [/url\(\s*["']?([^"')]*)/, /@import\s*(?:url\(\s*)?["']?([^"';)\s]*)/, /image-set\(\s*["']([^"']*)/];
+    if (!urlOnly) c = noComments(c);
+    const res = [/url\(\s*["']?([^"')]{0,512})/, /@import\s*(?:url\(\s*)?["']?([^"';)\s]{0,512})/, /image-set\(\s*["']([^"']{0,512})/];
     for (const re of urlOnly ? res.slice(0, 1) : res) {
       for (const m of c.matchAll(new RegExp(re.source, flags))) if (ext(decodeEnt(m[1]))) return true;
     }
     return false;
   };
   const undecoded = /&[a-z][a-z0-9]*;/i;
+  if (rawFetch(html) || rawFetch(decodeEnt(html))) return true;
   const toks = tokenizeHtml(html);
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
@@ -293,7 +361,9 @@ function hasExternalRef(html, depth = 0) {
         if (css(unesc(v), "gi")) return true;
       } else if (name === "srcset" || name === "imagesrcset") {
         if (undecoded.test(v) || v.split(",").some(ext)) return true;
-      } else if (name === "src" || name === "xlink:href" || (name === "href" && !/^(?:a|area)$/.test(t.name)) || /^(?:poster|ping|background|formaction)$/.test(name)
+      } else if (name === "href" && t.name === "link" && relIsInert(attr("rel") ?? "")) {
+        continue;
+      } else if (name === "src" || (name === "xlink:href" && t.name !== "a") || (name === "href" && !/^(?:a|area)$/.test(t.name)) || /^(?:poster|ping|background|formaction)$/.test(name)
         || (name === "action" && t.name === "form") || (name === "data" && t.name === "object")) {
         if (undecoded.test(v) || ext(v)) return true;
       }
@@ -301,11 +371,11 @@ function hasExternalRef(html, depth = 0) {
   }
   for (const code of jsScripts(html)) {
     if (css(code, "g", true)) return true; // case-sensitive: new URL("https://...") is not CSS
-    for (const m of code.matchAll(/\bimport\s*\(\s*["'`]([^"'`]*)/g)) if (ext(m[1])) return true;
+    for (const m of code.matchAll(/\bimport\s*\(\s*["'`]([^"'`]{0,512})/g)) if (ext(m[1])) return true;
   }
   return false;
 }
-const SCRIPT_BODIES_SRC = [tokenizeHtml, decodeEnt, jsScripts, hasExternalRef].map((f) => f.toString()).join("\n");
+const SCRIPT_BODIES_SRC = [tokenizeHtml, decodeEnt, jsScripts, relIsInert, rawFetch, hasExternalRef].map((f) => f.toString()).join("\n");
 
 // Child program (run under the Node permission model). The verdict is computed here from primitives only.
 const WEB_RUNNER_SCRIPT = `
@@ -319,18 +389,23 @@ const done = (ok, detail) => {
 };
 
 const list = [];
-const tagRe = /<([a-z0-9]+)[^>]*\\bid=["']([^"']+)["'][^>]*>([^<]*)<\\/\\1>/gi;
-let m;
-while ((m = tagRe.exec(html)) !== null) {
-  if (!list.some((e) => e.id === m[2])) list.push({ id: m[2], text: m[3] });
-}
 const byId = (id) => list.find((e) => e.id === id);
-if (!byId(statusId) || !byId(clickId)) done(false, "missing interactive DOM elements");
-if (byId(statusId).text !== initialText) done(false, "initial status mismatch before interaction");
 
 ${SCRIPT_BODIES_SRC}
 let scripts;
-try { scripts = jsScripts(html); } catch { done(false, "page markup could not be tokenized"); }
+try {
+  scripts = jsScripts(html);
+  // <name ... id="x" ...>text</name>, found via the shared tokenizer (a regex over the markup is quadratic on hostile input)
+  for (const t of tokenizeHtml(html)) {
+    const ia = t.close ? null : t.attrs.find((a) => a[0] === "id");
+    if (!ia || !ia[1] || t.bodyEnd !== undefined) continue;
+    const lt = html.indexOf("<", t.end);
+    if (lt < 0 || html.slice(lt, lt + t.name.length + 3).toLowerCase() !== "</" + t.name + ">") continue;
+    if (!list.some((e) => e.id === ia[1])) list.push({ id: ia[1], text: html.slice(t.end, lt) });
+  }
+} catch { done(false, "page markup could not be tokenized"); }
+if (!byId(statusId) || !byId(clickId)) done(false, "missing interactive DOM elements");
+if (byId(statusId).text !== initialText) done(false, "initial status mismatch before interaction");
 if (scripts.length === 0) done(false, "no script handler present");
 
 // Null-prototype outer sandbox: the page's global has no outer prototype chain. Code generation from strings is off.
@@ -400,18 +475,22 @@ const done = (ok, detail) => {
 process.on("unhandledRejection", () => done(false, "unhandled rejection during load"));
 process.on("uncaughtException", () => done(false, "uncaught error during load"));
 if (!/<html[\\s>]|<body[\\s>]|<[a-z][a-z0-9]*[\\s>]/i.test(html)) done(false, "page has no markup");
-if (/<meta[^>]+http-equiv\\s*=\\s*["']?refresh/i.test(html)) done(false, "page redirects");
 ${SCRIPT_BODIES_SRC}
 if (hasExternalRef(html)) done(false, "page references a network or external resource");
 const ids = new Set();
 const list = [];
-let m;
-const idRe = /<[a-z0-9]+\\b[^>]*?(?<![\\w-])id\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s"'>]+))/gi;
-while ((m = idRe.exec(html)) !== null) { const v = m[1] ?? m[2] ?? m[3]; if (!ids.has(v)) { ids.add(v); list.push({ id: v, text: "" }); } }
-const scripts = jsScripts(html);
-const handlerRe = /\\bon[a-z]+\\s*=\\s*("([^"]*)"|'([^']*)')/gi;
 const handlers = [];
-while ((m = handlerRe.exec(html)) !== null) handlers.push(m[2] ?? m[3]);
+let m;
+// ids and inline handlers come from the shared tokenizer (hasExternalRef above already ran it; regexes over the markup are quadratic on hostile input)
+for (const t of tokenizeHtml(html)) {
+  if (t.close) continue;
+  for (const [an, av] of t.attrs) {
+    if (av === null) continue;
+    if (an === "id" && av !== "" && !ids.has(av)) { ids.add(av); list.push({ id: av, text: "" }); }
+    else if (/^on[a-z]+$/.test(an)) handlers.push(av);
+  }
+}
+const scripts = jsScripts(html);
 const refRe = /getElementById\\(\\s*(?:"([^"]+)"|'([^']+)')\\s*\\)/g;
 for (const code of [...scripts, ...handlers]) {
   while ((m = refRe.exec(code)) !== null) {
@@ -1225,7 +1304,7 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
       // Only tests whose source file is one of the user's test files count (a module the test imports may register more).
       let xml = "";
       try {
-        xml = fs.readFileSync(xmlFile, "utf8").replace(/<!--[\s\S]*?-->/g, ""); // diagnostics could carry a forged <testcase/>
+        xml = stripXmlComments(fs.readFileSync(xmlFile, "utf8")); // diagnostics could carry a forged <testcase/>
       } catch {}
       const mine = new Set(countFiles.map((f) => fs.realpathSync.native(path.join(snapshotDir, f)).toLowerCase()));
       passed = countOwnPassed(xml, mine);
@@ -1247,6 +1326,20 @@ function runNodeTests(snapshotDir, files, minTests, countFiles) {
 
 // ---- user-side variants (OW5): need only the run's own inputs/outputs, no fixture expected values ----------------
 
+// Linear comment strip (a lazy /<!--[\s\S]*?-->/ rescans to the end for every unterminated "<!--").
+function stripXmlComments(x) {
+  let o = "";
+  let p = 0;
+  for (;;) {
+    const a = x.indexOf("<!--", p);
+    if (a < 0) return o + x.slice(p);
+    const e = x.indexOf("-->", a + 4);
+    o += x.slice(p, a);
+    if (e < 0) return o;
+    p = e + 3;
+  }
+}
+
 const wsNorm = (t) => String(t).replace(/\s+/g, " ").trim();
 
 // Clause headings: a line that is optional decoration (Page n:, #, >, ** / __, "1." / "(a)" numbering) then "Clause <num>",
@@ -1254,8 +1347,16 @@ const wsNorm = (t) => String(t).replace(/\s+/g, " ").trim();
 // Returns [{num (lowercased), start, len, text}] where text is the normalised input and len ends after the number.
 function clauseHeadings(raw) {
   const text = raw.replace(/\u00a0/g, " ").replace(/\r\n?|\f/g, "\n");
-  const re = /^[ \t]*(?:(?:Page[ \t]+\d+[ \t]*:|#{1,6}|>|\*\*|__|\(?[0-9a-z]{1,3}[.)])[ \t]*)*Clause[ \t]+(\w+(?:\.\w+)*(?:\(\w+\))*)(?=[.:)*_\s]|$)/gim;
-  return [...text.matchAll(re)].map((m) => ({ num: m[1].toLowerCase(), start: m.index, len: m[0].length, text }));
+  // Every decoration alternative consumes a distinct, non-overlapping prefix (#+(?!#) is one run), so the match is linear.
+  const re = /^[ \t]*(?:(?:Page[ \t]+\d+[ \t]*:|#+(?!#)|>|\*\*|__|\(?[0-9a-z]{1,3}[.)])[ \t]*)*Clause[ \t]+(\w+(?:\.\w+)*(?:\(\w+\))*)(?=[.:)*_\-\u2013\u2014]|[ \t]*$|[ \t]+\S)/gim;
+  const heads = [];
+  for (const m of text.matchAll(re)) {
+    // "Clause 3 shall survive" is body text: after blanks the next char must be an uppercase letter, digit, ( or a quote.
+    const rest = text.slice(m.index + m[0].length, m.index + m[0].length + 64).match(/^[ \t]+(\S)/);
+    if (rest && !/[A-Z0-9("\u201c\u2013\u2014-]/.test(rest[1])) continue;
+    heads.push({ num: m[1].toLowerCase(), start: m.index, len: m[0].length, text });
+  }
+  return heads;
 }
 
 // Inputs of a user run are staged under in/ (see oneshot.ts); the deliverable is memo.json at the root.
@@ -1322,7 +1423,8 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     if (t.name !== "script" || t.close || t.bodyEnd === undefined) continue;
     const sa = t.attrs.find((a) => a[0] === "src");
     const src = sa && sa[1] !== null ? decodeEnt(sa[1]) : null;
-    if (src === null || !/^\s*$/.test(html.slice(t.end, t.bodyEnd)) || /^\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) continue;
+    // A browser ignores the body of a script that has a src, so the file is inlined (and checked) whatever the body holds.
+    if (src === null || /^[\t\n\f\r ]*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) continue;
     if (++count > 256) throw new Error("too many local scripts");
     const full = safeResolve(snapshotDir, path.posix.join(dir, src.replace(/[?#].*$/s, "")));
     if (!full || !fs.existsSync(full)) throw new Error("script source missing");
@@ -1332,7 +1434,7 @@ function inlineLocalScripts(html, snapshotDir, entryFile) {
     // Keep the other attributes (type/module) so a non-JS typed script is still skipped by jsScripts.
     const rest = t.attrs.filter((a) => a[0] !== "src").map((a) => (a[1] === null ? ` ${a[0]}` : ` ${a[0]}="${a[1].replaceAll('"', "&quot;")}"`));
     const closeEnd = toks[k + 1].end;
-    out += html.slice(pos, t.start) + `<script${rest.join("")}>${code.replaceAll("</script", "<\\/script")}</script>`;
+    out += html.slice(pos, t.start) + `<script${rest.join("")}>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
     pos = closeEnd;
   }
   return out + html.slice(pos);
