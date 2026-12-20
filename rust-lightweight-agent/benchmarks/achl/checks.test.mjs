@@ -1409,12 +1409,12 @@ test("web.load TD6: css url() tokenizer, inert types, XML DOCTYPE/entities, doub
     ["attlist hidden by literal >", D('<!DOCTYPE x SYSTEM "a>b" [<!ATTLIST use href CDATA "https://e.com/x">]>')],
     ["notation", D('<!DOCTYPE x [<!NOTATION n SYSTEM "u">]>')],
     ["element", D("<!DOCTYPE x [<!ELEMENT x ANY>]>")],
-    ["external system", D('<!DOCTYPE svg SYSTEM "http://e.com/d.dtd">')],
-    ["external public", D('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "https://e.com/d.dtd">')],
     ["unterminated doctype", D('<!DOCTYPE svg "a>')],
   ]) for (const tag of tags) assert.equal(await loadV({ "index.html": PG(tag), "v.svg": body }), "fail", n);
   assert.equal(await loadV({ "index.html": PG(tags[0]), "v.svg": D("<!DOCTYPE svg>") }), "pass");
   assert.equal(await loadV({ "index.html": PG(tags[0]), "v.svg": D('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "svg11.dtd">') }), "pass");
+  // Illustrator/Inkscape exports: an external DTD literal is never fetched by a browser.
+  assert.equal(await loadV({ "index.html": PG(tags[0]), "v.svg": D('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">') }), "pass");
   // 3. entities in XML <style>/<script>
   const SV = (b) => '<html xmlns="http://www.w3.org/1999/xhtml"><body>' + b + "</body></html>"; // XML-parsed, HTML-tokenized
   const T = ['<iframe src="v.xhtml"></iframe>'];

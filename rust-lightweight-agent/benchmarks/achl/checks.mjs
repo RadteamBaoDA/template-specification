@@ -1603,7 +1603,7 @@ const isHtmlName = (p) => /\.html?$/i.test(p.replace(/[?#].*$/s, ""));
 // A document a browser parses as XML (anything but .html/.htm) can pull in the network where the HTML tokenizer sees
 // nothing, so it fails closed on: a processing instruction other than one leading <?xml ...?> declaration
 // (xml-stylesheet); any <!ENTITY / <!ATTLIST (default href) / <!NOTATION / <!ELEMENT; a DOCTYPE with an internal subset
-// "[" or an external (scheme / "//") SYSTEM/PUBLIC literal (the DOCTYPE end is found by a quote-aware forward scan, so
+// "[" (the DOCTYPE end is found by a quote-aware forward scan, so
 // a ">" inside a literal cannot hide the subset); and any "&" in a <style>/<script> body outside <![CDATA[ ]]> (XML
 // decodes entities there, HTML does not). Attribute values: decodeEnt already covers XML's predefined and numeric
 // references (and more), and a still-undecoded &name; makes any local reference fail (read()). Linear.
@@ -1620,7 +1620,7 @@ function xmlBad(t) {
       if (ch === ">") break;
       if (ch === '"' || ch === "'") {
         const e = t.indexOf(ch, j + 1);
-        if (e < 0 || /^[\t\n\r ]*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(t.slice(j + 1, Math.min(e, j + 64)))) return true;
+        if (e < 0) return true; // an external DTD literal is fine: browsers never fetch external DTDs
         j = e;
       }
       j++;
