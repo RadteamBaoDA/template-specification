@@ -1932,10 +1932,14 @@ impl Harness {
         let mut scoped_registry = adaptive
             .as_ref()
             .map(|plan| self.registry.for_task(&plan.defer));
-        let declarations = scoped_registry
+        let mut declarations = scoped_registry
             .as_ref()
             .unwrap_or(&self.registry)
             .declarations();
+        if adaptive.as_ref().is_some_and(|p| p.inline_number) {
+            declarations
+                .retain(|t| t["name"] == "calculator" || t["function"]["name"] == "calculator");
+        }
         let context = AgentContext {
             messages: self.messages.clone(),
         };
@@ -1949,6 +1953,7 @@ impl Harness {
         let checkpoint_header = self.session_header();
         let mut host = HarnessLoopHost {
             adaptive: adaptive.as_ref(),
+            activity: Default::default(),
             repair_pending: None,
             repairing: false,
             config: &self.config,
@@ -1994,6 +1999,13 @@ impl Harness {
 
         if let Some(plan) = &adaptive {
             host.emit(plan.progress("selected"))?;
+            host.emit(AgentEvent::AdaptiveSelection {
+                analysis: plan.analysis.clone(),
+                revision: plan.revision.clone(),
+                steps: plan.steps.clone(),
+                active: host.declarations.len(),
+                deferred: host.registry.deferred_names().len(),
+            })?;
         } else if let Some(launch) = self.config.achl.as_ref() {
             host.emit(AgentEvent::AdaptiveProgress {
                 family: launch.manifest().family.clone(),
@@ -2006,6 +2018,32 @@ impl Harness {
             LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
         };
+        if adaptive.is_some() {
+            let outcome = match &result {
+                _ if host.cancel.is_cancelled() => "cancelled",
+                _ if host.max_turns_hit => "turn_limit",
+                Err(e) if e.starts_with("capacity_exceeded") => "capacity",
+                Err(e) if e.starts_with("incomplete") => "incomplete",
+                Err(_) => "failed",
+                Ok(msgs) => match msgs.last() {
+                    Some(Message::Assistant {
+                        stop_reason: StopReason::Stop,
+                        ..
+                    }) => "completed",
+                    Some(Message::Assistant {
+                        stop_reason: StopReason::Aborted,
+                        ..
+                    }) => "cancelled",
+                    _ => "incomplete",
+                },
+            };
+            host.emit(host.activity.metrics(
+                outcome,
+                host.repairing,
+                host.overflow_retried,
+                host.started_at,
+            ))?;
+        }
         if let Some(task) = deadline_task {
             task.abort();
         }
@@ -2056,9 +2094,52 @@ enum LoopEntry {
     Continue,
 }
 
+#[derive(Default)]
+struct AdaptiveActivity {
+    source_reads: usize,
+    read_value: Option<i128>,
+    requests: usize,
+    tool_calls: usize,
+    tool_errors: usize,
+    compressed: usize,
+    checks: usize,
+    failures: BTreeSet<String>,
+    milestone: usize,
+    repeated: usize,
+    written: BTreeMap<String, String>,
+    draft: Option<BTreeMap<String, Vec<u8>>>,
+    attempted: bool,
+}
+
+impl AdaptiveActivity {
+    fn key(name: &str, args: &Fields) -> String {
+        crate::achl::sha256_hex(&serde_json::to_vec(&(name, args)).unwrap_or_default())
+    }
+    fn metrics(
+        &self,
+        outcome: &str,
+        repairing: bool,
+        retried: bool,
+        started: Instant,
+    ) -> AgentEvent {
+        AgentEvent::AdaptiveMetrics {
+            outcome: outcome.to_owned(),
+            requests: self.requests,
+            tool_calls: self.tool_calls,
+            tool_errors: self.tool_errors,
+            retries: usize::from(retried),
+            repairs: usize::from(repairing),
+            checks: self.checks,
+            compressed_observations: self.compressed,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+}
+
 struct HarnessLoopHost<'a, P: ModelProvider> {
     adaptive: Option<&'a crate::adaptive::Plan>,
-    repair_pending: Option<&'static str>,
+    activity: AdaptiveActivity,
+    repair_pending: Option<String>,
     repairing: bool,
     config: &'a HarnessConfig,
     shell_env: &'a ShellSessionEnv,
@@ -2119,7 +2200,13 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
                 self.pending_tool_calls.insert(tool_call_id.clone());
             }
-            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                is_error,
+                ..
+            } => {
+                self.activity.tool_calls += 1;
+                self.activity.tool_errors += usize::from(*is_error);
                 self.pending_tool_calls.remove(tool_call_id);
                 if let Some(ref mut budget) = self.achl_budget {
                     budget.tool_calls_count = budget.tool_calls_count.saturating_add(1);
@@ -2293,8 +2380,46 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
-        if self.repairing {
-            return Err("incomplete: tool calls forbidden during response repair".into());
+        if let Some(plan) = self.adaptive {
+            if self.repairing {
+                let Some(draft) = &self.activity.draft else {
+                    return Err("incomplete: tool calls forbidden during response repair".into());
+                };
+                if self.activity.attempted
+                    || tool_call.name != "write"
+                    || !matches!(_assistant,Message::Assistant{content,..} if content.iter().filter(|b|matches!(b,Block::ToolCall(_))).count()==1)
+                {
+                    return Err("incomplete: repair permits one declared write".into());
+                }
+                self.activity.attempted = true;
+                let name = args["path"].as_str().ok_or("invalid repair target")?;
+                let content = args["content"].as_str().ok_or("missing repair data")?;
+                let root = self.registry.workspace().root();
+                let mut candidate = plan.snapshot(root)?;
+                if &candidate != draft
+                    || content.len() > 8 * 1024 * 1024
+                    || !draft.get(name).is_some_and(|original| {
+                        self.activity.written.get(name) == Some(&crate::achl::sha256_hex(original))
+                    })
+                {
+                    return Err("incomplete: changed or unauthorized repair target".into());
+                }
+                candidate.insert(name.into(), content.as_bytes().to_vec());
+                plan.verify(root, &candidate)
+                    .map_err(|e| format!("incomplete: {e}"))?;
+            } else {
+                let key = AdaptiveActivity::key(&tool_call.name, args);
+                if let Some(next) = plan.milestones.get(self.activity.milestone)
+                    && next != &tool_call.name
+                    && plan.milestones[self.activity.milestone + 1..].contains(&tool_call.name)
+                {
+                    return Err(format!("workflow requires {next} first"));
+                }
+                if self.activity.failures.contains(&key) {
+                    self.activity.repeated += 1;
+                    return Ok(Some(ToolBlock{reason:Some("An identical call failed. Change the arguments or choose a different tool.".into()),terminate:false}));
+                }
+            }
         }
         if self.config.achl.is_some() {
             if let Some(ref budget) = self.achl_budget
@@ -2362,6 +2487,31 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
             }
             return Ok(None);
+        }
+        if let Some(plan) = self.adaptive {
+            if !is_error && tool_call.name == "read" {
+                self.activity.source_reads += 1;
+                self.activity.read_value = if self.activity.source_reads == 1 {
+                    plan.check_read(result)
+                } else {
+                    None
+                };
+            }
+            if is_error {
+                self.activity
+                    .failures
+                    .insert(AdaptiveActivity::key(&tool_call.name, args));
+                self.emit(plan.progress("change_strategy"))?;
+            } else if tool_call.name == "write"
+                && let (Some(path), Some(text)) = (
+                    args.get("path").and_then(Value::as_str),
+                    args.get("content").and_then(Value::as_str),
+                )
+            {
+                self.activity
+                    .written
+                    .insert(path.into(), crate::achl::sha256_hex(text.as_bytes()));
+            }
         }
         Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
@@ -3459,12 +3609,24 @@ pub fn fit_achl_request(
     let last_idx = messages.len().saturating_sub(1);
     for idx in 1..last_idx {
         let mut modified = false;
-        if let Message::ToolResult { content, .. } = &mut messages[idx] {
+        if let Message::ToolResult {
+            content,
+            is_error: false,
+            ..
+        } = &mut messages[idx]
+        {
             for block in content.iter_mut() {
                 if let Block::Text { text, .. } = block
                     && text.chars().count() > 80
                 {
-                    let kept: String = text.chars().take(48).collect();
+                    // Keep the tool call and its arguments as the retrieval handle.
+                    // Prioritize an explicit source or unresolved finding over boilerplate.
+                    let evidence = text.lines().find(|l| {
+                        ["Source:", "Page ", "Finding:", "ERROR:", "TODO:"]
+                            .iter()
+                            .any(|tag| l.trim_start().starts_with(tag))
+                    });
+                    let kept: String = evidence.unwrap_or(text).chars().take(48).collect();
                     *text = format!("{kept}... [observation truncated]");
                     report.compressed_observations += 1;
                     modified = true;
@@ -3508,8 +3670,13 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         }
         if let Some(reason) = self.repair_pending.take() {
             self.repairing = true;
+            let instruction = if self.activity.draft.is_some() {
+                "Use one write call to correct a declared text file you just created. Reuse existing evidence. Then provide the final answer."
+            } else {
+                "Correct the final answer only using existing evidence. No tool calls."
+            };
             return Ok(vec![make_user_message(&format!(
-                "Local output check failed ({reason}). Correct the final answer only using existing evidence. No tool calls."
+                "Local output check failed ({reason}). {instruction}"
             ))]);
         }
         if self.repairing {
@@ -3616,9 +3783,13 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             {
                 return Err("unsupported_capability: required adaptive tool unavailable".into());
             }
-            plan.apply(&mut req.messages)?;
+            plan.apply(&mut req.messages, self.repairing, self.activity.read_value)?;
             if self.repairing {
-                req.tools.clear();
+                req.tools.retain(|t| {
+                    self.activity.draft.is_some()
+                        && !self.activity.attempted
+                        && (t["name"] == "write" || t["function"]["name"] == "write")
+                });
             }
         }
         let default_budget = self
@@ -3627,7 +3798,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             .as_ref()
             .map(|launch| achl_effective_budget(launch, self.config.context_window))
             .or_else(|| {
-                self.adaptive.map(|_| {
+                self.adaptive.map(|plan| {
                     let cw = self.config.context_window;
                     let response = self
                         .provider
@@ -3635,7 +3806,19 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                         .and_then(|m| m.max_tokens)
                         .map(u64::from)
                         .unwrap_or((cw / 4).min(4096));
-                    request_budget(cw, response)
+                    let profile = &plan.profile;
+                    let mut budget =
+                        request_budget(cw, response.max(profile.response_reserve.unwrap_or(0)));
+                    if let Some(n) = profile.observation_reserve {
+                        budget.observation_reserve = n;
+                    }
+                    if let Some(n) = profile.ascii_chars_per_token {
+                        budget.ascii_chars_per_token = n;
+                    }
+                    if let Some(n) = profile.non_ascii_tokens_per_char {
+                        budget.non_ascii_tokens_per_char = n;
+                    }
+                    budget
                 })
             });
         let mut required = BTreeSet::new();
@@ -3649,11 +3832,13 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 // Standalone selection already deferred optional schemas. Keep discovered tools usable.
                 required.extend(self.registry.selected_names());
             }
-            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+            let fit = fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+            self.activity.compressed += fit.compressed_observations;
         }
         if let Some(b) = self.achl_budget.as_mut() {
             b.reserve_request(&self.cancel, false)?;
         }
+        self.activity.requests += 1;
         let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
             Err(e)
                 if (self.compact_at.is_some() || self.config.achl.is_some())
@@ -3677,7 +3862,8 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         let compacted =
             compact_messages(&mut req.messages, &plan, self.keep_recent_tokens, None).compacted;
         if let Some(budget) = default_budget.as_ref() {
-            fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+            let fit = fit_achl_request(&mut req.messages, &mut req.tools, budget, &required)?;
+            self.activity.compressed += fit.compressed_observations;
             let after_tokens = estimate_achl_request_tokens(&req.messages, &req.tools, budget);
             if let Some(before) = before_overflow_tokens
                 && after_tokens >= before
@@ -3691,6 +3877,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if let Some(b) = self.achl_budget.as_mut() {
             b.reserve_request(&self.cancel, true)?;
         }
+        self.activity.requests += 1;
         self.overflow_retried = true;
         self.force_compact = true;
         if compacted {
@@ -3722,22 +3909,66 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             else {
                 return Err("missing assistant response".into());
             };
-            if self.repairing && !tools.is_empty() {
+            if self.activity.repeated >= 2 {
+                self.emit(plan.progress("repeated_failure"))?;
+                return Err("incomplete: repeated failed action".into());
+            }
+            if !self.repairing && let Some(next)=plan.milestones.get(self.activity.milestone)
+                && tools.iter().any(|tool|matches!(tool,Message::ToolResult{is_error:false,tool_name,..} if tool_name==next)){
+                self.activity.milestone+=1;
+                self.emit(plan.progress(&format!("milestone_{}",self.activity.milestone)))?;
+            }
+            if self.repairing
+                && !tools.is_empty()
+                && (self.activity.draft.is_none()
+                    || tools.len() != 1
+                    || !matches!(&tools[0],Message::ToolResult{is_error:false,tool_name,..} if tool_name=="write"))
+            {
                 return Err("incomplete: unexpected tool during repair".into());
             }
             if *stop_reason == StopReason::Length {
                 return Err("incomplete: response truncated".into());
             }
             if tools.is_empty() && *stop_reason == StopReason::Stop {
-                if let Err(err) = plan.check_artifacts(self.registry.workspace().root()) {
+                if self.activity.milestone != plan.milestones.len() {
                     self.emit(plan.progress("incomplete"))?;
-                    return Err(err);
+                    return Err("incomplete: missing workflow milestone".into());
                 }
-                let failure = plan.check(content).err();
+                self.emit(plan.progress("checking"))?;
+                let root = self.registry.workspace().root();
+                let draft = plan.snapshot(root).inspect_err(|_| {
+                    if let Some(tx) = &self.events_tx {
+                        let _ = tx.send(plan.progress("incomplete"));
+                    }
+                })?;
+                self.activity.checks += 1;
                 let exhausted = self
                     .config
                     .max_turns
                     .is_some_and(|limit| self.turn_count_this_run + 1 >= limit);
+                if let Err(err) = plan.verify(root, &draft) {
+                    let can_repair = plan.repair
+                        && !self.repairing
+                        && err != "source_changed"
+                        && !self
+                            .config
+                            .max_turns
+                            .is_some_and(|limit| self.turn_count_this_run + 3 > limit)
+                        && draft.iter().any(|(name, bytes)| {
+                            std::str::from_utf8(bytes).is_ok()
+                                && self.activity.written.get(name)
+                                    == Some(&crate::achl::sha256_hex(bytes))
+                        });
+                    if !can_repair {
+                        self.emit(plan.progress("incomplete"))?;
+                        return Err(format!("incomplete: {err}"));
+                    }
+                    self.activity.draft = Some(draft);
+                    self.repair_pending = Some(err);
+                    self.emit(plan.progress("artifact_repair"))?;
+                    return Ok(Decision::Default);
+                }
+                let failure = plan.check(content, self.activity.read_value).err();
                 let stage = match failure {
                     None => "response_format_passed",
                     Some(_) if self.repairing || exhausted => "incomplete",
@@ -3749,7 +3980,12 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 {
                     return Err(format!("incomplete: {reason}"));
                 }
-                self.repair_pending = failure;
+                self.repair_pending = failure.map(|reason| match self.activity.read_value {
+                    Some(value) => format!(
+                        "{reason}. Local checked evaluation of the read function returned {value}"
+                    ),
+                    None => reason.to_owned(),
+                });
             }
         }
         if let Some(limit) = self.config.max_turns

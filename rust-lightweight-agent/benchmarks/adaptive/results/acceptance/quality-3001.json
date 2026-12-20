@@ -1,0 +1,341 @@
+{
+  "config": {
+    "suite": "synthetic-five-family-v1",
+    "business": true,
+    "model": "qwen3-4b-instruct-2507",
+    "provider": "live",
+    "binary_sha256": "20804df859c7d99e0ff9851a3410830e970d965a1c12201b90e01d580522f59d",
+    "catalog_sha256": "602358d535f5574a72a7c9af1b2f58a77f87ce7b8c832504001341b1a8e486d8"
+  },
+  "seeds": [
+    3001,
+    3002,
+    3003,
+    3004,
+    3005,
+    3006,
+    3007,
+    3008,
+    3009,
+    3010
+  ],
+  "official": false,
+  "correct_routes": 50,
+  "arms": {
+    "baseline": {
+      "passed": 25,
+      "total": 50,
+      "calculations": 0,
+      "tokens": 76815,
+      "ms": 27004,
+      "families": {
+        "professional": {
+          "passed": 3,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 16551,
+          "ms": 4251
+        },
+        "legal": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 16646,
+          "ms": 4640
+        },
+        "office": {
+          "passed": 0,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 10475,
+          "ms": 9221
+        },
+        "web": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 16655,
+          "ms": 4562
+        },
+        "code": {
+          "passed": 2,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 16488,
+          "ms": 4330
+        }
+      }
+    },
+    "adaptive": {
+      "passed": 50,
+      "total": 50,
+      "calculations": 30,
+      "tokens": 136341,
+      "ms": 34045,
+      "families": {
+        "professional": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 20,
+          "tokens": 44458,
+          "ms": 11173
+        },
+        "legal": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 19886,
+          "ms": 4482
+        },
+        "office": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 10,
+          "tokens": 31940,
+          "ms": 8172
+        },
+        "web": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 19419,
+          "ms": 4172
+        },
+        "code": {
+          "passed": 10,
+          "total": 10,
+          "calculations": 0,
+          "tokens": 20638,
+          "ms": 6046
+        }
+      }
+    }
+  },
+  "failures": [
+    {
+      "seed": 3001,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 924,
+      "answer": "{\"answer\": 954}",
+      "calculations": 0
+    },
+    {
+      "seed": 3001,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1117,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3001,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1993,
+      "answer": "{\"answer\": 2093}",
+      "calculations": 0
+    },
+    {
+      "seed": 3002,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1416,
+      "answer": "{\"answer\": 1268}",
+      "calculations": 0
+    },
+    {
+      "seed": 3002,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1105,
+      "answer": "I see the input.txt file contains three lines with details about different sheets. Let me analyze the content:\n\n- Sheet ",
+      "calculations": 0
+    },
+    {
+      "seed": 3002,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 2126,
+      "answer": "{\"answer\": 964}",
+      "calculations": 0
+    },
+    {
+      "seed": 3003,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": -243,
+      "answer": "{\"answer\": -193}",
+      "calculations": 0
+    },
+    {
+      "seed": 3003,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 223,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3003,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1054,
+      "answer": "{\"answer\": 1044}",
+      "calculations": 0
+    },
+    {
+      "seed": 3004,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1172,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3004,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 43,
+      "answer": "{\"answer\": 3}",
+      "calculations": 0
+    },
+    {
+      "seed": 3005,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 441,
+      "answer": "{\"answer\": 351}",
+      "calculations": 0
+    },
+    {
+      "seed": 3005,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1138,
+      "answer": "I need to sum the \"detail\" values from all worksheets. From the input.txt content:\n\n- Sheet A detail = 461\n- Hidden Shee",
+      "calculations": 0
+    },
+    {
+      "seed": 3006,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1265,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3006,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 227,
+      "answer": "{\"answer\": 203}",
+      "calculations": 0
+    },
+    {
+      "seed": 3007,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": -294,
+      "answer": "{\"answer\": 106}",
+      "calculations": 0
+    },
+    {
+      "seed": 3007,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1302,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3007,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 2008,
+      "answer": "{\"answer\": 1908}",
+      "calculations": 0
+    },
+    {
+      "seed": 3008,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 492,
+      "answer": "{\"answer\": 102}",
+      "calculations": 0
+    },
+    {
+      "seed": 3008,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1026,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3008,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 260,
+      "answer": "{\"answer\": 284}",
+      "calculations": 0
+    },
+    {
+      "seed": 3009,
+      "family": "professional",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 389,
+      "answer": "{\"answer\": 330}",
+      "calculations": 0
+    },
+    {
+      "seed": 3009,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 854,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    },
+    {
+      "seed": 3009,
+      "family": "code",
+      "arm": "baseline",
+      "reason": "answer",
+      "expected": 1320,
+      "answer": "{\"answer\": 1368}",
+      "calculations": 0
+    },
+    {
+      "seed": 3010,
+      "family": "office",
+      "arm": "baseline",
+      "reason": "no_read",
+      "expected": 1573,
+      "answer": "I need to sum detail rows from an Excel spreadsheet, but I don't have access to Excel files or any data in a format that",
+      "calculations": 0
+    }
+  ]
+}

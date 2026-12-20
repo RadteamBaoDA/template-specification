@@ -23,4 +23,11 @@ export async function openChat(page: Page): Promise<void> {
 export async function sendPrompt(page: Page, text: string): Promise<void> {
   await page.getByLabel("Message").fill(text);
   await page.getByRole("button", { name: "Send" }).click();
+  // Real sandbox provisioning precedes the first model delta. Measure stream
+  // assertions only after the workflow starts, and surface startup failures.
+  if (process.env.E2E_RUN_MODE === "live" || process.env.E2E_RUN_MODE === "model") {
+    const workflow = page.getByRole("region", {name:"Adaptive workflow"});
+    await expect(workflow.or(page.getByText("Run finished: failed")).first()).toBeVisible({timeout: 60_000});
+    await expect(workflow).toBeVisible();
+  }
 }

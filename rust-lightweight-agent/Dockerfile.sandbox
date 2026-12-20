@@ -5,7 +5,7 @@ WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY third_party/earendil/LICENSE ./third_party/earendil/LICENSE
-RUN cargo build --release --locked --bin rust-lightweight-agent
+RUN cargo build --features documents --release --locked --bin rust-lightweight-agent
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -10,8 +10,8 @@ pub mod plan;
 pub mod provider;
 pub mod session;
 pub mod tools;
+pub mod verification;
 #[cfg(windows)]
 pub mod winjob;
-pub mod verification;
 pub mod wire;
 pub mod wss_stream;

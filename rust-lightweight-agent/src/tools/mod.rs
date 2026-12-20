@@ -881,7 +881,10 @@ impl ToolRegistry {
             name if business::supports(name) => {
                 let target = (!meta.read_only)
                     .then(|| {
-                        let path = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
+                        let path = args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .ok_or("missing path")?;
                         self.workspace.resolve_for_write(path)
                     })
                     .transpose()?;
@@ -889,11 +892,12 @@ impl ToolRegistry {
                 let meta = meta.clone();
                 let args = Value::Object(args.clone());
                 let cancel = cancel.clone();
-                let execute = move || {
-                    run_blocking(move || business::execute(&ws, &meta, args, &cancel))
-                };
+                let execute =
+                    move || run_blocking(move || business::execute(&ws, &meta, args, &cancel));
                 if let Some(target) = target {
-                    self.mutation_queue.with_file_mutation_queue(&target, execute).await
+                    self.mutation_queue
+                        .with_file_mutation_queue(&target, execute)
+                        .await
                 } else {
                     execute().await
                 }

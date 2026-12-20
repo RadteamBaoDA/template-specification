@@ -104,7 +104,21 @@ class Mapper {
   private readonly updated = new Map<string, string>();
 
   mapEvent(ev: Frame): Output[] {
+    // Project only known labels and counters. Never forward raw model context or lesson text.
+    const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
     switch (ev.type) {
+      case "adaptive_progress":
+        if (!["professional","legal","office","web","code","general"].includes(ev.family)
+          || typeof ev.stage !== "string"
+          || !/^(selected|assigned|checking|response_format_passed|repair|artifact_repair|change_strategy|repeated_failure|incomplete|milestone_\d{1,2})$/.test(ev.stage)) return [];
+        return [event("adaptive.progress", { family: ev.family, stage: ev.stage, compact: ev.compact === true, lesson: ev.lesson === true })];
+      case "adaptive_selection":
+        return [event("adaptive.selection", { active: count(ev.active), deferred: count(ev.deferred) })];
+      case "adaptive_metrics":
+        return [event("adaptive.metrics", {
+          requests: count(ev.requests), calls: count(ev.toolCalls), errors: count(ev.toolErrors),
+          repairs: count(ev.repairs), checks: count(ev.checks),
+        })];
       case "message_start":
         if (ev.message?.role === "assistant") this.messageId = `m${++this.messageCount}`;
         return [];
@@ -133,6 +147,9 @@ class Mapper {
       case "tool_execution_end":
         return this.toolEnd(ev);
       case "turn_error":
+        // Adaptive validation may report a failed turn before the withheld agent_end.
+        if (this.stopReason === "length") return [terminal("failed", "output_truncated")];
+        if (String(ev.error).startsWith("incomplete:")) return [terminal("failed", "output_incomplete")];
         return [terminal("failed", String(ev.error).startsWith("budget_exhausted:") ? "budget_exhausted" : "agent_error")];
       case "agent_end": {
         const last = Array.isArray(ev.messages) ? ev.messages.findLast((m: Frame) => m?.role === "assistant") : undefined;

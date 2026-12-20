@@ -55,7 +55,7 @@ fn xlsx_read(
         }
         cells.push(json!({"row":u64::from(r)+1,"column":u64::from(c)+1,"value":value}));
     }
-    Ok(json!({"sheet":name,"cells":cells}))
+    Ok(json!({"sheet":name,"sheets":sheets,"cells":cells}))
 }
 
 fn xlsx_write(rows: &[Value]) -> Result<Vec<u8>, String> {

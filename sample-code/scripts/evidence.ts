@@ -1,8 +1,12 @@
+import { adaptiveCases } from "../tests/adaptive-cases.js";
+import { modelCases } from "../tests/model-cases.js";
+
 export interface SessionEvidence {
   id: string;
   prompt: string;
   status: string;
   outcome: string | null;
+  errorCode?: string | null;
   cleanup: string | null;
   sandboxId: string | null;
   remainingSandboxes: string[];
@@ -21,8 +25,9 @@ const scenarios = [
   ["Truncated reply", "failed"],
 ];
 
-export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number): string[] {
-  const expected = scenarios.slice();
+export function verifyEvidence(sessions: SessionEvidence[], providerRequests: number, live = false, model = false): string[] {
+  const expected = model ? modelCases.map(task => [task.prompt, "completed"]) : scenarios.slice();
+  if (live && !model) for (const task of adaptiveCases) expected.push([task.prompt, "completed"]);
   const errors: string[] = [];
   const ids = new Set<string>();
   const sandboxes = new Set<string>();
@@ -37,6 +42,7 @@ export function verifyEvidence(sessions: SessionEvidence[], providerRequests: nu
   }
   if (expected.length) errors.push("Missing scenarios: " + expected.length);
   // One call per prompt, plus the second model call after each successful tool call.
-  if (providerRequests < scenarios.length + 3) errors.push("Missing scripted provider calls");
+  const minimum = model ? modelCases.length : scenarios.length + 3 + (live ? 3 * adaptiveCases.length : 0);
+  if (providerRequests < minimum) errors.push("Missing provider calls");
   return errors;
 }

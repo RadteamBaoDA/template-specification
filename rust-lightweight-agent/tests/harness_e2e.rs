@@ -2989,6 +2989,59 @@ async fn adaptive_routes_five_families_without_leaking_workflows() {
 }
 
 #[tokio::test]
+async fn adaptive_arithmetic_guidance_is_request_local_and_repair_is_tool_free() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-number");
+    let (url, rx) = start_mock_openai_server(vec![
+        done_turn(),
+        vec![json!({"choices":[{"delta":{"content":"-18"},"finish_reason":"stop"}]})],
+        done_turn(),
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(Adaptive::new("auto").unwrap()),
+        selected_tools: vec!["read".into(), "calculator".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let task = "Python code. Compute a difference. Return only the signed integer.";
+    h.prompt(task, &mut p, None, CancellationToken::new())
+        .await
+        .unwrap();
+    h.prompt(
+        "Explain code without tools",
+        &mut p,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = rx.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[0]
+            .to_string()
+            .contains("[Workflow] Use calculator")
+    );
+    assert!(requests[1]["tools"].as_array().is_none_or(Vec::is_empty));
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("expected a single integer")
+    );
+    assert!(!requests[2].to_string().contains("[Workflow]"));
+    assert!(
+        requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == task)
+    );
+}
+
+#[tokio::test]
 async fn adaptive_json_repair_is_bounded_and_tool_free() {
     use rust_lightweight_agent::adaptive::Adaptive;
     let tmp = TempDir::new("adaptive-json");
@@ -3214,4 +3267,197 @@ async fn adaptive_repair_cannot_execute_a_write() {
         .unwrap_err();
     assert!(err.contains("incomplete"), "{err}");
     assert!(!tmp.path.join("forbidden.txt").exists());
+}
+
+#[test]
+fn adaptive_multidomain_revision_and_fallback() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("adaptive-release");
+    let catalog = tmp.path.join("approved.json");
+    let built = Adaptive::load("auto", &catalog, None, true).unwrap();
+    let extraction = built.analyze("Trích xuất PDF sang Excel");
+    assert_eq!(extraction.inputs, ["pdf"]);
+    assert_eq!(extraction.outputs, ["xlsx"]);
+    assert!(extraction.capabilities.contains(&"pdf_extract".to_owned()));
+    let result =
+        built.analyze("Đọc hợp đồng PDF, trích xuất điều khoản, tính tổng doanh thu và tạo Excel");
+    assert_eq!(result.family, "legal");
+    assert_eq!(result.intent, "transform");
+    assert_eq!(result.inputs, ["pdf"]);
+    assert_eq!(result.outputs, ["xlsx"]);
+    assert!(
+        result.secondary.contains(&"professional".to_string())
+            && result.secondary.contains(&"office".to_string())
+    );
+    assert!(result.capabilities.contains(&"calculator".to_string()));
+    assert!((1..100).contains(&result.confidence));
+    assert_eq!(result.complexity, "high");
+    assert!(Adaptive::load("auto", &catalog, None, false).is_err());
+    fs::write(&catalog, "{bad").unwrap();
+    assert!(Adaptive::load("auto", &catalog, None, true).is_err());
+    let raw = include_str!("../src/harnesses.json");
+    fs::write(&catalog, raw).unwrap();
+    assert!(Adaptive::load("auto", &catalog, Some("wrong"), true).is_err());
+    assert_eq!(
+        Adaptive::load("auto", &catalog, Some(built.digest()), false)
+            .unwrap()
+            .revision(),
+        built.revision()
+    );
+}
+
+#[tokio::test]
+async fn adaptive_corrects_miscalculation_using_only_a_complete_read() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("source-check");
+    fs::write(
+        tmp.path.join("fn.py"),
+        "def price(units):\n    return 8 * units - 90\n",
+    )
+    .unwrap();
+    let reply = |number| {
+        vec![
+            json!({"choices":[{"delta":{"content":json!({"answer":number}).to_string()},"finish_reason":"stop"}]}),
+        ]
+    };
+    let (url,rx) = start_mock_openai_server(vec![
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"source","type":"function","function":{"name":"read","arguments":"{\"path\":\"fn.py\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        reply(58), reply(-58)
+    ]).await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut cfg = Adaptive::new("auto").unwrap();
+    cfg.require_json = true;
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(cfg),
+        selected_tools: vec!["read".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    h.prompt(
+        "Python code. Read fn.py. Evaluate price(4). Reply with {\"answer\": N}.",
+        &mut p,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = rx.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].to_string().contains("returned -58"));
+    assert!(requests[2]["tools"].as_array().is_none_or(Vec::is_empty));
+}
+
+fn adaptive_write(id: &str, path: &str, content: &str) -> Vec<Value> {
+    let args = json!({"path":path,"content":content}).to_string();
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"write","arguments":args}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+}
+
+#[tokio::test]
+async fn adaptive_check_before_write_then_recheck_or_preserve_draft() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    for (file, correction, ok) in [
+        ("report.json", r#"{"total":42}"#, true),
+        ("unrelated.json", r#"{"total":42}"#, false),
+        ("report.json", r#"{"wrong":42}"#, false),
+    ] {
+        let tmp = TempDir::new("repair-output");
+        let path = tmp.path.join("local.json");
+        fs::write(&path,json!({"schema":1,"revision":"r4","profiles":{"default":{"compact":true,"maxVisible":2}},
+            "workflows":{"professional":{"signals":["report"],"workflow":"write report","required":["write"],"tools":["write","read","ls"],"lessons":[],
+             "milestones":["write"],"artifacts":["report.json"],"repair":true,"checks":[{"kind":"json_fields","file":"report.json","required":["total"]}]}}}).to_string()).unwrap();
+        let mut turns = vec![
+            adaptive_write("a", "report.json", "{}"),
+            done_turn(),
+            adaptive_write("b", file, correction),
+        ];
+        if ok {
+            turns.push(done_turn())
+        }
+        let (url, rx) = start_mock_openai_server(turns).await;
+        let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut h = Harness::new(HarnessConfig {
+            cwd: tmp.path.clone(),
+            adaptive: Some(Adaptive::from_file("auto", &path).unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let result = h
+            .prompt("report", &mut p, Some(tx), CancellationToken::new())
+            .await;
+        assert_eq!(result.is_ok(), ok, "{result:?}");
+        let reqs = rx.await.unwrap();
+        assert_eq!(reqs[2]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(reqs[2]["tools"][0]["function"]["name"], "write");
+        assert!(!tmp.path.join("unrelated.json").exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("report.json")).unwrap(),
+            if ok { correction } else { "{}" }
+        );
+        let mut stages = Vec::new();
+        let mut metrics = None;
+        while let Some(event) = events.recv().await {
+            match event {
+                AgentEvent::AdaptiveProgress { stage, .. } => stages.push(stage),
+                AgentEvent::AdaptiveSelection {
+                    revision, active, ..
+                } => {
+                    assert_eq!(revision, "r4");
+                    assert_eq!(active, 3)
+                }
+                AgentEvent::AdaptiveMetrics {
+                    outcome,
+                    repairs,
+                    checks,
+                    ..
+                } => metrics = Some((outcome, repairs, checks)),
+                _ => {}
+            }
+        }
+        assert!(stages.contains(&"milestone_1".into()));
+        assert_eq!(
+            metrics,
+            Some((
+                if ok { "completed" } else { "incomplete" }.into(),
+                1,
+                if ok { 2 } else { 1 }
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_repeated_failed_calls_stop_and_request_a_new_strategy() {
+    use rust_lightweight_agent::adaptive::Adaptive;
+    let tmp = TempDir::new("strategy");
+    let (url, rx) = start_mock_openai_server(vec![
+        read_call_turn("t1", "absent.txt"),
+        read_call_turn("t2", "absent.txt"),
+        read_call_turn("t3", "absent.txt"),
+    ])
+    .await;
+    let mut p = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    let mut h = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        adaptive: Some(Adaptive::new("auto").unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = h
+        .prompt("report", &mut p, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("repeated failed action"), "{err}");
+    assert!(
+        rx.await.unwrap()[2]
+            .to_string()
+            .contains("Change the arguments")
+    );
 }

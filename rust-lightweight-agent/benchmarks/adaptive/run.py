@@ -100,14 +100,16 @@ def execute(args, url, prompt, source, catalog=None, timeout=None):
         (work / "input.txt").write_text(source, encoding="utf-8")
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH") if k in os.environ}
         env.update(HOME=tmp, USERPROFILE=tmp, TEMP=tmp, TMP=tmp)
-        if args.api_url and "OPENAI_API_KEY" in os.environ:
+        if args.api_url and args.forward_key and "OPENAI_API_KEY" in os.environ:
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
         command = [str(args.binary.resolve()), "run", "--api-url", url, "--model", args.model,
-                   "--tools", "read", "--format", "jsonl", "--no-mcp", "--no-skills",
+                   "--tools", ("read,calculator" if args.business else "read"), "--format", "jsonl", "--no-mcp", "--no-skills",
                    "--no-instructions", "--agent-dir", str(Path(tmp)/"config"),
-                   "--temperature", "0", "--max-turns", "4", "--max-tokens", str(args.max_tokens),
+                   "--temperature", "0", "--max-turns", ("8" if args.business else "4"), "--max-tokens", str(args.max_tokens),
                    "--no-retry"]
         if catalog:
+            if args.business:
+                command.append("--adaptive-json")
             command += ["--adaptive", "auto", "--adaptive-catalog", str(catalog.resolve())]
         start = time.monotonic()
         try:
@@ -120,11 +122,13 @@ def execute(args, url, prompt, source, catalog=None, timeout=None):
         duration = round(1000*(time.monotonic()-start))
     messages = [e["message"] for e in events if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
     usage = [m.get("usage") or {} for m in messages]
-    complete = usage and all("totalTokens" in u and not u.get("usageIncomplete") for u in usage)
+    complete = bool(usage) and all("totalTokens" in u and not u.get("usageIncomplete") for u in usage)
     answer = "".join(b.get("text", "") for b in messages[-1]["content"] if b["type"] == "text") if messages else ""
     reads = [e for e in events if e["type"] == "tool_execution_end" and e["toolName"] == "read" and not e["isError"]]
     routes = [e["family"] for e in events if e["type"] == "adaptive_progress"]
-    return dict(exit=status, ms=duration, turns=len(messages), reads=len(reads),
+    metrics = next((e for e in events if e["type"]=="adaptive_metrics"), None)
+    calculations = sum(e["type"]=="tool_execution_end" and e["toolName"]=="calculator" and not e["isError"] for e in events)
+    return dict(calculations=calculations, metrics=metrics, exit=status, ms=duration, turns=len(messages), reads=len(reads),
                 route=routes[0] if routes else None, answer=answer,
                 tokens=sum(u["totalTokens"] for u in usage) if complete else None)
 
@@ -153,7 +157,7 @@ def evaluate(args, url):
         summary[arm] = dict(passed=sum(r["passed"] for r in group), count=len(group),
                             ms=sum(r["ms"] for r in group),
                             tokens=sum(r["tokens"] for r in group) if all(r["tokens"] is not None for r in group) else None)
-    return dict(provider="live" if args.api_url else "scripted", model=args.model, seed=args.seed,
+    return dict(suite="synthetic-five-family-v1",business=args.business,official=False,provider="live" if args.api_url else "scripted", model=args.model, seed=args.seed,
                 binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                 catalog_sha256=hashlib.sha256(CATALOG.read_bytes()).hexdigest(),
                 summary=summary, rows=rows)
@@ -163,12 +167,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-url")
     parser.add_argument("--model")
+    parser.add_argument("--forward-key", action="store_true", help="Allow sending OPENAI_API_KEY to the configured endpoint")
     parser.add_argument("--family", choices=FAMILIES)
     parser.add_argument("--seed", type=int, default=713)
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--business", action="store_true", help="Both arms get read and calculator, adaptive also enforces a JSON object")
     parser.add_argument("--study", action="store_true")
     parser.add_argument("--k", type=int, choices=(1, 2), default=1)
     parser.add_argument("--mode", choices=("parallel", "sequential"), default="parallel")
@@ -180,6 +186,8 @@ def main():
         report = evaluate(args, url)
         if args.study:
             from study import study
+            report["harness2_revision"]=subprocess.check_output(["git","-C",str(ROOT.parent/"harness2"),"rev-parse","HEAD"],text=True).strip()
+            report["editor"]="deterministic-catalog"
             report["study"] = study(args, url)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

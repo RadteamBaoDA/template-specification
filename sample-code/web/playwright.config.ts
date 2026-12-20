@@ -4,7 +4,8 @@ import { defineConfig } from "@playwright/test";
 // No webServer here: the launcher owns startup, teardown and evidence.
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: /.*\.spec\.ts/,
+  testMatch: process.env.E2E_RUN_MODE === "model" ? /model\.spec\.ts$/ : /.*\.spec\.ts$/,
+  testIgnore: process.env.E2E_RUN_MODE === "model" ? [] : [/model\.spec\.ts$/],
   workers: 1,
   fullyParallel: false,
   retries: 0,

@@ -1728,8 +1728,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    cancel_all_interactions(&interactions, &out_tx);
-                    turn.cancel.cancel();
+                    cancel_all_interactions(&interactions, &out_tx, &turn.cancel);
                     let _ = turn.done_rx.await;
                     break;
                 }
@@ -1791,8 +1790,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                 }
                 cmd = next_cmd(&mut replay, &mut cmd_rx) => {
                     let Some(cmd) = cmd else {
-                        cancel_all_interactions(&interactions, &out_tx);
-                        turn.cancel.cancel();
+                        cancel_all_interactions(&interactions, &out_tx, &turn.cancel);
                         let _ = turn.done_rx.await;
                         break;
                     };
@@ -1806,8 +1804,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             );
                         }
                         RpcCommand::Abort { id } => {
-                            cancel_all_interactions(&interactions, &turn.lines);
-                            turn.cancel.cancel();
+                            cancel_all_interactions(&interactions, &turn.lines, &turn.cancel);
                             send_ok(&turn.lines, id, "abort", json!({"aborted": true}));
                         }
                         RpcCommand::SetEventMode { id, mode } => {
@@ -2010,8 +2007,7 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                             );
                         }
                         RpcCommand::Shutdown { id } => {
-                            cancel_all_interactions(&interactions, &out_tx);
-                            turn.cancel.cancel();
+                            cancel_all_interactions(&interactions, &out_tx, &turn.cancel);
                             send_ok(&out_tx, id, "shutdown", Value::Null);
                             let _ = turn.done_rx.await;
                             break;
@@ -3048,8 +3044,12 @@ fn emit_interaction_resolved(
     let _ = out_tx.send(obj.to_string());
 }
 
-fn cancel_all_interactions(interactions: &InteractionBroker, out_tx: &impl LineSink) {
-    for rid in interactions.cancel_all() {
+fn cancel_all_interactions(
+    interactions: &InteractionBroker,
+    out_tx: &impl LineSink,
+    cancel: &CancellationToken,
+) {
+    for rid in interactions.cancel_turn(cancel) {
         emit_interaction_resolved(out_tx, &rid, "cancelled", None);
     }
 }

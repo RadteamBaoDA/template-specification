@@ -374,6 +374,15 @@ export function Chat({ providers, selectedProviderId, onSelectProvider, onOpenPr
           {run.finished
             ? run.elapsedMs !== undefined && <p>Elapsed: {(run.elapsedMs / 1000).toFixed(1)} s</p>
             : activeSession?.createdAt && <Elapsed start={activeSession.createdAt} />}
+          {run.harness && <section aria-label="Adaptive workflow">
+            <h2>Workflow · {run.harness.family}</h2>
+            <p aria-live="polite">{run.harness.stages.map(stage => stage.replaceAll("_", " ")).join(" → ")}</p>
+            {run.harness.active != null && <p>Tools available: {run.harness.active} · deferred: {run.harness.deferred ?? "unknown"}</p>}
+            {run.harness.requests != null && <>
+              <p>Model requests: {run.harness.requests} · tool calls: {run.harness.calls ?? "unknown"}</p>
+              <p>Tool errors: {run.harness.errors ?? "unknown"} · checks: {run.harness.checks ?? "unknown"} · repairs: {run.harness.repairs ?? "unknown"}</p>
+            </>}
+          </section>}
           <h2>Usage</h2>
           <p>Input tokens: {run.usage?.inputTokens ?? "unknown"}</p>
           <p>Output tokens: {run.usage?.outputTokens ?? "unknown"}</p>

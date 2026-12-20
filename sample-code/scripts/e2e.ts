@@ -1,5 +1,5 @@
 // E2E launcher. Default mode uses explicit test doubles for the sandbox and the agent transport.
-// --live-sandbox runs preflight first and never falls back to a double. Neither mode calls a real model or benchmark.
+// --live-sandbox runs preflight first and never falls back to a double. Local model calls require explicit opt-in.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -85,6 +85,7 @@ async function verifyNoSandboxes(
       prompt: record?.prompt ?? "",
       status: record?.status ?? "unknown",
       outcome: record?.outcome ?? null,
+      errorCode: record?.errorCode ?? null,
       cleanup: record?.cleanup ?? null,
       sandboxId: record?.sandboxId ?? null,
       remainingSandboxes: remaining,
@@ -95,6 +96,8 @@ async function verifyNoSandboxes(
 
 async function main(): Promise<number> {
   const live = process.argv.slice(2).includes("--live-sandbox");
+  const localModel = process.env.AGENT_E2E_LOCAL_MODEL;
+  if (localModel && !live) throw new Error("Local model tests require --live-sandbox");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runDir = join(ROOT, "reports", `e2e-${stamp}`);
   // Checked before anything starts. AGENT_E2E_WEB_DIST only moves this check (the backend serves web/dist); it exists so the guard is testable.
@@ -117,7 +120,8 @@ async function main(): Promise<number> {
   const summary: Record<string, unknown> = { mode: live ? "live-sandbox" : "default", startedAt: new Date().toISOString() };
   try {
     dataDir = mkdtempSync(join(tmpdir(), "agent-e2e-"));
-    provider = await startScriptedProvider();
+    if (!localModel) provider = await startScriptedProvider();
+    const providerUrl = provider?.baseUrl ?? "http://host.docker.internal:1234/v1";
     // The backend is always an isolated, per-run instance: its credentials are fresh and never the operator's real ones,
     // so Playwright traces and reports cannot contain them.
     const operatorToken = randomBytes(32).toString("hex");
@@ -135,14 +139,14 @@ async function main(): Promise<number> {
             AGENT_MGMT_PORT: String(mgmtPort),
           }),
           allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
-          trustedLocalUrls: [provider.baseUrl],
+          trustedLocalUrls: [providerUrl],
         }
       : {
           operatorToken,
           masterKey,
           dbPath: join(dataDir, "agent.sqlite"),
           allowedBaseUrls: [EXTERNAL_FIXTURE_URL],
-          trustedLocalUrls: [provider.baseUrl],
+          trustedLocalUrls: [providerUrl],
           proxyHost: "127.0.0.1",
           proxyPort,
           mgmtPort,
@@ -153,10 +157,11 @@ async function main(): Promise<number> {
           openSandboxProtocol: "http",
           sandboxImage: DEFAULT_SANDBOX_IMAGE,
         };
-    const runtimeLabel = live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
+    const runtimeLabel = localModel ? "live OpenSandbox + Rust agent + LM Studio" : live ? LIVE_LABEL : TEST_DOUBLE_LABEL;
+    if (localModel) summary.model = localModel;
     summary.runtime = runtimeLabel;
     console.log(`runtime: ${runtimeLabel}`);
-    console.log(`provider: scripted local OpenAI-compatible server (no external model)`);
+    console.log(localModel ? "provider: LM Studio" : "provider: scripted local OpenAI-compatible server (no external model)");
     console.log(`evidence: ${runDir}`);
 
     const scripted = scriptedSandbox();
@@ -170,7 +175,9 @@ async function main(): Promise<number> {
     const seed = await fetch(`${baseUrl}/api/providers`, {
       method: "POST",
       headers: { authorization: `Bearer ${settings.operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ name: "Scripted local provider", baseUrl: provider.baseUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
+      body: JSON.stringify(localModel
+        ? { name: "LM Studio", baseUrl: providerUrl, model: localModel, apiKey: null }
+        : { name: "Scripted local provider", baseUrl: providerUrl, model: "scripted-model", apiKey: "sk-synthetic-e2e-key" }),
     });
     if (seed.status !== 201) throw new Error(`provider seed failed: ${seed.status}`);
 
@@ -180,22 +187,27 @@ async function main(): Promise<number> {
       BASE_URL: baseUrl,
       E2E_OPERATOR_TOKEN: settings.operatorToken,
       E2E_ALLOWED_URL: EXTERNAL_FIXTURE_URL,
-      E2E_PROVIDER_URL: provider.baseUrl,
-      E2E_RUN_MODE: live ? "live" : "test-double",
+      E2E_PROVIDER_URL: providerUrl,
+      E2E_RUN_MODE: localModel ? "model" : live ? "live" : "test-double",
       E2E_JSON_REPORT: reportJson,
       PLAYWRIGHT_HTML_REPORT: join(runDir, "playwright-html"),
     });
     summary.playwrightExitCode = code;
     summary.playwrightJson = reportJson;
     summary.playwrightHtml = join(runDir, "playwright-html");
-    summary.providerRequests = provider.requests();
-    // Every model call must have crossed the real scoped proxy; zero means the agent side bypassed it.
     const sessions = await verifyNoSandboxes(reader, verifier, baseUrl, settings.operatorToken);
+    const requests = provider?.requests() ?? sessions.reduce((total, session) => {
+      const metric = reader!.readEvents(session.id, 0, 1000).find(e => e.type === "adaptive.metrics");
+      const count = (metric?.data as {requests?: number} | undefined)?.requests;
+      return total + (count ?? 0);
+    }, 0);
+    summary.providerRequests = requests;
+    summary.requestSource = provider ? "scripted server" : "Rust adaptive metrics";
     summary.sessions = sessions;
     const leftover = sessions.reduce((n, s) => n + s.remainingSandboxes.length, 0);
     summary.remainingSandboxes = leftover;
     summary.cleanupVerified = live ? "OpenSandbox findByRun per session label" : "test-double label map";
-    const failures = verifyEvidence(sessions, provider.requests());
+    const failures = verifyEvidence(sessions, requests, live, !!localModel);
     summary.failures = failures;
     if (failures.length) {
       console.error("E2E evidence failed", failures);

@@ -337,6 +337,12 @@ export function createSandboxClient(cfg: SandboxClientConfig): SandboxClient {
               "--tls-key", paths.key,
               "--token-file", paths.token,
               "--cwd", WORKSPACE,
+              "--adaptive", "auto",
+              "--tools", [
+                "read", "write", "edit", "grep", "find", "ls", "bash", "shell_output", "shell_kill",
+                "ask_user", "update_plan", "web_fetch", "tool_search", "calculator", "csv_aggregate",
+                "json_schema", "citation_check", "html_extract", "xlsx_read", "xlsx_write", "docx_write", "pdf_extract",
+              ].join(","),
               "--permission-mode", "ask",
               "--lock-permissions",
               "--project-trust", "always",

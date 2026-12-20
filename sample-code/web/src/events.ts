@@ -61,6 +61,17 @@ export interface UiState {
   plan: Record<string, TrackerView>;
   subagents: Record<string, TrackerView>;
   usage?: Usage;
+  harness?: {
+    family: string;
+    stages: string[];
+    active?: number | null;
+    deferred?: number | null;
+    calls?: number | null;
+    errors?: number | null;
+    repairs?: number | null;
+    checks?: number | null;
+    requests?: number | null;
+  };
   status?: string;
   /** run.status history in arrival order. */
   timeline: { seq: number; status: string }[];
@@ -103,6 +114,15 @@ export function applyEvent(state: UiState, event: UiEvent): UiState {
   const base: UiState = { ...state, lastSeq: event.seq, gap: false };
 
   switch (event.type) {
+    case "adaptive.progress":
+      return { ...base, ...(d.stage === "repair" || d.stage === "artifact_repair" ? { text: "", parts: {} } : {}),
+        harness: { ...state.harness, family: str(d.family),
+        stages: [...(state.harness?.stages ?? []).slice(-31), str(d.stage)] } };
+    case "adaptive.selection":
+      return state.harness ? { ...base, harness: { ...state.harness, active: num(d.active), deferred: num(d.deferred) } } : base;
+    case "adaptive.metrics":
+      return state.harness ? { ...base, harness: { ...state.harness, requests: num(d.requests), calls: num(d.calls),
+        errors: num(d.errors), repairs: num(d.repairs), checks: num(d.checks) } } : base;
     case "message.delta": {
       // Partial text is keyed by message and content index; the final snapshot replaces it.
       const key = `${str(d.messageId)}#${num(d.contentIndex) ?? 0}`;

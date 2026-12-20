@@ -602,6 +602,14 @@ impl InteractionBroker {
         guard.pending.clear();
         ids
     }
+
+    /// Preserve resolution IDs and mark the turn cancelled before dropping any
+    /// response senders. Otherwise a woken tool can start another model request.
+    pub(crate) fn cancel_turn(&self, cancel: &CancellationToken) -> Vec<String> {
+        let pending = std::mem::take(&mut self.inner.lock().unwrap().pending);
+        cancel.cancel();
+        pending.into_keys().collect()
+    }
 }
 
 fn resolve_pending_permissions_locked(guard: &mut BrokerInner) -> Vec<String> {

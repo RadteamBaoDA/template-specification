@@ -223,18 +223,19 @@ Additional demo/harness scaffolding lives under `mock-ui/` (supporting `local`, 
 Opt in per invocation. No supervisor, learning service or additional model call is needed to select a workflow. The usual provider settings apply.
 
 ```sh
-rust-lightweight-agent run --adaptive auto --format jsonl --api-url http://127.0.0.1:8000/v1 --model local "Tính tổng Excel và xuất Word"
+rust-lightweight-agent run --adaptive auto --format jsonl --tools read,calculator --api-url http://127.0.0.1:8000/v1 --model local "Revenue report. Read input.txt and calculate net sales."
 rust-lightweight-agent run --adaptive legal --adaptive-json --api-url http://127.0.0.1:8000/v1 --model local "Review this contract"
 rust-lightweight-agent run --adaptive auto --adaptive-catalog ./approved.json --rpc --api-url http://127.0.0.1:8000/v1 --model local
 ```
 
 The common flags also work in chat and on a standalone WSS server. WSS flags are set by the operator. Leave the flags out for the existing interactive defaults. Review the normal workspace trust, shell and permission settings before enabling tools. Deferral controls schema visibility only.
 
-* `auto` counts matching normalized phrases in the current request. A tie or no match uses general guidance. Pin `professional`, `legal`, `office`, `web` or `code` when the task has a known family. This heuristic cannot infer authorization or guarantee intent.
-* [Built-in catalog](src/harnesses.json). A trusted, operator-supplied UTF-8 file replaces it at startup, up to 64 KiB. Keep this file outside writable task directories. Each workflow may specify `required` tool names and `artifacts` file names. Missing required active tools stop dispatch. Preferred tools must already be available. Small contexts (up to 16,384 tokens) start with up to five tools plus discovery, keeping all required tools. Other tools can be discovered through `tool_search`. Configure MCP helpers separately for binary documents or browser automation.
-* The client matches at most one lesson using its trigger phrase, estimated English/Vietnamese language and optional exact `model` ID. It reserves response, observation and safety space, then drops optional guidance or compresses older observations as needed. Selection and tool activation are scoped to the task. Ordinary conversation history still persists.
-* A natural answer must include text. `--adaptive-json` additionally requires one JSON object with unique keys. A single tool-free correction is allowed within the turn limit. Read the last answer and terminal status, since earlier deltas can contain an invalid draft. Declared files must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). JSON files must parse with unique keys. A missing, unsafe, unchanged or invalid artifact ends the run as incomplete without replaying side effects.
-* JSONL emits `adaptive_progress` with family, stage, compact and lesson. Stages include `selected`, `assigned` (ACHL), `repair`, `response_format_passed` and `incomplete`. Local checks cover only the stated properties. Independent business checks and production release decisions remain external.
+* `auto` weights matching phrases, uses general guidance on ties or no match and can add secondary domain hints. Pin `professional`, `legal`, `office`, `web` or `code` to set the primary workflow. Language, task complexity and confidence are heuristics.
+* A trusted UTF-8 catalog (64 KiB maximum) replaces the [built-in catalog](src/harnesses.json). Keep it outside writable task directories. Use a plain workflow map as below or wrap it in `{"schema":1,"revision":"r4","profiles":{"local":{"compact":true,"maxVisible":3}},"workflows":{...}}`. Profiles match exact model IDs. Pin bytes with `--adaptive-sha256 HEX`. With `--adaptive-fallback`, only an absent file selects the built-in map. The digest check applies to the selected map.
+* `tools` sets preferences. `required` must be active. `steps` are advisory. `milestones` requires successful calls to required tools in order. Compact mode reserves space for answers and observations and can defer optional schemas to tool_search. At most one lesson matches by trigger, language and optional model. Discovery and lesson selection reset per task. Conversation history can persist.
+* Enable business tools explicitly via `--tools`. Available names include `calculator,csv_aggregate,json_schema,citation_check,html_extract`. Build with `cargo build --release --locked --features documents` for `xlsx_read,xlsx_write,docx_write,pdf_extract`. Writers create new documents. Reading cached spreadsheet values and embedded PDF text does not recalculate formulas or perform OCR.
+* `--adaptive-json` requires one JSON object with unique keys. Answer correction allows one tool-free retry. Declared artifacts must be new or changed, nonempty regular files in the workspace root (up to eight files, 8 MiB each). Add [checks](src/verification.rs) for business constraints. By default a failed artifact check stops the run. Standalone `"repair":true` requires a declared artifact and required write tool. One replacement of an unchanged agent-written draft can be checked in memory before writing and checked again on disk. Missing outputs and changed sources fail closed. Connected repair remains host-controlled.
+* Consume the whole JSONL stream, including `adaptive_selection`, `adaptive_progress` and `adaptive_metrics`, and check the process exit status. Earlier text deltas may be drafts. Local checks do not establish independent worker verification.
 
 Minimal standalone catalog for a task that must produce a file
 
@@ -252,6 +253,8 @@ Minimal standalone catalog for a task that must produce a file
 ```
 
 Run offline regression tests with `cargo test --locked --test harness_e2e adaptive_` and `cargo test --locked --test achl_prompt`. The CLI test uses a loopback scripted provider and a real workspace write.
+
+For a synthetic smoke test, build the release binary above and run `python -B benchmarks/adaptive/run.py --business --output smoke.json` with Python 3.12+. Add `--study --k 2 --mode parallel` or `--study --k 2 --mode sequential` for offline recursion with an adjacent `../harness2` checkout and its Python dependencies. Supply both `--api-url` and `--model` to replace the scripted solver. A failed grade returns 1 after writing results. See the [comparison and live runs](docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md).
 
 ## ACHL Opt-in Disposable Execution Profile
 

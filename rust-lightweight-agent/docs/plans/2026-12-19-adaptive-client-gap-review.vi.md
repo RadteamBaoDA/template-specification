@@ -12,6 +12,8 @@ Chạy được năm nhóm nghiệp vụ với gói đã duyệt, kể cả khi 
 
 ## Trạng thái sau khi tích hợp vào client
 
+Xem [đối chiếu R01–R17 và kết quả Qwen3 4B](2026-12-20-adaptive-harness2-comparison.vi.md) để biết trạng thái mới nhất. Các ghi chú bên dưới mô tả mốc trước khi thêm tool tài liệu, thử nghiệm recursion và chạy model thật.
+
 - C05–C09 đã có [catalog](../../src/harnesses.json), [bộ chọn](../../src/adaptive.rs), điều chỉnh tool, lesson và context. Năm workflow là hướng dẫn nghiệp vụ. Chưa có bộ helper và gói ACHL production trọn vẹn cho cả năm nhóm.
 - C01–C04, C10–C13 đã có kiểm tra bổ sung về gói, route, quyền, retry, file, định dạng, sự kiện và test CLI với provider giả lập. Sửa câu trả lời không bật tool. Sửa artifact trong connected vẫn cần checker và bridge độc lập. Chưa xác minh đủ ma trận nghiệp vụ bên dưới, model live hoặc staging.
 - C14 và worker tự học vẫn nằm ngoài bản tích hợp này. Xem [cách chạy](../../README.md#adaptive-workflows-in-the-existing-binary).

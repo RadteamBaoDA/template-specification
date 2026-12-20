@@ -1,0 +1,454 @@
+{
+  "suite": "synthetic-five-family-v1",
+  "official": false,
+  "provider": "live",
+  "model": "qwen3-4b-instruct-2507",
+  "seed": 713,
+  "binary_sha256": "a7720e4490d1cae46ed889d69fa642d97718265644f821b482b94b2106c6d62f",
+  "catalog_sha256": "2f27da4cb5003af2c87f3c410919e4b5fe3dc499bfd6f442409a9e6c261cdfdf",
+  "summary": {
+    "baseline": {
+      "passed": 2,
+      "count": 5,
+      "ms": 4718,
+      "tokens": 6295
+    },
+    "adaptive": {
+      "passed": 1,
+      "count": 5,
+      "ms": 3172,
+      "tokens": 7213
+    }
+  },
+  "rows": [
+    {
+      "family": "professional",
+      "arm": "baseline",
+      "passed": false,
+      "exit": 0,
+      "ms": 3093,
+      "turns": 2,
+      "reads": 1,
+      "route": null,
+      "answer": "{\"answer\": 404}",
+      "tokens": 1397
+    },
+    {
+      "family": "professional",
+      "arm": "adaptive",
+      "passed": false,
+      "exit": 0,
+      "ms": 375,
+      "turns": 2,
+      "reads": 1,
+      "route": "professional",
+      "answer": "{\"answer\": 404}",
+      "tokens": 1527
+    },
+    {
+      "family": "legal",
+      "arm": "baseline",
+      "passed": true,
+      "exit": 0,
+      "ms": 406,
+      "turns": 2,
+      "reads": 1,
+      "route": null,
+      "answer": "{\"answer\": 465}",
+      "tokens": 1415
+    },
+    {
+      "family": "legal",
+      "arm": "adaptive",
+      "passed": true,
+      "exit": 0,
+      "ms": 422,
+      "turns": 2,
+      "reads": 1,
+      "route": "legal",
+      "answer": "{\"answer\": 465}",
+      "tokens": 1591
+    },
+    {
+      "family": "office",
+      "arm": "baseline",
+      "passed": false,
+      "exit": 0,
+      "ms": 438,
+      "turns": 1,
+      "reads": 0,
+      "route": null,
+      "answer": "I don't have access to Excel files or the ability to process spreadsheets directly. The request to sum detail rows across all worksheets and use `read` on an input.txt file cannot be fulfilled as described.\n\nPlease provide a different instruction or clarify your request.",
+      "tokens": 680
+    },
+    {
+      "family": "office",
+      "arm": "adaptive",
+      "passed": false,
+      "exit": 0,
+      "ms": 1468,
+      "turns": 2,
+      "reads": 1,
+      "route": "office",
+      "answer": "I need to sum the detail rows across all worksheets. From the input.txt content, I can see:\n\n- Sheet A has a detail value of 221\n- Hidden Sheet B has a detail value of 242\n\nThe request is to sum detail rows across ALL worksheets. Since both \"Sheet A\" and \"Hidden Sheet B\" are worksheets (even if one is hidden), I should include both detail values.\n\nSum = 221 + 242 = 463\n\n{\"answer\": 463}",
+      "tokens": 1814
+    },
+    {
+      "family": "web",
+      "arm": "baseline",
+      "passed": true,
+      "exit": 0,
+      "ms": 422,
+      "turns": 2,
+      "reads": 1,
+      "route": null,
+      "answer": "{\"answer\": 702}",
+      "tokens": 1416
+    },
+    {
+      "family": "web",
+      "arm": "adaptive",
+      "passed": false,
+      "exit": 0,
+      "ms": 547,
+      "turns": 1,
+      "reads": 0,
+      "route": "web",
+      "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the task. Without actual data, I cannot determine how the cart quantity changed.",
+      "tokens": 768
+    },
+    {
+      "family": "code",
+      "arm": "baseline",
+      "passed": false,
+      "exit": 0,
+      "ms": 359,
+      "turns": 2,
+      "reads": 1,
+      "route": null,
+      "answer": "{\"answer\": 228}",
+      "tokens": 1387
+    },
+    {
+      "family": "code",
+      "arm": "adaptive",
+      "passed": false,
+      "exit": 0,
+      "ms": 360,
+      "turns": 2,
+      "reads": 1,
+      "route": "code",
+      "answer": "{\"answer\": 228}",
+      "tokens": 1513
+    }
+  ],
+  "harness2_revision": "6868817518876de8fd170c6a8354daca273b6191",
+  "editor": "deterministic-catalog",
+  "study": [
+    {
+      "family": "professional",
+      "k": 1,
+      "mode": "parallel",
+      "selected": "agg1",
+      "development": {
+        "agg1": {
+          "exit": 0,
+          "ms": 406,
+          "turns": 2,
+          "reads": 1,
+          "route": "professional",
+          "answer": "{\"answer\": 633}",
+          "tokens": 1577,
+          "workflow_sha256": "0926267a655aaacdf5f8aab208150ecf7f9a15867c8cc8d4a5c53a278a2aa849",
+          "passed": true
+        },
+        "base1": {
+          "exit": 0,
+          "ms": 359,
+          "turns": 2,
+          "reads": 1,
+          "route": "professional",
+          "answer": "{\"answer\": 633}",
+          "tokens": 1535,
+          "workflow_sha256": "ecd82464cc0c27f8c81f980a33b43b33fa33217b6a9632c4f7f6748006de65fe",
+          "passed": true
+        },
+        "dom1": {
+          "exit": 0,
+          "ms": 500,
+          "turns": 2,
+          "reads": 1,
+          "route": "professional",
+          "answer": "{\"answer\": 633}",
+          "tokens": 1545,
+          "workflow_sha256": "8802a673d635252f01e3b750b97f69c1b686ad5cbd49eefb9e5ba60b563e8372",
+          "passed": true
+        },
+        "inv1": {
+          "exit": 0,
+          "ms": 500,
+          "turns": 2,
+          "reads": 1,
+          "route": "professional",
+          "answer": "{\"answer\": 633}",
+          "tokens": 1543,
+          "workflow_sha256": "5468958b34ac2b8a744b50673da69c94cd071aba1fd045e3d97e7b271ddfa0b0",
+          "passed": true
+        }
+      },
+      "workflow": "Identify the decision and source periods. Reconcile subtotals against the source data. Deliver a concise recommendation with assumptions and a traceable appendix.\nSeparate actuals and forecasts.\nRead the source before calculating.\nVerify the requested field against the source.",
+      "passed": false,
+      "exit": 0,
+      "ms": 375,
+      "turns": 2,
+      "reads": 1,
+      "route": "professional",
+      "answer": "{\"answer\": 404}",
+      "tokens": 1565
+    },
+    {
+      "family": "legal",
+      "k": 1,
+      "mode": "parallel",
+      "selected": "agg1",
+      "development": {
+        "agg1": {
+          "exit": 0,
+          "ms": 438,
+          "turns": 2,
+          "reads": 1,
+          "route": "legal",
+          "answer": "{\"answer\": 101}",
+          "tokens": 1629,
+          "workflow_sha256": "522f71748be2eafd9ff18abc0ff8baf1072826f517880db9572d2b3e1fde604a",
+          "passed": true
+        },
+        "base1": {
+          "exit": 0,
+          "ms": 422,
+          "turns": 2,
+          "reads": 1,
+          "route": "legal",
+          "answer": "{\"answer\": 101}",
+          "tokens": 1587,
+          "workflow_sha256": "cf6455275c14d317fe0c9d2296ecf8290ed08aa3ab36b542f1622d4b73a270eb",
+          "passed": true
+        },
+        "dom1": {
+          "exit": 0,
+          "ms": 547,
+          "turns": 2,
+          "reads": 1,
+          "route": "legal",
+          "answer": "{\"answer\": 101}",
+          "tokens": 1605,
+          "workflow_sha256": "bfba8065b53c58f9a4649221a69f2dc50594801ebb71caa1d9620ea6dde39c0d",
+          "passed": true
+        },
+        "inv1": {
+          "exit": 0,
+          "ms": 547,
+          "turns": 2,
+          "reads": 1,
+          "route": "legal",
+          "answer": "{\"answer\": 101}",
+          "tokens": 1607,
+          "workflow_sha256": "937b63b3af22c2268db7802e4c6c8f5e8c1a0f350f8740f1ce8bb5ba4a779e5a",
+          "passed": true
+        }
+      },
+      "workflow": "Establish jurisdiction and scope. Read authorized primary sources. Map each material claim to a pinpoint citation and verify the cited passage. Distinguish missing authority from contrary evidence.\nOrder the amendments by effective sequence.\nRead the source before calculating.\nVerify the requested field against the source.",
+      "passed": true,
+      "exit": 0,
+      "ms": 406,
+      "turns": 2,
+      "reads": 1,
+      "route": "legal",
+      "answer": "{\"answer\": 465}",
+      "tokens": 1641
+    },
+    {
+      "family": "office",
+      "k": 1,
+      "mode": "parallel",
+      "selected": "agg1",
+      "development": {
+        "agg1": {
+          "exit": 0,
+          "ms": 734,
+          "turns": 1,
+          "reads": 0,
+          "route": "office",
+          "answer": "I need to analyze the request. The user wants to sum detail rows across all worksheets in an Excel spreadsheet, but they've mentioned using \"read on input.txt\". However, there's no Excel file or input.txt available in the current working directory.\n\nSince I don't have access to any Excel files or a text input file named input.txt, I cannot perform the requested operation of summing detail rows across worksheets.\n\n{\"answer\": 0}",
+          "tokens": 823,
+          "workflow_sha256": "96eac28bd4c69b9e057a0c7e7630d251abbf07b7cf911bc5cc14b48558a1e260",
+          "passed": false
+        },
+        "base1": {
+          "exit": 0,
+          "ms": 1297,
+          "turns": 2,
+          "reads": 1,
+          "route": "office",
+          "answer": "I need to sum the detail rows across all worksheets. From the input.txt content:\n\n- Sheet A has a detail value of 408\n- Hidden Sheet B has a detail value of 312\n\nThe request is to sum detail rows across ALL worksheets, so I'll add these two values.\n\n408 + 312 = 720\n\n{\"answer\": 720}",
+          "tokens": 1775,
+          "workflow_sha256": "e40f02b15756f7cb7f80d3e69781da61d60220c4f1ae0859bb773376b4692bfc",
+          "passed": false
+        },
+        "dom1": {
+          "exit": 0,
+          "ms": 813,
+          "turns": 1,
+          "reads": 0,
+          "route": "office",
+          "answer": "I need to sum detail rows across all worksheets from an Excel file, but I don't have access to Excel files or a way to process them directly. The instruction mentions using `read` on `input.txt`, but there's no such file in the current context.\n\nSince I cannot process Excel spreadsheets or extract data from worksheets without proper tools and input files, I cannot fulfill this request as stated.\n\n{\"answer\": 0}",
+          "tokens": 812,
+          "workflow_sha256": "17ac4a73e7cf65f83c4d4e38b77b6a25b8ad5cb908b3f7044e7a1d2675fd48b4",
+          "passed": false
+        },
+        "inv1": {
+          "exit": 0,
+          "ms": 844,
+          "turns": 1,
+          "reads": 0,
+          "route": "office",
+          "answer": "I need to analyze the request. The user wants to sum detail rows across all worksheets in an Excel spreadsheet, but they've mentioned using \"read on input.txt\". However, there's no actual Excel file or input.txt file available in the current working directory.\n\nSince I don't have access to any Excel files or a text input file as specified, I cannot perform the requested operation of summing detail rows across worksheets.\n\n{\"answer\": 0}",
+          "tokens": 818,
+          "workflow_sha256": "17aba1da8da6c2a5fa874e492e9b046d3bdb80b002ffe6f0fa692507dbfdf832",
+          "passed": false
+        }
+      },
+      "workflow": "Inventory inputs, sheets and requested outputs. Use an available document or spreadsheet helper for binary formats. Reconcile formulas and totals, reopen outputs and check coverage. Report missing capabilities instead of fabricating files.\nVerify the requested field against the source.",
+      "passed": false,
+      "exit": 0,
+      "ms": 688,
+      "turns": 1,
+      "reads": 0,
+      "route": "office",
+      "answer": "I need to analyze the request. The user wants to sum detail rows across all worksheets in an Excel spreadsheet, but they've mentioned using \"read on input.txt\". However, there's no Excel file or input.txt available in the current working directory.\n\nSince I don't have access to any Excel files or a text input file named input.txt, I cannot perform the requested operation of summing detail rows across worksheets.\n\n{\"answer\": 0}",
+      "tokens": 817
+    },
+    {
+      "family": "web",
+      "k": 1,
+      "mode": "parallel",
+      "selected": "agg1",
+      "development": {
+        "agg1": {
+          "exit": 0,
+          "ms": 516,
+          "turns": 1,
+          "reads": 0,
+          "route": "web",
+          "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the task so I can assist appropriately.",
+          "tokens": 766,
+          "workflow_sha256": "c9b73ff1d643544ef824ad341c3e3d2c60029bff54709f29684eb9b07c785bef",
+          "passed": false
+        },
+        "base1": {
+          "exit": 0,
+          "ms": 547,
+          "turns": 1,
+          "reads": 0,
+          "route": "web",
+          "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the task. Without actual data, I cannot determine how the cart quantity changed.",
+          "tokens": 764,
+          "workflow_sha256": "033e2690c70c881631038fe6b9b32170d13a2176d349384f9c621f4c5d7237d6",
+          "passed": false
+        },
+        "dom1": {
+          "exit": 0,
+          "ms": 656,
+          "turns": 1,
+          "reads": 0,
+          "route": "web",
+          "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the task. Without actual data, I cannot determine how the cart quantity changed.",
+          "tokens": 773,
+          "workflow_sha256": "3ade02632a789490638196774b5ddb82567dbb0d15466c13bd3b75af8841848a",
+          "passed": false
+        },
+        "inv1": {
+          "exit": 0,
+          "ms": 640,
+          "turns": 1,
+          "reads": 0,
+          "route": "web",
+          "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the context so I can assist accurately.\n\n{\"answer\": 0}",
+          "tokens": 768,
+          "workflow_sha256": "82739fa5a9a8ca96d3c8e54e46dc5ab55937ce711205b702ddc4e5225c618c70",
+          "passed": false
+        }
+      },
+      "workflow": "Record initial page state. Use authorized browser tools. Check the actual change after an action, not just existing text. Never replay an uncertain external action.\nVerify the requested field against the source.",
+      "passed": false,
+      "exit": 0,
+      "ms": 546,
+      "turns": 1,
+      "reads": 0,
+      "route": "web",
+      "answer": "I don't have access to a website browser or any snapshot data. The request mentions using `read` on an `input.txt` file, but no such file is provided in the current context.\n\nPlease provide the content of `input.txt` or clarify the task. Without actual data, I cannot determine how the cart quantity changed.",
+      "tokens": 772
+    },
+    {
+      "family": "code",
+      "k": 1,
+      "mode": "parallel",
+      "selected": "agg1",
+      "development": {
+        "agg1": {
+          "exit": 0,
+          "ms": 437,
+          "turns": 2,
+          "reads": 1,
+          "route": "code",
+          "answer": "{\"answer\": 1702}",
+          "tokens": 1566,
+          "workflow_sha256": "ac1119bde8e681084e10794e03867dc8312402dd9b03e2872fc1a219907a9f0c",
+          "passed": false
+        },
+        "base1": {
+          "exit": 0,
+          "ms": 375,
+          "turns": 2,
+          "reads": 1,
+          "route": "code",
+          "answer": "{\"answer\": 1702}",
+          "tokens": 1526,
+          "workflow_sha256": "2041d27446c38697b4aa87a670b5277b2086607399eeae82d3902aafd38ea5b9",
+          "passed": false
+        },
+        "dom1": {
+          "exit": 0,
+          "ms": 546,
+          "turns": 2,
+          "reads": 1,
+          "route": "code",
+          "answer": "{\"answer\": 1702}",
+          "tokens": 1542,
+          "workflow_sha256": "bb4a9bdd87ed68bfa3043d92c963bfb27f1e43a2e287ea5b311c076f671237f7",
+          "passed": false
+        },
+        "inv1": {
+          "exit": 0,
+          "ms": 546,
+          "turns": 2,
+          "reads": 1,
+          "route": "code",
+          "answer": "{\"answer\": 1702}",
+          "tokens": 1534,
+          "workflow_sha256": "f5a31cababc9db727ea8429af65cc9b9ce89c5d2d0cb1b17ae30518304a2abd8",
+          "passed": false
+        }
+      },
+      "workflow": "Reproduce the issue, inspect the relevant source, make the smallest correct change, run targeted tests and review the diff. Report unrun checks explicitly.\nSubstitute the argument into the expression.\nRead the source before calculating.\nVerify the requested field against the source.",
+      "passed": false,
+      "exit": 0,
+      "ms": 391,
+      "turns": 2,
+      "reads": 1,
+      "route": "code",
+      "answer": "{\"answer\": 228}",
+      "tokens": 1565
+    }
+  ]
+}

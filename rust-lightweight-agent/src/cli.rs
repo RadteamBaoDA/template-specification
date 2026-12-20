@@ -116,9 +116,13 @@ COMMON HARNESS OPTIONS:
   --system-prompt <TEXT>       Override default system prompt preamble
   --adaptive <MODE>            auto, professional, legal, office, web or code
   --adaptive-catalog <FILE>    Trusted workflow JSON (requires --adaptive)
+  --adaptive-sha256 <HEX>      Pin the selected catalog bytes
+  --adaptive-fallback          Use built-in workflows only for an absent local catalog
   --adaptive-json              Require a JSON object, allow one tool-free correction
   --append-system-prompt <TXT> Append text to system prompt
   --tools <LIST>               Comma-separated tools (read,bash,powershell,edit,write,grep,find,ls,update_plan,tool_search,delegate_agent)
+                 Business tools: calculator,csv_aggregate,json_schema,citation_check,html_extract
+                 With documents feature: xlsx_read,xlsx_write,docx_write,pdf_extract)
   --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
   --agent-path <PATH>          Additional custom subagent markdown dir/file (repeatable)
   --mcp-config <JSON|PATH>     MCP servers JSON config or file path (or AGENT_MCP_SERVERS_JSON)
@@ -524,6 +528,8 @@ fn parse_common(args: &[String]) -> Result<CommonOptions, String> {
 fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<CommonOptions, String> {
     let mut adaptive_mode = None;
     let mut adaptive_path = None;
+    let mut pin = None;
+    let mut fallback = false;
     let mut adaptive_json = false;
     let mut permission_explicit = false;
     let mut trust_explicit = false;
@@ -752,6 +758,14 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                 adaptive_path = Some(PathBuf::from(next(i)?));
                 i += 2;
             }
+            "--adaptive-sha256" => {
+                pin = Some(next(i)?.to_owned());
+                i += 2;
+            }
+            "--adaptive-fallback" => {
+                fallback = true;
+                i += 1;
+            }
             "--adaptive-json" => {
                 adaptive_json = true;
                 i += 1;
@@ -979,12 +993,15 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
 
     if let Some(mode) = adaptive_mode {
         let mut cfg = match adaptive_path {
-            Some(path) => crate::adaptive::Adaptive::from_file(&mode, &path)?,
+            Some(path) => crate::adaptive::Adaptive::load(&mode, &path, pin.as_deref(), fallback)?,
+            None if pin.is_some() || fallback => {
+                return Err("pin and fallback require --adaptive-catalog".into());
+            }
             None => crate::adaptive::Adaptive::new(&mode)?,
         };
         cfg.require_json = adaptive_json;
         harness.adaptive = Some(cfg);
-    } else if adaptive_path.is_some() || adaptive_json {
+    } else if adaptive_path.is_some() || adaptive_json || pin.is_some() || fallback {
         return Err("adaptive options require --adaptive".into());
     }
     Ok(CommonOptions {

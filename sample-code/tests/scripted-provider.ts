@@ -2,6 +2,7 @@
 // Not a model. Behaviour is chosen from the request, never from a real model. Listens on 127.0.0.1 only.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { adaptiveCases } from "./adaptive-cases.js";
 
 export interface ScriptedProvider {
   /** Base URL to configure as the provider (ends in /v1). */
@@ -52,6 +53,23 @@ export async function startScriptedProvider(): Promise<ScriptedProvider> {
       const body = JSON.parse(raw || "{}") as { messages?: ChatMessage[] };
       const scenario = scenarioOf(body.messages ?? []);
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      const messages = body.messages ?? [];
+      const task = adaptiveCases.find(c => messages.some(m => m.role === "user" && m.content === c.prompt));
+      if (task) {
+        const results = messages.filter(m => m.role === "tool").map(m => String(m.content));
+        const action = [task.first, task.second][results.length];
+        const guided = messages.some(m => m.role === "system" && String(m.content).includes(task.guidance));
+        const valid = guided && (task.family !== "code" || !results.length || results[0].includes('"result":"312"'));
+        const call = valid && action;
+        const delta = call
+          ? { role: "assistant", tool_calls: [{ index: 0, id: "step_" + results.length, type: "function",
+              function: { name: action.name, arguments: JSON.stringify(action.args) } }] }
+          : { role: "assistant", content: valid && results[1]?.includes(task.expected) ? task.expected : "Workflow or tool result mismatch" };
+        sse(res, { ...base("adaptive"), choices: [{ index: 0, delta, finish_reason: null }] });
+        sse(res, { ...base("adaptive"), choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "stop" }] });
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       if (scenario === "length") {
         sse(res, { ...base("cut"), choices: [{index: 0, delta: {role: "assistant", content: "partial"}, finish_reason: null}] });
         sse(res, { ...base("cut"), choices: [{index: 0, delta: {}, finish_reason: "length"}] });

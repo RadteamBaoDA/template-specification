@@ -5,6 +5,16 @@ const delta: UiEvent = { seq: 1, type: "message.delta", data: { messageId: "m1",
 const completed: UiEvent = { seq: 2, type: "message.completed", data: { messageId: "m1", contentIndex: 0, text: "hello" } };
 
 describe("applyEvent", () => {
+  it("replays workflow progress once and discards the failed draft on repair", () => {
+    const selected = {seq:2,type:"adaptive.progress",data:{family:"code",stage:"selected"}};
+    const state = [delta,selected,selected,
+      {seq:3,type:"adaptive.progress",data:{family:"code",stage:"repair"}},
+      {seq:4,type:"message.completed",data:{messageId:"m2",contentIndex:0,text:"corrected"}},
+      {seq:5,type:"adaptive.metrics",data:{requests:2,calls:0,repairs:1,checks:2,errors:0}},
+    ].reduce(applyEvent,initialState);
+    expect(state.text).toBe("corrected");
+    expect(state.harness).toMatchObject({family:"code",stages:["selected","repair"],repairs:1});
+  });
   it("reconciles a duplicate delta and final snapshot", () => {
     const state = [delta, delta, completed].reduce(applyEvent, initialState);
     expect(state.text).toBe("hello");

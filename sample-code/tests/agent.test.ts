@@ -241,6 +241,32 @@ describe("agent transport and interactions", () => {
     expect(await done).toEqual({ outcome: "failed", errorCode: "agent_replay_gap" });
   });
 
+  it("retains the length error when adaptive checks end the turn early", async () => {
+    const h = harness();
+    const {done} = await start(h);
+    h.sockets[0].receive({seq:1,type:"event",event:{type:"message_end",message:{role:"assistant",stopReason:"length"}}});
+    h.sockets[0].receive({seq:2,type:"event",event:{type:"turn_error",error:"incomplete: response truncated"}});
+    expect(await done).toEqual({outcome:"failed",errorCode:"output_truncated"});
+  });
+
+  it("keeps only public workflow labels and counters in replay", async () => {
+    const h = harness();
+    const {sid,done} = await start(h);
+    const events = [
+      {type:"adaptive_progress", family:"office", stage:"selected", lesson:"PRIVATE"},
+      {type:"adaptive_selection", active:4, deferred:2, analysis:"PRIVATE", steps:["PRIVATE"]},
+      {type:"adaptive_progress", family:"office", stage:"PRIVATE"},
+      {type:"adaptive_metrics", requests:2, toolCalls:1, toolErrors:0, checks:1, repairs:0, raw:"PRIVATE"},
+      {type:"message_end",message:{role:"assistant",stopReason:"stop"}},
+      {type:"agent_end"},
+    ];
+    events.forEach((event,i) => h.sockets[0].receive({seq:i+1,type:"event",event}));
+    await done;
+    expect(ofType(sid,"adaptive.progress")).toHaveLength(1);
+    expect(ofType(sid,"adaptive.metrics")[0].data).toMatchObject({calls:1,errors:0});
+    expect(JSON.stringify(persisted(sid))).not.toContain("PRIVATE");
+  });
+
   it("fails on turn_error", async () => {
     const h = harness();
     const { sid, done } = await start(h);

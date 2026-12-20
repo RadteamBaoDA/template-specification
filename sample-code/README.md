@@ -132,7 +132,25 @@ docker compose --profile fw-off run --rm sandbox-firewall-off
 docker compose down                           # keeps images and the state volume
 ```
 
-Result of that run: preflight ok, Playwright 9 passed, `providerRequests` 11, 8 sessions all `cleanup: done`, `remainingSandboxes` 0. Git Bash on Windows: prefix docker commands that take `/path` arguments with `MSYS_NO_PATHCONV=1`. The raw smoke test above (create, endpoint `127.0.0.1:4xxxx`, delete, empty list) also passed there.
+The adaptive run passed 14 Playwright tests with 26 scripted provider requests. All 13 sessions reached `cleanup: done` and zero sandboxes remained. Git Bash on Windows: prefix docker commands that take `/path` arguments with `MSYS_NO_PATHCONV=1`.
+
+### Adaptive workflow checks
+
+Rebuild both the Rust sandbox and the app after upgrading. The backend launches `wss-serve --adaptive auto` with an explicit tool list and locked ask permissions. The sandbox build enables the Rust `documents` feature. An old image may reject the new CLI arguments or tool names. This deployment selects the built-in workflow in Rust. It does not load an ACHL release.
+
+The chat sidebar shows routing, progress, tool visibility and final counters. “Response format passed” means the local response contract passed. It gives no guarantee of a factually correct answer.
+
+The live suite runs [five synthetic tasks](tests/adaptive-cases.ts) through Chromium, Express, OpenSandbox, Rust and the scoped model proxy. Each verifies a workflow-specific instruction, two actual tool results or calls, the final response, counters and cleanup. The provider is scripted. The web task reads a static HTML snapshot. The code task uses signed arithmetic. The default double suite keeps nine browser tests. See the [separate model evaluation](../rust-lightweight-agent/docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md) for measured answer quality.
+
+For a real local model, serve Qwen in LM Studio at `http://host.docker.internal:1234/v1` as seen from Docker Desktop. From `sample-code/deploy` with the same images and server key as above, run
+
+```sh
+docker compose --profile e2e run --rm -e AGENT_E2E_LOCAL_MODEL=qwen3-4b-instruct-2507 e2e
+```
+
+This selects [five live-model tasks](tests/model-cases.ts). Chromium checks the workflow, exact signed answer, response validation and cleanup. It only approves individual calculator requests. Provider request counts in this mode come from Rust metrics. The last run passed 5/5 with nine model requests, five cleanups and zero sandboxes left. These small inline tasks exercise streaming and integration. The scripted suite separately tests file tools and failure handling.
+
+Run only one default stack per Docker daemon, including across worktrees. The fixed bridge, firewall chains and host ports are shared. Check `docker ps` and `docker network inspect agent-sample-sandbox` before startup or firewall removal. On Windows check `netsh interface ipv4 show excludedportrange protocol=tcp`. The server uses loopback ports 40000–48999 to avoid the dynamic range starting at 49152 on the tested machine. Adjust the range if your host reserves other ports.
 
 **Warning:** execd has no authentication in the Docker runtime (root in the sandbox, port 44772), and the wss port is raw TLS. Sandbox ports and the server API must never be published on `0.0.0.0` or be reachable from untrusted networks.
 
@@ -216,7 +234,7 @@ Run the unit suite with `npm test` and the web suite with `npm --prefix web test
 | AC-04 | Tool permission; operator approves twice | `web/e2e/chat.spec.ts` "two tabs on one permission" (one reply, stale reply 409); `tests/agent.test.ts` "forwards one decision, rejects invalid, duplicate and unknown replies" | Verified (default E2E + unit) |
 | AC-05 | Slow create; Stop before readiness | `tests/lifecycle.test.ts` "I1/AC-05: Stop right after create ..." and "cancels and destroys when stop arrives during provision" | Verified (unit with fake sandbox) |
 | AC-06 | Delete failed; backend restarts | `tests/lifecycle.test.ts` "keeps the slot busy after a failed delete ... (AC-06)" and "marks an interrupted running session failed ..." | Verified (unit with fake sandbox) |
-| AC-07 | Real sandbox and scripted provider; browser tool round trip (tool finished, usage 70/17, cleanup done, proxy exercised); verified cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | Verified 2026-12-19 (Docker Desktop, compose `e2e` service: 9 Playwright tests passed, 0 remaining sandboxes) |
+| AC-07 | Real sandbox, scripted provider, browser tool round trip, usage, proxy and cleanup | `npm run e2e -- --live-sandbox` (launcher verifies no sandbox with the run label remains) | Verified on Docker Desktop with the compose e2e service. 14 Playwright tests passed, 0 remaining sandboxes |
 | AC-08 | Missing Docker or OpenSandbox; live start | `tests/e2e-boundary.test.ts` (exit != 0, stderr `preflight failed: ...`, no "mock started") | Verified |
 
 Default E2E output (`npm run e2e`) prints `runtime: test-double sandbox+agent`. That mode uses a fake sandbox and a scripted agent transport (`tests/scripted-agent.ts`), and a local scripted OpenAI-compatible provider (`tests/scripted-provider.ts`). The scripted agent keeps the scoped proxy URL, bearer and model it is provisioned with and streams every model call through the real model proxy to that provider (the launcher checks outcomes, distinct identities, minimum provider calls, cleanup and remaining sandboxes, and records `providerRequests` in `summary.json`). It proves browser behaviour and the proxy path, not agent or model quality.
@@ -231,4 +249,4 @@ Live mode (`npm run e2e -- --live-sandbox`) runs preflight first and exits nonze
 - **Linux bridge reachability** of the proxy and management isolation held on the Docker Desktop VM; a native Linux host is unverified (section 6).
 - **Compose stack** and the port-8080 endpoint shape were verified on Docker Desktop only.
 - **Images**: `agent-sample-rust:local` is built and used by the live run. `agent-sample-bench:local` builds but no bench task was run in it.
-- **Benchmark (FR-E2E-02 to FR-E2E-04)** is deferred. Nothing here downloads datasets, calls a paid model or grades output.
+- **Benchmark (FR-E2E-02 to FR-E2E-04)** remains open for official runs. See the [Rust evaluation report](../rust-lightweight-agent/docs/plans/2026-12-20-adaptive-harness2-comparison.vi.md) for paired synthetic trials and a separate local Harvey LAB diagnostic.

@@ -2,11 +2,26 @@
 from dataclasses import replace
 import hashlib
 import json
+import re
+from collections import Counter
 from pathlib import Path
 import sys
 import tempfile
 
 from run import ROOT, CATALOG, FAMILIES, execute, fixture, grade
+
+# Harness² imports fcntl only for the per-task summary file. On Windows,
+# use a byte-range lock on the same lock file for this standalone runner.
+if sys.platform == "win32":
+    import msvcrt
+    from types import SimpleNamespace
+
+    def lock_summary(file, operation):
+        file.seek(0)
+        msvcrt.locking(file.fileno(), operation, 1)
+
+    sys.modules.setdefault("fcntl", SimpleNamespace(flock=lock_summary, LOCK_EX=msvcrt.LK_LOCK,
+                                                    LOCK_UN=msvcrt.LK_UNLCK))
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT.parent / "harness2"))
@@ -28,6 +43,57 @@ DOMAIN = {
 }
 
 
+def source_value(family, question, source):
+    """Independent checks only for the public formats of synthetic-five-family-v1.
+
+    This reads neither a grader nor a reference answer. Never execute source text.
+    """
+    lines = source.splitlines()
+    if family == "professional" and lines and all(re.fullmatch(r"(sale|estimate)=-?\d+", s) for s in lines):
+        sales = [int(s.partition("=")[2]) for s in lines if s.startswith("sale=")]
+        return sum(sales) if sales else None
+    if family == "office" and lines and all(re.fullmatch(r"(?:Hidden )?Sheet \w+ (detail|subtotal)=-?\d+", s) for s in lines):
+        values = [int(s.partition("=")[2]) for s in lines if " detail=" in s]
+        return sum(values) if values else None
+    if family == "legal":
+        amendments = re.findall(r"^Amendment (\d+): (\d+) days$", source, re.M)
+        if amendments:
+            return max((int(number), int(days)) for number, days in amendments)[1]
+    if family == "web":
+        snapshots = re.fullmatch(r"Before: cart=(\d+), stock=-?\d+\nAfter: cart=(\d+), stock=-?\d+", source)
+        if snapshots:
+            return int(snapshots[2]) - int(snapshots[1])
+    if family == "code":
+        func = re.fullmatch(r"def (\w+)\((\w+)\):\n +return (-?\d+) \* \2 ([+-]) (\d+)", source)
+        if func and (call := re.search(r"\b" + re.escape(func[1]) + r"\((-?\d+)\)", question)):
+            return int(func[3]) * int(call[1]) + int(func[4] + func[5])
+    return None
+
+
+def choose_candidate(context, family):
+    target = source_value(family, (context / "task.md").read_text(encoding="utf-8"),
+                          (context / "source/input.txt").read_text(encoding="utf-8"))
+    values = {}
+    for path in sorted((context / "candidates").glob("*.md")):
+        raw = path.read_text(encoding="utf-8").partition("-->")[2]
+        try:
+            pairs = json.loads(raw, object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            pairs = None
+        value = None
+        if isinstance(pairs, list) and len(pairs) == 1 and isinstance(pairs[0], tuple):
+            key, number = pairs[0]
+            if key == "answer" and type(number) is int:
+                value = number
+        values[path.stem] = value
+    votes = Counter(values.values())
+    def score(candidate):
+        value = values[candidate]
+        return (target is not None and value == target, value is not None, votes[value])
+    choice = max(values, key=score)
+    return choice, score(choice)[0]
+
+
 class Editor(Proposer):
     """Deterministic policy. Only static instructions can enter the catalog."""
 
@@ -35,8 +101,9 @@ class Editor(Proposer):
         context = Path(context_dir)
         workspace = None
         if label.startswith("select."):
-            chosen = sorted((context / "candidates").glob("*.md"))[0].stem
-            text = f"<why>Stable anonymous tie break.</why>\n```choice\n{chosen}\n```"
+            chosen, self.source_match = choose_candidate(context, self.family)
+            why = "Source check passed" if self.source_match else "Unverified fallback by format and votes"
+            text = f"<why>{why}</why>\n```choice\n{chosen}\n```"
         elif label.startswith("experience."):
             text = "NO_ENTRY"
         else:
@@ -137,6 +204,11 @@ class Adapter:
         directories = []
         for rid in request.run_ids:
             path = self.root/"executions"/rid
+            if rid in self.runs:
+                if self.runs[rid][2] != install.fingerprint:
+                    raise ValueError("Conflicting rollout identity")
+                directories.append(path)
+                continue
             path.mkdir(parents=True)
             catalog = install.staging_dir/"catalog.json"
             result = execute(self.args, self.url, self.prompt, source, catalog, request.timeout)
@@ -163,6 +235,16 @@ class Adapter:
         return {"answer.txt": self.deliverable_text(run_dir)}
 
 
+def improves(base, candidate, target, family):
+    """Require a correct validation run and a measurable gain over a working base."""
+    if target is None or base["exit"] != 0 or not grade(candidate, target, family):
+        return False
+    if not grade(base, target, family):
+        return True
+    return (type(candidate["tokens"]) is int and type(base["tokens"]) is int
+            and 0 < candidate["tokens"] < base["tokens"])
+
+
 def study(args, url):
     rows = []
     for family in ([args.family] if args.family else FAMILIES):
@@ -173,17 +255,34 @@ def study(args, url):
             mode = mode_token(args.mode)
             result = run_task(family, args.k, adapter=adapter, prop=editor,
                               runs_root=adapter.spec.runs_root, modes=(mode,), seed=args.seed)
-            selected = result.selections[mode]
-            if result.status != "ok" or selected.get("chosen_tree_is_base"):
-                raise RuntimeError((result.errors, result.modes, selected))
-            label = selected["chosen_label"]
-            catalog = adapter.runs[label][1]
+            selected = result.selections.get(mode, {})
+            if result.status != "ok" or not selected.get("chosen_label") or selected.get("chosen_tree_is_base"):
+                rows.append(dict(family=family,k=args.k,mode=args.mode,selected=None,passed=False,
+                                 status=result.status, development_runs=len(adapter.runs)))
+                continue
+            proposed = selected["chosen_label"]
+            # A forced upstream choice is not approval. Fall back before opening
+            # the evaluation fixture when no nominee matches the public development input.
+            verified = getattr(editor, "source_match", False)
+            nominee = adapter.runs[proposed][1]
+            validation = None
+            promote = False
+            if verified:
+                question, data, _ = fixture(family, args.seed + 2)
+                target = source_value(family, question, data)
+                base = execute(args, url, question, data, CATALOG)
+                candidate = execute(args, url, question, data, nominee)
+                promote = improves(base, candidate, target, family)
+                validation = dict(seed=args.seed + 2, base=base, candidate=candidate, promoted=promote)
+            catalog = nominee if promote else CATALOG
             prompt, source, expected = fixture(family, args.seed)
             final = execute(args, url, prompt, source, catalog)
             _, _, reference = fixture(family, args.seed+1)
             probes = {name: dict(**run, workflow_sha256=digest, passed=grade(run, reference, family))
                       for name, (run, _, digest) in sorted(adapter.runs.items())}
-            rows.append(dict(family=family, k=args.k, mode=args.mode, selected=label, development=probes,
+            rows.append(dict(family=family, k=args.k, mode=args.mode, proposed=proposed,
+                             selected=proposed if promote else "base", development=probes, validation=validation,
+                             development_source_match=verified,
                              workflow=json.loads(catalog.read_bytes())[family]["workflow"],
                              passed=grade(final, expected, family), **final))
     return rows
