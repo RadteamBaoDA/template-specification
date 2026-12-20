@@ -963,8 +963,7 @@ export async function runPublicChecks({
         outcome = checkLegalPinpointInputs(template, snapshotDir);
         break;
       case "web.load":
-        limitations.push("isolated-subprocess-dom-harness: not a full headless browser render");
-        outcome = checkWebLoad(template, snapshotDir, env);
+        outcome = await checkWebLoad(template, snapshotDir, env);
         break;
       case "code.tests_workspace":
         outcome = checkCodeTestsWorkspace(template, snapshotDir);

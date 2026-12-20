@@ -200,7 +200,7 @@ export function runUntrusted(outDir, execPath = process.execPath, netns = false)
       detached: true,
       stdio: ["ignore", "pipe", "ignore"],
       cwd: outDir,
-      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs") },
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: "/tmp", CHECK_DIR, CHECKS_PATH: path.join(CHECKER_DIR, "checks.mjs"), PLAYWRIGHT_BROWSERS_PATH: path.join(CHECKER_DIR, "browsers") },
     });
     const chunks = [];
     let size = 0;
