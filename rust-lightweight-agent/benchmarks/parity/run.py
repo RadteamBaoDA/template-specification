@@ -25,6 +25,7 @@ if str(PARITY_DIR) not in sys.path:
 import adapters  # noqa: E402
 import provider  # noqa: E402
 import score  # noqa: E402
+from isolation import verify_isolation
 import proof as proof_bundle  # noqa: E402
 
 SEEDS = list(score.SEEDS)
@@ -35,21 +36,7 @@ COHORT_ROLE_REVISIONS = {
     "opencode": "891bb1ba27226896e237752663fa4d9e5067ed1d",
 }
 
-REQUIRED_TEST_SUITES = (
-    "turn_loop",
-    "tool_execution",
-    "tool_loop_unit",
-    "tool_parity",
-    "code_tools",
-    "harness_e2e",
-    "mcp_parity",
-    "skill_runtime",
-    "skills_instructions",
-    "business",
-    "session_store",
-    "provider_resilience",
-    "achl_lifecycle",
-)
+REQUIRED_TEST_SUITES = proof_bundle.SUITES
 
 GATE_REQUIRED_TESTS: dict[str, tuple[str, ...]] = {
     "authorization": (
@@ -58,7 +45,7 @@ GATE_REQUIRED_TESTS: dict[str, tuple[str, ...]] = {
         "skill_resource_policy",
         "remote_skill_changed_digest",
     ),
-    "cost": ("one_budget_across_children",),
+    "cost": ("shared_budget_real_retry_race",),
     "mutation_safety": ("mixed_batch_barriers",),
     "recovery": (
         "streak_and_steering_order",
@@ -69,9 +56,6 @@ GATE_REQUIRED_TESTS: dict[str, tuple[str, ...]] = {
     "restricted_profiles": ("harness_preserves_restrictions",),
 }
 
-_SUITE_HEADER_RE = re.compile(
-    r"^\s*Running\s+.*?(?:deps[/\\]|tests[/\\])([A-Za-z0-9_]+)(?:-[0-9a-f]+(?:\.exe)?|\.rs)\)?\s*$"
-)
 _TEST_LINE_RE = re.compile(r"^\s*test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
 _TEST_SUMMARY_RE = re.compile(
     r"^\s*test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered out"
@@ -96,48 +80,6 @@ def _read_text_smart(path: pathlib.Path) -> str:
 
 def _read_json_smart(path: pathlib.Path) -> Any:
     return json.loads(_read_text_smart(path))
-
-
-def verify_isolation(receipt: dict[str, Any] | None, run_id: str) -> list[str]:
-    """Validate the operator-provided isolation and shared-limit receipt."""
-    if not isinstance(receipt, dict):
-        return ["missing isolation receipt"]
-    errors: list[str] = []
-    if receipt.get("schema_version") != 1:
-        errors.append("unsupported isolation receipt schema_version")
-    if receipt.get("run_id") != run_id:
-        errors.append("isolation receipt run_id mismatch")
-    if receipt.get("mechanism") not in {"isolated-vm", "network-disabled-container"}:
-        errors.append("isolation mechanism is missing or unsupported")
-    if receipt.get("external_interfaces") != []:
-        errors.append("external_interfaces must be empty")
-    if receipt.get("loopback_fixture_only") is not True:
-        errors.append("loopback_fixture_only must be true")
-    probe = receipt.get("route_probe")
-    if (
-        not isinstance(probe, dict)
-        or not isinstance(probe.get("target"), str)
-        or probe.get("outcome") not in {"blocked", "refused"}
-        or probe.get("context") != "evaluated_process"
-    ):
-        errors.append("route_probe must demonstrate blocked external access")
-    if receipt.get("request_limit") != 12:
-        errors.append("request_limit must equal 12")
-    if receipt.get("tool_call_limit") != 24:
-        errors.append("tool_call_limit must equal 24")
-    if not isinstance(receipt.get("actual_request_count"), int) or not 0 <= receipt["actual_request_count"] <= 12:
-        errors.append("actual_request_count is outside the shared limit")
-    if not isinstance(receipt.get("actual_tool_call_count"), int) or not 0 <= receipt["actual_tool_call_count"] <= 24:
-        errors.append("actual_tool_call_count is outside the shared limit")
-    if receipt.get("dispatched_after_limit") is not False:
-        errors.append("dispatched_after_limit must be false")
-    if not isinstance(receipt.get("blocked_connection_attempts"), int) or receipt["blocked_connection_attempts"] < 1:
-        errors.append("blocked_connection_attempts must include the failed route probe")
-    if receipt.get("successful_nonloopback_connections") != 0:
-        errors.append("successful_nonloopback_connections must equal zero")
-    if receipt.get("descendants_stopped_on_timeout") is not True:
-        errors.append("descendants_stopped_on_timeout must be true")
-    return errors
 
 
 def _binary_order_for_seed(seed: int) -> list[str]:
@@ -207,7 +149,7 @@ def _parse_tests_log(path: pathlib.Path) -> dict[str, Any]:
     total_filtered = 0
 
     for line in text.splitlines():
-        hm = _SUITE_HEADER_RE.match(line)
+        hm = proof_bundle.RUST_SUITE_HEADER.match(line)
         if hm:
             current_suite = hm.group(1)
             suites.setdefault(
@@ -370,13 +312,17 @@ def _evaluate_control_regression(
         detail["reasons"].append("control scorecard is not a JSON object")
         return (None, detail, None)
 
+    if not scorecard.get("protocol_digest") or ctrl.get("protocol_digest") != scorecard["protocol_digest"]:
+        detail["reasons"].append("missing or mismatched control protocol digest")
+        return (None, detail, ctrl)
+
     if ctrl.get("manifest_digest") != manifest_digest:
         detail["reasons"].append(
             f"control manifest_digest mismatch: control={ctrl.get('manifest_digest')} candidate={manifest_digest}"
         )
         return (None, detail, ctrl)
 
-    if ctrl.get("status") == "INCOMPLETE" or scorecard.get("status") == "INCOMPLETE":
+    if ctrl.get("status") not in ("PASS", "FAIL") or scorecard.get("status") not in ("PASS", "FAIL"):
         detail["reasons"].append(
             f"incomplete scorecard blocks control comparison (control={ctrl.get('status')}, candidate={scorecard.get('status')})"
         )
@@ -384,7 +330,7 @@ def _evaluate_control_regression(
 
     ctrl_cases = ctrl.get("case_results")
     cand_cases = scorecard.get("case_results")
-    if not isinstance(ctrl_cases, dict) or not isinstance(cand_cases, dict):
+    if not isinstance(ctrl_cases, dict) or not isinstance(cand_cases, dict) or set(ctrl_cases) != set(cand_cases):
         detail["reasons"].append("missing case_results in control or candidate scorecard")
         return (None, detail, ctrl)
 
@@ -477,9 +423,6 @@ def _evaluate_proof_and_gates(
                 "reasons": ["proof bundle is incomplete", *bundle.get("reasons", [])],
             }
         return (gates, gate_details, proof_summary, ctrl_scorecard)
-    if bundle["status"] == "FAIL":
-        gates["suite_completion"] = False
-        gate_details["suite_completion"] = {"status": "FAIL", "reasons": bundle.get("reasons", [])}
 
     # 3. Validate build.json (handles PowerShell UTF-8 BOM via utf-8-sig).
     build_path = proof_dir / "build.json"
@@ -569,7 +512,10 @@ def _evaluate_proof_and_gates(
                 "required_tests": list(req_tests),
             }
     isolation = scorecard.get("isolation")
-    isolation_errors = isolation.get("errors") if isinstance(isolation, dict) else ["missing isolation receipt"]
+    receipt = isolation.get("receipt") if isinstance(isolation, dict) else None
+    isolation_errors = verify_isolation(receipt, run_id)
+    if receipt != _read_json_smart(proof_dir / "isolation.json"):
+        isolation_errors.append("isolation evidence differs from sealed proof")
     proof_summary["isolation"] = isolation
     if isolation_errors:
         gates.pop("restricted_profiles", None)
@@ -586,7 +532,7 @@ def _evaluate_proof_and_gates(
     proof_summary["studies"] = study_results
 
     # 7. Evaluate suite_completion gate.
-    sc_fail_reasons: list[str] = []
+    sc_fail_reasons = list(bundle["reasons"]) if bundle["status"] == "FAIL" else []
     sc_missing_reasons: list[str] = []
 
     if not build_valid:
@@ -696,7 +642,11 @@ def _build_report(
         manifest_digest=scorecard["manifest_digest"],
         run_id=str(manifests.get("run_id") or ""),
     )
-    bundle_status = proof_summary.get("bundle", {}).get("status")
+    bundle = proof_summary.get("bundle", {})
+    bundle_status = bundle.get("status")
+    if bundle_status in ("PASS", "FAIL"):
+        candidate_rows = [dict(d, role="candidate") for d in details if d.get("binary") == "rust"]
+        require_worker_seeds(candidate_rows, bundle.get("worker_image"), gates, gate_details)
     rel_status = score.release_status(scorecard, gates, proof_status=bundle_status if proof_dir else None)
     ctrl_bin, ctrl_metrics = _load_control_metadata_and_metrics(control_dir)
 
@@ -965,6 +915,82 @@ def recompute_run_dir(
     return (rows, recomputed)
 
 
+def project_cohort(details, cases):
+    """Each pair gets private verdicts over the same unmodified reference records."""
+    projected = {}
+    for role in ("control", "reviewed", "candidate"):
+        pair = [dict(d) for d in details if d["role"] in (role, "opencode")]
+        rows = [{key: d.get(key) for key in score.REQUIRED_ROW_KEYS} for d in pair]
+        apply_control_action_parity(rows, pair)
+        projected[role] = score.score(rows, cases)
+    return projected
+
+
+def apply_cohort_gates(projected, details, worker_image, gates, gate_details):
+    candidate = projected["candidate"]
+    missing = []
+    regressions = []
+    for role in ("control", "reviewed", "candidate"):
+        card = projected[role]
+        if card["status"] == "INCOMPLETE":
+            missing.extend(f"{role}: {reason}" for reason in card["reasons"] or ["incomplete comparison"])
+            continue
+        if role == "candidate":
+            continue
+        if candidate["total"] < card["total"]:
+            regressions.append(f"total below {role}")
+        for dim, total in card["dimension_totals"].items():
+            if candidate["dimension_totals"].get(dim, 0) < total:
+                regressions.append(f"{dim} below {role}")
+        for cid, result in card["case_results"].items():
+            if result["rust_passed"] and not candidate["case_results"].get(cid, {}).get("rust_passed"):
+                regressions.append(f"{cid} lost against {role}")
+    if missing:
+        gates.pop("control_regression", None)
+    else:
+        gates["control_regression"] = not regressions
+    gate_details["control_regression"] = {
+        "status": "MISSING" if missing else "FAIL" if regressions else "PASS",
+        "reasons": missing + regressions,
+    }
+    require_worker_seeds(details, worker_image, gates, gate_details)
+
+
+def require_worker_seeds(details, worker_image, gates, gate_details):
+    rows = [d for d in details if d.get("role") == "candidate" and d["case"] == "S3"]
+    missing = len(rows) != len(SEEDS) or {d["seed"] for d in rows} != set(SEEDS)
+    failures = []
+    for row in rows:
+        evidence = row.get("effects") or {}
+        if row["status"] == "FAIL":
+            failures.append(f"S3 failed for seed {row['seed']}")
+        elif (row["status"] != "PASS" or evidence.get("worker_validated") is not True
+              or not worker_image or evidence.get("worker_image") != worker_image):
+            missing = True
+    gate = "artifact_integrity"
+    if missing:
+        gates.pop(gate, None)
+        gate_details[gate] = {"status": "MISSING", "reasons": ["S3 needs three matching worker receipts"]}
+    elif failures and gate in gates:
+        gates[gate] = False
+        gate_details[gate] = {"status": "FAIL", "reasons": failures}
+
+
+def checked_observation(item, role, case, seed, run_id, sha, protocol):
+    expected = {"binary": "opencode" if role == "opencode" else "rust",
+                "case": case["id"], "seed": seed, "run_id": run_id,
+                "binary_sha256": sha, "protocol_digest": protocol}
+    if (any(item.get(k) != v for k, v in expected.items())
+            or item.get("trace_digest") != score.trace_digest(item)):
+        return {**item, **expected, "status": "INCOMPLETE", "failure_reason": "trace identity or digest mismatch"}
+    # Adapter-specific negative results (e.g. recovery or control errors) stay negative.
+    if item.get("status") == "PASS":
+        status, reason, _ = score.classify_observation_status(item, case)
+        if status != "PASS":
+            return {**item, "status": status, "failure_reason": reason}
+    return item
+
+
 def compare_cohort(
     roles: dict[str, pathlib.Path], proof: pathlib.Path, out: pathlib.Path
 ) -> int:
@@ -999,19 +1025,12 @@ def compare_cohort(
         if not isinstance(manifest, dict) or not required_fields.issubset(manifest):
             reasons.append(f"{role} role manifest is incomplete")
             continue
-        expected_role = "opencode" if role == "opencode" else role
         role_errors = validate_cohort_role_manifest(role, manifest)
         reasons.extend(role_errors)
         executable = pathlib.Path(str(manifest["executable"])).resolve()
         actual_hash = _sha256_file(executable) if executable.is_file() else ""
         if not actual_hash or actual_hash.lower() != str(manifest.get("sha256", "")).lower():
             reasons.append(f"{role} executable missing or SHA-256 mismatch")
-        kind = "opencode" if role == "opencode" else "rust"
-        ok, _, version, error = adapters.verify_binary(executable, expected_kind=kind)
-        if not ok:
-            reasons.append(f"{role} executable verification failed: {error or version}")
-        elif str(manifest.get("version")) != version:
-            reasons.append(f"{role} version differs from its manifest")
         manifests[role] = manifest
         binary_paths[role] = executable
         binary_hashes[role] = actual_hash
@@ -1027,21 +1046,43 @@ def compare_cohort(
             "require_role_manifest": True,
         },
     )
-    if proof_result.get("status") != "PASS":
+    if proof_result.get("status") not in ("PASS", "FAIL"):
         reasons.extend(proof_result.get("reasons") or ["proof bundle is not complete"])
     candidate_manifest = manifests.get("candidate") or {}
     try:
         sealed_manifest = _read_json_smart(proof / "proof.json")
     except (OSError, UnicodeError, json.JSONDecodeError):
         sealed_manifest = {}
+    if not isinstance(sealed_manifest, dict):
+        sealed_manifest = {}
     if candidate_manifest and (
         candidate_manifest.get("revision") != sealed_manifest.get("source_revision")
         or candidate_manifest.get("tree") != sealed_manifest.get("tree")
     ):
         reasons.append("candidate role manifest revision/tree does not match the sealed proof")
-    if not (proof / "isolation.json").is_file():
-        reasons.append("verified isolation receipt is missing from proof bundle")
+    run_id = proof_result.get("run_id")
+    try:
+        receipt = _read_json_smart(proof / "isolation.json")
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        receipt = None
+    isolation_errors = verify_isolation(receipt, run_id)
+    reasons.extend(isolation_errors)
+    if sealed_manifest.get("protocol_digest") != protocol_digest:
+        reasons.append("proof and cohort use different evaluation protocols")
+    if sealed_manifest.get("reviewed") != manifests.get("reviewed"):
+        reasons.append("reviewed control differs from proof capture")
 
+    # Never launch a manifest executable before checking its hash and isolation.
+    for role, executable in binary_paths.items():
+        if reasons:
+            break
+        manifest = manifests[role]
+        kind = "opencode" if role == "opencode" else "rust"
+        ok, _, version, error = adapters.verify_binary(executable, expected_kind=kind)
+        if not ok:
+            reasons.append(f"{role} executable verification failed: {error or version}")
+        elif str(manifest.get("version")) != version:
+            reasons.append(f"{role} version differs from its manifest")
     report_base: dict[str, Any] = {
         "plan_id": "PLAN-RLA-OCV2-001",
         "timestamp_utc": timestamp,
@@ -1066,8 +1107,7 @@ def compare_cohort(
 
     cohort_rows: list[dict[str, Any]] = []
     details: list[dict[str, Any]] = []
-    role_order = ("control", "reviewed", "candidate", "opencode")
-    run_id = str(proof_result.get("run_id") or "")
+    role_order = required_roles
     for case in all_cases:
         for seed in SEEDS:
             rotation = SEEDS.index(seed) % len(role_order)
@@ -1082,7 +1122,11 @@ def compare_cohort(
                     )
                 item["role"] = role
                 details.append(item)
+                item = checked_observation(item, role, case, seed, run_id, binary_hashes[role], protocol_digest)
                 cohort_rows.append({
+                    "binary": kind, "control_actions": item.get("control_actions"),
+                    "control_api": item.get("control_api"), "latency_ms": item.get("latency_ms"),
+                    "requests": item.get("provider_stats", {}).get("request_count"),
                     "role": role, "case": case["id"], "seed": seed,
                     "status": item.get("status"), "input_digest": item.get("input_digest"),
                     "trace_digest": item.get("trace_digest"),
@@ -1103,19 +1147,14 @@ def compare_cohort(
         (out / "cohort.md").write_text(_render_cohort_md(report_base), encoding="utf-8")
         return 2
 
-    projected: dict[str, dict[str, Any]] = {}
-    for rust_role in required_roles[:-1]:
-        rows = []
-        for item in cohort_rows:
-            if item["role"] == rust_role:
-                binary = "rust"
-            elif item["role"] == "opencode":
-                binary = "opencode"
-            else:
-                continue
-            rows.append({key: item[key] for key in score.REQUIRED_ROW_KEYS if key != "binary"} | {"binary": binary})
-        scored = score.score(rows, all_cases)
-        projected[rust_role] = scored
+    report_base["trace_hashes"] = {
+        name: _sha256_file(out / name) for name in ("details.jsonl", "cohort-traces.jsonl")
+    }
+    report_base["exceptions"] = [
+        {"line": i, **row} for i, row in enumerate(cohort_rows, 1) if row["status"] != "PASS"
+    ]
+    projected = project_cohort(cohort_rows, all_cases)
+    for rust_role, scored in projected.items():
         report_base["scores"][rust_role] = {
             "status": scored["status"], "total": scored["total"],
             "reference_total": scored["opencode_total"],
@@ -1128,26 +1167,17 @@ def compare_cohort(
     report_base["losses"] = losses
 
     candidate_score = projected["candidate"]
-    candidate_score["isolation"] = {"valid": True, "errors": [], "receipt": {"run_id": run_id}}
+    candidate_score["isolation"] = {"valid": not isolation_errors, "errors": isolation_errors, "receipt": receipt}
     proof_gates, gate_details, proof_summary, _ = _evaluate_proof_and_gates(
         proof_dir=proof, candidate_sha256=candidate_hash, scorecard=candidate_score,
         control_dir=None, manifest_digest=manifest_digest, run_id=run_id,
     )
-    floors_ok = True
-    for role in ("control", "reviewed"):
-        ref_score = projected[role]
-        if candidate_score["total"] < ref_score["total"]:
-            floors_ok = False
-        for dim, total in candidate_score["dimension_totals"].items():
-            if total < ref_score["dimension_totals"].get(dim, 0):
-                floors_ok = False
-    if any(item["lost_vs_controls"] for item in losses):
-        floors_ok = False
-    proof_gates["control_regression"] = floors_ok
-    gate_details["control_regression"] = {
-        "status": "PASS" if floors_ok else "FAIL",
-        "reasons": [] if floors_ok else ["candidate lost a case or score floor against a Rust control"],
-    }
+    apply_cohort_gates(projected, cohort_rows, sealed_manifest.get("worker_image"), proof_gates, gate_details)
+    if (score.compute_protocol_digest(score.load_cases(PARITY_DIR / "cases.json")) != protocol_digest
+            or any(not path.is_file() or _sha256_file(path) != binary_hashes[role]
+                   for role, path in binary_paths.items())):
+        proof_gates.pop("suite_completion", None)
+        gate_details["suite_completion"] = {"status": "MISSING", "reasons": ["protocol or binary changed during run"]}
     final_status = score.release_status(
         candidate_score, proof_gates,
         proof_status=proof_summary.get("bundle", {}).get("status"),
@@ -1196,12 +1226,14 @@ def cohort_case_losses(projected: dict[str, dict[str, Any]], cases: list[dict[st
     losses = []
     for case in cases:
         cid = case["id"]
-        candidate = projected["candidate"]["case_results"][cid]
+        candidate = projected["candidate"]["case_results"].get(cid)
+        if not candidate:
+            continue
         candidate_pass = candidate["rust_passed"]
         ref_pass = candidate["opencode_passed"]
         lost_control = [
             role for role in ("control", "reviewed")
-            if projected[role]["case_results"][cid]["rust_passed"] and not candidate_pass
+            if projected[role]["case_results"].get(cid, {}).get("rust_passed") and not candidate_pass
         ]
         if (ref_pass and not candidate_pass) or lost_control:
             losses.append({
@@ -1229,6 +1261,11 @@ def _render_cohort_md(report: dict[str, Any]) -> str:
         lines.append(f"- {loss['case']} ({loss['dimension']}): reference loss={loss['lost_vs_reference']}; control losses={loss['lost_vs_controls']}")
     if not report.get("losses"):
         lines.append("- None recorded.")
+    lines.extend(["", "## Failed and incomplete observations", ""])
+    for row in report.get("exceptions", []):
+        lines.append(f"- {row['role']} {row['case']} seed {row['seed']} - {row['status']} "
+                     f"({row['latency_ms']} ms, {row['requests']} requests, details.jsonl line {row['line']}) "
+                     f"{row.get('failure_reason') or ''}")
     lines.extend(["", "## Gate details", ""])
     for gate, detail in (report.get("gate_details") or {}).items():
         lines.append(f"- `{gate}`: `{detail.get('status')}` — {'; '.join(detail.get('reasons') or []) or '-'}")
@@ -1425,6 +1462,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     scorecard = score.score(rows, all_cases)
+    scorecard["protocol_digest"] = protocol_digest
     scorecard["isolation"] = manifests["isolation"]
     (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
 

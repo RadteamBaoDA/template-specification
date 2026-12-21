@@ -18,7 +18,8 @@ This directory contains the deterministic loopback behavioral parity harness com
 
 - **Rust control:** commit `7bdbb15f73a348f4ca182d92ba240f2f894cbe2bddb491f430f67fd2088974bd` (`$env:RLA_CONTROL`).
 - **OpenCode reference:** `v2.4.5` (`$env:OC_V2`). Older binaries (e.g. `v1.18.27`) are rejected as `INCOMPLETE`.
-- Keep `cases.json` frozen. Any fixture change requires a new manifest version and fresh runs for all three binaries (control, candidate, v2).
+- **Reviewed Rust control** uses commit `a10f2bd90fb3abfb27376c999f3fcea4249e9ce6cb61f24fa9bf0b2b5d234d1b`.
+- The protocol digest covers the case data and all evaluator Python modules except tests. Any change to the fixture, adapter, provider, scoring rules or proof logic requires a fresh capture and all four runs.
 
 ## Unit Tests
 
@@ -36,11 +37,8 @@ limits, observed counts, and process-tree cleanup. The runner returns
 `INCOMPLETE` without this receipt. Focused runs may omit it for diagnostics
 and are never accepted as release evidence.
 
-Run the frozen control baseline once into a fresh directory:
-
-```powershell
-python -B benchmarks/parity/run.py --rust "$env:RLA_CONTROL" --opencode "$env:OC_V2" --out "$env:TEMP/parity-control"
-```
+For a release comparison, use the four-role cohort below. Standalone paired runs
+are useful for diagnosis but cannot establish parity against both Rust controls.
 
 Run a focused subset of cases during development (writes `focused_summary.json` and exits `0`):
 
@@ -59,15 +57,19 @@ $env:RLA_SKILL_IMAGE = docker.exe image inspect rust-agent-office:v2 --format '{
 if ($LASTEXITCODE -ne 0 -or $env:RLA_SKILL_IMAGE -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing worker image' }
 $env:RLA_DOCUMENT_IMAGE = $env:RLA_SKILL_IMAGE
 $env:ACHL_CONTRACT_DRIVER = (Resolve-Path benchmarks/achl/mock-contract-driver.mjs).Path
-$env:RLA_WORKER_RECEIPT = (Resolve-Path $env:RLA_WORKER_RECEIPT).Path
 python -B benchmarks/parity/proof.py capture --out $proof --reviewed $env:RLA_REVIEWED_MANIFEST --isolation $env:RLA_ISOLATION_RECEIPT
 if ($LASTEXITCODE -eq 2) { throw 'Proof capture incomplete; inspect the reported missing evidence' }
 if ($LASTEXITCODE) { throw 'Proof capture failed' }
 python -B benchmarks/parity/proof.py verify --proof $proof
 if ($LASTEXITCODE) { throw 'Invalid proof bundle' }
-$bundle = Get-Content "$proof/proof.json" -Raw | ConvertFrom-Json
-python -B benchmarks/parity/run.py --rust $bundle.executable --opencode "$env:OC_V2" --control "$env:TEMP/parity-control" --proof $proof --run-id $bundle.run_id --out "$proof/paired"
 ```
+
+Capture sets `RLA_RUN_ID`, `RLA_CANDIDATE_SHA256` and a fresh
+`RLA_WORKER_RECEIPT` path for the Rust suite. The approved script test writes
+the receipt after validating the exact output bytes. Verification checks
+the run, binary, pinned image, script, output path, validator and SHA-256.
+The same isolation receipt is validated during capture, verification and
+cohort preflight. Keep the same worker image available for the cohort.
 
 ### Hard Release Gates
 
@@ -77,13 +79,13 @@ python -B benchmarks/parity/run.py --rust $bundle.executable --opencode "$env:OC
 python -B benchmarks/parity/proof.py verify --proof "$proof"
 ```
 
-The manifest must bind the run ID, candidate SHA-256, source revision, suite-qualified test identities, both study modes, worker receipts, traces, and every artifact hash. Missing, stale, or changed artifacts yield `INCOMPLETE`; a hash-bound test failure yields `FAIL`. `run.py` then validates all 8 required gates and writes `report.json` and `report.md`:
+The manifest binds the run ID, candidate SHA-256, source revision, suite-qualified test identities, both study modes, worker receipt and regression artifacts. The cohort records its own runtime traces after capture. Missing, stale, or changed artifacts yield `INCOMPLETE`; a hash-bound test failure yields `FAIL`. `run.py` then validates all 8 required gates and writes `report.json` and `report.md`:
 
 - `authorization`, `cost`, `mutation_safety`, `recovery`, `artifact_integrity`, `restricted_profiles` — Bound to the sealed proof inventory, candidate SHA-256, and exact named tests passing (`... ok`) in `tests.log`.
-- `control_regression` — Requires `--control <dir>` with matching `manifest_digest` and zero case, dimension, or total regressions versus the frozen control binary.
+- `control_regression` — Requires complete projections against both controls, matched native actions, and no loss of cases, dimensions or total score. A missing or incomplete control invalidates the verdict.
 - `suite_completion` — Requires all 13 regression suites and their frozen identities, zero failed/ignored/filtered/zero-test suites, hash-bound worker/trace evidence, plus `parallel.json` and `sequential.json` matching candidate `binary_sha256` with `5/5` on both `baseline` and `adaptive` arms.
 
-Missing, skipped, stale, or mismatched proof artifacts omit the affected gate and force `INCOMPLETE`.
+Candidate S3 must pass on every seed using the worker image from the proof, even if all controls fail S3. Missing, skipped, stale, or mismatched proof artifacts omit the affected gate and force `INCOMPLETE`.
 
 ## Exit Codes
 

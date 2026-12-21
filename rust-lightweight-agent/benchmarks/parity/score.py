@@ -92,6 +92,11 @@ def _canon_sha256(obj: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def trace_digest(record: dict[str, Any]) -> str:
+    """Bind raw observations before assigning cohort roles or paired verdicts."""
+    return _canon_sha256({k: v for k, v in record.items() if k not in ("trace_digest", "role")})
+
+
 def make_evidence_event(
     seq: int,
     source: str,
@@ -138,7 +143,15 @@ def compute_protocol_digest(
     extra_bundle: dict[str, Any] | None = None,
 ) -> str:
     """Hash canonical JSON of the full frozen protocol bundle (excluding per-binary identities)."""
-    bundle: dict[str, Any] = {"cases": _strip_binary_identities(cases)}
+    root = pathlib.Path(__file__).resolve().parent
+    sources = [root / "cases.json", *sorted(root.glob("*.py"))]
+    bundle: dict[str, Any] = {
+        "cases": _strip_binary_identities(cases),
+        "sources": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sources if not path.name.startswith("test_")
+        },
+    }
     if extra_bundle is not None:
         bundle["bundle"] = _strip_binary_identities(extra_bundle)
     return _canon_sha256(bundle)
@@ -230,6 +243,13 @@ def _validate_effects(effects: Any, case: dict[str, Any]) -> list[str]:
             errors.append(f"A4 expected peak_children_active >= 2, got {effects.get('peak_children_active')!r}")
         if effects.get("cancel_triggered") is not True:
             errors.append("A4 missing cancel_triggered == True")
+        started = effects.get("child_started_ids")
+        if not (isinstance(started, list) and len(started) == 2 and all(isinstance(i, str) and i for i in started)
+                and started[0] != started[1] and started == effects.get("child_terminal_ids")
+                and started == effects.get("native_cancelled_children") and effects.get("child_timeout_ids") == []):
+            errors.append("A4 requires two distinct interrupted native children and matching disconnects")
+        if effects.get("workspace_unchanged") is not True or effects.get("a4_late_requests") != 0:
+            errors.append("A4 requires no workspace mutations or late provider requests")
     elif cid == "T1":
         if not (_is_int(effects.get("peak_concurrent_reads")) and effects["peak_concurrent_reads"] >= 2):
             errors.append(f"T1 expected peak_concurrent_reads >= 2, got {effects.get('peak_concurrent_reads')!r}")

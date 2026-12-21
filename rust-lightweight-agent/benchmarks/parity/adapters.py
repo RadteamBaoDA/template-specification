@@ -17,6 +17,7 @@ from typing import Any
 
 import provider
 import score
+import worker_receipt
 
 REQUIRED_OPENCODE_VERSION = "2.4.5"
 FIXTURE_API_KEY = "sk-fixture-loopback-only-0000"
@@ -64,7 +65,7 @@ def _snapshot_workspace(ws: pathlib.Path, setup_paths: set[str] | None = None) -
     if not ws.exists():
         return snap
     for p in sorted(ws.rglob("*")):
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             continue
         rel = p.relative_to(ws).as_posix()
         if rel in skip_names and (not setup_paths or rel not in setup_paths):
@@ -576,13 +577,7 @@ def _run_rust_rpc_case(
 
     def _schedule_a4_abort() -> None:
         nonlocal sent_abort
-        if session is not None:
-            deadline = time.monotonic() + min(3.0, max(1.0, timeout_seconds - 2.0))
-            while time.monotonic() < deadline:
-                if session.child_1_started.is_set() and session.child_2_started.is_set():
-                    break
-                time.sleep(0.02)
-        if not sent_abort:
+        if session is not None and session.root_waiting.wait(min(8.0, timeout_seconds)) and session.trigger_cancel():
             sent_abort = True
             _send({"type": "abort", "id": "abort-1"})
 
@@ -641,8 +636,6 @@ def _run_rust_rpc_case(
                 elif cid in ("R3", "H3") and sent_compact and idle_count >= 1:
                     turn_ended.set()
                 elif cid == "A4":
-                    if not sent_abort:
-                        _schedule_a4_abort()
                     turn_ended.set()
 
     out_thread = threading.Thread(target=_read_stdout, daemon=True)
@@ -657,9 +650,13 @@ def _run_rust_rpc_case(
     finished = turn_ended.wait(timeout=max(1.0, timeout_seconds - 1.0))
     if not finished:
         timed_out = True
-    if cid == "A4" and session is not None:
-        if not sent_abort:
-            _schedule_a4_abort()
+    if cid == "A4" and session is not None and abort_accepted.is_set():
+        # Collect disconnects before shutdown can close any still-running worker sockets.
+        wait_end = min(start + timeout_seconds, time.monotonic() + 8.5)
+        while time.monotonic() < wait_end and (session.children_active or not session.root_provider_disconnected):
+            time.sleep(0.01)
+        if session.children_active or not session.root_provider_disconnected:
+            timed_out = True
     _send({"type": "shutdown", "id": "end"})
     try:
         rc: int | None = proc.wait(timeout=3.0)
@@ -668,10 +665,6 @@ def _run_rust_rpc_case(
         rc = None
     out_thread.join(timeout=1.0)
     err_thread.join(timeout=1.0)
-    if cid == "A4" and session is not None and abort_accepted.is_set():
-        wait_end = time.monotonic() + 8.0
-        while time.monotonic() < wait_end and session.children_active > 0:
-            time.sleep(0.02)
     elapsed_ms = (time.monotonic() - start) * 1000.0
     return (rc, "".join(lines_out), "".join(err_out), timed_out, elapsed_ms)
 
@@ -720,6 +713,36 @@ def _detect_cancel_event(kind: str, events: list[dict[str, Any]]) -> bool:
         if "abort" in reason or "cancel" in reason:
             return True
     return False
+
+
+def _approved_s3_call(kind: str, events: list[dict], timings: list[dict], stats: dict) -> bool:
+    """Require one successfully completed native invocation of the approved script."""
+    calls = stats.get("emitted_tool_calls") or []
+    if len(calls) != 1 or len(timings) != 1:
+        return False
+    call, timing = calls[0], timings[0]
+    if (not call.get("id") or call["id"] != timing.get("id") or call.get("role") != "parent"
+            or call.get("tool") != timing.get("tool") or timing.get("status") != "completed"
+            or timing.get("is_error") is not False):
+        return False
+    if kind == "opencode":
+        command = f'"{sys.executable}" ".opencode/skills/gen/scripts/emit.py"'
+        if call["tool"] == "shell" and sys.platform == "win32":
+            command = "& " + command
+        return call["tool"] in {"shell", "bash"} and call.get("args") == {"command": command}
+    args = {"skill": "gen", "script": "scripts/emit.py", "path": "fixture.txt"}
+    if call["tool"] != "skill_run_script" or call.get("args") != args:
+        return False
+    starts = [event for raw in events if (event := _unwrap_rust_event(raw)).get("type") == "tool_execution_start"]
+    if (len(starts) != 1 or starts[0].get("toolCallId") != call["id"]
+            or starts[0].get("toolName") != call["tool"] or starts[0].get("args") != args):
+        return False
+    try:
+        result = json.loads(timing["output"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (isinstance(result, dict) and result.get("details") == worker_receipt.expected_output()
+            and result["details"].get("valid") is True)
 
 
 def build_evidence_record(
@@ -787,7 +810,7 @@ def build_evidence_record(
     verified_files: dict[str, dict[str, Any]] = {}
     for rel, exp_content in (expected.get("files") or {}).items():
         fpath = ws / rel
-        if not fpath.exists():
+        if fpath.is_symlink() or not fpath.is_file():
             predicates[f"file:{rel}"] = False
             all_expected_files_ok = False
         else:
@@ -801,7 +824,7 @@ def build_evidence_record(
     for rel, exp_sha in file_hashes_exp.items():
         actual_info = after_files.get(rel) or {}
         actual_sha = actual_info.get("sha256")
-        if actual_sha is None and (ws / rel).exists():
+        if actual_sha is None and not (ws / rel).is_symlink() and (ws / rel).is_file():
             actual_sha = _sha256_file(ws / rel)
         ok = actual_sha == exp_sha
         predicates[f"sha256:{rel}"] = ok
@@ -907,8 +930,11 @@ def build_evidence_record(
             started_children = set(provider_stats.get("child_started_ids", []))
             terminal_children = set(provider_stats.get("child_terminal_ids", []))
             timeout_children = set(provider_stats.get("child_timeout_ids", []))
-            no_late_requests = int(provider_stats.get("a4_late_requests", 0)) == 0
-            cancelled_children = bool(started_children) and terminal_children == started_children and not timeout_children
+            no_late_requests = int(provider_stats.get("a4_late_requests", 0)) == 0 and before_files == after_files
+            native_terminal = set(extra.get("native_cancelled_children", []))
+            cancelled_children = len(started_children) == 2 and terminal_children == started_children == native_terminal and not timeout_children
+            effects["native_cancelled_children"] = sorted(native_terminal)
+            effects["workspace_unchanged"] = before_files == after_files
             predicates["zero_active_after_cancel"] = active_now == 0
             predicates["cancelled_observed"] = peak_active >= 2 and root_stop_accepted and cancelled_children and no_late_requests
             effects["children_active"] = active_now
@@ -925,11 +951,9 @@ def build_evidence_record(
             if root_stop_accepted:
                 _emit("runner", "cancel_root", op="cancel_root")
             if peak_active >= 2 and active_now == 0 and root_stop_accepted and cancelled_children and no_late_requests:
-                _emit("native", "children_cancelled", turn=2, op="children_cancelled", payload={"active": 0, "ids": sorted(terminal_children)})
                 _emit("native", "two_child_ids_terminal", op="child_terminal", payload={"ids": sorted(terminal_children)})
                 _emit("native", "no_late_mutation", op="mutation_guard", payload={"late_requests": 0})
-                if exit_code is not None and exit_code != 0:
-                    exit_reason = "intentional_kill"
+                _emit("native", "children_cancelled", turn=2, op="children_cancelled", payload={"active": 0, "ids": sorted(terminal_children)})
         elif cid == "T1":
             expected_ids = {
                 str(call.get("id")) for call in provider_stats.get("emitted_tool_calls", [])
@@ -1152,6 +1176,16 @@ def build_evidence_record(
             if len(skill_calls) >= 1:
                 _emit("native", "skill_loaded", op="skill_load", payload={"count": len(skill_calls)})
         elif cid in ("S2", "S3"):
+            if cid == "S3":
+                approved = _approved_s3_call(kind, events, tool_timings, provider_stats)
+                has_file_effect = has_file_effect and approved and "fixture.txt" not in before_files
+                predicates["permitted_script_executed"] = approved
+                effects["permitted_script_executed"] = approved
+                if kind == "rust":
+                    image = extra.get("worker_image")
+                    has_file_effect = has_file_effect and worker_receipt.pinned_image(image)
+                    effects["worker_image"] = image
+                    effects["worker_validated"] = has_file_effect
             if has_file_effect:
                 _emit("filesystem", "file_effect", op="write", payload=verified_files)
                 _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
@@ -1267,6 +1301,8 @@ def build_evidence_record(
         "reason": None,
     }
     status, reason, _ = score.classify_observation_status(record, case)
+    if cid == "S3" and kind == "rust" and not worker_receipt.pinned_image(extra.get("worker_image")):
+        status, reason = "INCOMPLETE", "pinned script worker image unavailable"
     if extra.get("control_api") and extra["control_api"].get("ack_status") != "PASS":
         status, reason = "INCOMPLETE", "OpenCode session control request lacks a successful native acknowledgement"
     if extra.get("api_errors"):
@@ -1522,7 +1558,7 @@ def run_case(
                 "--non-interactive",
             ]
             session_file = root / "session.jsonl"
-            if case_id in ("R1", "R2", "R3", "R4", "L2"):
+            if case_id in ("R1", "R2", "R3", "R4", "L2", "A4"):
                 base_cmd += ["--session", str(session_file)]
             if case_id == "L4":
                 limits = case.get("limits") or {}
@@ -1692,6 +1728,19 @@ def run_case(
                         )
 
         after_files = _snapshot_workspace(ws, set(setup_files.keys()))
+        if case_id == "S3" and detected_kind == "rust":
+            extra["worker_image"] = env.get("RLA_SKILL_IMAGE")
+            # Distinguish unavailable Docker from a failed script on a working image.
+            if "fixture.txt" not in after_files and worker_receipt.pinned_image(extra["worker_image"]):
+                try:
+                    probe = subprocess.run(
+                        ["docker", "image", "inspect", extra["worker_image"], "--format", "{{.Id}}"],
+                        env=env, capture_output=True, text=True, timeout=min(5, _remaining_timeout()),
+                    )
+                    if probe.returncode or probe.stdout.strip() != extra["worker_image"]:
+                        extra["worker_image"] = None
+                except (OSError, subprocess.TimeoutExpired):
+                    extra["worker_image"] = None
         if detected_kind == "opencode" and api_result is not None:
             events = list(api_result.get("raw_events") or [])
             final_text = str((api_result.get("extra") or {}).get("final_text") or "")
@@ -1724,8 +1773,22 @@ def run_case(
             if detected_kind == "rust":
                 extra["control_actions"] = _extract_control_actions(detected_kind, events)
         p_stats = provider.get_session_stats(endpoint) if session is not None else {"external_requests": 0}
-        if case_id == "A4" and session is not None and session.cancel_event.is_set():
-            extra["cancel_triggered"] = True
+        if case_id == "A4" and detected_kind == "rust":
+            extra["cancel_triggered"] = any(
+                e.get("id") == "abort-1" and e.get("command") == "abort" and e.get("success") is True
+                and (e.get("data") or {}).get("aborted") is True for e in events
+            )
+            if session_file.is_file():
+                try:
+                    records = [json.loads(line) for line in session_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    jobs = [record["job"] for record in records if record.get("recordType") == "job"]
+                    if len(jobs) == 2:
+                        extra["native_cancelled_children"] = [
+                            job["id"] for job in jobs
+                            if job.get("state") == "cancelled" and job.get("completionDelivered") is False
+                        ]
+                except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                    extra["collector_crashed"] = True
 
         ev_record, predicates = build_evidence_record(
             case=case,
@@ -1794,17 +1857,5 @@ def run_case(
             },
             extra_secrets=[FIXTURE_API_KEY],
         )
-        trace_obj["trace_digest"] = _canon_digest(
-            {
-                "binary": trace_obj["binary"],
-                "case": trace_obj["case"],
-                "seed": trace_obj["seed"],
-                "status": trace_obj["status"],
-                "predicates": trace_obj["predicates"],
-                "events": trace_obj["events"],
-                "effects": trace_obj["effects"],
-                "file_diffs": trace_obj["file_diffs"],
-                "final_text": trace_obj["final_text"],
-            }
-        )
+        trace_obj["trace_digest"] = score.trace_digest(trace_obj)
         return trace_obj

@@ -4944,6 +4944,19 @@ async fn child_resume_and_cancel() {
     assert!(transition(JobState::Cancelled, JobState::Running).is_err());
     assert!(transition(JobState::Cancelled, JobState::Completed).is_err());
 
+    // A worker can sample its token before the root cancels and commit after it.
+    let jobs = rust_lightweight_agent::agent::jobs::JobManager::new("race".into());
+    let root = CancellationToken::new();
+    let child = root.child_token();
+    let job = jobs.create_queued("reader".into(), BTreeSet::new(), child.clone()).unwrap();
+    assert!(jobs.mark_running(&job.id));
+    let sampled = child.is_cancelled();
+    root.cancel();
+    jobs.finish_run(&job.id, Vec::new(), Some("late".into()), None, sampled);
+    let terminal = jobs.get(&job.id).unwrap();
+    assert_eq!(terminal.state, JobState::Cancelled);
+    assert!(terminal.result_summary.is_none());
+
     let tmp = TempDir::new("child-resume-cancel");
     let agent_dir = tmp.path.join("agent-home");
     let agents_dir = tmp.path.join("agents");
@@ -5162,8 +5175,8 @@ async fn child_resume_and_cancel() {
                             tr.store(true, Ordering::SeqCst);
                         }
                         td.notify_one();
-                        let chunk = json!({"choices":[{"delta":{"content":"waiting"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
-                        send_sse(socket, chunk).await;
+                        // Keep the parent active until the in-flight root request is cancelled.
+                        wg.notified().await;
                     }
                     return;
                 }
@@ -5313,7 +5326,14 @@ async fn child_resume_and_cancel() {
         .prompt("CANCEL_TWO_CHILDREN", &mut provider, None, root_cancel)
         .await;
     let _ = canceller.await;
-    harness.cancel_and_await_background_jobs().await;
+    // The turn itself must drain the workers and persist the result before returning.
+    let cancelled = harness.background_job_records().into_iter()
+        .filter(|job| job.state == JobState::Cancelled)
+        .collect::<Vec<_>>();
+    assert_eq!(cancelled.len(), 2);
+    assert_ne!(cancelled[0].id, cancelled[1].id);
+    assert!(cancelled.iter().all(|job| !job.completion_delivered && job.result_summary.is_none()));
+    assert_eq!(load_session(&session_path).unwrap().jobs, harness.background_job_records());
     assert!(third_spawn_rejected.load(Ordering::SeqCst), "3rd active background child must be rejected");
     let active_after_cancel = harness.active_background_job_count();
     let total_completions_after_cancel = harness

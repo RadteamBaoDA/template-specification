@@ -378,8 +378,9 @@ impl JobManager {
         let Some(entry) = table.jobs.get_mut(job_id) else {
             return;
         };
-        entry.cancel = None;
-        let is_cancelled = cancelled || entry.record.state == JobState::Cancelled;
+        // The root may have stopped between the worker's last poll and acquiring this lock.
+        let token_cancelled = entry.cancel.take().is_some_and(|token| token.is_cancelled());
+        let is_cancelled = cancelled || token_cancelled || entry.record.state == JobState::Cancelled;
         if is_cancelled {
             if entry.record.state.is_active() || entry.record.state == JobState::Interrupted {
                 let _ = transition(entry.record.state, JobState::Cancelled)

@@ -163,7 +163,27 @@ async fn approved_script_exact_bytes() {
     assert_eq!(fs::read(f.0.join("work/fixture.txt")).unwrap(), b"validated-42\n");
     assert_eq!(result["bytes"], 13);
     assert_eq!(result["format"], "txt");
-    assert!(result["sha256"].as_str().is_some());
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["validator"], "builtin_text_validator");
+    assert_eq!(result["path"], "fixture.txt");
+    assert_eq!(
+        result["sha256"],
+        "5b965f14b59b52ab6924266d9b76d31393e6886d637af15591d5fd3e66b7f9e2"
+    );
+
+    if let Some(path) = std::env::var_os("RLA_WORKER_RECEIPT") {
+        let receipt = json!({
+            "schema_version": 1,
+            "test": "skill_runtime::approved_script_exact_bytes",
+            "run_id": std::env::var("RLA_RUN_ID").unwrap(),
+            "candidate_sha256": std::env::var("RLA_CANDIDATE_SHA256").unwrap(),
+            "image": std::env::var("RLA_SKILL_IMAGE").unwrap(),
+            "script": "scripts/emit.py",
+            "output": result,
+        });
+        let file = fs::File::create_new(path).expect("receipt must have a fresh path");
+        serde_json::to_writer(file, &receipt).unwrap();
+    }
 }
 
 #[tokio::test]

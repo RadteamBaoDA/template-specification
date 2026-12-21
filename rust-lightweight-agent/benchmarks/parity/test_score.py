@@ -5,7 +5,8 @@ import tempfile
 import unittest
 
 from score import REQUIRED_RELEASE_GATES, SEEDS, load_cases, release_status, score
-from proof import seal_bundle, verify_bundle
+from proof import REVIEWED_BASELINE, protocol_digest, seal_bundle, verify_bundle
+from worker_receipt import expected_receipt
 
 PARITY_DIR = pathlib.Path(__file__).resolve().parent
 CASES_PATH = PARITY_DIR / "cases.json"
@@ -26,39 +27,75 @@ EXPECTED_CASE_IDS = [
 ]
 
 
-def _proof_fixture(kind: str) -> pathlib.Path:
-    root = pathlib.Path(tempfile.mkdtemp(prefix="parity-proof-"))
-    files = {
-        "tests.log": "suite=turn_loop\ntest alpha ... ok\n",
-        "worker.json": '{"status":"complete"}\n',
-        "isolation.json": json.dumps({"schema_version":1,"run_id":"run-1","mechanism":"isolated-vm","external_interfaces":[],"loopback_fixture_only":True,"route_probe":{"context":"evaluated_process","outcome":"blocked"},"request_limit":12,"tool_call_limit":24,"dispatched_after_limit":False,"successful_nonloopback_connections":0,"descendants_stopped_on_timeout":True}) + "\n",
-        "test-bin": "test executable bytes",
-        "trace.jsonl": '{"seq":1}\n',
-        "parallel.json": json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"parallel","k":2,"passed":True} for x in "abcde"]}) + "\n",
-        "sequential.json": json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"sequential","k":2,"passed":True} for x in "abcde"]}) + "\n",
+WORKER_IMAGE = "sha256:" + "b" * 64
+FAMILIES = ("professional", "legal", "office", "web", "code")
+
+
+def isolation_receipt(run_id):
+    return {
+        "schema_version": 1, "run_id": run_id, "mechanism": "isolated-vm",
+        "external_interfaces": [], "loopback_fixture_only": True,
+        "route_probe": {"context": "evaluated_process", "outcome": "blocked", "target": "198.51.100.1"},
+        "request_limit": 12, "tool_call_limit": 24, "actual_request_count": 3,
+        "actual_tool_call_count": 2, "dispatched_after_limit": False, "blocked_connection_attempts": 1,
+        "successful_nonloopback_connections": 0, "descendants_stopped_on_timeout": True,
     }
-    if kind == "swapped_mode":
-        files["parallel.json"] = json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"sequential","k":2,"passed":True} for x in "abcde"]}) + "\n"
+
+
+def proof_evidence(root, run_id, sha, suites):
+    python_tests = {"test_score.ScoreTests.test_reject_mixed_proof": "ok"}
+    inventory = {"revision": REVIEWED_BASELINE, "rust": {suite: list(tests) for suite, tests in suites.items()},
+                 "python": list(python_tests)}
+    for name, obj in {
+        "inventory.json": inventory, "isolation.json": isolation_receipt(run_id),
+        "worker-receipt.json": expected_receipt(run_id, sha, WORKER_IMAGE),
+    }.items():
+        (root / name).write_text(json.dumps(obj), encoding="utf-8")
+    (root / "python-tests.log").write_text(
+        "test_reject_mixed_proof (test_score.ScoreTests.test_reject_mixed_proof) ... ok\n", encoding="utf-8")
+    return {
+        "protocol_digest": protocol_digest(), "worker_image": WORKER_IMAGE,
+        "worker_receipts": ["worker-receipt.json"], "python_tests": python_tests, "test_inventory": inventory,
+    }
+
+
+def _proof_fixture(root, kind: str) -> pathlib.Path:
+    status = "FAILED" if kind == "real_regression" else "ok"
+    suites = {"turn_loop": {"alpha": status}}
+    evidence = proof_evidence(root, "run-1", "a" * 64, suites)
+    (root / "tests.log").write_text(
+        f"Running tests/turn_loop.rs (target/debug/deps/turn_loop-cafe.exe)\ntest alpha ... {status}\n", encoding="utf-8")
+    (root / "test-bin").write_bytes(b"test executable bytes")
+    (root / "trace.jsonl").write_text('{"seq":1}\n', encoding="utf-8")
+    for mode in ("parallel", "sequential"):
+        data = {
+            "seed": 713, "binary_sha256": "a" * 64,
+            "summary": {arm: {"passed": 5, "count": 5} for arm in ("baseline", "adaptive")},
+            "study": [{"family": x, "mode": "sequential" if kind == "swapped_mode" else mode, "k": 2}
+                      for x in FAMILIES],
+        }
+        (root / f"{mode}.json").write_text(json.dumps(data), encoding="utf-8")
     if kind == "missing_worker":
-        files.pop("worker.json")
-    for name, content in files.items():
-        (root / name).write_text(content, encoding="utf-8")
-    if kind == "stale_log":
-        files["tests.log"] = "suite=turn_loop\ntest alpha ... FAILED\n"
-        (root / "tests.log").write_text(files["tests.log"], encoding="utf-8")
-    suites = {"turn_loop": {"alpha": "FAILED" if kind == "real_regression" else "ok"}}
+        (root / "worker-receipt.json").unlink()
+    if kind == "invalid_worker":
+        (root / "worker-receipt.json").write_text('{"status":"complete"}', encoding="utf-8")
+    if kind == "wrong_protocol":
+        evidence["protocol_digest"] = "0" * 64
+    if kind == "incomplete_isolation":
+        (root / "isolation.json").write_text(json.dumps({"run_id": "run-1", "external_interfaces": [],
+                                                         "loopback_fixture_only": True}), encoding="utf-8")
     if kind == "missing_suite":
         suites = {}
+    if kind == "mixed_identity":
+        suites["turn_loop"] = {"other": "ok"}
     manifest = {
+        **evidence,
         "schema_version": 1,
         "run_id": "run-1",
         "candidate_sha256": "a" * 64,
         "source_revision": "good-commit",
-        "files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
+        "files": {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in root.iterdir()},
         "suites": suites,
-        "test_inventory": {"revision": "reviewed", "rust": {"turn_loop": ["alpha"]}, "python": ["test_score.ScoreTests.test_release_gates"]},
-        "python_tests": {"test_score.ScoreTests.test_release_gates": "ok", "test_score.ScoreTests.test_reject_mixed_proof": "ok"},
-        "worker_receipts": ["worker.json"] if "worker.json" in files else [],
         "test_executables": {"turn_loop": {"path": "test-bin", "sha256": hashlib.sha256((root / "test-bin").read_bytes()).hexdigest()}},
         "studies": {"parallel": "parallel.json", "sequential": "sequential.json"},
         "traces": ["trace.jsonl"],
@@ -121,6 +158,60 @@ def _set_case_status(
 
 
 class ScoreTests(unittest.TestCase):
+    def test_reviewed_archive_uses_repository_root(self) -> None:
+        import io
+        import tarfile
+        from unittest import mock
+        import proof
+
+        # No Git history or Cargo toolchain is required inside a fixture run.
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            source = b"import unittest\nclass Reviewed(unittest.TestCase):\n    def test_original(self): pass\n"
+            member = tarfile.TarInfo("rust-lightweight-agent/benchmarks/parity/test_original.py")
+            member.size = len(source)
+            tar.addfile(member, io.BytesIO(source))
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(proof, "SUITES", ()), \
+                mock.patch.object(proof.subprocess, "run") as git:
+            root = pathlib.Path(td)
+            git.return_value.stdout = archive.getvalue()
+            inventory = proof.freeze_reviewed_inventory(root / "rust-lightweight-agent", root, {})
+            self.assertEqual(git.call_args.kwargs["cwd"], root)
+            self.assertEqual(git.call_args.args[0][-2:], [REVIEWED_BASELINE, "rust-lightweight-agent"])
+            self.assertEqual(inventory["python"], ["test_original.Reviewed.test_original"])
+
+    def test_reviewed_identity_migrations_are_suite_specific(self) -> None:
+        from proof import missing_reviewed_tests
+
+        self.assertFalse(missing_reviewed_tests("business", ["one_budget_across_children"],
+                                                {"shared_budget_real_retry_race": "ok"}))
+        self.assertFalse(missing_reviewed_tests("mcp_parity", ["opencode_config_shape_parses"],
+                                                {"unsupported_mcp_config_envelope_is_rejected": "ok"}))
+        self.assertTrue(missing_reviewed_tests("business", ["one_budget_across_children"], {}))
+        self.assertTrue(missing_reviewed_tests("other", ["one_budget_across_children"],
+                                               {"shared_budget_real_retry_race": "ok"}))
+
+    def test_cargo_suite_headers_allow_package_build_directories(self) -> None:
+        from proof import _parse_rust_test_log
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "tests.log"
+            path.write_text(r"    Running tests\skill_runtime.rs (D:\build dir\debug\build\rla/492d\out\skill_runtime-492d.exe)"
+                            "\ntest approved_script_exact_bytes ... ok\n", encoding="utf-8")
+            self.assertEqual(_parse_rust_test_log(path), {"skill_runtime": {"approved_script_exact_bytes": "ok"}})
+
+    def test_verbose_python_ids_include_class_and_method(self) -> None:
+        from proof import _parse_python_test_log
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "python-tests.log"
+            path.write_text("test_x (test_run.First) ... ok\n"
+                            "test_x (test_run.Second.test_x) ... ok\n"
+                            "test_y (test_run.Second.test_y) ... diagnostic\nok\n", encoding="utf-8")
+            self.assertEqual(_parse_python_test_log(path), {
+                "test_run.First.test_x": "ok", "test_run.Second.test_x": "ok", "test_run.Second.test_y": "ok",
+            })
+
     def setUp(self) -> None:
         self.cases = load_cases(CASES_PATH)
 
@@ -343,15 +434,18 @@ class ScoreTests(unittest.TestCase):
         # Every artifact must be named and hashed by a single sealed run manifest.
         # These fixtures model stale/swapped inputs that loose build.json/tests.log
         # checks cannot distinguish.
-        for fixture in ("stale_log", "wrong_commit", "swapped_mode", "missing_worker", "changed_trace", "missing_suite"):
-            with self.subTest(fixture=fixture):
+        for fixture in ("stale_log", "wrong_commit", "swapped_mode", "missing_worker", "changed_trace", "missing_suite",
+                        "invalid_worker", "incomplete_isolation", "wrong_protocol", "mixed_identity"):
+            with self.subTest(fixture=fixture), tempfile.TemporaryDirectory() as td:
                 result = verify_bundle(
-                    _proof_fixture(fixture),
+                    _proof_fixture(pathlib.Path(td), fixture),
                     {"run_id": "run-1", "candidate_sha256": "a" * 64, "source_revision": "good-commit", "required_suites": ["turn_loop"], "require_worker_receipt": True},
                 )
                 self.assertEqual(result["status"], "INCOMPLETE")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         real_regression = verify_bundle(
-            _proof_fixture("real_regression"),
+            _proof_fixture(pathlib.Path(tmp.name), "real_regression"),
             {"run_id": "run-1", "candidate_sha256": "a" * 64, "source_revision": "good-commit", "required_suites": ["turn_loop"], "require_worker_receipt": True},
         )
         self.assertEqual(real_regression["status"], "FAIL")

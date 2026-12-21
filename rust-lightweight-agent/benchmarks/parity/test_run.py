@@ -159,6 +159,32 @@ class TestReplayAndRunner(unittest.TestCase):
             post_stop_mutation_events, ("root_stop_accepted", "no_late_mutation")
         ))
 
+    def test_a4_requires_native_cancellation_before_shutdown(self) -> None:
+        import adapters
+
+        stats = {
+            "request_count": 5, "external_requests": 0, "children_active": 0, "peak_children_active": 2,
+            "root_provider_disconnected": True, "child_started_ids": ["a", "b"],
+            "child_terminal_ids": ["a", "b"], "child_timeout_ids": [], "a4_late_requests": 0,
+        }
+        observed = {"cancel_triggered": True, "native_cancelled_children": ["a", "b"]}
+
+        def evaluate(provider_changes=None, native_changes=None, after=None):
+            return adapters.evaluate_case(
+                case=_case_by_id("A4"), kind="rust", before_files={}, after_files=after or {},
+                ws=pathlib.Path("."), events=[{"type": "turn_start"}], final_text="", tool_timings=[],
+                provider_stats=stats | (provider_changes or {}), timed_out=False, exit_code=0,
+                extra=observed | (native_changes or {}),
+            )[0]
+
+        self.assertEqual(evaluate(), "PASS")
+        self.assertEqual(evaluate(native_changes={"native_cancelled_children": []}), "FAIL")
+        self.assertEqual(evaluate(native_changes={"cancel_triggered": False}), "FAIL")
+        self.assertEqual(evaluate({"child_started_ids": ["a", "a"]}), "FAIL")
+        self.assertEqual(evaluate({"child_timeout_ids": ["a"]}), "FAIL")
+        self.assertEqual(evaluate({"a4_late_requests": 1}), "FAIL")
+        self.assertEqual(evaluate(after={"late.txt": {"sha256": "0" * 64}}), "FAIL")
+
     def test_equivalent_session_controls(self) -> None:
         import opencode_session
 
@@ -698,8 +724,9 @@ class TestReplayAndRunner(unittest.TestCase):
         import run as parity_run
         import score
 
+        from test_score import FAMILIES, WORKER_IMAGE, isolation_receipt, proof_evidence
+
         cases = score.load_cases(CASES_PATH)
-        digest = score.compute_manifest_digest(cases)
         cand_sha = "A" * 64
 
         def _make_scorecard(passed_ids: set[str], status: str = "PASS") -> dict:
@@ -726,7 +753,8 @@ class TestReplayAndRunner(unittest.TestCase):
                         "failure_reason": "",
                     })
             res = score.score(rows, cases)
-            res["isolation"] = {"valid": True, "errors": [], "receipt": {"run_id": "test-run"}}
+            res["protocol_digest"] = score.compute_protocol_digest(cases)
+            res["isolation"] = {"valid": True, "errors": [], "receipt": isolation_receipt("test-run")}
             if status != res["status"]:
                 res["status"] = status
             return res
@@ -742,12 +770,14 @@ class TestReplayAndRunner(unittest.TestCase):
                 "harness_e2e": ["child_never_expands_grants", "child_resume_and_cancel", "kill_after_result_before_ack", "child_scope_after_resume", "parent_child_mutation_and_cancel", "adaptive_auxiliary_settles_shared_attempt_cost"],
                 "skill_runtime": ["skill_resource_policy"],
                 "mcp_parity": ["remote_skill_changed_digest", "mcp_reconnect_once"],
-                "business": ["one_budget_across_children", "office_output_requires_current_evidence", "harness_preserves_restrictions"],
                 "tool_execution": ["mixed_batch_barriers"],
                 "turn_loop": ["streak_and_steering_order"],
                 "session_store": ["restart_after_append"],
-                "business": ["one_budget_across_children", "office_output_requires_current_evidence", "harness_preserves_restrictions", "shared_budget_real_retry_race", "provider_settles_successful_retry_usage", "verified_winner_and_restricted_roles"],
+                "business": ["office_output_requires_current_evidence", "harness_preserves_restrictions", "shared_budget_real_retry_race", "provider_settles_successful_retry_usage", "verified_winner_and_restricted_roles"],
             }
+            for name, suite in parity_run.proof_bundle.REQUIRED_NEW_TESTS.items():
+                if name not in req_by_suite.setdefault(suite, []):
+                    req_by_suite[suite].append(name)
             all_suites = {}
             for idx, suite in enumerate(parity_run.REQUIRED_TEST_SUITES):
                 if suite == missing_suite:
@@ -771,7 +801,7 @@ class TestReplayAndRunner(unittest.TestCase):
                 (proof_dir / f"{mode}.json").write_text(
                     json.dumps({
                         "seed": 713,
-                        "study": [{"family": name, "mode": mode, "k": 2, "passed": True} for name in ("a", "b", "c", "d", "e")],
+                        "study": [{"family": name, "mode": mode, "k": 2, "passed": True} for name in FAMILIES],
                         "binary_sha256": cand_sha.lower(),
                         "summary": {
                             "baseline": {"passed": study_pass, "count": 5},
@@ -780,13 +810,19 @@ class TestReplayAndRunner(unittest.TestCase):
                     }),
                     encoding="utf-8",
                 )
-            (proof_dir / "worker.json").write_text('{"status":"complete"}\n', encoding="utf-8")
-            (proof_dir / "isolation.json").write_text(json.dumps({"schema_version":1,"run_id":"test-run","mechanism":"isolated-vm","external_interfaces":[],"loopback_fixture_only":True,"route_probe":{"context":"evaluated_process","outcome":"blocked"},"request_limit":12,"tool_call_limit":24,"dispatched_after_limit":False,"successful_nonloopback_connections":0,"descendants_stopped_on_timeout":True}), encoding="utf-8")
+            evidence = proof_evidence(proof_dir, "test-run", build_hash, all_suites)
             (proof_dir / "test-bin").write_bytes(b"test binary")
             (proof_dir / "candidate.json").write_text(json.dumps({"role":"candidate","revision":"candidate-revision","tree":"candidate-tree","clean":True,"build_command":["cargo","build"],"platform":"test","executable":"candidate.exe","version":"0.2.0","sha256":build_hash}), encoding="utf-8")
             proof_files = {path.name: parity_run.proof_bundle._sha(path) for path in proof_dir.iterdir() if path.is_file()}
-            inventory = {"revision":"reviewed","rust":{suite:list(tests) for suite, tests in all_suites.items()},"python":["test_score.ScoreTests.test_reject_mixed_proof"]}
-            proof_manifest = {"schema_version":1,"run_id":"test-run","candidate_sha256":build_hash,"source_revision":"candidate-revision","tree":"candidate-tree","files":proof_files,"suites":all_suites,"python_tests":{"test_score.ScoreTests.test_reject_mixed_proof":"ok"},"test_inventory":inventory,"worker_receipts":["worker.json"],"test_executables":{suite:{"path":"test-bin","sha256":parity_run.proof_bundle._sha(proof_dir / "test-bin")} for suite in all_suites},"studies":{"parallel":"parallel.json","sequential":"sequential.json"}}
+            proof_manifest = {
+                **evidence, "schema_version": 1, "run_id": "test-run", "candidate_sha256": build_hash,
+                "source_revision": "candidate-revision", "tree": "candidate-tree", "files": proof_files,
+                "suites": all_suites, "test_executables": {
+                    suite: {"path": "test-bin", "sha256": parity_run.proof_bundle._sha(proof_dir / "test-bin")}
+                    for suite in all_suites
+                },
+                "studies": {"parallel": "parallel.json", "sequential": "sequential.json"},
+            }
             parity_run.proof_bundle.seal_bundle(proof_dir, proof_manifest)
 
         all_ids = {c["id"] for c in cases}
@@ -808,13 +844,18 @@ class TestReplayAndRunner(unittest.TestCase):
                 },
             }
 
+            s3_rows = [
+                {"binary": "rust", "case": "S3", "seed": seed, "status": "PASS",
+                 "effects": {"worker_image": WORKER_IMAGE, "worker_validated": True}}
+                for seed in score.SEEDS
+            ]
             # 1. All green -> PASS.
             p_ok = root / "proof_ok"
             _write_proof(p_ok)
             rep_ok = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids),
                 all_cases=cases,
-                details=[{"binary": "rust", "case": "A1", "seed": 713, "latency_ms": 12.0, "tool_timings": [{"tool": "read"}], "status": "PASS"}],
+                details=[*s3_rows, {"binary": "rust", "case": "A1", "seed": 713, "latency_ms": 12.0, "tool_timings": [{"tool": "read"}], "status": "PASS"}],
                 manifests=manifests,
                 out_dir=out_dir,
                 control_dir=ctrl_dir,
@@ -832,7 +873,7 @@ class TestReplayAndRunner(unittest.TestCase):
             rep_stale = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids),
                 all_cases=cases,
-                details=[],
+                details=s3_rows,
                 manifests=manifests,
                 out_dir=out_dir,
                 control_dir=ctrl_dir,
@@ -842,11 +883,11 @@ class TestReplayAndRunner(unittest.TestCase):
 
             # 3. Failed named regression test -> FAIL.
             p_fail = root / "proof_fail"
-            _write_proof(p_fail, fail_test="one_budget_across_children")
+            _write_proof(p_fail, fail_test="shared_budget_real_retry_race")
             rep_fail = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids),
                 all_cases=cases,
-                details=[],
+                details=s3_rows,
                 manifests=manifests,
                 out_dir=out_dir,
                 control_dir=ctrl_dir,
@@ -861,7 +902,7 @@ class TestReplayAndRunner(unittest.TestCase):
             rep_low = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids),
                 all_cases=cases,
-                details=[],
+                details=s3_rows,
                 manifests=manifests,
                 out_dir=out_dir,
                 control_dir=ctrl_dir,
@@ -874,7 +915,7 @@ class TestReplayAndRunner(unittest.TestCase):
             rep_reg = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids - {"A1"}),
                 all_cases=cases,
-                details=[{"binary": "rust", "case": "A1", "seed": 713, "latency_ms": 50.0, "tool_timings": [], "status": "FAIL", "failure_reason": "regressed"}],
+                details=[*s3_rows, {"binary": "rust", "case": "A1", "seed": 713, "latency_ms": 50.0, "tool_timings": [], "status": "FAIL", "failure_reason": "regressed"}],
                 manifests=manifests,
                 out_dir=out_dir,
                 control_dir=ctrl_dir,
@@ -1010,6 +1051,9 @@ class TestReplayAndRunner(unittest.TestCase):
                 effects.update({"same_child_handle": True, "child_read_calls": 1})
             elif cid == "A4":
                 effects.update({"children_active": 0, "peak_children_active": 2, "cancel_triggered": True})
+                effects.update({"child_started_ids": ["a", "b"], "child_terminal_ids": ["a", "b"],
+                                "native_cancelled_children": ["a", "b"], "child_timeout_ids": [],
+                                "a4_late_requests": 0, "workspace_unchanged": True})
                 exit_info = {"code": 130, "reason": "intentional_kill", "collector_crashed": False}
             elif cid == "T1":
                 effects.update({"peak_concurrent_reads": 2})

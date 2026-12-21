@@ -17,6 +17,14 @@ import subprocess
 import sys
 from typing import Any
 
+import score
+from isolation import verify_isolation
+from worker_receipt import pinned_image, verify_worker_receipt
+
+
+def protocol_digest() -> str:
+    return score.compute_protocol_digest(score.load_cases(pathlib.Path(__file__).with_name("cases.json")))
+
 
 def _sha(path: pathlib.Path) -> str:
     h = hashlib.sha256()
@@ -40,7 +48,15 @@ def seal_bundle(root: pathlib.Path, manifest: dict[str, Any]) -> pathlib.Path:
 
 def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
     """Verify one internally consistent evidence bundle against release inputs."""
+    try:
+        return _verify_bundle(root, expected)
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        return {"status": "INCOMPLETE", "reasons": [f"invalid proof evidence: {exc}"]}
+
+
+def _verify_bundle(root: pathlib.Path, expected: dict) -> dict:
     errors: list[str] = []
+    failures: list[str] = []
     try:
         manifest = json.loads((root / "proof.json").read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -49,6 +65,11 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
         return {"status": "INCOMPLETE", "reasons": ["unsupported proof manifest"]}
     if manifest.get("bundle_sha256") != _canonical_digest(manifest):
         errors.append("proof manifest seal mismatch")
+    if manifest.get("protocol_digest") != protocol_digest():
+        errors.append("protocol digest mismatch")
+    candidate_hash = str(manifest.get("candidate_sha256", "")).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", candidate_hash):
+        errors.append("invalid candidate SHA-256")
     for key in ("run_id", "candidate_sha256", "source_revision"):
         if expected.get(key) is not None:
             actual = manifest.get(key)
@@ -74,6 +95,13 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
             errors.append(f"missing artifact: {rel}")
         elif not isinstance(digest, str) or _sha(path) != digest:
             errors.append(f"artifact hash mismatch: {rel}")
+    required_files = {"tests.log", "python-tests.log", "isolation.json", "inventory.json"}
+    if expected.get("require_role_manifest"):
+        required_files.update({"build.json", "candidate.json"})
+    if not required_files.issubset(files):
+        errors.append(f"unbound proof files: {sorted(required_files - set(files))}")
+    if errors:
+        return {"status": "INCOMPLETE", "reasons": errors, "run_id": manifest.get("run_id")}
     executables = manifest.get("test_executables")
     if not isinstance(executables, dict) or not executables:
         errors.append("test executable hash inventory missing")
@@ -92,6 +120,9 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
                 errors.append(f"test executable hash mismatch: {suite}")
     if expected.get("require_role_manifest"):
         try:
+            build = json.loads((root / "build.json").read_text(encoding="utf-8-sig"))
+            if str(build.get("Hash", "")).lower() != candidate_hash:
+                errors.append("build SHA-256 mismatch")
             role = json.loads((root / "candidate.json").read_text(encoding="utf-8-sig"))
             required = {"role", "revision", "tree", "clean", "build_command", "platform", "executable", "version", "sha256"}
             if not required.issubset(role) or role.get("role") != "candidate" or role.get("clean") is not True:
@@ -107,49 +138,52 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
         errors.append("suite identity inventory missing")
         suites = {}
     for suite in expected.get("required_suites", []):
-        records = suites.get(suite)
-        if not isinstance(records, dict) or not records:
-            errors.append(f"required suite identity missing: {suite}")
-        elif any(status not in {"ok", "FAILED", "ignored"} for status in records.values()):
-            errors.append(f"invalid test status in suite: {suite}")
-    observed = {name: status for records in suites.values() if isinstance(records, dict) for name, status in records.items()}
+        if not suites.get(suite) or suite not in executables:
+            errors.append(f"missing suite or test executable: {suite}")
+    if _parse_rust_test_log(root / "tests.log") != suites:
+        errors.append("Rust test identities do not match tests.log")
+    python_tests = manifest.get("python_tests")
+    if not python_tests or _parse_python_test_log(root / "python-tests.log") != python_tests:
+        errors.append("Python test identities do not match python-tests.log")
+    for suite, results in {**suites, "python": python_tests}.items():
+        for name, status in results.items():
+            if status == "FAILED":
+                failures.append(f"failed test: {suite}::{name}")
+            elif status != "ok":
+                errors.append(f"skipped or invalid test: {suite}::{name}")
     for name in expected.get("required_test_names", []):
-        status = observed.get(name)
-        if status is None:
-            status = next((value for actual, value in observed.items() if actual.rsplit("::", 1)[-1] == name), None)
-        if status is None:
-            errors.append(f"required test identity missing: {name}")
-        elif status != "ok":
-            errors.append(f"required test failed or skipped: {name} ({status})")
+        suite = REQUIRED_NEW_TESTS[name]
+        if name not in suites.get(suite, {}):
+            errors.append(f"required test identity missing: {suite}::{name}")
     if expected.get("require_worker_receipt"):
         receipts = manifest.get("worker_receipts")
-        if not isinstance(receipts, list) or not receipts or any(x not in files for x in receipts):
+        image = manifest.get("worker_image")
+        if receipts != ["worker-receipt.json"] or "worker-receipt.json" not in files:
             errors.append("worker receipt missing or not hash-bound")
+        elif not pinned_image(image):
+            errors.append("missing or invalid worker image pin")
+        else:
+            errors.extend(verify_worker_receipt(root / "worker-receipt.json", manifest["run_id"], candidate_hash, image))
     inventory = manifest.get("test_inventory")
-    if not isinstance(inventory, dict) or not isinstance(inventory.get("rust"), dict) or not isinstance(inventory.get("python"), list):
-        errors.append("reviewed test identity inventory missing")
-    else:
-        for suite, names in inventory["rust"].items():
-            current = suites.get(suite)
-            if not isinstance(names, list) or not isinstance(current, dict) or not set(names).issubset(current):
-                errors.append(f"candidate omitted reviewed Rust identities: {suite}")
-        python_tests = manifest.get("python_tests")
-        if not isinstance(python_tests, dict):
-            errors.append("Python test identity results missing")
-        elif not set(inventory["python"]).issubset(python_tests):
-            # Accept stable method suffixes for unittest's shorter verbose format.
-            suffixes = {str(name).rsplit(".", 1)[-1] for name in python_tests}
-            if any(str(name).rsplit(".", 1)[-1] not in suffixes for name in inventory["python"]):
-                errors.append("candidate omitted reviewed Python identities")
-        if not any(str(name).rsplit(".", 1)[-1] == "test_reject_mixed_proof" and status == "ok" for name, status in python_tests.items()):
-            errors.append("required Python proof regression test missing or failed")
+    if inventory != json.loads((root / "inventory.json").read_text(encoding="utf-8-sig")):
+        errors.append("inventory mismatch")
+    if inventory.get("revision") != REVIEWED_BASELINE or set(inventory["rust"]) != set(suites):
+        errors.append("reviewed revision or suite set mismatch")
+    for suite, names in inventory["rust"].items():
+        if not names or len(set(names)) != len(names) or missing_reviewed_tests(suite, names, suites.get(suite, {})):
+            errors.append(f"candidate omitted reviewed Rust identities: {suite}")
+    baseline_python = inventory["python"]
+    if not baseline_python or len(set(baseline_python)) != len(baseline_python) or not set(baseline_python).issubset(python_tests):
+        errors.append("candidate omitted reviewed Python identities")
+    if "test_score.ScoreTests.test_reject_mixed_proof" not in python_tests:
+        errors.append("required Python proof regression test missing")
     studies = manifest.get("studies")
     if not isinstance(studies, dict) or set(studies) != {"parallel", "sequential"}:
         errors.append("both study modes are required")
     else:
         for mode, rel in studies.items():
             try:
-                if rel not in files:
+                if rel != f"{mode}.json" or rel not in files:
                     errors.append(f"study is not hash-bound: {mode}")
                     continue
                 data = json.loads((root / rel).read_text(encoding="utf-8-sig"))
@@ -158,10 +192,10 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
                     errors.append(f"study mode or k mismatch: {mode}")
                 if data.get("seed") != 713:
                     errors.append(f"study seed mismatch: {mode}")
-                if expected.get("candidate_sha256") and str(data.get("binary_sha256", "")).lower() != str(expected["candidate_sha256"]).lower():
+                if str(data.get("binary_sha256", "")).lower() != candidate_hash:
                     errors.append(f"study binary mismatch: {mode}")
                 tasks = [row.get("family") for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-                if len(tasks) != 5 or len(set(map(str, tasks))) != 5:
+                if len(rows) != 5 or set(tasks) != {"professional", "legal", "office", "web", "code"}:
                     errors.append(f"study task set incomplete: {mode}")
                 summary = data.get("summary")
                 if not isinstance(summary, dict):
@@ -172,34 +206,47 @@ def verify_bundle(root: pathlib.Path, expected: dict) -> dict:
                         if not isinstance(result, dict) or result.get("count") != 5:
                             errors.append(f"study arm incomplete: {mode}/{arm}")
                         elif result.get("passed") != 5:
-                            errors.append(f"study arm failed: {mode}/{arm}")
+                            failures.append(f"study arm failed: {mode}/{arm}")
             except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
                 errors.append(f"invalid study artifact: {mode}")
-    try:
-        isolation = json.loads((root / "isolation.json").read_text(encoding="utf-8-sig"))
-        if isolation.get("run_id") != manifest.get("run_id"):
-            errors.append("isolation receipt run_id mismatch")
-        if isolation.get("external_interfaces") != [] or isolation.get("loopback_fixture_only") is not True:
-            errors.append("isolation receipt does not bind loopback-only execution")
-    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
-        errors.append("isolation receipt missing or unreadable")
+    isolation = json.loads((root / "isolation.json").read_text(encoding="utf-8-sig"))
+    errors.extend(verify_isolation(isolation, manifest["run_id"]))
     if errors:
         return {"status": "INCOMPLETE", "reasons": errors, "run_id": manifest.get("run_id")}
-    failed = [f"{suite}::{name}" for suite, tests in suites.items() for name, status in tests.items() if status == "FAILED"]
-    return {"status": "FAIL" if failed else "PASS", "reasons": [f"failed test: {name}" for name in failed], "run_id": manifest.get("run_id"), "candidate_sha256": manifest.get("candidate_sha256"), "bundle_sha256": manifest["bundle_sha256"]}
+    return {"status": "FAIL" if failures else "PASS", "reasons": failures, "run_id": manifest["run_id"],
+            "candidate_sha256": candidate_hash, "bundle_sha256": manifest["bundle_sha256"],
+            "protocol_digest": manifest["protocol_digest"], "worker_image": manifest.get("worker_image")}
 
 
 SUITES = ("turn_loop", "tool_execution", "tool_loop_unit", "tool_parity", "code_tools", "harness_e2e", "mcp_parity", "skill_runtime", "skills_instructions", "business", "session_store", "provider_resilience", "achl_lifecycle")
 REVIEWED_BASELINE = "a10f2bd90fb3abfb27376c999f3fcea4249e9ce6cb61f24fa9bf0b2b5d234d1b"
-REQUIRED_NEW_TESTS = (
-    "kill_after_result_before_ack",
-    "child_scope_after_resume",
-    "parent_child_mutation_and_cancel",
-    "shared_budget_real_retry_race",
-    "provider_settles_successful_retry_usage",
-    "adaptive_auxiliary_settles_shared_attempt_cost",
-    "verified_winner_and_restricted_roles",
-)
+REQUIRED_NEW_TESTS = {
+    "kill_after_result_before_ack": "harness_e2e",
+    "child_scope_after_resume": "harness_e2e",
+    "parent_child_mutation_and_cancel": "harness_e2e",
+    "shared_budget_real_retry_race": "business",
+    "provider_settles_successful_retry_usage": "business",
+    "adaptive_auxiliary_settles_shared_attempt_cost": "harness_e2e",
+    "verified_winner_and_restricted_roles": "business",
+    "approved_script_exact_bytes": "skill_runtime",
+    "trusted_skill_discovery_from_cli": "mcp_parity",
+    "remote_runtime_invalidates_inflight_read": "mcp_parity",
+    "unsupported_mcp_config_envelope_is_rejected": "mcp_parity",
+    "stale_writer_and_turn_identity": "session_store",
+    "process_crash_after_append": "session_store",
+    "two_process_writers_preserve_each_acknowledged_record": "session_store",
+}
+
+# Only these reviewed IDs changed. The old config envelope was deliberately
+# retired, so its replacement must now prove rejection instead of acceptance.
+REVIEWED_REPLACEMENTS = {
+    ("business", "one_budget_across_children"): "shared_budget_real_retry_race",
+    ("mcp_parity", "opencode_config_shape_parses"): "unsupported_mcp_config_envelope_is_rejected",
+}
+
+
+def missing_reviewed_tests(suite: str, names: list[str], current: dict) -> set[str]:
+    return {name for name in names if REVIEWED_REPLACEMENTS.get((suite, name), name) not in current}
 
 
 def _run(command: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> dict:
@@ -212,12 +259,12 @@ def _run(command: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathli
 def freeze_reviewed_inventory(repo: pathlib.Path, out: pathlib.Path, env: dict[str, str]) -> dict:
     import io
     import tarfile
-    archive = subprocess.run(["git", "archive", "--format=tar", REVIEWED_BASELINE, "rust-lightweight-agent"], cwd=repo, capture_output=True, check=True).stdout
+    archive = subprocess.run(["git", "archive", "--format=tar", REVIEWED_BASELINE, repo.name], cwd=repo.parent, capture_output=True, check=True).stdout
     baseline = out / "reviewed-source"
     baseline.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
         tar.extractall(baseline, filter="data")
-    checkout = baseline / "rust-lightweight-agent"
+    checkout = baseline / repo.name
     target = out / "reviewed-target"
     review_env = dict(env, CARGO_TARGET_DIR=str(target))
     rust: dict[str, list[str]] = {}
@@ -257,16 +304,21 @@ def freeze_reviewed_inventory(repo: pathlib.Path, out: pathlib.Path, env: dict[s
     return {"revision": REVIEWED_BASELINE, "rust": rust, "python": sorted(python_ids)}
 
 
+RUST_SUITE_HEADER = re.compile(r"^\s*Running (?:.*[/\\])?tests[/\\](\w+)\.rs \((.+)\)\s*$")
+
+
 def _parse_rust_test_log(path: pathlib.Path) -> dict[str, dict[str, str]]:
     suites: dict[str, dict[str, str]] = {}
     current = None
     for line in path.read_text(encoding="utf-8-sig").splitlines():
-        header = re.search(r"Running .*?(?:deps[/\\]|tests[/\\])([A-Za-z0-9_]+)(?:-[0-9a-f]+(?:\.exe)?|\.rs)?\)?$", line)
+        header = RUST_SUITE_HEADER.match(line)
         if header:
             current = header.group(1)
-            suites.setdefault(current, {})
+            if current in suites:
+                raise RuntimeError(f"duplicate suite in output: {current}")
+            suites[current] = {}
             continue
-        test = re.match(r"\s*test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$", line)
+        test = re.match(r"\s*test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)(?:,.*)?\s*$", line)
         if current and test:
             name, status = test.groups()
             if name in suites[current]:
@@ -277,14 +329,22 @@ def _parse_rust_test_log(path: pathlib.Path) -> dict[str, dict[str, str]]:
 
 def _parse_python_test_log(path: pathlib.Path) -> dict[str, str]:
     tests: dict[str, str] = {}
-    pattern = re.compile(r"^\s*\S+(?:\s+\(([^)]+)\))?\s+\.\.\.\s+(ok|FAIL|skipped)(?:\s+.*)?$")
+    pattern = re.compile(r"^(\S+) \(([^)]+)\) \.\.\. (.*)$")
+    pending = None
     for line in path.read_text(encoding="utf-8-sig").splitlines():
-        match = pattern.match(line)
+        match = pattern.match(line.strip())
         if match:
-            identity = match.group(1) or line.split()[0]
-            if identity in tests:
-                raise RuntimeError(f"duplicate Python test identity: {identity}")
-            tests[identity] = "FAILED" if match.group(2) == "FAIL" else ("ignored" if match.group(2) == "skipped" else "ok")
+            method, qualified, line = match.groups()
+            if pending:
+                raise RuntimeError(f"missing Python result: {pending}")
+            pending = qualified if qualified.endswith("." + method) else f"{qualified}.{method}"
+        if pending and (line in ("ok", "FAIL", "ERROR") or line.startswith("skipped")):
+            if pending in tests:
+                raise RuntimeError(f"duplicate Python test identity: {pending}")
+            tests[pending] = "ignored" if line.startswith("skipped") else ("ok" if line == "ok" else "FAILED")
+            pending = None
+    if pending:
+        raise RuntimeError(f"missing Python result: {pending}")
     return tests
 
 
@@ -298,32 +358,24 @@ def capture(out: pathlib.Path, reviewed_manifest: pathlib.Path, isolation_path: 
     required_manifest_fields = {"role", "revision", "tree", "clean", "build_command", "platform", "executable", "version", "sha256"}
     if not isinstance(reviewed, dict) or not required_manifest_fields.issubset(reviewed):
         raise RuntimeError("reviewed role manifest is missing required provenance fields")
-    if not isinstance(reviewed.get("role"), str) or reviewed.get("clean") is not True:
+    if reviewed.get("role") != "reviewed" or reviewed.get("clean") is not True:
         raise RuntimeError("reviewed manifest must identify a clean Rust role")
     if str(reviewed.get("revision", "")).lower() != REVIEWED_BASELINE:
         raise RuntimeError("reviewed manifest revision does not match the frozen baseline")
     reviewed_binary = pathlib.Path(str(reviewed["executable"]))
     if not reviewed_binary.is_file() or _sha(reviewed_binary).lower() != str(reviewed["sha256"]).lower():
         raise RuntimeError("reviewed executable is missing or differs from its manifest SHA-256")
-    run_id = isolation.get("run_id")
+    run_id = isolation.get("run_id") if isinstance(isolation, dict) else None
     if not isinstance(run_id, str) or not run_id.strip():
         raise RuntimeError("isolation receipt must provide the run_id before capture")
-    probe = isolation.get("route_probe")
-    if (
-        isolation.get("schema_version") != 1
-        or isolation.get("mechanism") not in {"isolated-vm", "network-disabled-container"}
-        or isolation.get("external_interfaces") != []
-        or isolation.get("loopback_fixture_only") is not True
-        or not isinstance(probe, dict)
-        or probe.get("context") != "evaluated_process"
-        or probe.get("outcome") not in {"blocked", "refused"}
-        or isolation.get("request_limit") != 12
-        or isolation.get("tool_call_limit") != 24
-        or isolation.get("dispatched_after_limit") is not False
-        or isolation.get("successful_nonloopback_connections") != 0
-        or isolation.get("descendants_stopped_on_timeout") is not True
-    ):
-        raise RuntimeError("isolation receipt does not satisfy the release isolation contract")
+    isolation_errors = verify_isolation(isolation, run_id)
+    if isolation_errors:
+        raise RuntimeError(", ".join(isolation_errors))
+    worker_image = os.environ.get("RLA_SKILL_IMAGE", "")
+    if not pinned_image(worker_image):
+        raise RuntimeError("RLA_SKILL_IMAGE must be a pinned SHA-256")
+    digest = protocol_digest()
+    initial_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     dirty = subprocess.run(["git", "status", "--porcelain"], cwd=repo, text=True, capture_output=True, check=True).stdout
     if dirty.strip():
         raise RuntimeError("candidate source tree is not clean")
@@ -336,8 +388,14 @@ def capture(out: pathlib.Path, reviewed_manifest: pathlib.Path, isolation_path: 
     if build["exit_code"] or not binary.is_file():
         raise RuntimeError("candidate build failed or executable missing")
     binary_hash = _sha(binary)
+    receipt = out / "worker-receipt.json"
+    env.update(RLA_RUN_ID=run_id, RLA_CANDIDATE_SHA256=binary_hash, RLA_WORKER_RECEIPT=str(receipt))
     tests_cmd = ["cargo", "test", "--config", "profile.test.package.rust-lightweight-agent.debug=1", "--locked", "--all-features", *sum((["--test", suite] for suite in SUITES), []), "--no-fail-fast", "--", "--test-threads=4"]
     tests = _run(tests_cmd, repo, env, out / "tests.log")
+    receipt_errors = verify_worker_receipt(receipt, run_id, binary_hash, worker_image)
+    if receipt_errors:
+        raise RuntimeError(", ".join(receipt_errors))
+    del env["RLA_WORKER_RECEIPT"]
     pytests = _run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "benchmarks/parity", "-v"], repo, env, out / "python-tests.log")
     if tests["exit_code"] or pytests["exit_code"]:
         raise RuntimeError("regression suite failed")
@@ -356,15 +414,12 @@ def capture(out: pathlib.Path, reviewed_manifest: pathlib.Path, isolation_path: 
     actual_suites = _parse_rust_test_log(out / "tests.log")
     for suite, expected_names in inventory["rust"].items():
         actual_names = actual_suites.get(suite, {})
-        missing = set(expected_names) - set(actual_names)
+        missing = missing_reviewed_tests(suite, expected_names, actual_names)
         if missing:
             raise RuntimeError(f"candidate omitted reviewed identities in {suite}: {sorted(missing)}")
     inventory["candidate_rust"] = actual_suites
     actual_python = _parse_python_test_log(out / "python-tests.log")
-    # unittest output sometimes omits module-qualified IDs. In that format the
-    # method name still supplies a stable suffix for matching the frozen IDs.
-    python_names = set(actual_python)
-    missing_python = [name for name in inventory["python"] if name not in python_names and name.rsplit(".", 1)[-1] not in {n.rsplit(".", 1)[-1] for n in python_names}]
+    missing_python = sorted(set(inventory["python"]) - actual_python.keys())
     if missing_python:
         raise RuntimeError(f"candidate omitted reviewed Python identities: {missing_python}")
     inventory["candidate_python"] = actual_python
@@ -372,16 +427,11 @@ def capture(out: pathlib.Path, reviewed_manifest: pathlib.Path, isolation_path: 
     # Keep the original review manifest and exact command evidence with the bundle.
     (out / "reviewed.json").write_text(json.dumps(reviewed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (out / "isolation.json").write_text(json.dumps(isolation, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    worker_receipts = []
-    worker_source = os.environ.get("RLA_WORKER_RECEIPT")
-    if worker_source:
-        source = pathlib.Path(worker_source).resolve()
-        if not source.is_file():
-            raise RuntimeError("RLA_WORKER_RECEIPT does not point to a file")
-        destination = out / "worker-receipt.json"
-        destination.write_bytes(source.read_bytes())
-        worker_receipts.append(destination.name)
+    worker_receipts = [receipt.name]
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()
+    if (revision != initial_revision or protocol_digest() != digest
+            or subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip()):
+        raise RuntimeError("candidate source changed during capture")
     tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()
     version = subprocess.run([str(binary), "--version"], cwd=repo, env=env, text=True, capture_output=True)
     if version.returncode:
@@ -391,16 +441,24 @@ def capture(out: pathlib.Path, reviewed_manifest: pathlib.Path, isolation_path: 
     (out / "candidate.json").write_text(json.dumps(candidate_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     excluded = {"cargo-target", "reviewed-target", "reviewed-source"}
     files = {p.relative_to(out).as_posix(): _sha(p) for p in out.rglob("*") if p.is_file() and p.name != "proof.json" and p.relative_to(out).parts[0] not in excluded}
-    inputs = ("Cargo.lock", "benchmarks/parity/cases.json", "benchmarks/parity/proof.py", "benchmarks/parity/run.py", "benchmarks/parity/score.py", "benchmarks/adaptive/run.py", *(f"tests/{suite}.rs" for suite in SUITES))
-    input_hashes = {rel: _sha(repo / rel) for rel in inputs if (repo / rel).is_file()}
+    inputs = ("Cargo.lock", "Cargo.toml", "benchmarks/parity/cases.json", "benchmarks/adaptive/run.py",
+              *(f"tests/{suite}.rs" for suite in SUITES),
+              *(p.relative_to(repo).as_posix() for p in (repo / "benchmarks/parity").glob("*.py")))
+    input_hashes = {rel: _sha(repo / rel) for rel in inputs}
+    # Cargo may use debug/deps or a package-specific debug/build/.../out
+    # layout. Bind the exact executable it ran rather than guessing the path.
     test_executables = {}
-    for suite in SUITES:
-        candidates = sorted((target / "debug" / "deps").glob(f"{suite}-*"))
-        candidates = [p for p in candidates if p.is_file() and (p.suffix.lower() == ".exe" or os.access(p, os.X_OK))]
-        if len(candidates) != 1:
-            raise RuntimeError(f"expected one test executable for {suite}, found {len(candidates)}")
-        test_executables[suite] = {"path": candidates[0].relative_to(out).as_posix(), "sha256": _sha(candidates[0])}
-    manifest = {"schema_version": 1, "run_id": run_id, "candidate_sha256": binary_hash, "source_revision": revision, "tree": tree, "clean": True, "build_command": build_cmd, "compiler": {"rustc": subprocess.run(["rustc", "--version"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip(), "cargo": subprocess.run(["cargo", "--version"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()}, "platform": platform.platform(), "executable": str(binary), "version": version.stdout.strip(), "input_hashes": input_hashes, "test_executables": test_executables, "files": files, "suites": actual_suites, "python_tests": actual_python, "test_inventory": inventory, "worker_receipts": worker_receipts, "studies": studies, "study_runs": study_runs, "reviewed": reviewed, "stages": {"build": build, "tests": tests, "python": pytests}}
+    for line in (out / "tests.log").read_text(encoding="utf-8").splitlines():
+        header = RUST_SUITE_HEADER.match(line)
+        if header:
+            suite, raw_path = header.groups()
+            path = (repo / raw_path).resolve()
+            if not path.is_relative_to(target) or not path.is_file():
+                raise RuntimeError(f"test executable unavailable in isolated target: {suite}")
+            test_executables[suite] = {"path": path.relative_to(out).as_posix(), "sha256": _sha(path)}
+    if set(test_executables) != set(SUITES):
+        raise RuntimeError("incomplete Cargo executable inventory")
+    manifest = {"schema_version": 1, "protocol_digest": digest, "worker_image": worker_image, "run_id": run_id, "candidate_sha256": binary_hash, "source_revision": revision, "tree": tree, "clean": True, "build_command": build_cmd, "compiler": {"rustc": subprocess.run(["rustc", "--version"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip(), "cargo": subprocess.run(["cargo", "--version"], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()}, "platform": platform.platform(), "executable": str(binary), "version": version.stdout.strip(), "input_hashes": input_hashes, "test_executables": test_executables, "files": files, "suites": actual_suites, "python_tests": actual_python, "test_inventory": inventory, "worker_receipts": worker_receipts, "studies": studies, "study_runs": study_runs, "reviewed": reviewed, "stages": {"build": build, "tests": tests, "python": pytests}}
     seal_bundle(out, manifest)
     return verify_bundle(out, {"run_id": run_id, "candidate_sha256": binary_hash, "required_suites": list(SUITES), "required_test_names": list(REQUIRED_NEW_TESTS), "require_worker_receipt": True, "require_role_manifest": True})
 

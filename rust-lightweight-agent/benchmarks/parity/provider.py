@@ -228,6 +228,7 @@ class ReplaySession:
         self.child_terminal_ids: set[str] = set()
         self.child_timeout_ids: set[str] = set()
         self.root_provider_disconnected = False
+        self.root_waiting = threading.Event()
         self.a4_late_requests = 0
         self.call_id_to_target: dict[str, str] = {}
         self.s2_stage: str = ""
@@ -291,9 +292,13 @@ class ReplaySession:
     def _record_event(self, kind: str, **data: Any) -> None:
         self.events.append({"ts": time.monotonic(), "kind": kind, **data})
 
-    def trigger_cancel(self) -> None:
-        self.cancel_event.set()
-        self._record_event("cancel_triggered")
+    def trigger_cancel(self) -> bool:
+        with self.lock:
+            if not self.root_waiting.is_set() or self.children_active != 2 or len(self.child_started_ids) != 2:
+                return False
+            self.cancel_event.set()
+            self._record_event("cancel_triggered")
+            return True
 
     def mutate_remote_resource(self) -> None:
         with self.lock:
@@ -444,6 +449,7 @@ class ReplaySession:
                 del_args: dict[str, Any] = {"agent": available[0], "task": prompt}
                 if action == "delegate_async" and "background" in props:
                     del_args["background"] = True
+                    self.call_id_to_target[call_id] = target
                 elif action == "delegate_followup" and "job_id" in props and target in self.child_job_ids:
                     del_args["job_id"] = self.child_job_ids[target]
                 self.delegation_calls.append(
@@ -594,7 +600,7 @@ class ReplaySession:
             )
             if tools_map and not self.advertised_tools:
                 self.advertised_tools = sorted(tools_map.keys())
-            if self.case_id == "A4" and self.root_provider_disconnected:
+            if self.case_id == "A4" and self.cancel_event.is_set():
                 self.a4_late_requests += 1
 
         # 1. OpenCode v2 title generation request — answer immediately without advancing script.
@@ -723,14 +729,18 @@ class ReplaySession:
                 return True
 
         if self.case_id == "A4" and role == "parent" and connection is not None:
-            with self.lock:
-                both_children_live = self.child_1_started.is_set() and self.child_2_started.is_set()
-            if both_children_live:
+            # The parent often asks for its next turn before both workers reach the fixture.
+            if len(self.child_started_ids) == 2 and not self.cancel_event.is_set():
                 # Keep root execution active until a native stop closes this upstream call.
                 deadline = time.monotonic() + 8.0
+                for started in (self.child_1_started, self.child_2_started):
+                    if not started.wait(max(0.0, deadline - time.monotonic())):
+                        return (499, {}, {"kind": "error", "error": {"message": "child did not start"}})
+                self.root_waiting.set()
                 while time.monotonic() < deadline and not client_disconnected():
                     time.sleep(0.01)
-                if client_disconnected():
+                self.root_waiting.clear()
+                if self.cancel_event.is_set() and client_disconnected():
                     with self.lock:
                         self.root_provider_disconnected = True
                         self._record_event("a4_root_request_disconnected")
@@ -854,7 +864,8 @@ class ReplaySession:
             finally:
                 with self.lock:
                     self.children_active = max(0, self.children_active - 1)
-                    if cancelled and child_id:
+                    child_id = child_id or self.child_job_ids.get(role) or self.child_session_ids.get(role)
+                    if cancelled and child_id and self.cancel_event.is_set():
                         self.child_terminal_ids.add(child_id)
                     elif child_id:
                         self.child_timeout_ids.add(child_id)

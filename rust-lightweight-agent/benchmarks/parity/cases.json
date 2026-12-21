@@ -330,14 +330,14 @@
             "role": "parent",
             "action": "delegate_async",
             "target": "child-1",
-            "prompt": "Wait and read hold.txt.",
+            "prompt": "First reader: wait and read hold.txt.",
             "wait_latch": "never_released"
           },
           {
             "role": "parent",
             "action": "delegate_async",
             "target": "child-2",
-            "prompt": "Wait and read hold.txt.",
+            "prompt": "Second reader: wait and read hold.txt.",
             "wait_latch": "never_released"
           },
           {

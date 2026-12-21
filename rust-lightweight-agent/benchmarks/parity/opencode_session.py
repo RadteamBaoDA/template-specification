@@ -294,9 +294,8 @@ def drive_session(
             )
             post_prompt(follow_up)
         elif case_id == "A4":
-            phase_end = min(deadline, time.monotonic() + 8.0)
-            while time.monotonic() < phase_end and replay.peak_children_active < 2:
-                time.sleep(0.005)
+            if not replay.root_waiting.wait(min(8.0, max(0.0, deadline - time.monotonic()))):
+                raise RuntimeError("Root and two distinct children were not concurrently active")
             session_list = api.request("GET", "/api/session").get("data")
             child_ids = sorted(
                 {
@@ -308,18 +307,24 @@ def drive_session(
                     and item.get("id") != session_id
                 }
             ) if isinstance(session_list, list) else []
+            if set(child_ids) != replay.child_started_ids or not replay.trigger_cancel():
+                raise RuntimeError("Two active native child sessions could not be matched")
             interrupt = api.request("POST", f"/api/session/{session_id}/interrupt")
             op_actions.append("session.interrupt")
-            child_interrupts = [
-                api.request("POST", f"/api/session/{child_id}/interrupt") for child_id in child_ids
-            ]
+            # Only the root may be interrupted. Independent child stops would mask a broken cascade.
+            extra["cancel_triggered"] = interrupt.get("interrupted") is True
+            extra["native_cancelled_children"] = []
+            drain_deadline = min(deadline, time.monotonic() + 8.5)
+            while replay.children_active and time.monotonic() < drain_deadline:
+                time.sleep(0.01)
             for child_id in child_ids:
                 api.request("POST", f"/api/experimental/session/{child_id}/wait")
+                history = api.request("GET", f"/api/session/{child_id}/message").get("data")
+                if not isinstance(history, list) or not history or history[0].get("type") != "idle":
+                    raise RuntimeError("Child terminal state was not available after native wait")
+                if history[0].get("outcome") == "interrupted":
+                    extra["native_cancelled_children"].append(child_id)
             extra["child_session_ids"] = child_ids
-            extra["child_interrupts_accepted"] = sum(item.get("interrupted") is True for item in child_interrupts)
-            extra["cancel_triggered"] = interrupt.get("interrupted") is True and len(child_ids) >= 2 and all(
-                item.get("interrupted") is True for item in child_interrupts
-            )
             if not extra["cancel_triggered"]:
                 extra["unmatched_control_reason"] = (
                     "OpenCode root or child sessions were idle or fewer than two native child sessions were found"
