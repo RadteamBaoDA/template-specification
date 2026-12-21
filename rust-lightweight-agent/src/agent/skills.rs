@@ -350,7 +350,7 @@ pub fn load_skills(
         }
 
         // Add provider roots last so existing agent and Claude precedence stays stable.
-        for provider in [".claude", ".codex", ".opencode"] {
+        for provider in [".claude", ".codex"] {
             let user_root = user_home_dir().map(|h| h.join(provider).join("skills"));
             for dir in collect_ancestor_dirs(cwd) {
                 let root = dir.join(provider).join("skills");

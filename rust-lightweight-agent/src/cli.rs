@@ -1685,6 +1685,9 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
             return Err("--background-agents cannot be used with --client-wrapper".into());
         }
     }
+    if !common.harness.trusted_skill_servers.is_empty() && !client_wrapper.is_empty() {
+        return Err("--trusted-skill-server cannot be used with --client-wrapper".into());
+    }
     let provider = build_provider_config(&common)?;
     Ok(Command::WssServe {
         listen,

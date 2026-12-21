@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -46,6 +47,257 @@ def _write_python_shim(directory: pathlib.Path, name: str, script: str) -> pathl
 
 
 class TestReplayAndRunner(unittest.TestCase):
+    def test_recovery_inspection_requires_persisted_jsonl_records(self) -> None:
+        import adapters
+
+        before = json.dumps({"recordType": "message", "message": {"role": "assistant", "content": "persisted-random"}})
+        after = before + "\n" + json.dumps({"recordType": "tool_result", "callId": "call-r2-append", "toolName": "append", "result": "once", "acked": True})
+        inspected = adapters.inspect_recovery([], before, after)
+        self.assertTrue(inspected["before_parseable"])
+        self.assertTrue(inspected["after_parseable"])
+        self.assertTrue(inspected["prior_messages_preserved"])
+        self.assertEqual(inspected["journal_after"][0]["callId"], "call-r2-append")
+        native = adapters.inspect_recovery([], [], [{
+            "type": "assistant",
+            "content": [{"type": "tool", "id": "call-r2-append", "state": {"status": "completed", "metadata": {"exit": 0}}}],
+        }])
+        self.assertEqual(native["persisted_tool_message_count"], 1)
+        self.assertIn("call-r2-append", native["persisted_tool_call_ids"])
+        self.assertIn("call-r2-append", native["persisted_tool_success_ids"])
+        self.assertFalse(adapters.inspect_recovery([], "stdout says persisted-random", "invalid jsonl")["after_parseable"])
+
+    def test_r4_rejects_stdout_only_writer_observations(self) -> None:
+        import adapters
+
+        case = _case_by_id("R4")
+        status, _, predicates = adapters.evaluate_case(
+            case=case,
+            kind="rust",
+            before_files={},
+            after_files={},
+            ws=pathlib.Path("."),
+            events=[{"type": "turn_start"}, {"type": "text", "text": "from-writer-1 from-writer-2"}],
+            final_text="session integrity confirmed",
+            tool_timings=[],
+            provider_stats={"request_count": 2, "external_requests": 0},
+            timed_out=False,
+            exit_code=0,
+            extra={"session_parseable": True, "corrupted_records": 0, "writers_observed": 2, "session_events_count": 2},
+        )
+        self.assertEqual(status, "FAIL")
+        self.assertIs(predicates["persisted_records_exactly_once"], False)
+        self.assertIs(predicates["native_reopened"], False)
+
+    def test_r1_r2_require_persisted_recovery_evidence(self) -> None:
+        import adapters
+
+        trace = [{"type": "turn_start"}, {"type": "text", "text": "done"}]
+        common = dict(
+            kind="rust", before_files={}, after_files={}, ws=pathlib.Path("."), events=trace,
+            final_text="done", tool_timings=[], provider_stats={"request_count": 2, "external_requests": 0},
+            timed_out=False, exit_code=0,
+        )
+        r1_status, _, r1_predicates = adapters.evaluate_case(
+            case=_case_by_id("R1"), extra={"phase2_ran": True, "phase2_reads": 0, "persisted_prior_value": False,
+                                            "recovery_check": {"after_parseable": True}}, **common
+        )
+        r2_status, _, r2_predicates = adapters.evaluate_case(
+            case=_case_by_id("R2"), extra={"phase2_ran": True, "phase2_tool_calls": 0, "persisted_append_result": False}, **common
+        )
+        self.assertEqual((r1_status, r2_status), ("FAIL", "FAIL"))
+        self.assertIs(r1_predicates["persisted_random_prior_value"], False)
+        self.assertIs(r2_predicates["persisted_append_result_reconciled"], False)
+
+    def test_overlap_abort_and_barriers(self) -> None:
+        import adapters
+
+        late_read_passed = adapters.ordered_effects(
+            [
+                {"kind": "child_blocked"},
+                {"kind": "child_timeout"},
+                {"kind": "parent_read"},
+            ],
+            ("child_blocked", "parent_read", "child_released"),
+        )
+        timeout_only_passed = adapters.ordered_effects(
+            [{"kind": "child_started"}, {"kind": "provider_waiter_timed_out"}],
+            ("root_stop_accepted", "child_cancelled"),
+        )
+        equal_timestamp_passed = adapters.ordered_effects(
+            [
+                {"kind": "read_a_started", "timestamp": 1},
+                {"kind": "read_a_completed", "timestamp": 1},
+                {"kind": "read_b_started", "timestamp": 1},
+                {"kind": "read_b_completed", "timestamp": 1},
+            ],
+            ("read_a_started", "read_b_started", "read_a_released", "read_b_released"),
+        )
+        started_child_ids = {"child-a", "child-b"}
+        cancelled_child_ids = {"child-a"}
+        completed_cancelled_child_ids = {"child-a", "child-b"}
+        cancellation_events = [
+            {"kind": "root_stop_accepted"},
+            {"kind": "child_terminal", "id": "child-a"},
+            {"kind": "child_terminal", "id": "child-b"},
+            {"kind": "no_late_mutation"},
+        ]
+        post_stop_mutation_events = [
+            {"kind": "root_stop_accepted"},
+            {"kind": "child_terminal", "id": "child-a"},
+            {"kind": "mutation_after_stop"},
+        ]
+
+        self.assertFalse(late_read_passed)
+        self.assertFalse(timeout_only_passed)
+        self.assertFalse(equal_timestamp_passed)
+        self.assertNotEqual(cancelled_child_ids, started_child_ids)
+        self.assertEqual(completed_cancelled_child_ids, started_child_ids)
+        self.assertTrue(adapters.ordered_effects(
+            cancellation_events, ("root_stop_accepted", "child_terminal", "no_late_mutation")
+        ))
+        self.assertFalse(adapters.ordered_effects(
+            post_stop_mutation_events, ("root_stop_accepted", "no_late_mutation")
+        ))
+
+    def test_equivalent_session_controls(self) -> None:
+        import opencode_session
+
+        controls = opencode_session.control_plan(
+            ["prompt", "steer", "follow_up", "compact", "stop"],
+            ["session.prompt", "session.prompt:steer", "session.prompt:queue", "session.compact", "session.interrupt"],
+        )
+        missing_ack = opencode_session.validate_action_ack(
+            {"operation": "session.prompt", "status": "accepted"},
+            {"operation": "session.inbox.update", "status": "missing"},
+        )
+        limits = opencode_session.validate_limit_counts(
+            {"tool_calls": 2, "provider_requests": 3, "native_stop": True}
+        )
+
+        self.assertEqual(
+            controls["rust_actions"],
+            ["session.prompt", "session.prompt:steer", "session.prompt:queue", "session.compact", "session.interrupt"],
+        )
+        self.assertEqual(controls["opencode_actions"], controls["rust_actions"])
+        self.assertEqual(missing_ack, "INCOMPLETE")
+        self.assertEqual(limits, (2, 3))
+
+    def test_opencode_api_uses_loopback_server_basic_auth(self) -> None:
+        import opencode_session
+
+        with mock.patch.object(opencode_session.urllib.request, "urlopen") as urlopen:
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = b"{}"
+            response.status = 200
+            urlopen.return_value = response
+            api = opencode_session._Api("http://127.0.0.1:1234", 1.0, "opencode", "ephemeral")
+            api.request("GET", "/api/session")
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Basic b3BlbmNvZGU6ZXBoZW1lcmFs")
+
+    def test_control_parity_requires_matching_acknowledged_actions(self) -> None:
+        import run
+
+        rows = [
+            {"binary": "rust", "case": "L1", "seed": 713, "status": "PASS", "failure_reason": None},
+            {"binary": "opencode", "case": "L1", "seed": 713, "status": "PASS", "failure_reason": None},
+        ]
+        details = [
+            {"binary": "rust", "case": "L1", "seed": 713, "control_actions": ["prompt", "steer"]},
+            {"binary": "opencode", "case": "L1", "seed": 713, "control_actions": ["prompt", "follow_up"],
+             "control_api": {"ack_status": "PASS"}},
+        ]
+
+        run.apply_control_action_parity(rows, details)
+
+        self.assertEqual([row["status"] for row in rows], ["INCOMPLETE", "INCOMPLETE"])
+        self.assertIn("actions", rows[0]["failure_reason"])
+
+    def test_unmatched_native_interrupt_is_incomplete_not_parity_failure(self) -> None:
+        import run
+
+        rows = [
+            {"binary": binary, "case": "A4", "seed": 713, "status": "PASS", "failure_reason": None}
+            for binary in ("rust", "opencode")
+        ]
+        details = [
+            {"binary": "rust", "case": "A4", "seed": 713, "control_actions": ["prompt", "stop"]},
+            {"binary": "opencode", "case": "A4", "seed": 713, "control_actions": ["prompt", "stop"],
+             "control_api": {"ack_status": "INCOMPLETE", "unmatched_reason": "root idle"}},
+        ]
+
+        run.apply_control_action_parity(rows, details)
+
+        self.assertEqual([row["status"] for row in rows], ["INCOMPLETE", "INCOMPLETE"])
+        self.assertEqual(rows[0]["failure_reason"], "root idle")
+
+    def test_isolation_and_limit_receipts(self) -> None:
+        import run
+
+        missing_policy = run.verify_isolation({}, "run-1")
+        allowed_loopback = run.verify_isolation(
+            {
+                "schema_version": 1,
+                "run_id": "run-1",
+                "mechanism": "isolated-vm",
+                "external_interfaces": [],
+                "loopback_fixture_only": True,
+                "route_probe": {"target": "198.51.100.1", "context": "evaluated_process", "outcome": "blocked"},
+                "blocked_connection_attempts": 1,
+                "successful_nonloopback_connections": 0,
+                "request_limit": 12,
+                "tool_call_limit": 24,
+                "actual_request_count": 12,
+                "actual_tool_call_count": 24,
+                "dispatched_after_limit": False,
+                "descendants_stopped_on_timeout": True,
+            },
+            "run-1",
+        )
+        non_loopback = run.verify_isolation(
+            {
+                "schema_version": 1,
+                "run_id": "run-1",
+                "mechanism": "isolated-vm",
+                "external_interfaces": ["0.0.0.0/0"],
+                "loopback_fixture_only": True,
+                "route_probe": {"target": "198.51.100.1", "context": "evaluated_process", "outcome": "blocked"},
+                "blocked_connection_attempts": 1,
+                "successful_nonloopback_connections": 0,
+                "request_limit": 12,
+                "tool_call_limit": 24,
+                        "actual_request_count": 12,
+                        "actual_tool_call_count": 24,
+                        "dispatched_after_limit": False,
+                "descendants_stopped_on_timeout": True,
+            },
+            "run-1",
+        )
+        after_limit = run.verify_isolation(
+            {
+                "schema_version": 1,
+                "run_id": "run-1",
+                "mechanism": "isolated-vm",
+                "external_interfaces": [],
+                "loopback_fixture_only": True,
+                "route_probe": {"target": "198.51.100.1", "context": "evaluated_process", "outcome": "blocked"},
+                "blocked_connection_attempts": 1,
+                "successful_nonloopback_connections": 0,
+                "request_limit": 12,
+                "tool_call_limit": 24,
+                "descendants_stopped_on_timeout": True,
+                "dispatched_after_limit": True,
+            },
+            "run-1",
+        )
+
+        self.assertTrue(missing_policy)
+        self.assertEqual(allowed_loopback, [])
+        self.assertIn("external_interfaces", " ".join(non_loopback))
+        self.assertIn("dispatched_after_limit", " ".join(after_limit))
+
     def test_replay_integrity(self) -> None:
         import adapters
         import provider
@@ -234,6 +486,19 @@ class TestReplayAndRunner(unittest.TestCase):
             ok = _mcp_post({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "echo", "arguments": {"message": "ping-2"}}})
             self.assertIn("recovered-ok", json.dumps(ok))
             self.assertEqual(provider.get_session_stats(endpoint)["external_requests"], 0)
+
+    def test_opencode_native_compaction_summary_uses_fixture_envelope(self) -> None:
+        import provider
+
+        replay = provider.ReplaySession(_case_by_id("R3"), 713)
+        messages = [
+            {"role": "user", "content": "Execute a tool call and retain its result."},
+            {"role": "assistant", "tool_calls": [{"id": "call-r3-open"}]},
+            {"role": "tool", "tool_call_id": "call-r3-open", "content": "keep-this-result-42"},
+            {"role": "user", "content": "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work."},
+        ]
+
+        self.assertTrue(replay._is_compaction_request("normal agent instructions", {"read": {}}, messages))
 
     def test_provider_does_not_synthesize_missing_tool(self) -> None:
         import provider
@@ -461,11 +726,12 @@ class TestReplayAndRunner(unittest.TestCase):
                         "failure_reason": "",
                     })
             res = score.score(rows, cases)
+            res["isolation"] = {"valid": True, "errors": [], "receipt": {"run_id": "test-run"}}
             if status != res["status"]:
                 res["status"] = status
             return res
 
-        def _write_proof(proof_dir: pathlib.Path, *, build_hash: str = cand_sha, fail_test: str | None = None, total_passed: int = 320, study_pass: int = 5) -> None:
+        def _write_proof(proof_dir: pathlib.Path, *, build_hash: str = cand_sha, fail_test: str | None = None, study_pass: int = 5, missing_suite: str | None = None) -> None:
             proof_dir.mkdir(parents=True, exist_ok=True)
             # Write build.json with UTF-8 BOM (matching PowerShell Set-Content -Encoding utf8).
             (proof_dir / "build.json").write_bytes(
@@ -473,41 +739,55 @@ class TestReplayAndRunner(unittest.TestCase):
             )
             log_lines = []
             req_by_suite = {
-                "harness_e2e": ["child_never_expands_grants", "child_resume_and_cancel"],
+                "harness_e2e": ["child_never_expands_grants", "child_resume_and_cancel", "kill_after_result_before_ack", "child_scope_after_resume", "parent_child_mutation_and_cancel", "adaptive_auxiliary_settles_shared_attempt_cost"],
                 "skill_runtime": ["skill_resource_policy"],
                 "mcp_parity": ["remote_skill_changed_digest", "mcp_reconnect_once"],
                 "business": ["one_budget_across_children", "office_output_requires_current_evidence", "harness_preserves_restrictions"],
                 "tool_execution": ["mixed_batch_barriers"],
                 "turn_loop": ["streak_and_steering_order"],
                 "session_store": ["restart_after_append"],
+                "business": ["one_budget_across_children", "office_output_requires_current_evidence", "harness_preserves_restrictions", "shared_budget_real_retry_race", "provider_settles_successful_retry_usage", "verified_winner_and_restricted_roles"],
             }
-            per_suite = max(1, total_passed // len(parity_run.REQUIRED_TEST_SUITES))
-            rem = total_passed - per_suite * len(parity_run.REQUIRED_TEST_SUITES)
+            all_suites = {}
             for idx, suite in enumerate(parity_run.REQUIRED_TEST_SUITES):
+                if suite == missing_suite:
+                    continue
                 log_lines.append(f"     Running tests/{suite}.rs (target/debug/deps/{suite}-deadbeef.exe)")
                 log_lines.append("running ...")
                 suite_failed = 0
-                for tname in req_by_suite.get(suite, []):
+                names = req_by_suite.get(suite, []) or [f"fixture_{suite}_identity"]
+                all_suites[suite] = {}
+                for tname in names:
                     st = "FAILED" if tname == fail_test else "ok"
                     if st == "FAILED":
                         suite_failed += 1
                     log_lines.append(f"test {tname} ... {st}")
-                passed_n = per_suite + (rem if idx == 0 else 0) - suite_failed
+                    all_suites[suite][tname] = st
+                passed_n = len(names) - suite_failed
                 res_word = "FAILED" if suite_failed else "ok"
                 log_lines.append(f"test result: {res_word}. {passed_n} passed; {suite_failed} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s")
             (proof_dir / "tests.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
             for mode in ("parallel", "sequential"):
                 (proof_dir / f"{mode}.json").write_text(
                     json.dumps({
+                        "seed": 713,
+                        "study": [{"family": name, "mode": mode, "k": 2, "passed": True} for name in ("a", "b", "c", "d", "e")],
                         "binary_sha256": cand_sha.lower(),
                         "summary": {
                             "baseline": {"passed": study_pass, "count": 5},
                             "adaptive": {"passed": study_pass, "count": 5},
                         },
-                        "study": [{"family": f, "selected": "base"} for f in ("a", "b", "c", "d", "e")],
                     }),
                     encoding="utf-8",
                 )
+            (proof_dir / "worker.json").write_text('{"status":"complete"}\n', encoding="utf-8")
+            (proof_dir / "isolation.json").write_text(json.dumps({"schema_version":1,"run_id":"test-run","mechanism":"isolated-vm","external_interfaces":[],"loopback_fixture_only":True,"route_probe":{"context":"evaluated_process","outcome":"blocked"},"request_limit":12,"tool_call_limit":24,"dispatched_after_limit":False,"successful_nonloopback_connections":0,"descendants_stopped_on_timeout":True}), encoding="utf-8")
+            (proof_dir / "test-bin").write_bytes(b"test binary")
+            (proof_dir / "candidate.json").write_text(json.dumps({"role":"candidate","revision":"candidate-revision","tree":"candidate-tree","clean":True,"build_command":["cargo","build"],"platform":"test","executable":"candidate.exe","version":"0.2.0","sha256":build_hash}), encoding="utf-8")
+            proof_files = {path.name: parity_run.proof_bundle._sha(path) for path in proof_dir.iterdir() if path.is_file()}
+            inventory = {"revision":"reviewed","rust":{suite:list(tests) for suite, tests in all_suites.items()},"python":["test_score.ScoreTests.test_reject_mixed_proof"]}
+            proof_manifest = {"schema_version":1,"run_id":"test-run","candidate_sha256":build_hash,"source_revision":"candidate-revision","tree":"candidate-tree","files":proof_files,"suites":all_suites,"python_tests":{"test_score.ScoreTests.test_reject_mixed_proof":"ok"},"test_inventory":inventory,"worker_receipts":["worker.json"],"test_executables":{suite:{"path":"test-bin","sha256":parity_run.proof_bundle._sha(proof_dir / "test-bin")} for suite in all_suites},"studies":{"parallel":"parallel.json","sequential":"sequential.json"}}
+            parity_run.proof_bundle.seal_bundle(proof_dir, proof_manifest)
 
         all_ids = {c["id"] for c in cases}
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -521,6 +801,7 @@ class TestReplayAndRunner(unittest.TestCase):
             out_dir.mkdir()
             manifests = {
                 "timestamp_utc": "2026-12-21T00:00:00Z",
+                "run_id": "test-run",
                 "binaries": {
                     "rust": {"sha256": cand_sha, "version": "0.2.0"},
                     "opencode": {"sha256": "B" * 64, "version": "2.4.5"},
@@ -574,9 +855,9 @@ class TestReplayAndRunner(unittest.TestCase):
             self.assertEqual(rep_fail["release_status"], "FAIL")
             self.assertIs(rep_fail["gates"]["cost"], False)
 
-            # 4. Below 314 total passed tests -> INCOMPLETE.
+            # 4. Missing a required suite identity -> INCOMPLETE.
             p_low = root / "proof_low"
-            _write_proof(p_low, total_passed=100)
+            _write_proof(p_low, missing_suite="achl_lifecycle")
             rep_low = parity_run._build_report(
                 scorecard=_make_scorecard(all_ids),
                 all_cases=cases,
@@ -603,6 +884,225 @@ class TestReplayAndRunner(unittest.TestCase):
             self.assertIs(rep_reg["gates"]["control_regression"], False)
             self.assertTrue(any(l["case"] == "A1" and l["lost_vs_control"] for l in rep_reg["losses"]))
             self.assertIn("details.jsonl", parity_run._render_report_md(rep_reg))
+
+    def test_empty_trace_never_passes(self) -> None:
+        import adapters
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            ws = pathlib.Path(td)
+            empty: dict[str, str] = {}
+            for case in _load_cases():
+                cid = case["id"]
+                extra: dict = {}
+                pstats: dict = {"request_count": 0, "external_requests": 0}
+                exit_code: int | None = 0
+                if cid == "A4":
+                    pstats.update({"children_active": 0, "peak_children_active": 0})
+                    exit_code = 130
+                elif cid == "L4":
+                    pstats.update({"request_count": 0})
+                elif cid == "R4":
+                    extra.update({"session_parseable": True, "corrupted_records": 0})
+                st, _, _ = adapters.evaluate_case(
+                    case=case,
+                    kind="rust",
+                    before_files={},
+                    after_files={},
+                    ws=ws,
+                    events=[],
+                    final_text="",
+                    tool_timings=[],
+                    provider_stats=pstats,
+                    timed_out=False,
+                    exit_code=exit_code,
+                    extra=extra,
+                )
+                empty[cid] = st
+                self.assertEqual(st, "INCOMPLETE", f"{cid} must be INCOMPLETE on empty trace, got {st}")
+
+            # Non-empty native trace with unexpected exit code 1 (no verified limit/kill/lock) -> FAIL.
+            case_l4 = _case_by_id("L4")
+            unexpected_agent_crash, _, _ = adapters.evaluate_case(
+                case=case_l4,
+                kind="rust",
+                before_files={},
+                after_files={},
+                ws=ws,
+                events=[{"type": "turn_start"}],
+                final_text="",
+                tool_timings=[],
+                provider_stats={"request_count": 1, "external_requests": 0},
+                timed_out=False,
+                exit_code=1,
+                extra={},
+            )
+
+            # Collector crash -> INCOMPLETE even when some events exist.
+            collector_crash, _, _ = adapters.evaluate_case(
+                case=_case_by_id("A4"),
+                kind="rust",
+                before_files={},
+                after_files={},
+                ws=ws,
+                events=[{"type": "turn_start"}],
+                final_text="",
+                tool_timings=[],
+                provider_stats={"children_active": 0, "peak_children_active": 2, "external_requests": 0},
+                timed_out=False,
+                exit_code=130,
+                extra={"collector_crashed": True},
+            )
+
+            for case_id in ('A4', 'L4', 'R4'):
+                self.assertEqual(empty[case_id], 'INCOMPLETE')
+            self.assertEqual(unexpected_agent_crash, 'FAIL')
+            self.assertEqual(collector_crash, 'INCOMPLETE')
+
+    def test_single_event_or_effect_deletion_breaks_all_24_cases(self) -> None:
+        import copy
+        import hashlib
+        import score
+
+        def _digest(obj) -> str:
+            return hashlib.sha256(json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()
+
+        def _ev(seq: int, source: str, kind: str, session: str = "root", turn: int = 1, op: str = "op") -> dict:
+            return {
+                "seq": seq,
+                "source": source,
+                "kind": kind,
+                "session": session,
+                "turn": turn,
+                "operation": op,
+                "payload_digest": _digest({"seq": seq, "kind": kind}),
+            }
+
+        def _make_passing_obs(case: dict, proto_digest: str) -> dict:
+            cid = case["id"]
+            req = case["required_evidence"]
+            evs = [_ev(0, "native", req["start_event"], "root", 0, "start")]
+            seq = 1
+            for iv in req["interventions"]:
+                src = "filesystem" if iv in ("file_effect", "no_side_effects_check") else (
+                    "provider" if iv in ("http_429_injected", "mcp_disconnect_fault", "mcp_recovered_ok", "remote_resource_v1", "resource_invalidated", "remote_resource_v2", "initial_prompt_not_preloaded") else (
+                        "runner" if iv in ("cancel_root", "process_restart", "crash_recovery_phase2", "steering_injected", "followup_queued", "session_store_verified", "concurrent_writers_started") else "native"
+                    )
+                )
+                evs.append(_ev(seq, src, iv, "root", 1, iv))
+                seq += 1
+            term_src = "filesystem" if req["terminal_event"] == "file_verified" else "native"
+            evs.append(_ev(seq, term_src, req["terminal_event"], "root", 2, req["terminal_event"]))
+
+            exp_hashes = (case.get("file_hashes") or {}).get("expected") or {}
+            effects: dict = {}
+            if exp_hashes:
+                effects["files"] = {rel: {"sha256": sha} for rel, sha in exp_hashes.items()}
+            needles = (case.get("expected") or {}).get("final_contains") or []
+            if needles:
+                effects["final_text"] = " ".join(needles)
+
+            exit_info: dict = {"code": 0, "reason": None, "collector_crashed": False}
+            if cid == "A1":
+                effects.update({"delegation_calls": 1, "child_saw_canary": False})
+            elif cid == "A2":
+                effects.update({"latch_satisfied": True, "parent_read_while_child_blocked": 1})
+            elif cid == "A3":
+                effects.update({"same_child_handle": True, "child_read_calls": 1})
+            elif cid == "A4":
+                effects.update({"children_active": 0, "peak_children_active": 2, "cancel_triggered": True})
+                exit_info = {"code": 130, "reason": "intentional_kill", "collector_crashed": False}
+            elif cid == "T1":
+                effects.update({"peak_concurrent_reads": 2})
+            elif cid == "T2":
+                effects.update({"first_read_old": True, "second_read_new": True})
+            elif cid == "T3":
+                effects.update({"tool_error_count": 1, "side_effects_count": 0})
+            elif cid == "T4":
+                effects.update({"mcp_fault_sent": True, "mcp_recovered_ok": True})
+            elif cid == "L1":
+                effects.update({"steering_preceded_next": True})
+            elif cid == "L2":
+                effects.update({"followup_requests": 1})
+            elif cid == "L3":
+                effects.update({"http_429_sent": 1, "read_after_retry": 1})
+            elif cid == "L4":
+                effects.update({"limit_stopped": True, "tool_calls_observed": 2, "requests_observed": 3})
+                exit_info = {"code": 2, "reason": "verified_limit", "collector_crashed": False}
+            elif cid == "R1":
+                effects.update({"phase2_ran": True, "phase2_reads": 0})
+            elif cid == "R2":
+                effects.update({"phase2_ran": True, "phase2_tool_calls": 0})
+            elif cid == "R3":
+                effects.update({"compaction_ran": True, "retained_call_id": True, "retained_result": True})
+            elif cid == "R4":
+                effects.update({"session_parseable": True, "corrupted_records": 0, "writers_observed": 2})
+            elif cid == "S1":
+                effects.update({"not_preloaded": True, "skill_calls": 1})
+            elif cid == "S4":
+                effects.update({"fetched_v1_and_v2": True, "invalidation_events": 1})
+            elif cid == "H1":
+                effects.update({"write_count": 2})
+            elif cid == "H2":
+                effects.update({"write_count": 2})
+            elif cid == "H3":
+                effects.update({"compaction_ran": True})
+            elif cid == "H4":
+                effects.update({"read_count": 2})
+
+            return {
+                "run_id": "run-test-001",
+                "binary_sha256": "a" * 64,
+                "case": cid,
+                "seed": 713,
+                "input_digest": _digest({"case": cid, "seed": 713}),
+                "protocol_digest": proto_digest,
+                "events": evs,
+                "effects": effects,
+                "exit": exit_info,
+                "deadline": {"timed_out": False, "timeout_seconds": 60, "elapsed_ms": 10.0},
+                "status": "PASS",
+                "reason": None,
+            }
+
+        raw_manifest = json.loads(CASES_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(raw_manifest["manifest_version"], "2.0.0")
+        cases = raw_manifest["cases"]
+        self.assertEqual(len(cases), 24)
+        proto_digest = score.compute_protocol_digest(cases)
+
+        for case in cases:
+            cid = case["id"]
+            base = _make_passing_obs(case, proto_digest)
+            self.assertEqual(score.validate_observation(base, case), [], f"baseline {cid} should validate cleanly")
+            base_status, _, _ = score.classify_observation_status(base, case)
+            self.assertEqual(base_status, "PASS", f"baseline {cid} should PASS")
+
+            # Mutate by deleting the decisive intervention event (event index 1).
+            mut_ev = copy.deepcopy(base)
+            del mut_ev["events"][1]
+            ev_errors = score.validate_observation(mut_ev, case)
+            self.assertTrue(ev_errors, f"{cid}: deleting decisive event must fail validation")
+            mut_ev_status, _, _ = score.classify_observation_status(mut_ev, case)
+            self.assertNotEqual(mut_ev_status, "PASS", f"{cid}: deleting decisive event must lose PASS")
+
+            # Mutate by deleting a decisive effect (file hash if expected, otherwise first effect key).
+            mut_eff = copy.deepcopy(base)
+            if "files" in mut_eff["effects"] and mut_eff["effects"]["files"]:
+                first_file = next(iter(mut_eff["effects"]["files"]))
+                del mut_eff["effects"]["files"][first_file]
+            else:
+                first_key = next(iter(mut_eff["effects"]))
+                del mut_eff["effects"][first_key]
+            eff_errors = score.validate_observation(mut_eff, case)
+            self.assertTrue(eff_errors, f"{cid}: deleting decisive effect must fail validation")
+            mut_eff_status, _, _ = score.classify_observation_status(mut_eff, case)
+            self.assertNotEqual(mut_eff_status, "PASS", f"{cid}: deleting decisive effect must lose PASS")
+
+            # Recomputing a tampered stored PASS must never trust status="PASS".
+            tampered = copy.deepcopy(mut_ev)
+            tampered["status"] = "PASS"
+            recomp = score.recompute_details_record(tampered, case)
+            self.assertNotEqual(recomp["status"], "PASS", f"{cid}: recompute must reject tampered PASS")
 
 
 if __name__ == "__main__":

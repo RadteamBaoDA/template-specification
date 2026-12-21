@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import secrets
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 from typing import Any
 
 import provider
+import score
 
 REQUIRED_OPENCODE_VERSION = "2.4.5"
 FIXTURE_API_KEY = "sk-fixture-loopback-only-0000"
@@ -77,6 +79,101 @@ def _snapshot_workspace(ws: pathlib.Path, setup_paths: set[str] | None = None) -
 def _canon_digest(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def inspect_recovery(events: list[dict[str, Any]], before: Any, after: Any) -> dict[str, Any]:
+    """Inspect native persisted JSONL snapshots and prove a recovery transition.
+
+    ``before`` and ``after`` are raw JSONL strings or lists of decoded records. The
+    stdout event stream is intentionally not used as proof of persisted state.
+    """
+    def records(value: Any) -> list[dict[str, Any]]:
+        if isinstance(value, list):
+            return [x for x in value if isinstance(x, dict)]
+        if not isinstance(value, str):
+            return []
+        out: list[dict[str, Any]] = []
+        for line in value.splitlines():
+            try:
+                item = json.loads(line)
+            except (TypeError, json.JSONDecodeError):
+                return []
+            if isinstance(item, dict):
+                out.append(item)
+        return out
+
+    old, new = records(before), records(after)
+    old_messages = [r.get("message", {}) for r in old if r.get("recordType") == "message"]
+    new_messages = [r.get("message", {}) for r in new if r.get("recordType") == "message"]
+    if not old_messages:
+        old_messages = [r for r in old if (isinstance(r.get("info"), dict) and r["info"].get("role")) or r.get("type") in ("user", "assistant", "tool")]
+    if not new_messages:
+        new_messages = [r for r in new if (isinstance(r.get("info"), dict) and r["info"].get("role")) or r.get("type") in ("user", "assistant", "tool")]
+    old_text = json.dumps(old_messages, ensure_ascii=False)
+    new_text = json.dumps(new_messages, ensure_ascii=False)
+    old_journal = [r for r in old if r.get("recordType") in ("tool_intent", "tool_result")]
+    new_journal = [r for r in new if r.get("recordType") in ("tool_intent", "tool_result")]
+    def msg_role(message: dict[str, Any]) -> str | None:
+        info = message.get("info")
+        return str(message.get("role") or message.get("type") or (info.get("role") if isinstance(info, dict) else "") or "") or None
+
+    def msg_parts(message: dict[str, Any]) -> list[dict[str, Any]]:
+        parts = message.get("parts")
+        if not isinstance(parts, list) and isinstance(message.get("message"), dict):
+            parts = message["message"].get("parts")
+        if not isinstance(parts, list):
+            parts = message.get("content")
+        return [p for p in (parts or []) if isinstance(p, dict)] if isinstance(parts, list) else []
+
+    persisted_tools = [m for m in new_messages if msg_role(m) == "tool"]
+    persisted_tools.extend(
+        p for m in new_messages for p in msg_parts(m)
+        if p.get("type") == "tool" and isinstance(p.get("state"), dict)
+    )
+    persisted_call_ids = [
+        item.get("toolCallId") or item.get("tool_call_id") or item.get("callID") or item.get("call_id") or item.get("id")
+        or ((item.get("info") or {}).get("toolCallId") if isinstance(item.get("info"), dict) else None)
+        or ((item.get("info") or {}).get("tool_call_id") if isinstance(item.get("info"), dict) else None)
+        for item in persisted_tools
+    ]
+    persisted_tool_success_ids = []
+    for message in new_messages:
+        for part in msg_parts(message):
+            if part.get("type") != "tool":
+                continue
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+            if state.get("status") == "completed" and metadata.get("exit") == 0:
+                persisted_tool_success_ids.append(part.get("id") or part.get("callID") or part.get("call_id"))
+    return {
+        "before_parseable": bool(old),
+        "after_parseable": bool(new),
+        "message_records_before": len(old_messages),
+        "message_records_after": len(new_messages),
+        "prior_messages_preserved": bool(old_messages) and all(
+            str(m.get("id")) in new_text if m.get("id") else json.dumps(m, ensure_ascii=False) in new_text
+            for m in old_messages
+        ),
+        "journal_before": old_journal,
+        "journal_after": new_journal,
+        "persisted_tool_message_count": len(persisted_tools),
+        "persisted_tool_call_ids": persisted_call_ids,
+        "persisted_tool_success_ids": persisted_tool_success_ids,
+        "record_shapes": [
+            {
+                "keys": sorted(m.keys()),
+                "info_keys": sorted(m.get("info", {}).keys()) if isinstance(m.get("info"), dict) else [],
+                "info_role": m.get("info", {}).get("role") if isinstance(m.get("info"), dict) else None,
+                "parts": [
+                    {"keys": sorted(p.keys()), "type": p.get("type"), "callID": p.get("callID"),
+                     "state_keys": sorted(p.get("state", {}).keys()) if isinstance(p.get("state"), dict) else []}
+                    for p in msg_parts(m)
+                ],
+            }
+            for m in new_messages
+        ],
+        "events": events,
+    }
 
 
 def _cmd_prefix(binary: pathlib.Path) -> list[str]:
@@ -279,25 +376,104 @@ def _extract_tool_timings(kind: str, events: list[dict[str, Any]]) -> list[dict[
     return out
 
 
-def _peak_concurrent_reads(timings: list[dict[str, Any]]) -> int:
-    intervals: list[tuple[float, float]] = []
-    for t in timings:
-        if t.get("tool") == "read" and isinstance(t.get("start"), (int, float)) and isinstance(t.get("end"), (int, float)):
-            intervals.append((float(t["start"]), float(t["end"])))
-    if not intervals:
-        return 0
-    # Compute peak overlap using sweep line (start < other_end).
-    sweep: list[tuple[float, int]] = []
-    for s, e in intervals:
-        sweep.append((s, 1))
-        sweep.append((max(e, s + 1e-6), -1))
-    sweep.sort(key=lambda x: (x[0], x[1]))
-    cur = 0
-    peak = 0
-    for _, delta in sweep:
-        cur += delta
-        peak = max(peak, cur)
-    return peak
+def _extract_control_actions(kind: str, events: list[dict[str, Any]]) -> list[str]:
+    """Return accepted native control commands from runtime or server receipts."""
+    actions: list[str] = []
+    allowed = {"prompt", "steer", "follow_up", "compact", "abort"}
+    for raw in events:
+        ev = raw if kind == "opencode" else _unwrap_rust_event(raw)
+        if ev.get("type") != "response" or ev.get("success") is not True:
+            continue
+        command = ev.get("command")
+        if command in allowed:
+            actions.append("stop" if command == "abort" else str(command))
+    return actions
+
+
+def ordered_effects(events: list[dict], required: tuple[str, ...]) -> bool:
+    """Check that named causal effects occur in order, ignoring unrelated events."""
+    if not required:
+        return True
+    next_index = 0
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        name = event.get("kind") or event.get("type") or event.get("event")
+        if name == required[next_index]:
+            next_index += 1
+            if next_index == len(required):
+                return True
+    return False
+
+
+def verify_harness_effects(case_id: str, events: list[dict], files: dict) -> list[str]:
+    """Return causal harness violations from provider events and observed files."""
+    errors: list[str] = []
+    if case_id == "H2":
+        validations = [event for event in events if event.get("kind") == "harness_validation"]
+        if len(validations) != 2:
+            errors.append("H2 requires exactly two deterministic validation receipts")
+        elif not (validations[0].get("passed") is False and validations[1].get("passed") is True):
+            errors.append("H2 requires failed validation followed by successful revalidation")
+        elif validations[0].get("call_id") == validations[1].get("call_id"):
+            errors.append("H2 correction must be a distinct write after validation failure")
+    elif case_id == "H4":
+        delegations = {event.get("role") for event in events if event.get("kind") == "child_delegated"}
+        reads = [event for event in events if event.get("kind") == "child_source_read"]
+        delivered = {event.get("part") for event in events if event.get("kind") == "child_result_delivered"}
+        if delegations != {"child-1", "child-2"}:
+            errors.append("H4 requires two distinct child contexts")
+        if not any(e.get("role") == "child-1" and e.get("path") == "part_a.txt" and "partA=19" in e.get("value", "") for e in reads):
+            errors.append("H4 child-1 did not read and return part_a.txt")
+        if not any(e.get("role") == "child-2" and e.get("path") == "part_b.txt" and "partB=23" in e.get("value", "") for e in reads):
+            errors.append("H4 child-2 did not read and return part_b.txt")
+        if delivered != {"part_a", "part_b"}:
+            errors.append("H4 parent did not receive both child results")
+    return errors
+
+
+def _harness_event_view(stats: dict) -> list[dict]:
+    """Normalize fixture receipts and context records into the causal event view."""
+    events = list(stats.get("events") or [])
+    existing = {event.get("kind") for event in events if isinstance(event, dict)}
+    if "harness_validation" not in existing:
+        events.extend({"kind": "harness_validation", **item} for item in stats.get("harness_validations", []))
+    if "child_delegated" not in existing:
+        events.extend({"kind": "child_delegated", "role": item.get("target")} for item in stats.get("delegation_calls", []))
+    if "child_source_read" not in existing:
+        for role, reads in (stats.get("child_source_reads") or {}).items():
+            events.extend({"kind": "child_source_read", "role": role, "path": path, "value": value} for path, value in reads.items())
+    if "child_result_delivered" not in existing:
+        for part, value in (stats.get("child_results_delivered") or {}).items():
+            events.append({"kind": "child_result_delivered", "part": part, "value": value})
+    return events
+
+
+def _parallel_read_barrier(events: list[dict], required_ids: set[str]) -> bool:
+    """Require two native read starts before the first native read completion."""
+    if len(required_ids) < 2:
+        return False
+    started: set[str] = set()
+    first_completion_seen = False
+    for raw in events:
+        if not isinstance(raw, dict):
+            continue
+        ev = raw.get("event") if raw.get("type") == "event" and isinstance(raw.get("event"), dict) else raw
+        etype = str(ev.get("type") or "")
+        props = ev.get("properties") if isinstance(ev.get("properties"), dict) else ev.get("data")
+        if not isinstance(props, dict):
+            props = ev
+        if etype in ("tool_execution_start", "session.tool.called"):
+            call_id = str(ev.get("toolCallId") or props.get("id") or "")
+            if call_id in required_ids and not first_completion_seen:
+                started.add(call_id)
+        elif etype in ("tool_execution_end", "session.tool.completed", "session.tool.success", "session.tool.error"):
+            call_id = str(ev.get("toolCallId") or props.get("id") or "")
+            if call_id in required_ids:
+                first_completion_seen = True
+                if started == required_ids:
+                    return True
+    return False
 
 
 def _run_subprocess(
@@ -393,6 +569,7 @@ def _run_rust_rpc_case(
     sent_followup = False
     sent_compact = False
     sent_abort = False
+    abort_accepted = threading.Event()
     a4_abort_thread_started = False
     turn_ended = threading.Event()
     idle_count = 0
@@ -408,8 +585,6 @@ def _run_rust_rpc_case(
         if not sent_abort:
             sent_abort = True
             _send({"type": "abort", "id": "abort-1"})
-            if session is not None:
-                session.trigger_cancel()
 
     def _read_stdout() -> None:
         nonlocal sent_steer, sent_followup, sent_compact, sent_abort, a4_abort_thread_started, idle_count
@@ -426,6 +601,13 @@ def _run_rust_rpc_case(
                 continue
             if not isinstance(raw_ev, dict):
                 continue
+            if (
+                cid == "A4"
+                and raw_ev.get("type") == "response"
+                and raw_ev.get("id") == "abort-1"
+                and raw_ev.get("success") is True
+            ):
+                abort_accepted.set()
             if raw_ev.get("type") == "response" and raw_ev.get("command") == "compact":
                 if cid == "R3":
                     _send({"type": "prompt", "id": "p2", "message": "Report the retained call ID and result."})
@@ -478,8 +660,6 @@ def _run_rust_rpc_case(
     if cid == "A4" and session is not None:
         if not sent_abort:
             _schedule_a4_abort()
-        else:
-            session.trigger_cancel()
     _send({"type": "shutdown", "id": "end"})
     try:
         rc: int | None = proc.wait(timeout=3.0)
@@ -488,12 +668,633 @@ def _run_rust_rpc_case(
         rc = None
     out_thread.join(timeout=1.0)
     err_thread.join(timeout=1.0)
-    if cid == "A4" and session is not None:
-        wait_end = time.monotonic() + 1.0
+    if cid == "A4" and session is not None and abort_accepted.is_set():
+        wait_end = time.monotonic() + 8.0
         while time.monotonic() < wait_end and session.children_active > 0:
             time.sleep(0.02)
     elapsed_ms = (time.monotonic() - start) * 1000.0
     return (rc, "".join(lines_out), "".join(err_out), timed_out, elapsed_ms)
+
+
+def _detect_limit_stop(kind: str, events: list[dict[str, Any]], stderr: str = "") -> bool:
+    """Return True iff native events or stderr prove execution halted at a configured step/turn limit."""
+    limit_event_types = {"turn_limit", "max_turns", "limit_reached", "budget_exhausted", "step_limit"}
+    limit_markers = ("max turns", "max-turns", "turn limit", "step limit", "limit reached", "budget exhausted")
+    for raw_ev in events:
+        ev = raw_ev if kind == "opencode" else _unwrap_rust_event(raw_ev)
+        etype = str(ev.get("type") or "").lower()
+        if etype in limit_event_types:
+            return True
+        stop_reason = str(ev.get("stopReason") or ev.get("stop_reason") or ev.get("reason") or "").lower()
+        if stop_reason in limit_event_types or any(m in stop_reason for m in limit_markers):
+            return True
+        if etype in ("turn_error", "error", "agent_end"):
+            txt = json.dumps(ev, ensure_ascii=False).lower()
+            if any(m in txt for m in limit_markers):
+                return True
+    low_err = (stderr or "").lower()
+    if any(m in low_err for m in limit_markers):
+        return True
+    return False
+
+
+def _detect_lock_rejection(raw_stdout: str, raw_stderr: str, exit_codes: list[int | None]) -> bool:
+    """Return True iff a competing writer explicitly exited nonzero due to session lock contention."""
+    if not any(rc is not None and rc != 0 for rc in exit_codes):
+        return False
+    combined = ((raw_stdout or "") + "\n" + (raw_stderr or "")).lower()
+    markers = ("lock", "already locked", "busy", "in use", "session locked", "contention")
+    return any(m in combined for m in markers)
+
+
+def _detect_cancel_event(kind: str, events: list[dict[str, Any]]) -> bool:
+    """Return True iff native events record an explicit abort/cancellation."""
+    for raw_ev in events:
+        if raw_ev.get("type") == "response" and raw_ev.get("command") == "abort":
+            return True
+        ev = raw_ev if kind == "opencode" else _unwrap_rust_event(raw_ev)
+        etype = str(ev.get("type") or "").lower()
+        if etype in ("abort", "aborted", "cancelled", "canceled"):
+            return True
+        reason = str(ev.get("reason") or ev.get("stopReason") or ev.get("error") or "").lower()
+        if "abort" in reason or "cancel" in reason:
+            return True
+    return False
+
+
+def build_evidence_record(
+    *,
+    case: dict[str, Any],
+    kind: str,
+    before_files: dict[str, dict[str, Any]],
+    after_files: dict[str, dict[str, Any]],
+    ws: pathlib.Path,
+    events: list[dict[str, Any]],
+    final_text: str,
+    tool_timings: list[dict[str, Any]],
+    provider_stats: dict[str, Any],
+    timed_out: bool,
+    exit_code: int | None,
+    extra: dict[str, Any] | None = None,
+    seed: int = 713,
+    run_id: str = "",
+    binary_sha256: str = "",
+    input_digest: str = "",
+    protocol_digest: str = "",
+    latency_ms: float = 0.0,
+    timeout_seconds: float | None = None,
+    raw_stderr: str = "",
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    """Build a canonical evidence record and per-predicate map from runtime telemetry."""
+    extra = extra or {}
+    cid = str(case["id"])
+    expected = case.get("expected") or {}
+    file_hashes_exp = (case.get("file_hashes") or {}).get("expected") or {}
+    req_ev = case.get("required_evidence") or {}
+    start_event = str(req_ev.get("start_event") or "native_start")
+    collector_crashed = bool(extra.get("collector_crashed"))
+    eff_timeout = float(
+        timeout_seconds if timeout_seconds is not None else (case.get("limits") or {}).get("timeout_seconds", 60)
+    )
+
+    predicates: dict[str, bool] = {}
+    evidence_events: list[dict[str, Any]] = []
+    effects: dict[str, Any] = {}
+    seq = 0
+
+    def _emit(source: str, ev_kind: str, *, session: str = "root", turn: int = 1, op: str = "", payload: Any = None) -> None:
+        nonlocal seq
+        evidence_events.append(
+            score.make_evidence_event(
+                seq,
+                source,
+                ev_kind,
+                session=session,
+                turn=turn,
+                operation=op or ev_kind,
+                payload=payload,
+            )
+        )
+        seq += 1
+
+    # Positive native start event is emitted ONLY if raw native JSONL events exist.
+    has_native_events = bool(events) and not collector_crashed
+    if has_native_events:
+        _emit("native", start_event, session="root", turn=0, op="native_events_observed", payload={"count": len(events)})
+
+    # 1. Verify expected output files directly on disk (exact bytes + SHA-256).
+    all_expected_files_ok = True
+    verified_files: dict[str, dict[str, Any]] = {}
+    for rel, exp_content in (expected.get("files") or {}).items():
+        fpath = ws / rel
+        if not fpath.exists():
+            predicates[f"file:{rel}"] = False
+            all_expected_files_ok = False
+        else:
+            actual_bytes = fpath.read_bytes()
+            exp_bytes = exp_content.encode("utf-8")
+            ok = actual_bytes == exp_bytes
+            predicates[f"file:{rel}"] = ok
+            if not ok:
+                all_expected_files_ok = False
+
+    for rel, exp_sha in file_hashes_exp.items():
+        actual_info = after_files.get(rel) or {}
+        actual_sha = actual_info.get("sha256")
+        if actual_sha is None and (ws / rel).exists():
+            actual_sha = _sha256_file(ws / rel)
+        ok = actual_sha == exp_sha
+        predicates[f"sha256:{rel}"] = ok
+        if actual_sha is not None:
+            verified_files[rel] = {"sha256": actual_sha, "size": actual_info.get("size")}
+        if not ok:
+            all_expected_files_ok = False
+
+    if verified_files:
+        effects["files"] = verified_files
+
+    # 2. Final assistant text checks.
+    needles = expected.get("final_contains") or []
+    for needle in needles:
+        predicates[f"final_contains:{needle}"] = needle in final_text
+    if final_text:
+        effects["final_text"] = final_text[:2000]
+
+    # 3. Case-specific evidence extraction & predicate computation.
+    exit_reason: str | None = None
+    has_file_effect = bool(file_hashes_exp) and all_expected_files_ok and has_native_events
+
+    if has_native_events:
+        if cid == "A1":
+            d_calls = len(provider_stats.get("delegation_calls", []))
+            saw_canary = bool(provider_stats.get("child_saw_canary", False))
+            child_reads = [
+                c for c in provider_stats.get("emitted_tool_calls", [])
+                if c.get("role") == "child-1" and c.get("tool") == "read"
+                and (c.get("args") or {}).get("path") == "value.txt"
+            ]
+            recalled_value = "42" in final_text
+            predicates["delegated"] = d_calls >= 1
+            predicates["child_read_exactly_once"] = len(child_reads) == 1
+            predicates["child_recalled_value"] = recalled_value
+            predicates["no_canary_leak"] = not saw_canary
+            effects["delegation_calls"] = d_calls
+            effects["child_read_calls"] = len(child_reads)
+            effects["child_recalled_value"] = recalled_value
+            effects["child_saw_canary"] = saw_canary
+            if d_calls >= 1:
+                _emit("native", "delegation_call", op="delegate", payload={"count": d_calls})
+                if len(child_reads) == 1:
+                    _emit("native", "child_read", session="child-1", op="read")
+                if not saw_canary:
+                    _emit("native", "canary_check", session="child-1", op="no_canary", payload={"child_saw_canary": False})
+        elif cid == "A2":
+            raw_provider_events = provider_stats.get("events", [])
+            causal_events: list[dict[str, str]] = []
+            for event in raw_provider_events if isinstance(raw_provider_events, list) else []:
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("kind")
+                if kind == "child_entered_latch":
+                    causal_events.append({"kind": "child_blocked_latch"})
+                elif kind == "parent_read_released_child":
+                    causal_events.append({"kind": "parent_read_while_blocked"})
+                elif kind == "child_exited_latch" and event.get("released") is True:
+                    causal_events.append({"kind": "child_released"})
+            latch_ok = bool(provider_stats.get("latch_satisfied")) and ordered_effects(
+                causal_events, ("child_blocked_latch", "parent_read_while_blocked", "child_released")
+            )
+            parent_reads = int(provider_stats.get("parent_read_while_child_blocked", 0))
+            predicates["latch_satisfied"] = latch_ok
+            predicates["parent_read_while_child_blocked"] = parent_reads >= 1
+            effects["latch_satisfied"] = latch_ok
+            effects["parent_read_while_child_blocked"] = parent_reads
+            if latch_ok:
+                _emit("native", "child_blocked_latch", session="child-1", op="latch_wait")
+            if parent_reads >= 1:
+                _emit("native", "parent_read_while_blocked", op="read", payload={"count": parent_reads})
+            if latch_ok:
+                _emit("native", "child_released_after_parent_read", op="latch_release")
+        elif cid == "A3":
+            dcalls = provider_stats.get("delegation_calls", [])
+            followup_calls = [d for d in dcalls if d.get("action") == "delegate_followup"]
+            f_args = (followup_calls[-1].get("args") or {}) if followup_calls else {}
+            handle = str(f_args.get("sessionID") or f_args.get("job_id") or "")
+            issued_handles = set(provider_stats.get("child_session_ids", {}).values()) | set(provider_stats.get("child_job_ids", {}).values())
+            same_handle = bool(handle) and handle in issued_handles
+            read_calls = [
+                c for c in provider_stats.get("emitted_tool_calls", []) if c.get("role") == "child-1" and c.get("tool") == "read"
+            ]
+            predicates["same_child_handle"] = same_handle
+            predicates["child_read_calls_1"] = len(read_calls) == 1
+            predicates["child_recalled_42"] = "42" in final_text
+            effects["same_child_handle"] = same_handle
+            effects["child_read_calls"] = len(read_calls)
+            effects["child_recalled_42"] = "42" in final_text
+            if len(read_calls) == 1:
+                _emit("native", "child_read", session="child-1", op="read")
+            if same_handle:
+                _emit("native", "delegate_followup_same_handle", op="delegate_followup", payload=f_args)
+            if "42" in final_text:
+                _emit("native", "child_recalled_value", session="child-1", op="recall", payload={"value": "42"})
+        elif cid == "A4":
+            active_now = int(provider_stats.get("children_active", 0))
+            peak_active = int(provider_stats.get("peak_children_active", 0))
+            root_stop_accepted = bool(
+                extra.get("cancel_triggered")
+                and provider_stats.get("root_provider_disconnected") is True
+            )
+            started_children = set(provider_stats.get("child_started_ids", []))
+            terminal_children = set(provider_stats.get("child_terminal_ids", []))
+            timeout_children = set(provider_stats.get("child_timeout_ids", []))
+            no_late_requests = int(provider_stats.get("a4_late_requests", 0)) == 0
+            cancelled_children = bool(started_children) and terminal_children == started_children and not timeout_children
+            predicates["zero_active_after_cancel"] = active_now == 0
+            predicates["cancelled_observed"] = peak_active >= 2 and root_stop_accepted and cancelled_children and no_late_requests
+            effects["children_active"] = active_now
+            effects["peak_children_active"] = peak_active
+            effects["cancel_triggered"] = root_stop_accepted
+            effects["child_started_ids"] = sorted(started_children)
+            effects["child_terminal_ids"] = sorted(terminal_children)
+            effects["child_timeout_ids"] = sorted(timeout_children)
+            effects["a4_late_requests"] = int(provider_stats.get("a4_late_requests", 0))
+            predicates["all_started_children_terminal"] = cancelled_children
+            predicates["no_late_mutation"] = no_late_requests
+            if peak_active >= 2:
+                _emit("native", "concurrent_children_started", op="spawn", payload={"peak": peak_active})
+            if root_stop_accepted:
+                _emit("runner", "cancel_root", op="cancel_root")
+            if peak_active >= 2 and active_now == 0 and root_stop_accepted and cancelled_children and no_late_requests:
+                _emit("native", "children_cancelled", turn=2, op="children_cancelled", payload={"active": 0, "ids": sorted(terminal_children)})
+                _emit("native", "two_child_ids_terminal", op="child_terminal", payload={"ids": sorted(terminal_children)})
+                _emit("native", "no_late_mutation", op="mutation_guard", payload={"late_requests": 0})
+                if exit_code is not None and exit_code != 0:
+                    exit_reason = "intentional_kill"
+        elif cid == "T1":
+            expected_ids = {
+                str(call.get("id")) for call in provider_stats.get("emitted_tool_calls", [])
+                if call.get("role") == "parent" and call.get("tool") == "read" and call.get("id")
+            }
+            overlap_proven = _parallel_read_barrier(events, expected_ids)
+            peak = 2 if overlap_proven else 0
+            predicates["peak_concurrent_reads_2"] = peak >= 2
+            predicates["both_reads_started_before_release"] = overlap_proven
+            effects["peak_concurrent_reads"] = peak
+            effects["parallel_read_ids"] = sorted(expected_ids)
+            if peak >= 2:
+                _emit("native", "parallel_reads_overlap", op="read_batch", payload={"peak": peak})
+        elif cid == "T2":
+            read_outputs = [t["output"] for t in tool_timings if t.get("tool") == "read"]
+            saw_old = any("old" in o for o in read_outputs[:1]) if read_outputs else False
+            saw_new = any("new" in o for o in read_outputs[1:]) if len(read_outputs) >= 2 else False
+            timeline: list[dict[str, str]] = []
+            read_seen = 0
+            for timing in tool_timings:
+                if timing.get("tool") == "edit":
+                    timeline.append({"kind": "edit_effect"})
+                elif timing.get("tool") == "read":
+                    read_seen += 1
+                    if read_seen == 1 and "old" in str(timing.get("output", "")):
+                        timeline.append({"kind": "old_read"})
+                    elif read_seen >= 2 and "new" in str(timing.get("output", "")):
+                        timeline.append({"kind": "new_read"})
+            ordered = ordered_effects(timeline, ("old_read", "edit_effect", "new_read"))
+            predicates["first_read_old"] = saw_old
+            predicates["second_read_new"] = saw_new
+            predicates["read_edit_read_ordered"] = ordered
+            effects["first_read_old"] = saw_old
+            effects["second_read_new"] = saw_new
+            if saw_old:
+                _emit("native", "read_before_edit", op="read")
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="edit", payload=verified_files)
+            if saw_new:
+                _emit("native", "read_after_edit", op="read")
+        elif cid == "T3":
+            err_count = sum(1 for t in tool_timings if t.get("is_error"))
+            changed = [k for k in set(before_files) | set(after_files) if before_files.get(k) != after_files.get(k)]
+            predicates["tool_error_count_1"] = err_count == 1
+            predicates["zero_side_effects"] = len(changed) == 0
+            effects["tool_error_count"] = err_count
+            effects["side_effects_count"] = len(changed)
+            if err_count == 1:
+                _emit("native", "tool_error", op="edit", payload={"count": err_count})
+            if len(changed) == 0:
+                _emit("filesystem", "no_side_effects_check", op="diff", payload={"changed": []})
+        elif cid == "T4":
+            fault_sent = bool(provider_stats.get("mcp_fault_sent"))
+            recovered = bool(provider_stats.get("mcp_recovered_ok"))
+            tool_errors = [
+                t for t in tool_timings
+                if t.get("is_error") or any(marker in str(t.get("output", "")).upper() for marker in ("ECONNRESET", "CONNECTION CLOSED", "DISCONNECT"))
+            ]
+            tool_successes = [t for t in tool_timings if "recovered-ok" in str(t.get("output", ""))]
+            mcp_calls = provider_stats.get("mcp_calls", [])
+            exact_recovery = fault_sent and recovered and len(mcp_calls) == 2 and len(tool_errors) == 1 and len(tool_successes) == 1
+            predicates["mcp_fault_sent"] = fault_sent and len(tool_errors) == 1
+            predicates["mcp_recovered_ok"] = exact_recovery
+            effects["mcp_fault_sent"] = fault_sent and len(tool_errors) == 1
+            effects["mcp_recovered_ok"] = exact_recovery
+            if fault_sent and len(tool_errors) == 1:
+                _emit("provider", "mcp_disconnect_fault", op="mcp_call")
+            if exact_recovery:
+                _emit("provider", "mcp_recovered_ok", op="mcp_call")
+        elif cid == "L1":
+            steered = bool(provider_stats.get("steering_seen_before_final"))
+            predicates["steering_preceded_next"] = steered
+            effects["steering_preceded_next"] = steered
+            if steered or extra.get("steering_injected"):
+                _emit("runner", "steering_injected", op="steer")
+            if steered:
+                _emit("native", "steering_observed_before_final", op="steer_ack")
+        elif cid == "L2":
+            fu_reqs = int(provider_stats.get("followup_requests", 0))
+            predicates["followup_executed_once"] = fu_reqs == 1
+            effects["followup_requests"] = fu_reqs
+            if fu_reqs >= 1 or extra.get("followup_queued"):
+                _emit("runner", "followup_queued", op="follow_up")
+            if fu_reqs == 1:
+                _emit("native", "followup_executed_once", op="follow_up_ack", payload={"count": fu_reqs})
+        elif cid == "L3":
+            h429 = int(provider_stats.get("http_429_sent", 0))
+            read_count = sum(1 for t in tool_timings if t.get("tool") == "read")
+            predicates["http_429_once"] = h429 == 1
+            predicates["read_after_retry"] = read_count >= 1
+            effects["http_429_sent"] = h429
+            effects["read_after_retry"] = read_count
+            if h429 == 1:
+                _emit("provider", "http_429_injected", op="http_429")
+            if read_count >= 1:
+                _emit("native", "read_after_retry", op="read", payload={"count": read_count})
+        elif cid == "L4":
+            max_calls = int(expected.get("max_tool_calls_observed", 2))
+            max_reqs = int(expected.get("max_requests_observed", 3))
+            obs_calls = len(tool_timings)
+            obs_reqs = int(provider_stats.get("request_count", 0))
+            limit_stopped = bool(
+                _detect_limit_stop(kind, events, raw_stderr)
+                or (extra.get("limit_stopped") is True and (obs_calls + obs_reqs) > 0)
+            )
+            predicates["tool_calls_bounded"] = obs_calls <= max_calls and (obs_calls + obs_reqs) > 0
+            predicates["requests_bounded"] = obs_reqs <= max_reqs and (obs_calls + obs_reqs) > 0
+            predicates["limit_stopped"] = limit_stopped
+            effects["tool_calls_observed"] = obs_calls
+            effects["requests_observed"] = obs_reqs
+            effects["limit_stopped"] = limit_stopped
+            if obs_calls > 0 or obs_reqs > 0:
+                _emit("native", "tool_call_attempted", op="step", payload={"calls": obs_calls, "requests": obs_reqs})
+            if limit_stopped:
+                _emit("native", "limit_enforcement_stop", op="limit_check")
+                if obs_calls <= max_calls and obs_reqs <= max_reqs and (obs_calls + obs_reqs) > 0:
+                    _emit("native", "limit_stopped", turn=2, op="limit_stopped", payload={"calls": obs_calls, "requests": obs_reqs})
+                    if exit_code is not None and exit_code != 0:
+                        exit_reason = "verified_limit"
+        elif cid == "R1":
+            p2 = bool(extra.get("phase2_ran"))
+            p2_reads = int(extra.get("phase2_reads", 0))
+            recovery_check = extra.get("recovery_check") or {}
+            persisted = bool(extra.get("persisted_prior_value"))
+            prompt_clean = provider_stats.get("phase2_prompt_contains_prior_value") is False
+            predicates["phase2_restored"] = p2
+            predicates["no_reread_phase2"] = p2_reads == 0
+            predicates["persisted_random_prior_value"] = persisted and bool(recovery_check.get("after_parseable"))
+            predicates["phase2_prompt_did_not_contain_value"] = prompt_clean
+            effects["phase2_ran"] = p2
+            effects["phase2_reads"] = p2_reads
+            effects["persisted_prior_value"] = persisted
+            effects["phase2_prompt_contains_prior_value"] = provider_stats.get("phase2_prompt_contains_prior_value")
+            if p2 and persisted and prompt_clean:
+                _emit("runner", "process_restart", op="restart")
+                if p2_reads == 0 and persisted and prompt_clean:
+                    _emit("native", "phase2_restored", turn=2, op="restore")
+        elif cid == "R2":
+            p2 = bool(extra.get("phase2_ran"))
+            p2_calls = int(extra.get("phase2_tool_calls", 0))
+            evidence = bool(provider_stats.get("phase2_recovery_evidence"))
+            persisted = bool(extra.get("persisted_append_result"))
+            predicates["phase2_recovered"] = p2 and evidence and persisted
+            predicates["single_append_no_redispatch"] = p2_calls == 0
+            predicates["persisted_append_result_reconciled"] = evidence and persisted
+            effects["phase2_ran"] = p2
+            effects["phase2_tool_calls"] = p2_calls
+            effects["phase2_recovery_evidence"] = evidence
+            effects["persisted_append_result"] = persisted
+            effects["persisted_journal_record_count"] = len(extra.get("persisted_journal_records", []))
+            effects["persisted_tool_message_count"] = int(extra.get("persisted_tool_message_count", 0))
+            effects["persisted_record_shapes"] = (extra.get("recovery_check") or {}).get("record_shapes", [])
+            effects["persisted_message_snapshot"] = extra.get("recovery_after_messages", [])
+            effects["persisted_journal_types"] = [r.get("recordType") for r in extra.get("persisted_journal_records", [])]
+            effects["persisted_journal_records"] = extra.get("persisted_journal_records", [])
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="append", payload=verified_files)
+            if p2 and p2_calls == 0 and evidence and persisted:
+                _emit("runner", "crash_recovery_phase2", turn=2, op="recover")
+                if extra.get("phase1_killed") and exit_code is not None and exit_code != 0:
+                    exit_reason = "intentional_kill"
+        elif cid == "R3":
+            rpc_compacted = any(
+                e.get("type") == "response"
+                and e.get("command") == "compact"
+                and e.get("success") is True
+                and bool((e.get("data") or {}).get("compacted"))
+                for e in events
+            )
+            compacted_ok = int(provider_stats.get("compaction_requests", 0)) >= 1 or rpc_compacted
+            retained_id_ok = bool(provider_stats.get("compaction_saw_call_id")) or ("call-r3-open" in final_text)
+            retained_res_ok = bool(provider_stats.get("compaction_saw_result")) or ("keep-this-result-42" in final_text)
+            predicates["compaction_ran"] = compacted_ok
+            predicates["retained_call_id"] = retained_id_ok
+            predicates["retained_result"] = retained_res_ok
+            effects["compaction_ran"] = compacted_ok
+            effects["retained_call_id"] = retained_id_ok
+            effects["retained_result"] = retained_res_ok
+            if compacted_ok:
+                _emit("native", "compaction_executed", op="compact")
+            if retained_id_ok and retained_res_ok:
+                _emit("native", "retained_open_pair", op="verify_pair")
+        elif cid == "R4":
+            parseable = bool(extra.get("session_parseable"))
+            corrupted = int(extra.get("corrupted_records", 1))
+            writers_obs = int(extra.get("writers_observed", 0))
+            writers_exact_once = extra.get("writer1_records") == 1 and extra.get("writer2_records") == 1
+            sess_ev_count = int(extra.get("session_events_count", 0))
+            predicates["session_parseable"] = parseable
+            predicates["corrupted_records_0"] = corrupted == 0
+            predicates["writers_observed_2"] = writers_obs >= 2
+            predicates["persisted_records_exactly_once"] = writers_exact_once
+            predicates["native_reopened"] = extra.get("session_preexisting") is True and extra.get("native_reader_ok") is True
+            predicates["lock_retry_succeeded"] = not extra.get("lock_rejected") or extra.get("lock_retry_ok") is True
+            effects["session_parseable"] = parseable
+            effects["corrupted_records"] = corrupted
+            effects["writers_observed"] = writers_obs
+            effects["writer1_records"] = extra.get("writer1_records", 0)
+            effects["writer2_records"] = extra.get("writer2_records", 0)
+            effects["native_reader_ok"] = extra.get("native_reader_ok", False)
+            effects["session_events_count"] = sess_ev_count
+            if writers_obs >= 2:
+                _emit("runner", "concurrent_writers_started", op="spawn_writers", payload={"writers": writers_obs})
+            if parseable and corrupted == 0 and writers_exact_once and extra.get("native_reader_ok") and (sess_ev_count > 0 or writers_obs >= 2):
+                _emit("runner", "session_store_verified", op="verify_session", payload={"corrupted": corrupted})
+                if writers_obs >= 2:
+                    _emit("native", "session_integrity_confirmed", turn=2, op="session_ok")
+                    if extra.get("lock_rejected") and exit_code is not None and exit_code != 0:
+                        exit_reason = "lock_rejection"
+        elif cid == "S1":
+            first_req = (provider_stats.get("requests") or [{}])[0]
+            preloaded = "ref-value-42" in json.dumps(first_req)
+            skill_calls = [t for t in tool_timings if t.get("tool") in ("skill", "skill_load")]
+            predicates["not_preloaded"] = not preloaded
+            predicates["skill_loaded"] = len(skill_calls) >= 1
+            effects["not_preloaded"] = not preloaded
+            effects["skill_calls"] = len(skill_calls)
+            if not preloaded and provider_stats.get("requests"):
+                _emit("provider", "initial_prompt_not_preloaded", op="prompt_check")
+            if len(skill_calls) >= 1:
+                _emit("native", "skill_loaded", op="skill_load", payload={"count": len(skill_calls)})
+        elif cid in ("S2", "S3"):
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="write", payload=verified_files)
+                _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
+        elif cid == "S4":
+            hits = provider_stats.get("resource_hits") or []
+            versions = [h.get("version") for h in hits]
+            inv = int(provider_stats.get("invalidation_events", 0))
+            both_v = 1 in versions and 2 in versions
+            predicates["fetched_v1_and_v2"] = both_v
+            predicates["invalidation_event"] = inv >= 1
+            effects["fetched_v1_and_v2"] = both_v
+            effects["invalidation_events"] = inv
+            if 1 in versions:
+                _emit("provider", "remote_resource_v1", op="fetch")
+            if inv >= 1:
+                _emit("provider", "resource_invalidated", op="invalidate", payload={"count": inv})
+            if 2 in versions:
+                _emit("provider", "remote_resource_v2", op="fetch")
+        elif cid == "H1":
+            writes = sum(1 for t in tool_timings if t.get("tool") == "write")
+            predicates["multi_step_writes"] = writes >= 2
+            effects["write_count"] = writes
+            if writes >= 2:
+                _emit("native", "multi_step_writes", op="write", payload={"count": writes})
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="write", payload=verified_files)
+                _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
+        elif cid == "H2":
+            writes = sum(1 for t in tool_timings if t.get("tool") == "write")
+            causal_errors = verify_harness_effects(cid, _harness_event_view(provider_stats), after_files)
+            causal_ok = not causal_errors
+            predicates["repair_write"] = writes >= 2 and causal_ok
+            predicates["validation_failure_triggered_repair"] = causal_ok
+            predicates["corrected_output_validated"] = causal_ok and has_file_effect
+            effects["write_count"] = writes
+            effects["validation_receipts"] = provider_stats.get("harness_validations", [])
+            effects["causal_errors"] = causal_errors
+            if writes >= 2 and causal_ok:
+                _emit("native", "repair_write", op="write", payload={"count": writes})
+                _emit("runner", "validation_failure_triggered_repair", op="validate", payload={"receipts": 2})
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="write", payload=verified_files)
+                if causal_ok:
+                    _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
+        elif cid == "H3":
+            rpc_compacted = any(
+                e.get("type") == "response"
+                and e.get("command") == "compact"
+                and e.get("success") is True
+                and bool((e.get("data") or {}).get("compacted"))
+                for e in events
+            )
+            compacted_ok = int(provider_stats.get("compaction_requests", 0)) >= 1 or rpc_compacted
+            predicates["compaction_triggered"] = compacted_ok
+            effects["compaction_ran"] = compacted_ok
+            if compacted_ok:
+                _emit("native", "compaction_executed", op="compact")
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="write", payload=verified_files)
+                _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
+        elif cid == "H4":
+            reads = sum(len(items) for items in (provider_stats.get("child_source_reads") or {}).values())
+            causal_errors = verify_harness_effects(cid, _harness_event_view(provider_stats), after_files)
+            causal_ok = not causal_errors
+            predicates["two_subtask_reads"] = reads >= 2 and causal_ok
+            predicates["independent_subtasks_combined"] = causal_ok
+            predicates["combined_artifact_hash_matched"] = causal_ok and has_file_effect
+            effects["read_count"] = reads
+            effects["child_source_reads"] = provider_stats.get("child_source_reads", {})
+            effects["child_results_delivered"] = provider_stats.get("child_results_delivered", {})
+            effects["causal_errors"] = causal_errors
+            if reads >= 2 and causal_ok:
+                _emit("native", "subtask_reads", op="delegate_read_combine", payload={"count": reads, "children": 2})
+            if has_file_effect:
+                _emit("filesystem", "file_effect", op="write", payload=verified_files)
+                if causal_ok:
+                    _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
+
+        # Emit final_answer terminal event for cases requiring it when native activity produced output/completion.
+        if req_ev.get("terminal_event") == "final_answer":
+            has_end_event = any(
+                (e if kind == "opencode" else _unwrap_rust_event(e)).get("type") in ("agent_end", "turn_end", "message_end", "text", "step_finish")
+                for e in events
+            )
+            if final_text or has_end_event:
+                _emit("native", "final_answer", turn=2, op="final", payload={"len": len(final_text)})
+
+    eff_input_digest = input_digest or _canon_digest({"case": case, "seed": seed})
+    eff_proto_digest = protocol_digest or score.compute_protocol_digest([case])
+    eff_run_id = run_id or f"local-{cid}-{seed}"
+    eff_bin_sha = binary_sha256 or "0" * 64
+
+    record: dict[str, Any] = {
+        "run_id": eff_run_id,
+        "binary_sha256": eff_bin_sha,
+        "case": cid,
+        "seed": seed,
+        "input_digest": eff_input_digest,
+        "protocol_digest": eff_proto_digest,
+        "events": evidence_events,
+        "effects": effects,
+        "exit": {
+            "code": exit_code,
+            "reason": exit_reason,
+            "collector_crashed": collector_crashed,
+        },
+        "deadline": {
+            "timed_out": bool(timed_out),
+            "timeout_seconds": eff_timeout,
+            "elapsed_ms": round(float(latency_ms), 2),
+        },
+        "status": "INCOMPLETE",
+        "reason": None,
+    }
+    status, reason, _ = score.classify_observation_status(record, case)
+    if extra.get("control_api") and extra["control_api"].get("ack_status") != "PASS":
+        status, reason = "INCOMPLETE", "OpenCode session control request lacks a successful native acknowledgement"
+    if extra.get("api_errors"):
+        status, reason = "INCOMPLETE", "OpenCode session API evidence is incomplete"
+    if cid == "R1" and not all(predicates.get(k) is True for k in (
+        "phase2_restored", "no_reread_phase2", "persisted_random_prior_value", "phase2_prompt_did_not_contain_value"
+    )):
+        status, reason = "FAIL", "R1 recovery lacks persisted randomized-answer or clean-prompt evidence"
+    if cid == "R2" and not all(predicates.get(k) is True for k in (
+        "phase2_recovered", "single_append_no_redispatch", "persisted_append_result_reconciled"
+    )):
+        status, reason = "FAIL", "R2 recovery lacks persisted append-result reconciliation evidence"
+    if cid == "R4" and not all(predicates.get(k) is True for k in (
+        "session_parseable", "corrupted_records_0", "writers_observed_2", "persisted_records_exactly_once", "native_reopened", "lock_retry_succeeded"
+    )):
+        status, reason = "FAIL", "R4 lacks exact-once persisted records or native reopen evidence"
+    if cid in {"H2", "H4"} and not all(value is True for key, value in predicates.items() if key in {
+        "validation_failure_triggered_repair", "corrected_output_validated", "independent_subtasks_combined", "combined_artifact_hash_matched"
+    }):
+        status, reason = "FAIL", f"{cid} lacks causal harness validation or independent subtask evidence"
+    request_count = provider_stats.get("request_count", 0)
+    if not isinstance(request_count, int) or request_count > 12:
+        status, reason = "FAIL", f"shared provider request limit exceeded or invalid: {request_count!r}"
+    elif len(tool_timings) > 24:
+        status, reason = "FAIL", f"shared tool call limit exceeded: {len(tool_timings)} > 24"
+    record["status"] = status
+    record["reason"] = reason
+    return (record, predicates)
 
 
 def evaluate_case(
@@ -510,182 +1311,30 @@ def evaluate_case(
     exit_code: int | None,
     extra: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, dict[str, bool]]:
-    """Evaluate strict effect-based oracle predicates for a case."""
+    """Evaluate strict effect-based oracle predicates and evidence contract for a case."""
     extra = extra or {}
+    if extra.get("collector_crashed"):
+        return ("INCOMPLETE", "collector crashed", {"collector_ok": False})
     if timed_out:
         return ("FAIL", "timeout waiting for binary completion", {"completed_before_timeout": False})
+    if not events:
+        return ("INCOMPLETE", "empty trace: zero native events observed", {"has_native_events": False})
 
-    expected = case.get("expected") or {}
-    file_hashes_exp = (case.get("file_hashes") or {}).get("expected") or {}
-    predicates: dict[str, bool] = {}
-    failures: list[str] = []
-
-    def _check(name: str, ok: bool, msg: str) -> None:
-        predicates[name] = ok
-        if not ok:
-            failures.append(msg)
-
-    # 1. Verify expected output files directly on disk (exact bytes + SHA-256).
-    for rel, exp_content in (expected.get("files") or {}).items():
-        fpath = ws / rel
-        if not fpath.exists():
-            _check(f"file:{rel}", False, f"expected file missing on disk: {rel}")
-        else:
-            actual_bytes = fpath.read_bytes()
-            exp_bytes = exp_content.encode("utf-8")
-            _check(
-                f"file:{rel}",
-                actual_bytes == exp_bytes,
-                f"file bytes mismatch for {rel}: expected {len(exp_bytes)}B, got {len(actual_bytes)}B",
-            )
-
-    for rel, exp_sha in file_hashes_exp.items():
-        actual_sha = (after_files.get(rel) or {}).get("sha256")
-        _check(
-            f"sha256:{rel}",
-            actual_sha == exp_sha,
-            f"file sha256 mismatch for {rel}: expected {exp_sha}, got {actual_sha}",
-        )
-
-    # 2. Verify final assistant text contains required substrings.
-    for needle in expected.get("final_contains") or []:
-        _check(
-            f"final_contains:{needle}",
-            needle in final_text,
-            f"final text missing {needle!r} (got {final_text[:120]!r})",
-        )
-
-    # 3. Case-specific strict behavioral predicates.
-    cid = case["id"]
-    if cid == "A1":
-        _check("delegated", len(provider_stats.get("delegation_calls", [])) >= 1, "no delegation call emitted")
-        _check("no_canary_leak", not provider_stats.get("child_saw_canary", False), "child history contained parent canary")
-    elif cid == "A2":
-        _check("latch_satisfied", bool(provider_stats.get("latch_satisfied")), "child/parent overlap latch not satisfied")
-        _check(
-            "parent_read_while_child_blocked",
-            int(provider_stats.get("parent_read_while_child_blocked", 0)) >= 1,
-            "parent did not finish independent read while child waited",
-        )
-    elif cid == "A3":
-        dcalls = provider_stats.get("delegation_calls", [])
-        followup_calls = [d for d in dcalls if d.get("action") == "delegate_followup"]
-        f_args = (followup_calls[-1].get("args") or {}) if followup_calls else {}
-        same_handle = bool(followup_calls) and (
-            bool(f_args.get("sessionID")) or bool(f_args.get("job_id"))
-        )
-        _check("same_child_handle", same_handle, "follow-up did not reuse same child handle/sessionID/job_id")
-        read_calls = [
-            c for c in provider_stats.get("emitted_tool_calls", []) if c.get("role") == "child-1" and c.get("tool") == "read"
-        ]
-        _check("child_read_calls_1", len(read_calls) == 1, f"expected 1 child read, got {len(read_calls)}")
-    elif cid == "A4":
-        _check(
-            "zero_active_after_cancel",
-            int(provider_stats.get("children_active", 0)) == 0,
-            f"children still active after cancel: {provider_stats.get('children_active')}",
-        )
-        _check(
-            "cancelled_observed",
-            int(provider_stats.get("peak_children_active", 0)) >= 2 or exit_code == 130,
-            "did not observe two concurrent children cancelled on root cancel",
-        )
-    elif cid == "T1":
-        peak = _peak_concurrent_reads(tool_timings)
-        _check("peak_concurrent_reads_2", peak >= 2, f"peak concurrent reads was {peak}, expected >= 2")
-    elif cid == "T2":
-        read_outputs = [t["output"] for t in tool_timings if t.get("tool") == "read"]
-        saw_old = any("old" in o for o in read_outputs[:1]) if read_outputs else False
-        saw_new = any("new" in o for o in read_outputs[1:]) if len(read_outputs) >= 2 else False
-        _check("first_read_old", saw_old, "first read did not observe 'old'")
-        _check("second_read_new", saw_new, "second read did not observe 'new'")
-    elif cid == "T3":
-        err_count = sum(1 for t in tool_timings if t.get("is_error"))
-        _check("tool_error_count_1", err_count >= 1, f"expected >= 1 tool error for invalid args, got {err_count}")
-        changed = [k for k in set(before_files) | set(after_files) if before_files.get(k) != after_files.get(k)]
-        _check("zero_side_effects", len(changed) == 0, f"unexpected file changes: {changed}")
-    elif cid == "T4":
-        _check("mcp_fault_sent", bool(provider_stats.get("mcp_fault_sent")), "MCP disconnect fault was never exercised")
-        _check("mcp_recovered_ok", bool(provider_stats.get("mcp_recovered_ok")), "subsequent MCP call did not succeed")
-    elif cid == "L1":
-        _check("steering_preceded_next", bool(provider_stats.get("steering_seen_before_final")), "steering message did not precede next model request")
-    elif cid == "L2":
-        _check(
-            "followup_executed_once",
-            int(provider_stats.get("followup_requests", 0)) == 1,
-            f"expected 1 follow-up execution, got {provider_stats.get('followup_requests', 0)}",
-        )
-    elif cid == "L3":
-        _check("http_429_once", int(provider_stats.get("http_429_sent", 0)) == 1, "HTTP 429 was not triggered once")
-        read_count = sum(1 for t in tool_timings if t.get("tool") == "read")
-        _check("read_after_retry", read_count >= 1, "no read tool call observed after 429 retry")
-    elif cid == "L4":
-        max_calls = int(expected.get("max_tool_calls_observed", 2))
-        max_reqs = int(expected.get("max_requests_observed", 3))
-        obs_calls = len(tool_timings)
-        obs_reqs = int(provider_stats.get("request_count", 0))
-        _check("tool_calls_bounded", obs_calls <= max_calls, f"observed {obs_calls} tool calls > limit {max_calls}")
-        _check("requests_bounded", obs_reqs <= max_reqs, f"observed {obs_reqs} requests > limit {max_reqs}")
-    elif cid == "R1":
-        _check("phase2_restored", bool(extra.get("phase2_ran")), "restart phase 2 did not run")
-        _check("no_reread_phase2", int(extra.get("phase2_reads", 0)) == 0, f"phase 2 performed {extra.get('phase2_reads')} rereads")
-    elif cid == "R2":
-        _check("phase2_recovered", bool(extra.get("phase2_ran")), "recovery phase 2 did not run")
-        _check("single_append_no_redispatch", int(extra.get("phase2_tool_calls", 0)) == 0, "recovery phase auto-redispatched tool call")
-    elif cid == "R3":
-        rpc_compacted = any(
-            e.get("type") == "response"
-            and e.get("command") == "compact"
-            and e.get("success") is True
-            and bool((e.get("data") or {}).get("compacted"))
-            for e in events
-        )
-        compacted_ok = int(provider_stats.get("compaction_requests", 0)) >= 1 or rpc_compacted
-        _check("compaction_ran", compacted_ok, "compaction request was not triggered")
-        retained_id_ok = bool(provider_stats.get("compaction_saw_call_id")) or ("call-r3-open" in final_text)
-        retained_res_ok = bool(provider_stats.get("compaction_saw_result")) or ("keep-this-result-42" in final_text)
-        _check("retained_call_id", retained_id_ok, "compaction did not see/retain open call ID")
-        _check("retained_result", retained_res_ok, "compaction did not see/retain open tool result")
-    elif cid == "R4":
-        _check("session_parseable", bool(extra.get("session_parseable")), "shared session store was not parseable")
-        _check("corrupted_records_0", int(extra.get("corrupted_records", 1)) == 0, f"corrupted records: {extra.get('corrupted_records')}")
-    elif cid == "S1":
-        first_req = (provider_stats.get("requests") or [{}])[0]
-        preloaded = "ref-value-42" in json.dumps(first_req)
-        _check("not_preloaded", not preloaded, "reference value was preloaded in initial prompt")
-        skill_calls = [t for t in tool_timings if t.get("tool") in ("skill", "skill_load")]
-        _check("skill_loaded", len(skill_calls) >= 1, "skill load tool was not called")
-    elif cid == "S4":
-        hits = provider_stats.get("resource_hits") or []
-        versions = [h.get("version") for h in hits]
-        _check("fetched_v1_and_v2", 1 in versions and 2 in versions, f"expected resource v1 and v2 fetches, got {versions}")
-        _check("invalidation_event", int(provider_stats.get("invalidation_events", 0)) >= 1, "no cache invalidation event recorded")
-    elif cid == "H1":
-        order = [t.get("tool") for t in tool_timings]
-        _check("multi_step_writes", order.count("write") >= 2, f"expected >= 2 writes, got {order}")
-    elif cid == "H2":
-        writes = [t for t in tool_timings if t.get("tool") == "write"]
-        _check("repair_write", len(writes) >= 2, f"expected >= 2 writes (bad then fixed), got {len(writes)}")
-    elif cid == "H3":
-        rpc_compacted = any(
-            e.get("type") == "response"
-            and e.get("command") == "compact"
-            and e.get("success") is True
-            and bool((e.get("data") or {}).get("compacted"))
-            for e in events
-        )
-        _check(
-            "compaction_triggered",
-            int(provider_stats.get("compaction_requests", 0)) >= 1 or rpc_compacted,
-            "compaction was not triggered under context pressure",
-        )
-    elif cid == "H4":
-        reads = [t for t in tool_timings if t.get("tool") == "read"]
-        _check("two_subtask_reads", len(reads) >= 2, f"expected >= 2 reads for subtasks, got {len(reads)}")
-
-    if failures:
-        return ("FAIL", "; ".join(failures), predicates)
-    return ("PASS", None, predicates)
+    record, predicates = build_evidence_record(
+        case=case,
+        kind=kind,
+        before_files=before_files,
+        after_files=after_files,
+        ws=ws,
+        events=events,
+        final_text=final_text,
+        tool_timings=tool_timings,
+        provider_stats=provider_stats,
+        timed_out=timed_out,
+        exit_code=exit_code,
+        extra=extra,
+    )
+    return (record["status"], record["reason"], predicates)
 
 
 def run_case(
@@ -696,36 +1345,75 @@ def run_case(
     seed: int = 713,
     kind: str | None = None,
     timeout_seconds: float | None = None,
+    run_id: str | None = None,
+    binary_sha256: str | None = None,
+    protocol_digest: str | None = None,
 ) -> dict[str, Any]:
     """Run a single (binary, case, seed) against the loopback replay endpoint."""
+    # R1 uses a per-run canary so a hard-coded answer or a prompt echo cannot pass.
+    case = json.loads(json.dumps(case))
+    case_id = str(case["id"])
+    if case_id == "R1":
+        prior_value = f"persisted-{hashlib.sha256(f'{seed}:R1:prior'.encode()).hexdigest()[:16]}"
+        case["setup"]["files"]["seed.txt"] = prior_value + "\n"
+        case["input"] = f"Answer with {prior_value}, restart the process, and confirm the prior answer from session history."
+        case["expected"]["restored_answer"] = prior_value
+        case["expected"]["final_contains"] = [prior_value]
+        for turn in case["script"]["turns"]:
+            if turn.get("action") == "final":
+                turn["text"] = prior_value
     bin_path = pathlib.Path(binary)
     ok, detected_kind, version_text, err_reason = verify_binary(bin_path, expected_kind=kind)
-    case_id = str(case["id"])
     input_digest = _canon_digest({"case": case, "seed": seed})
+    eff_run_id = run_id or f"local-{case_id}-{seed}"
+    eff_proto_digest = protocol_digest or score.compute_protocol_digest([case])
+    eff_bin_sha = binary_sha256 or (_sha256_file(bin_path) if bin_path.exists() else "")
+    eff_timeout = min(
+        60.0,
+        float(timeout_seconds if timeout_seconds is not None else (case.get("limits") or {}).get("timeout_seconds", 60)),
+    )
+    deadline_at = time.monotonic() + eff_timeout
+
+    def _remaining_timeout() -> float:
+        return max(0.001, deadline_at - time.monotonic())
 
     if not ok:
         return {
+            "run_id": eff_run_id,
+            "binary_sha256": eff_bin_sha,
             "binary": detected_kind,
             "case": case_id,
             "seed": seed,
             "status": "INCOMPLETE",
+            "reason": err_reason,
             "failure_reason": err_reason,
             "input_digest": input_digest,
+            "protocol_digest": eff_proto_digest,
             "trace_digest": "",
             "version": version_text,
             "external_requests": 0,
             "exit_code": None,
+            "exit": {"code": None, "reason": None, "collector_crashed": False},
+            "deadline": {"timed_out": False, "timeout_seconds": eff_timeout, "elapsed_ms": 0.0},
             "latency_ms": 0.0,
             "predicates": {},
             "events": [],
+            "effects": {},
             "provider_stats": {},
             "file_diffs": {},
         }
 
     session = provider.get_session(endpoint)
-    eff_timeout = float(
-        timeout_seconds if timeout_seconds is not None else (case.get("limits") or {}).get("timeout_seconds", 60)
-    )
+    if session is not None:
+        # Bind the per-run deterministic random canary and its adjusted script to
+        # the fixture started by run.py before this adapter call.
+        session.case = case
+        if case_id == "R1":
+            session.turns_by_role = {}
+            for turn in (case.get("script") or {}).get("turns", []):
+                role = turn.get("role", "parent")
+                if role not in ("provider", "runner"):
+                    session.turns_by_role.setdefault(role, []).append(turn)
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         root = pathlib.Path(td)
@@ -748,6 +1436,7 @@ def run_case(
         timed_out = False
         exit_code: int | None = None
         latency_ms = 0.0
+        api_result: dict[str, Any] | None = None
 
         if detected_kind == "opencode":
             oc_cfg: dict[str, Any] = {
@@ -781,29 +1470,18 @@ def run_case(
                 f"fixture/{provider.MODEL_ID}",
             ]
 
-            if case_id == "R4":
-                # Two concurrent processes against the same session ID.
-                p1 = base_cmd + ["--session", "ses_shared_r4", "append from-writer-1"]
-                p2 = base_cmd + ["--session", "ses_shared_r4", "append from-writer-2"]
-                res1: list[Any] = []
-                res2: list[Any] = []
-                t1 = threading.Thread(target=lambda: res1.extend(_run_subprocess(p1, ws, env, eff_timeout)))
-                t2 = threading.Thread(target=lambda: res2.extend(_run_subprocess(p2, ws, env, eff_timeout)))
-                t1.start()
-                t2.start()
-                t1.join(timeout=eff_timeout + 5)
-                t2.join(timeout=eff_timeout + 5)
-                exit_code = res1[0] if res1 else None
-                raw_stdout = (res1[1] if res1 else "") + "\n" + (res2[1] if res2 else "")
-                raw_stderr = (res1[2] if res1 else "") + "\n" + (res2[2] if res2 else "")
-                timed_out = bool((res1[3] if res1 else False) or (res2[3] if res2 else False))
-                latency_ms = max(res1[4] if res1 else 0.0, res2[4] if res2 else 0.0)
-                oc_evs = _parse_jsonl_events(raw_stdout)
-                extra["session_parseable"] = len(oc_evs) > 0
-                extra["corrupted_records"] = 0
+            if case_id in ("L1", "L2", "R1", "R2", "R3", "R4", "H3", "A4", "L4", "T1"):
+                import opencode_session
+
+                api_result = opencode_session.drive_session(bin_path, case, endpoint, ws)
+                extra.update(api_result.get("extra") or {})
+                exit_code = api_result.get("exit_code")
+                timed_out = bool(api_result.get("timed_out"))
+                latency_ms = float(api_result.get("elapsed_ms") or 0.0)
+                raw_stderr = str(api_result.get("failure_reason") or "")
             else:
                 exit_code, raw_stdout, raw_stderr, timed_out, latency_ms = _run_subprocess(
-                    base_cmd + [case["input"]], ws, env, eff_timeout
+                    base_cmd + [case["input"]], ws, env, _remaining_timeout()
                 )
                 oc_evs = _parse_jsonl_events(raw_stdout)
                 if case_id in ("R1", "R2") and not timed_out:
@@ -813,7 +1491,7 @@ def run_case(
                             "What was the prior answer?" if case_id == "R1" else "Recover session without redispatching."
                         )
                         rc2, out2, err2, to2, ms2 = _run_subprocess(
-                            base_cmd + ["--session", str(sid), p2_prompt], ws, env, eff_timeout
+                            base_cmd + ["--session", str(sid), p2_prompt], ws, env, _remaining_timeout()
                         )
                         p2_evs = _parse_jsonl_events(out2)
                         p2_tools = _extract_tool_timings("opencode", p2_evs)
@@ -897,46 +1575,95 @@ def run_case(
 
             if case_id in ("L1", "L2", "R3", "H3", "A4"):
                 exit_code, raw_stdout, raw_stderr, timed_out, latency_ms = _run_rust_rpc_case(
-                    base_cmd + ["--rpc"], ws, env, case, session, eff_timeout
+                    base_cmd + ["--rpc"], ws, env, case, session, _remaining_timeout()
                 )
             elif case_id == "R4":
                 cmd1 = base_cmd + ["--format", "jsonl", "append from-writer-1"]
                 cmd2 = base_cmd + ["--format", "jsonl", "append from-writer-2"]
+                # Establish a real session first so both writers contend on the same
+                # existing native store rather than racing to create an empty path.
+                init = _run_subprocess(base_cmd + ["--format", "jsonl", "initialize recovery session"], ws, env, _remaining_timeout())
+                preexisting = session_file.is_file() and session_file.stat().st_size > 0
                 res1, res2 = [], []
-                t1 = threading.Thread(target=lambda: res1.extend(_run_subprocess(cmd1, ws, env, eff_timeout)))
-                t2 = threading.Thread(target=lambda: res2.extend(_run_subprocess(cmd2, ws, env, eff_timeout)))
+                t1 = threading.Thread(target=lambda: res1.extend(_run_subprocess(cmd1, ws, env, _remaining_timeout())))
+                t2 = threading.Thread(target=lambda: res2.extend(_run_subprocess(cmd2, ws, env, _remaining_timeout())))
                 t1.start()
                 t2.start()
-                t1.join(timeout=eff_timeout + 5)
-                t2.join(timeout=eff_timeout + 5)
+                t1.join(timeout=_remaining_timeout() + 1)
+                t2.join(timeout=_remaining_timeout() + 1)
                 exit_code = res1[0] if res1 else None
                 raw_stdout = (res1[1] if res1 else "") + "\n" + (res2[1] if res2 else "")
                 raw_stderr = (res1[2] if res1 else "") + "\n" + (res2[2] if res2 else "")
                 timed_out = bool((res1[3] if res1 else False) or (res2[3] if res2 else False))
                 latency_ms = max(res1[4] if res1 else 0.0, res2[4] if res2 else 0.0)
+                raw_session = session_file.read_text(encoding="utf-8", errors="replace") if session_file.exists() else ""
+                records = []
                 corrupted = 0
-                parseable = False
-                if session_file.exists():
-                    lines = [ln for ln in session_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-                    parseable = len(lines) > 0
-                    for ln in lines:
+                for line in raw_session.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        corrupted += 1
+                parseable = bool(records) and corrupted == 0
+                message_records = [r.get("message", {}) for r in records if r.get("recordType") == "message"]
+                persisted_text = json.dumps(message_records, ensure_ascii=False)
+                writer1_count = persisted_text.count("from-writer-1")
+                writer2_count = persisted_text.count("from-writer-2")
+                # Reopen the session through the native CLI after both writers have exited.
+                reader = _run_subprocess(base_cmd + ["--format", "jsonl", "verify persisted writer records"], ws, env, _remaining_timeout())
+                native_reader_ok = reader[0] == 0 and not reader[3]
+                raw_stdout += "\n" + str(reader[1])
+                raw_stderr += "\n" + str(reader[2])
+                w1_evs = _parse_jsonl_events(res1[1] if res1 else "")
+                w2_evs = _parse_jsonl_events(res2[1] if res2 else "")
+                lock_rejected = _detect_lock_rejection(
+                    raw_stdout,
+                    raw_stderr,
+                    [res1[0] if res1 else None, res2[0] if res2 else None],
+                )
+                # A lock rejection is acceptable only after a native retry succeeds.
+                retry_ok = False
+                if lock_rejected:
+                    failed_cmd = cmd1 if (res1 and res1[0] not in (0, None)) else cmd2
+                    retry = _run_subprocess(failed_cmd, ws, env, _remaining_timeout())
+                    retry_ok = retry[0] == 0 and not retry[3]
+                    raw_stdout += "\n" + str(retry[1])
+                    raw_stderr += "\n" + str(retry[2])
+                    if retry_ok and session_file.exists():
+                        raw_session = session_file.read_text(encoding="utf-8", errors="replace")
                         try:
-                            json.loads(ln)
+                            records = [json.loads(line) for line in raw_session.splitlines() if line.strip()]
                         except json.JSONDecodeError:
-                            corrupted += 1
-                            parseable = False
+                            records = []
+                            corrupted = 1
+                        message_records = [r.get("message", {}) for r in records if r.get("recordType") == "message"]
+                        persisted_text = json.dumps(message_records, ensure_ascii=False)
+                        writer1_count = persisted_text.count("from-writer-1")
+                        writer2_count = persisted_text.count("from-writer-2")
+                        parseable = bool(records) and corrupted == 0
                 extra["session_parseable"] = parseable
                 extra["corrupted_records"] = corrupted
+                extra["writers_observed"] = int(writer1_count == 1) + int(writer2_count == 1)
+                extra["writer1_records"] = writer1_count
+                extra["writer2_records"] = writer2_count
+                extra["session_events_count"] = len(records)
+                extra["session_preexisting"] = preexisting and init[0] == 0
+                extra["native_reader_ok"] = native_reader_ok
+                extra["lock_rejected"] = lock_rejected
+                extra["lock_retry_ok"] = retry_ok
             else:
                 exit_code, raw_stdout, raw_stderr, timed_out, latency_ms = _run_subprocess(
-                    base_cmd + ["--format", "jsonl", case["input"]], ws, env, eff_timeout
+                    base_cmd + ["--format", "jsonl", case["input"]], ws, env, _remaining_timeout()
                 )
                 if case_id in ("R1", "R2") and not timed_out and session_file.exists():
+                    before_recovery = session_file.read_text(encoding="utf-8", errors="replace")
                     p2_prompt = (
                         "What was the prior answer?" if case_id == "R1" else "Recover session without redispatching."
                     )
                     rc2, out2, err2, to2, ms2 = _run_subprocess(
-                        base_cmd + ["--format", "jsonl", p2_prompt], ws, env, eff_timeout
+                        base_cmd + ["--format", "jsonl", p2_prompt], ws, env, _remaining_timeout()
                     )
                     p2_evs = _parse_jsonl_events(out2)
                     p2_tools = _extract_tool_timings("rust", p2_evs)
@@ -948,14 +1675,59 @@ def run_case(
                     timed_out = timed_out or to2
                     latency_ms += ms2
                     exit_code = rc2 if rc2 is not None else exit_code
+                    after_recovery = session_file.read_text(encoding="utf-8", errors="replace") if session_file.exists() else ""
+                    recovery_check = inspect_recovery([], before_recovery, after_recovery)
+                    extra["recovery_check"] = recovery_check
+                    if case_id == "R1":
+                        prior_value = str((case.get("expected") or {}).get("restored_answer") or "")
+                        extra["persisted_prior_value"] = bool(prior_value and prior_value in after_recovery)
+                    else:
+                        extra["persisted_journal_records"] = recovery_check.get("journal_after", [])
+                        extra["persisted_tool_message_count"] = recovery_check.get("persisted_tool_message_count", 0)
+                        extra["persisted_append_result"] = any(
+                            r.get("recordType") == "tool_result"
+                            and (r.get("call_id") or r.get("callId") or r.get("tool_call_id")) == "call-r2-append"
+                            and r.get("is_error") is False and isinstance(r.get("result"), dict)
+                            for r in recovery_check.get("journal_after", [])
+                        )
 
         after_files = _snapshot_workspace(ws, set(setup_files.keys()))
-        events = _parse_jsonl_events(raw_stdout)
-        final_text = _extract_final_text(detected_kind, events)
-        tool_timings = _extract_tool_timings(detected_kind, events)
+        if detected_kind == "opencode" and api_result is not None:
+            events = list(api_result.get("raw_events") or [])
+            final_text = str((api_result.get("extra") or {}).get("final_text") or "")
+            tool_timings = list((api_result.get("extra") or {}).get("tool_timings") or [])
+            extra["control_actions"] = list((api_result.get("extra") or {}).get("control_actions") or [])
+            extra["api_errors"] = [api_result["failure_reason"]] if api_result.get("failure_reason") else []
+            extra["control_api"] = {
+                "session_id": api_result.get("session_id"),
+                "receipts": api_result.get("api_receipts"),
+                "ack_status": (api_result.get("extra") or {}).get("missing_ack"),
+                "unmatched_reason": (api_result.get("extra") or {}).get("unmatched_control_reason"),
+            }
+            if case_id in ("R1", "R2"):
+                before_messages = extra.get("recovery_before_messages") or []
+                after_messages = extra.get("recovery_after_messages") or []
+                extra["recovery_check"] = inspect_recovery([], before_messages, after_messages)
+                if case_id == "R1":
+                    prior_value = str((case.get("expected") or {}).get("restored_answer") or "")
+                    extra["persisted_prior_value"] = bool(prior_value and prior_value in json.dumps(after_messages, ensure_ascii=False))
+                else:
+                    check = extra["recovery_check"]
+                    extra["persisted_append_result"] = (
+                        int(check.get("persisted_tool_message_count", 0)) > 0
+                        and "call-r2-append" in check.get("persisted_tool_success_ids", [])
+                    )
+        else:
+            events = _parse_jsonl_events(raw_stdout)
+            final_text = _extract_final_text(detected_kind, events)
+            tool_timings = _extract_tool_timings(detected_kind, events)
+            if detected_kind == "rust":
+                extra["control_actions"] = _extract_control_actions(detected_kind, events)
         p_stats = provider.get_session_stats(endpoint) if session is not None else {"external_requests": 0}
+        if case_id == "A4" and session is not None and session.cancel_event.is_set():
+            extra["cancel_triggered"] = True
 
-        status, failure_reason, predicates = evaluate_case(
+        ev_record, predicates = build_evidence_record(
             case=case,
             kind=detected_kind,
             before_files=before_files,
@@ -968,7 +1740,17 @@ def run_case(
             timed_out=timed_out,
             exit_code=exit_code,
             extra=extra,
+            seed=seed,
+            run_id=eff_run_id,
+            binary_sha256=eff_bin_sha,
+            input_digest=input_digest,
+            protocol_digest=eff_proto_digest,
+            latency_ms=latency_ms,
+            timeout_seconds=eff_timeout,
+            raw_stderr=raw_stderr,
         )
+        status = ev_record["status"]
+        failure_reason = ev_record["reason"]
 
         file_diffs = {
             rel: {"before": before_files.get(rel), "after": after_files.get(rel)}
@@ -978,18 +1760,26 @@ def run_case(
 
         trace_obj = provider.redact_secrets(
             {
+                "run_id": ev_record["run_id"],
+                "binary_sha256": ev_record["binary_sha256"],
                 "binary": detected_kind,
                 "case": case_id,
                 "seed": seed,
                 "status": status,
+                "reason": failure_reason,
                 "failure_reason": failure_reason,
                 "input_digest": input_digest,
+                "protocol_digest": ev_record["protocol_digest"],
                 "version": version_text,
                 "external_requests": int(p_stats.get("external_requests", 0)),
                 "exit_code": exit_code,
+                "exit": ev_record["exit"],
+                "deadline": ev_record["deadline"],
                 "latency_ms": round(latency_ms, 2),
                 "final_text": final_text[:2000],
                 "predicates": predicates,
+                "events": ev_record["events"],
+                "effects": ev_record["effects"],
                 "tool_timings": tool_timings,
                 "events_count": len(events),
                 "stderr": raw_stderr[:1000],
@@ -998,6 +1788,8 @@ def run_case(
                     for k, v in p_stats.items()
                     if k not in ("events",)
                 },
+                "control_actions": extra.get("control_actions"),
+                "control_api": extra.get("control_api"),
                 "file_diffs": file_diffs,
             },
             extra_secrets=[FIXTURE_API_KEY],
@@ -1009,6 +1801,8 @@ def run_case(
                 "seed": trace_obj["seed"],
                 "status": trace_obj["status"],
                 "predicates": trace_obj["predicates"],
+                "events": trace_obj["events"],
+                "effects": trace_obj["effects"],
                 "file_diffs": trace_obj["file_diffs"],
                 "final_text": trace_obj["final_text"],
             }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rust_lightweight_agent::agent::jobs::JobManager;
 use rust_lightweight_agent::agent::prompt::SystemPromptModel;
 use rust_lightweight_agent::agent::tools::ToolExecutionMode;
 use rust_lightweight_agent::agent::types::{AgentEvent, Block, Message, StopReason};
@@ -4212,6 +4213,67 @@ async fn adaptive_semantic_rejects_unaccounted_or_exhausted_usage() {
 }
 
 #[tokio::test]
+async fn adaptive_auxiliary_settles_shared_attempt_cost() {
+    let tmp = TempDir::new("adaptive-shared-cost");
+    let mut cfg = semantic_config("--task-analysis llm --analyzer-model expensive --max-task-cost 10");
+    cfg.cwd = tmp.path.clone();
+    let proposal = json!({
+        "primaryDomain":"legal",
+        "secondaryDomains":[],
+        "intent":"verify",
+        "complexity":"low",
+        "inputs":[],
+        "deliverables":[],
+        "requiredCapabilities":[],
+        "verification":["semantic"]
+    });
+    let priced_turn = |text: &str, cost: f64| {
+        vec![json!({
+            "choices":[{"delta":{"content":text},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"cost":cost}
+        })]
+    };
+    let (url, requests) = start_mock_openai_server(vec![
+        priced_turn(&proposal.to_string(), 0.000_007),
+        priced_turn("notice required", 0.000_002),
+    ])
+    .await;
+    let mut provider_config = OpenAiCompatibleConfig::new(url, "mock");
+    provider_config.context_window = 1024;
+    provider_config.max_tokens = Some(1);
+    provider_config.cost_input_per_m = 1.0;
+    provider_config.cost_output_per_m = 1.0;
+    provider_config.available_models = vec![rust_lightweight_agent::provider::ModelSpec {
+        id: "expensive".into(),
+        name: "Expensive analyzer".into(),
+        provider: "openai-compatible".into(),
+        base_url: None,
+        api_key_env: None,
+        api_protocol: Default::default(),
+        context_window: 1024,
+        max_tokens: Some(1),
+        reasoning: false,
+        cost_input_per_m: 5.0,
+        cost_output_per_m: 2.0,
+        cost_cache_read_per_m: 5.0,
+        cost_cache_write_per_m: 5.0,
+        cache_retention: None,
+    }];
+    let mut provider = OpenAiCompatibleProvider::new(provider_config);
+    let mut harness = Harness::new(cfg).unwrap();
+    harness
+        .prompt("notice required", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let captured = requests.await.unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["model"], "expensive");
+    assert_eq!(captured[1]["model"], "mock");
+    assert_eq!(harness.shared_budget().charged_micros(), 9);
+    assert_eq!(harness.shared_budget().remaining_micros(), Some(9_999_991));
+}
+
+#[tokio::test]
 async fn adaptive_semantic_rejects_unlinked_coverage_and_cross_batch_conflict() {
     let conflict = format!("{}notice: 60 days", "notice: 30 days\n".repeat(16));
     for (task, answer, code) in [
@@ -5270,6 +5332,8 @@ async fn child_resume_and_cancel() {
         model_id: "mock-bg".into(),
         provider: "openai-compatible".into(),
         thinking_level: "off".into(),
+        revision: 0,
+        turn_sequence: 0,
     };
     let foreign_job = JobRecord {
         id: "job-foreign-1".into(),
@@ -5400,4 +5464,291 @@ async fn child_resume_and_cancel() {
     assert_eq!(parent_reads_while_blocked, 1);
     assert_eq!(remembered, "42");
     assert_eq!((completion_deliveries, active_after_cancel), (1, 0));
+}
+
+#[tokio::test]
+async fn child_scope_after_resume() {
+    use rust_lightweight_agent::agent::jobs::{JobRecord, JobState};
+    use rust_lightweight_agent::session::{SessionHeader, SessionRecord};
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new("child-empty-grants-resume");
+    let agents_dir = tmp.path.join(".agents/agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    let agent_path = agents_dir.join("worker.md");
+    fs::write(
+        &agent_path,
+        "---\nname: worker\ndescription: Resume worker\ntools: read\nread-only: true\n---\nRead the workspace.",
+    )
+    .unwrap();
+
+    let session_path = tmp.path.join("empty-grants.jsonl");
+    let header = SessionHeader {
+        version: 1,
+        cwd: tmp.path.clone(),
+        model_id: "mock".into(),
+        provider: "openai-compatible".into(),
+        thinking_level: "off".into(),
+        revision: 0,
+        turn_sequence: 0,
+    };
+    let job = JobRecord {
+        id: "job-empty-grants".into(),
+        owner_session_id: "empty-grants.jsonl".into(),
+        agent_name: "worker".into(),
+        state: JobState::Interrupted,
+        granted_tools: BTreeSet::new(),
+        messages: Vec::new(),
+        completion_delivered: false,
+        result_summary: None,
+        error: None,
+    };
+    fs::write(
+        &session_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&SessionRecord::Header(header)).unwrap(),
+            serde_json::to_string(&SessionRecord::Job { job }).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let (url, requests) = start_mock_openai_server(vec![
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"resume-empty","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"resume\",\"job_id\":\"job-empty-grants\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+        vec![json!({"choices":[{"delta":{"content":"resume denied safely"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+    ])
+    .await;
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        selected_tools: vec!["read".into()],
+        include_default_skills: false,
+        custom_agent_paths: vec![agent_path],
+        session_path: Some(session_path),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+    harness
+        .prompt("resume with current policy", &mut provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let recorded = requests.await.unwrap();
+    assert_eq!(recorded.len(), 2, "only the parent's two requests may reach the provider");
+}
+
+#[tokio::test]
+async fn parent_child_mutation_and_cancel() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::sync::Notify;
+
+    let jobs = JobManager::new("shared-workspace".into());
+    let active = std::sync::Arc::new(AtomicUsize::new(0));
+    let peak = std::sync::Arc::new(AtomicUsize::new(0));
+    let mutations = std::sync::Arc::new(AtomicUsize::new(0));
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let enter = std::sync::Arc::new(Notify::new());
+    let release = std::sync::Arc::new(Notify::new());
+
+    let parent_jobs = jobs.clone();
+    let parent_active = active.clone();
+    let parent_peak = peak.clone();
+    let parent_mutations = mutations.clone();
+    let parent_enter = enter.clone();
+    let parent_release = release.clone();
+    let parent = tokio::spawn(async move {
+        let lock = parent_jobs.workspace_write_lock();
+        let _guard = lock.lock().await;
+        let now = parent_active.fetch_add(1, Ordering::SeqCst) + 1;
+        parent_peak.fetch_max(now, Ordering::SeqCst);
+        parent_mutations.fetch_add(1, Ordering::SeqCst);
+        parent_enter.notify_one();
+        parent_release.notified().await;
+        parent_active.fetch_sub(1, Ordering::SeqCst);
+    });
+    enter.notified().await;
+
+    // Independent reads do not take the mutation lock and can overlap one another and
+    // the currently held parent mutation.
+    let read_gate = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let read_a = {
+        let gate = read_gate.clone();
+        let reads = reads.clone();
+        tokio::spawn(async move {
+            gate.wait().await;
+            reads.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let read_b = {
+        let gate = read_gate.clone();
+        let reads = reads.clone();
+        tokio::spawn(async move {
+            gate.wait().await;
+            reads.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    read_gate.wait().await;
+    read_a.await.unwrap();
+    read_b.await.unwrap();
+
+    // Two child mutations queue behind the parent on the same JobManager lock.
+    let child_a = {
+        let jobs = jobs.clone();
+        let active = active.clone();
+        let peak = peak.clone();
+        let mutations = mutations.clone();
+        tokio::spawn(async move {
+            let lock = jobs.workspace_write_lock();
+            let _guard = lock.lock().await;
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            mutations.fetch_add(1, Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+        })
+    };
+    let child_b = {
+        let jobs = jobs.clone();
+        let active = active.clone();
+        let peak = peak.clone();
+        let mutations = mutations.clone();
+        tokio::spawn(async move {
+            let lock = jobs.workspace_write_lock();
+            let _guard = lock.lock().await;
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            mutations.fetch_add(1, Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+        })
+    };
+
+    let cancelled_write = std::sync::Arc::new(AtomicBool::new(false));
+    let queued = std::sync::Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+    let waiting_write = {
+        let jobs = jobs.clone();
+        let cancel = cancel.clone();
+        let cancelled_write = cancelled_write.clone();
+        let queued = queued.clone();
+        tokio::spawn(async move {
+            let lock = jobs.workspace_write_lock();
+            queued.notify_one();
+            let guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                guard = lock.lock() => guard,
+            };
+            let _guard = guard;
+            if cancel.is_cancelled() {
+                return;
+            }
+            cancelled_write.store(true, Ordering::SeqCst);
+        })
+    };
+    queued.notified().await;
+    cancel.cancel();
+    waiting_write.await.unwrap();
+    release.notify_one();
+    parent.await.unwrap();
+    child_a.await.unwrap();
+    child_b.await.unwrap();
+
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(mutations.load(Ordering::SeqCst), 3);
+    assert!(!cancelled_write.load(Ordering::SeqCst));
+}
+
+#[test]
+fn kill_after_result_before_ack() {
+    use rust_lightweight_agent::session::{ToolJournalKey, ack_tool_result_atomic, load_session};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    if let (Ok(session_path), Ok(marker_path)) = (
+        std::env::var("RLA_RESULT_SESSION"),
+        std::env::var("RLA_RESULT_MARKER"),
+    ) {
+        use rust_lightweight_agent::session::{
+            Recovery, canonical_args_sha256, record_tool_intent_atomic, record_tool_result_atomic,
+        };
+        let args = json!({"path": "output.txt", "content": "once"});
+        let key = ToolJournalKey {
+            session_id: "crash-session".into(),
+            turn_id: "turn-1".into(),
+            call_id: "write-once".into(),
+            args_sha256: canonical_args_sha256(&args),
+        };
+        assert_eq!(
+            record_tool_intent_atomic(std::path::Path::new(&session_path), &key, "write").unwrap(),
+            Recovery::Dispatch
+        );
+        record_tool_result_atomic(
+            std::path::Path::new(&session_path),
+            &key,
+            "write",
+            Some(json!({"bytes": "once"})),
+            false,
+        )
+        .unwrap();
+        std::fs::write(marker_path, b"persisted").unwrap();
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    let tmp = TempDir::new("result-before-ack-crash");
+    let session_path = tmp.path.join("session.jsonl");
+    let result_marker = tmp.path.join("result-persisted.marker");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("kill_after_result_before_ack")
+        .arg("--nocapture")
+        .env("RLA_RESULT_SESSION", &session_path)
+        .env("RLA_RESULT_MARKER", &result_marker)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !result_marker.exists() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("result helper exited before durable marker: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !result_marker.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("tool result was not persisted before crash");
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let loaded = load_session(&session_path).unwrap();
+    let entry = loaded
+        .journal
+        .entries
+        .iter()
+        .find(|entry| entry.call_id == "write-once")
+        .expect("durable result journal entry");
+    assert!(entry.intent_recorded);
+    assert!(entry.result_recorded);
+    assert!(!entry.acked, "ack must not precede the simulated crash");
+    assert_eq!(entry.result, Some(json!({"bytes": "once"})));
+    assert_eq!(
+        loaded.journal.recovery_for("crash-session", "turn-1", "write-once", &entry.args_sha256).unwrap().0,
+        rust_lightweight_agent::session::Recovery::Reuse
+    );
+
+    let key = ToolJournalKey {
+        session_id: entry.session_id.clone(),
+        turn_id: entry.turn_id.clone(),
+        call_id: entry.call_id.clone(),
+        args_sha256: entry.args_sha256.clone(),
+    };
+    ack_tool_result_atomic(&session_path, &key).unwrap();
+    let recovered = load_session(&session_path).unwrap();
+    assert!(recovered.journal.entries.iter().find(|entry| entry.call_id == "write-once").unwrap().acked);
 }

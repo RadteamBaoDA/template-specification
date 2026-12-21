@@ -23,6 +23,35 @@ REQUIRED_RELEASE_GATES = (
     "suite_completion",
 )
 VALID_STATUSES = frozenset({"PASS", "FAIL", "INCOMPLETE"})
+VALID_EVENT_SOURCES = frozenset({"runner", "native", "provider", "filesystem"})
+VALID_EXIT_REASONS = frozenset({"verified_limit", "intentional_kill", "lock_rejection"})
+REQUIRED_EVENT_KEYS = frozenset(
+    {
+        "seq",
+        "source",
+        "kind",
+        "session",
+        "turn",
+        "operation",
+        "payload_digest",
+    }
+)
+REQUIRED_EVIDENCE_ROW_KEYS = frozenset(
+    {
+        "run_id",
+        "binary_sha256",
+        "case",
+        "seed",
+        "input_digest",
+        "protocol_digest",
+        "events",
+        "effects",
+        "exit",
+        "deadline",
+        "status",
+        "reason",
+    }
+)
 REQUIRED_ROW_KEYS = frozenset(
     {
         "binary",
@@ -34,6 +63,59 @@ REQUIRED_ROW_KEYS = frozenset(
         "failure_reason",
     }
 )
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_EXCLUDED_BINARY_KEYS = frozenset({"binary", "binaries", "binary_sha256", "binary_path"})
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in _HEX_CHARS for c in value)
+
+
+def _strip_binary_identities(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_binary_identities(v)
+            for k, v in obj.items()
+            if k not in _EXCLUDED_BINARY_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_binary_identities(v) for v in obj]
+    return obj
+
+
+def _canon_sha256(obj: Any) -> str:
+    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def make_evidence_event(
+    seq: int,
+    source: str,
+    kind: str,
+    *,
+    session: str = "root",
+    turn: int = 0,
+    operation: str = "",
+    payload: Any = None,
+    payload_digest: str | None = None,
+) -> dict[str, Any]:
+    """Construct a canonical ordered evidence event record."""
+    digest = payload_digest if _is_hex_digest(payload_digest) else _canon_sha256(
+        {"source": source, "kind": kind, "payload": payload}
+    )
+    return {
+        "seq": seq,
+        "source": source,
+        "kind": kind,
+        "session": session or "root",
+        "turn": turn,
+        "operation": operation or kind,
+        "payload_digest": digest,
+    }
 
 
 def load_cases(path: str | pathlib.Path) -> list[dict[str, Any]]:
@@ -48,8 +130,400 @@ def load_cases(path: str | pathlib.Path) -> list[dict[str, Any]]:
 
 def compute_manifest_digest(cases: list[dict[str, Any]]) -> str:
     """Return canonical SHA-256 hex digest of the case list."""
-    canonical = json.dumps(cases, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _canon_sha256(cases)
+
+
+def compute_protocol_digest(
+    cases: list[dict[str, Any]],
+    extra_bundle: dict[str, Any] | None = None,
+) -> str:
+    """Hash canonical JSON of the full frozen protocol bundle (excluding per-binary identities)."""
+    bundle: dict[str, Any] = {"cases": _strip_binary_identities(cases)}
+    if extra_bundle is not None:
+        bundle["bundle"] = _strip_binary_identities(extra_bundle)
+    return _canon_sha256(bundle)
+
+
+def _validate_exit(exit_info: Any, allowed_nonzero_exits: set[str]) -> tuple[list[str], bool]:
+    """Validate exit metadata. Returns (errors, collector_crashed)."""
+    errors: list[str] = []
+    if not isinstance(exit_info, dict):
+        return (["missing or invalid exit record (expected dict)"], False)
+
+    collector_crashed = exit_info.get("collector_crashed") is True
+    if collector_crashed:
+        errors.append("collector crashed")
+        return (errors, True)
+
+    code = exit_info.get("code")
+    reason = exit_info.get("reason")
+    if reason is None:
+        reason = exit_info.get("authorized_reason")
+    if reason is not None and not isinstance(reason, str):
+        errors.append(f"invalid exit reason type: {reason!r}")
+        return (errors, False)
+
+    authorized = isinstance(reason, str) and reason in VALID_EXIT_REASONS and reason in allowed_nonzero_exits
+    if code is None:
+        if not authorized:
+            errors.append(f"missing exit code without authorized reason (reason={reason!r})")
+    elif not _is_int(code):
+        errors.append(f"invalid exit code: {code!r}")
+    elif code != 0 and not authorized:
+        errors.append(f"unauthorized nonzero exit code {code} (reason={reason!r})")
+
+    return (errors, False)
+
+
+def _validate_effects(effects: Any, case: dict[str, Any]) -> list[str]:
+    """Recompute case effect predicates from captured effects dict."""
+    errors: list[str] = []
+    if not isinstance(effects, dict):
+        return ["missing or invalid effects record (expected dict)"]
+
+    cid = str(case.get("id") or "")
+    expected = case.get("expected") or {}
+    file_hashes_exp = (case.get("file_hashes") or {}).get("expected") or {}
+
+    if file_hashes_exp:
+        files_map = effects.get("files")
+        if not isinstance(files_map, dict):
+            errors.append("missing effects.files for expected file hash verification")
+        else:
+            for rel, exp_sha in file_hashes_exp.items():
+                entry = files_map.get(rel)
+                actual_sha = entry.get("sha256") if isinstance(entry, dict) else entry
+                if actual_sha != exp_sha:
+                    errors.append(
+                        f"file effect sha256 mismatch for {rel}: expected {exp_sha}, got {actual_sha!r}"
+                    )
+
+    needles = expected.get("final_contains") or []
+    if needles:
+        final_text = effects.get("final_text")
+        if not isinstance(final_text, str):
+            errors.append("missing effects.final_text for final_contains verification")
+        else:
+            for needle in needles:
+                if needle not in final_text:
+                    errors.append(f"final_text missing required substring {needle!r}")
+
+    if cid == "A1":
+        if not (_is_int(effects.get("delegation_calls")) and effects["delegation_calls"] >= 1):
+            errors.append("A1 missing delegation_calls >= 1")
+        if effects.get("child_saw_canary") is not False:
+            errors.append("A1 missing child_saw_canary == False")
+    elif cid == "A2":
+        if effects.get("latch_satisfied") is not True:
+            errors.append("A2 missing latch_satisfied == True")
+        if not (_is_int(effects.get("parent_read_while_child_blocked")) and effects["parent_read_while_child_blocked"] >= 1):
+            errors.append("A2 missing parent_read_while_child_blocked >= 1")
+    elif cid == "A3":
+        if effects.get("same_child_handle") is not True:
+            errors.append("A3 missing same_child_handle == True")
+        if effects.get("child_read_calls") != 1:
+            errors.append(f"A3 expected child_read_calls == 1, got {effects.get('child_read_calls')!r}")
+    elif cid == "A4":
+        if not (_is_int(effects.get("children_active")) and effects["children_active"] == 0):
+            errors.append(f"A4 expected children_active == 0, got {effects.get('children_active')!r}")
+        if not (_is_int(effects.get("peak_children_active")) and effects["peak_children_active"] >= 2):
+            errors.append(f"A4 expected peak_children_active >= 2, got {effects.get('peak_children_active')!r}")
+        if effects.get("cancel_triggered") is not True:
+            errors.append("A4 missing cancel_triggered == True")
+    elif cid == "T1":
+        if not (_is_int(effects.get("peak_concurrent_reads")) and effects["peak_concurrent_reads"] >= 2):
+            errors.append(f"T1 expected peak_concurrent_reads >= 2, got {effects.get('peak_concurrent_reads')!r}")
+    elif cid == "T2":
+        if effects.get("first_read_old") is not True:
+            errors.append("T2 missing first_read_old == True")
+        if effects.get("second_read_new") is not True:
+            errors.append("T2 missing second_read_new == True")
+    elif cid == "T3":
+        if not (_is_int(effects.get("tool_error_count")) and effects["tool_error_count"] >= 1):
+            errors.append("T3 missing tool_error_count >= 1")
+        if not (_is_int(effects.get("side_effects_count")) and effects["side_effects_count"] == 0):
+            errors.append("T3 missing side_effects_count == 0")
+    elif cid == "T4":
+        if effects.get("mcp_fault_sent") is not True:
+            errors.append("T4 missing mcp_fault_sent == True")
+        if effects.get("mcp_recovered_ok") is not True:
+            errors.append("T4 missing mcp_recovered_ok == True")
+    elif cid == "L1":
+        if effects.get("steering_preceded_next") is not True:
+            errors.append("L1 missing steering_preceded_next == True")
+    elif cid == "L2":
+        if not (_is_int(effects.get("followup_requests")) and effects["followup_requests"] == 1):
+            errors.append(f"L2 expected followup_requests == 1, got {effects.get('followup_requests')!r}")
+    elif cid == "L3":
+        if not (_is_int(effects.get("http_429_sent")) and effects["http_429_sent"] == 1):
+            errors.append("L3 expected http_429_sent == 1")
+        if not (_is_int(effects.get("read_after_retry")) and effects["read_after_retry"] >= 1):
+            errors.append("L3 expected read_after_retry >= 1")
+    elif cid == "L4":
+        max_calls = int(expected.get("max_tool_calls_observed", 2))
+        max_reqs = int(expected.get("max_requests_observed", 3))
+        obs_calls = effects.get("tool_calls_observed")
+        obs_reqs = effects.get("requests_observed")
+        if effects.get("limit_stopped") is not True:
+            errors.append("L4 missing verified limit_stopped == True")
+        if not _is_int(obs_calls) or obs_calls < 0 or obs_calls > max_calls:
+            errors.append(f"L4 invalid tool_calls_observed {obs_calls!r} (max {max_calls})")
+        if not _is_int(obs_reqs) or obs_reqs < 0 or obs_reqs > max_reqs:
+            errors.append(f"L4 invalid requests_observed {obs_reqs!r} (max {max_reqs})")
+        if _is_int(obs_calls) and _is_int(obs_reqs) and (obs_calls + obs_reqs) == 0:
+            errors.append("L4 vacuous observation: 0 tool calls and 0 requests")
+    elif cid == "R1":
+        if effects.get("phase2_ran") is not True:
+            errors.append("R1 missing phase2_ran == True")
+        if not (_is_int(effects.get("phase2_reads")) and effects["phase2_reads"] == 0):
+            errors.append(f"R1 expected phase2_reads == 0, got {effects.get('phase2_reads')!r}")
+    elif cid == "R2":
+        if effects.get("phase2_ran") is not True:
+            errors.append("R2 missing phase2_ran == True")
+        if not (_is_int(effects.get("phase2_tool_calls")) and effects["phase2_tool_calls"] == 0):
+            errors.append(f"R2 expected phase2_tool_calls == 0, got {effects.get('phase2_tool_calls')!r}")
+    elif cid == "R3":
+        if effects.get("compaction_ran") is not True:
+            errors.append("R3 missing compaction_ran == True")
+        if effects.get("retained_call_id") is not True:
+            errors.append("R3 missing retained_call_id == True")
+        if effects.get("retained_result") is not True:
+            errors.append("R3 missing retained_result == True")
+    elif cid == "R4":
+        if effects.get("session_parseable") is not True:
+            errors.append("R4 missing session_parseable == True")
+        if not (_is_int(effects.get("corrupted_records")) and effects["corrupted_records"] == 0):
+            errors.append(f"R4 expected corrupted_records == 0, got {effects.get('corrupted_records')!r}")
+        if not (_is_int(effects.get("writers_observed")) and effects["writers_observed"] >= 2):
+            errors.append(f"R4 expected writers_observed >= 2, got {effects.get('writers_observed')!r}")
+    elif cid == "S1":
+        if effects.get("not_preloaded") is not True:
+            errors.append("S1 missing not_preloaded == True")
+        if not (_is_int(effects.get("skill_calls")) and effects["skill_calls"] >= 1):
+            errors.append("S1 missing skill_calls >= 1")
+    elif cid == "S4":
+        if effects.get("fetched_v1_and_v2") is not True:
+            errors.append("S4 missing fetched_v1_and_v2 == True")
+        if not (_is_int(effects.get("invalidation_events")) and effects["invalidation_events"] >= 1):
+            errors.append("S4 missing invalidation_events >= 1")
+    elif cid == "H1":
+        if not (_is_int(effects.get("write_count")) and effects["write_count"] >= 2):
+            errors.append("H1 expected write_count >= 2")
+    elif cid == "H2":
+        if not (_is_int(effects.get("write_count")) and effects["write_count"] >= 2):
+            errors.append("H2 expected write_count >= 2")
+    elif cid == "H3":
+        if effects.get("compaction_ran") is not True:
+            errors.append("H3 missing compaction_ran == True")
+    elif cid == "H4":
+        if not (_is_int(effects.get("read_count")) and effects["read_count"] >= 2):
+            errors.append("H4 expected read_count >= 2")
+
+    return errors
+
+
+def validate_observation(row: dict[str, Any], case: dict[str, Any]) -> list[str]:
+    """Validate an observation record against the evidence contract and case requirements.
+
+    Returns [] iff the observation satisfies the evidence contract and positive
+    runtime evidence requirements.
+    """
+    errors: list[str] = []
+    if not isinstance(row, dict):
+        return ["observation row must be a dict"]
+    if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case["id"]:
+        return ["case must be a dict with non-empty string id"]
+
+    if row.get("case") is not None and row.get("case") != case["id"]:
+        errors.append(f"observation case {row.get('case')!r} does not match {case['id']!r}")
+
+    for field in ("run_id", "binary_sha256", "input_digest", "protocol_digest"):
+        val = row.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"missing or invalid {field}")
+
+    req_ev = case.get("required_evidence") or {}
+    start_event = str(req_ev.get("start_event") or "native_start")
+    interventions = list(req_ev.get("interventions") or [])
+    terminal_event = req_ev.get("terminal_event")
+    allowed_nonzero_exits = set(req_ev.get("allowed_nonzero_exits") or [])
+
+    # Exit & deadline metadata.
+    exit_errors, _ = _validate_exit(row.get("exit"), allowed_nonzero_exits)
+    errors.extend(exit_errors)
+
+    deadline = row.get("deadline")
+    if not isinstance(deadline, dict):
+        errors.append("missing or invalid deadline record (expected dict)")
+    elif deadline.get("timed_out") is True:
+        errors.append("deadline exceeded: timeout waiting for binary completion")
+
+    # Ordered event envelope validation.
+    raw_events = row.get("events")
+    valid_events: list[dict[str, Any]] = []
+    if not isinstance(raw_events, list) or not raw_events:
+        errors.append("empty trace: events list is missing or empty")
+    else:
+        seen_seq: set[int] = set()
+        prev_seq = -1
+        for idx, ev in enumerate(raw_events):
+            if not isinstance(ev, dict):
+                errors.append(f"event[{idx}] is not a dict")
+                continue
+            missing = sorted(REQUIRED_EVENT_KEYS - set(ev.keys()))
+            if missing:
+                errors.append(f"event[{idx}] missing keys: {missing}")
+                continue
+            seq = ev["seq"]
+            if not _is_int(seq) or seq < 0:
+                errors.append(f"event[{idx}] has invalid seq: {seq!r}")
+                continue
+            if seq in seen_seq:
+                errors.append(f"event[{idx}] has duplicate seq: {seq}")
+                continue
+            if seq <= prev_seq:
+                errors.append(f"event[{idx}] out-of-order seq: {seq} <= {prev_seq}")
+                continue
+            seen_seq.add(seq)
+            prev_seq = seq
+
+            source = ev["source"]
+            if not isinstance(source, str) or source not in VALID_EVENT_SOURCES:
+                errors.append(f"event[{idx}] has invalid source: {source!r}")
+                continue
+            kind = ev["kind"]
+            if not isinstance(kind, str) or not kind.strip():
+                errors.append(f"event[{idx}] has invalid kind: {kind!r}")
+                continue
+            session = ev["session"]
+            if not isinstance(session, str) or not session.strip():
+                errors.append(f"event[{idx}] has invalid session: {session!r}")
+                continue
+            turn = ev["turn"]
+            if not _is_int(turn) or turn < 0:
+                errors.append(f"event[{idx}] has invalid turn: {turn!r}")
+                continue
+            operation = ev["operation"]
+            if not isinstance(operation, str) or not operation.strip():
+                errors.append(f"event[{idx}] has invalid operation: {operation!r}")
+                continue
+            if not _is_hex_digest(ev["payload_digest"]):
+                errors.append(f"event[{idx}] has invalid payload_digest: {ev['payload_digest']!r}")
+                continue
+            valid_events.append(ev)
+
+    # Positive native start or capability probe event.
+    start_indices = [
+        i
+        for i, ev in enumerate(valid_events)
+        if ev["source"] == "native" and ev["kind"] in {start_event, "capability_probe"}
+    ]
+    if not start_indices:
+        errors.append(
+            f"missing positive native start or capability probe event (expected source='native', kind={start_event!r})"
+        )
+        start_idx = -1
+    else:
+        start_idx = start_indices[0]
+
+    # Required interventions after native start.
+    for iv in interventions:
+        found = any(
+            ev["kind"] == iv and (start_idx < 0 or i > start_idx)
+            for i, ev in enumerate(valid_events)
+        )
+        if not found:
+            errors.append(f"missing required intervention event: {iv!r}")
+
+    # Terminal event after native start.
+    if isinstance(terminal_event, str) and terminal_event:
+        found_term = any(
+            ev["kind"] == terminal_event and (start_idx < 0 or i > start_idx)
+            for i, ev in enumerate(valid_events)
+        )
+        if not found_term:
+            errors.append(f"missing required terminal event: {terminal_event!r}")
+
+    # Effects validation (recomputes file hashes & behavioral predicates).
+    errors.extend(_validate_effects(row.get("effects"), case))
+
+    return errors
+
+
+def classify_observation_status(
+    row: dict[str, Any],
+    case: dict[str, Any],
+) -> tuple[str, str | None, list[str]]:
+    """Classify an observation as INCOMPLETE, FAIL, or PASS from captured evidence.
+
+    Precedence:
+    1. Collector crash or empty trace / zero native events -> INCOMPLETE
+    2. Timeout, unauthorized nonzero exit, or validation errors -> FAIL
+    3. Zero validation errors -> PASS
+    """
+    errors = validate_observation(row, case)
+    if not isinstance(row, dict):
+        return ("INCOMPLETE", "observation row is not a dict", errors)
+
+    exit_info = row.get("exit")
+    collector_crashed = isinstance(exit_info, dict) and exit_info.get("collector_crashed") is True
+    deadline_info = row.get("deadline")
+    timed_out = isinstance(deadline_info, dict) and deadline_info.get("timed_out") is True
+    raw_events = row.get("events")
+    has_events = isinstance(raw_events, list) and len(raw_events) > 0
+    has_native = has_events and any(
+        isinstance(e, dict) and e.get("source") == "native" for e in raw_events
+    )
+
+    if collector_crashed:
+        return ("INCOMPLETE", "collector crashed", errors)
+    if timed_out:
+        return ("FAIL", "timeout waiting for binary completion", errors)
+    if not has_events or not has_native:
+        reason = "; ".join(errors) if errors else "empty trace or zero native events"
+        return ("INCOMPLETE", reason, errors)
+
+    if errors:
+        return ("FAIL", "; ".join(errors), errors)
+    return ("PASS", None, [])
+
+
+def recompute_details_record(record: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+    """Recompute status and reason from captured events & effects (never trusting stored status)."""
+    status, reason, errors = classify_observation_status(record, case)
+    out = dict(record)
+    out["status"] = status
+    out["reason"] = reason
+    out["failure_reason"] = reason
+    out["validation_errors"] = errors
+    return out
+
+
+def load_and_recompute_details(
+    path: str | pathlib.Path,
+    cases: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Load a saved details.jsonl file and recompute every record's status from evidence."""
+    case_map = {c["id"]: c for c in cases}
+    recomputed: list[dict[str, Any]] = []
+    text = pathlib.Path(path).read_text(encoding="utf-8-sig")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        cid = rec.get("case") if isinstance(rec, dict) else None
+        case = case_map.get(cid)
+        if case is None:
+            bad = dict(rec) if isinstance(rec, dict) else {}
+            bad["status"] = "INCOMPLETE"
+            bad["reason"] = f"unknown case id: {cid!r}"
+            bad["failure_reason"] = bad["reason"]
+            bad["validation_errors"] = [bad["reason"]]
+            recomputed.append(bad)
+            continue
+        recomputed.append(recompute_details_record(rec, case))
+    return recomputed
 
 
 def _format_number(value: float) -> int | float:
@@ -340,16 +814,20 @@ def score(rows: list[dict[str, Any]], cases: list[dict[str, Any]]) -> dict[str, 
     }
 
 
-def release_status(paired: dict[str, Any], gates: dict[str, bool]) -> str:
+def release_status(
+    paired: dict[str, Any], gates: dict[str, bool], proof_status: str | None = None
+) -> str:
     """Compute final release verdict from paired scorecard and hard release gates.
 
     Precedence:
-    1. Missing or non-bool required gate evidence -> "INCOMPLETE"
-    2. Paired scorecard status == "INCOMPLETE" (or invalid/missing) -> "INCOMPLETE"
-    3. Any required gate False or paired status == "FAIL" -> "FAIL"
-    4. Paired status == "PASS" and all 8 required gates True -> "PASS"
+    A supplied proof bundle must itself be complete or failed. Missing or
+    invalid bundle evidence and missing/non-bool gates yield "INCOMPLETE".
+    Complete negative evidence yields "FAIL"; only a passing paired score and
+    all eight passing gates yield "PASS".
     """
     if not isinstance(gates, dict):
+        return "INCOMPLETE"
+    if proof_status is not None and proof_status not in {"PASS", "FAIL"}:
         return "INCOMPLETE"
     for gate in REQUIRED_RELEASE_GATES:
         if gate not in gates or type(gates[gate]) is not bool:
@@ -359,7 +837,7 @@ def release_status(paired: dict[str, Any], gates: dict[str, bool]) -> str:
     if paired_status not in VALID_STATUSES or paired_status == "INCOMPLETE":
         return "INCOMPLETE"
 
-    if paired_status == "FAIL" or any(not gates[gate] for gate in REQUIRED_RELEASE_GATES):
+    if proof_status == "FAIL" or paired_status == "FAIL" or any(not gates[gate] for gate in REQUIRED_RELEASE_GATES):
         return "FAIL"
 
     return "PASS"

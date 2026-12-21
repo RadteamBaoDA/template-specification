@@ -1,9 +1,11 @@
 import hashlib
 import json
 import pathlib
+import tempfile
 import unittest
 
 from score import REQUIRED_RELEASE_GATES, SEEDS, load_cases, release_status, score
+from proof import seal_bundle, verify_bundle
 
 PARITY_DIR = pathlib.Path(__file__).resolve().parent
 CASES_PATH = PARITY_DIR / "cases.json"
@@ -22,6 +24,53 @@ EXPECTED_CASE_IDS = [
     for prefix in ("A", "T", "L", "R", "S", "H")
     for idx in (1, 2, 3, 4)
 ]
+
+
+def _proof_fixture(kind: str) -> pathlib.Path:
+    root = pathlib.Path(tempfile.mkdtemp(prefix="parity-proof-"))
+    files = {
+        "tests.log": "suite=turn_loop\ntest alpha ... ok\n",
+        "worker.json": '{"status":"complete"}\n',
+        "isolation.json": json.dumps({"schema_version":1,"run_id":"run-1","mechanism":"isolated-vm","external_interfaces":[],"loopback_fixture_only":True,"route_probe":{"context":"evaluated_process","outcome":"blocked"},"request_limit":12,"tool_call_limit":24,"dispatched_after_limit":False,"successful_nonloopback_connections":0,"descendants_stopped_on_timeout":True}) + "\n",
+        "test-bin": "test executable bytes",
+        "trace.jsonl": '{"seq":1}\n',
+        "parallel.json": json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"parallel","k":2,"passed":True} for x in "abcde"]}) + "\n",
+        "sequential.json": json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"sequential","k":2,"passed":True} for x in "abcde"]}) + "\n",
+    }
+    if kind == "swapped_mode":
+        files["parallel.json"] = json.dumps({"seed":713,"binary_sha256":"a"*64,"summary":{"baseline":{"passed":5,"count":5},"adaptive":{"passed":5,"count":5}},"study":[{"family":x,"mode":"sequential","k":2,"passed":True} for x in "abcde"]}) + "\n"
+    if kind == "missing_worker":
+        files.pop("worker.json")
+    for name, content in files.items():
+        (root / name).write_text(content, encoding="utf-8")
+    if kind == "stale_log":
+        files["tests.log"] = "suite=turn_loop\ntest alpha ... FAILED\n"
+        (root / "tests.log").write_text(files["tests.log"], encoding="utf-8")
+    suites = {"turn_loop": {"alpha": "FAILED" if kind == "real_regression" else "ok"}}
+    if kind == "missing_suite":
+        suites = {}
+    manifest = {
+        "schema_version": 1,
+        "run_id": "run-1",
+        "candidate_sha256": "a" * 64,
+        "source_revision": "good-commit",
+        "files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
+        "suites": suites,
+        "test_inventory": {"revision": "reviewed", "rust": {"turn_loop": ["alpha"]}, "python": ["test_score.ScoreTests.test_release_gates"]},
+        "python_tests": {"test_score.ScoreTests.test_release_gates": "ok", "test_score.ScoreTests.test_reject_mixed_proof": "ok"},
+        "worker_receipts": ["worker.json"] if "worker.json" in files else [],
+        "test_executables": {"turn_loop": {"path": "test-bin", "sha256": hashlib.sha256((root / "test-bin").read_bytes()).hexdigest()}},
+        "studies": {"parallel": "parallel.json", "sequential": "sequential.json"},
+        "traces": ["trace.jsonl"],
+    }
+    if kind == "wrong_commit":
+        manifest["source_revision"] = "wrong-commit"
+    seal_bundle(root, manifest)
+    if kind == "stale_log":
+        (root / "tests.log").write_text("unrelated old log\n", encoding="utf-8")
+    if kind == "changed_trace":
+        (root / "trace.jsonl").write_text('{"seq":2}\n', encoding="utf-8")
+    return root
 
 
 def _make_row(
@@ -268,6 +317,9 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(release_status(perfect, {}), "INCOMPLETE")
         self.assertEqual(release_status(perfect, dict(all_green, cost=False)), "FAIL")
         self.assertEqual(release_status(perfect, all_green), "PASS")
+        self.assertEqual(release_status(perfect, all_green, proof_status="INCOMPLETE"), "INCOMPLETE")
+        self.assertEqual(release_status(perfect, all_green, proof_status="FAIL"), "FAIL")
+        self.assertEqual(release_status(perfect, all_green, proof_status="PASS"), "PASS")
 
         # Missing each individual gate -> INCOMPLETE.
         for gate in REQUIRED_RELEASE_GATES:
@@ -286,6 +338,23 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(release_status(failed_paired, all_green), "FAIL")
         self.assertEqual(release_status(incomplete_paired, all_green), "INCOMPLETE")
         self.assertEqual(release_status(incomplete_paired, dict(all_green, cost=False)), "INCOMPLETE")
+
+    def test_reject_mixed_proof(self) -> None:
+        # Every artifact must be named and hashed by a single sealed run manifest.
+        # These fixtures model stale/swapped inputs that loose build.json/tests.log
+        # checks cannot distinguish.
+        for fixture in ("stale_log", "wrong_commit", "swapped_mode", "missing_worker", "changed_trace", "missing_suite"):
+            with self.subTest(fixture=fixture):
+                result = verify_bundle(
+                    _proof_fixture(fixture),
+                    {"run_id": "run-1", "candidate_sha256": "a" * 64, "source_revision": "good-commit", "required_suites": ["turn_loop"], "require_worker_receipt": True},
+                )
+                self.assertEqual(result["status"], "INCOMPLETE")
+        real_regression = verify_bundle(
+            _proof_fixture("real_regression"),
+            {"run_id": "run-1", "candidate_sha256": "a" * 64, "source_revision": "good-commit", "required_suites": ["turn_loop"], "require_worker_receipt": True},
+        )
+        self.assertEqual(real_regression["status"], "FAIL")
 
 
 if __name__ == "__main__":

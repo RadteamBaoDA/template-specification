@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_lightweight_agent::agent::types::{Block, Message, StopReason, ToolCall, UserContent};
 use rust_lightweight_agent::session::{
-    Recovery, SessionHeader, SessionLock, SessionRecord, ToolJournalKey, ack_inbox_atomic,
+    Recovery, SessionHeader, SessionJournal, SessionLock, SessionRecord, ToolJournalKey, ack_inbox_atomic,
     backup_path_for, canonical_args_sha256, compact_messages, drain_unacked_inbox_for_replay,
     estimate_context_tokens, estimate_messages_tokens, format_messages_for_summarizer,
     load_session, record_inbox_atomic, record_tool_intent_atomic, record_tool_result_atomic,
-    recovery, save_session, save_session_full, save_session_with_temp, select_compaction_split,
+    recovery, save_session, save_session_full, save_session_with_jobs_cas, save_session_with_temp,
+    select_compaction_split,
 };
 use rust_lightweight_agent::tools::plan::CodingPlanState;
 
@@ -44,6 +45,8 @@ fn header() -> SessionHeader {
         model_id: "m".into(),
         provider: "p".into(),
         thinking_level: "off".into(),
+        revision: 0,
+        turn_sequence: 0,
     }
 }
 
@@ -545,4 +548,265 @@ fn restart_after_append() {
     assert_eq!(file_bytes, b"once");
     assert_eq!(automatic_redispatches, 0);
     assert_eq!(concurrent_owners, 1);
+}
+
+#[test]
+fn stale_writer_and_turn_identity() {
+    let dir = TempDir::new("stale-writer-turn-identity");
+    let session_file = dir.path.join("session.jsonl");
+    save_session(&session_file, &header(), &messages(1), &CodingPlanState::default()).unwrap();
+
+    let initial = load_session(&session_file).unwrap();
+    let initial_header = initial.header.clone().unwrap();
+    let mut journal = SessionJournal::default();
+    assert_eq!(journal.allocate_turn_id().unwrap(), "turn-1");
+    let lock = SessionLock::acquire(&session_file).unwrap();
+    let revision = save_session_with_jobs_cas(
+        &lock,
+        &session_file,
+        initial_header.revision,
+        &initial_header,
+        &messages(2),
+        &initial.plan,
+        &journal,
+        &initial.inbox,
+        &initial.jobs,
+    )
+    .unwrap();
+    assert_eq!(revision, 1);
+    let latest = load_session(&session_file).unwrap();
+    assert_eq!(latest.header.as_ref().unwrap().turn_sequence, 1);
+    let mut resumed_journal = latest.journal.clone();
+    assert_eq!(resumed_journal.allocate_turn_id().unwrap(), "turn-2");
+    let latest_header = latest.header.clone().unwrap();
+    let revision = save_session_with_jobs_cas(
+        &lock,
+        &session_file,
+        latest_header.revision,
+        &latest_header,
+        &messages(3),
+        &latest.plan,
+        &resumed_journal,
+        &latest.inbox,
+        &latest.jobs,
+    )
+    .unwrap();
+    assert_eq!(revision, 2);
+    assert!(
+        save_session_with_jobs_cas(
+            &lock,
+            &session_file,
+            initial_header.revision,
+            &initial_header,
+            &messages(4),
+            &initial.plan,
+            &initial.journal,
+            &initial.inbox,
+            &initial.jobs,
+        )
+        .is_err(),
+        "stale checkpoint revision must be rejected"
+    );
+    drop(lock);
+    assert_eq!(load_session(&session_file).unwrap().messages, messages(3));
+
+    let args = serde_json::json!({"path":"file.txt"});
+    let key = ToolJournalKey {
+        session_id: "sess".into(),
+        turn_id: "turn-2".into(),
+        call_id: "call-1".into(),
+        args_sha256: canonical_args_sha256(&args),
+    };
+    let first = record_tool_intent_atomic(&session_file, &key, "write").unwrap();
+    assert_eq!(first, Recovery::Dispatch);
+    assert!(
+        record_tool_intent_atomic(&session_file, &key, "delete").is_err(),
+        "a repeated call ID cannot change its operation name"
+    );
+}
+
+#[test]
+fn process_crash_after_append() {
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    if let (Ok(session_path), Ok(effect_path), Ok(marker_path)) = (
+        std::env::var("RLA_CRASH_SESSION"),
+        std::env::var("RLA_CRASH_EFFECT"),
+        std::env::var("RLA_CRASH_MARKER"),
+    ) {
+        use std::io::Write;
+        let args = serde_json::json!({"path": "effect.bin", "content": "once"});
+        let key = ToolJournalKey {
+            session_id: "crash-session".into(),
+            turn_id: "turn-1".into(),
+            call_id: "append-once".into(),
+            args_sha256: canonical_args_sha256(&args),
+        };
+        assert_eq!(
+            record_tool_intent_atomic(std::path::Path::new(&session_path), &key, "append").unwrap(),
+            Recovery::Dispatch
+        );
+        let mut effect = fs::OpenOptions::new().create(true).append(true).open(effect_path).unwrap();
+        effect.write_all(b"once").unwrap();
+        effect.sync_all().unwrap();
+        fs::write(marker_path, b"durable").unwrap();
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    let dir = TempDir::new("process-crash-after-append");
+    let session_file = dir.path.join("session.jsonl");
+    let effect_file = dir.path.join("effect.bin");
+    let marker_file = dir.path.join("effect-durable.marker");
+    save_session(&session_file, &header(), &messages(0), &CodingPlanState::default()).unwrap();
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("process_crash_after_append")
+        .arg("--nocapture")
+        .env("RLA_CRASH_SESSION", &session_file)
+        .env("RLA_CRASH_EFFECT", &effect_file)
+        .env("RLA_CRASH_MARKER", &marker_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker_file.exists() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("crash helper exited before durable marker: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !marker_file.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("tool never signaled its durable side effect");
+    }
+
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let effect_bytes = fs::read(&effect_file).unwrap();
+    assert_eq!(effect_bytes, b"once");
+    let loaded = load_session(&session_file).unwrap();
+    let uncertain = loaded.journal.uncertain_intents();
+    assert_eq!(uncertain.len(), 1, "intent must survive process death");
+    let key = ToolJournalKey {
+        session_id: uncertain[0].session_id.clone(),
+        turn_id: uncertain[0].turn_id.clone(),
+        call_id: uncertain[0].call_id.clone(),
+        args_sha256: uncertain[0].args_sha256.clone(),
+    };
+    let restart_action = record_tool_intent_atomic(&session_file, &key, "append").unwrap();
+    assert_eq!(restart_action, Recovery::Reconcile, "uncertain side effects require explicit reconciliation");
+    let automatic_replays = usize::from(restart_action == Recovery::Dispatch);
+    let after_restart = load_session(&session_file).unwrap();
+    let duplicate_deliveries = after_restart
+        .journal.entries
+        .iter()
+        .filter(|entry| entry.call_id == key.call_id)
+        .count()
+        .saturating_sub(1);
+    assert_eq!((automatic_replays, duplicate_deliveries), (0, 0));
+    assert!(after_restart.journal.uncertain_intents().iter().any(|entry| {
+        entry.session_id == key.session_id
+            && entry.turn_id == key.turn_id
+            && entry.call_id == key.call_id
+    }));
+}
+
+#[test]
+fn two_process_writers_preserve_each_acknowledged_record() {
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    if let (Ok(session_path), Ok(release_path), Ok(id), Ok(result_path)) = (
+        std::env::var("RLA_WRITER_SESSION"),
+        std::env::var("RLA_WRITER_RELEASE"),
+        std::env::var("RLA_WRITER_ID"),
+        std::env::var("RLA_WRITER_RESULT"),
+    ) {
+        let release_path = std::path::PathBuf::from(release_path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !release_path.exists() {
+            assert!(Instant::now() < deadline, "writer release timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match record_inbox_atomic(
+                std::path::Path::new(&session_path),
+                &id,
+                Some(serde_json::json!({"writer": id})),
+            ) {
+                Ok(inserted) => {
+                    fs::write(result_path, if inserted { "inserted" } else { "duplicate" }).unwrap();
+                    return;
+                }
+                Err(error) if error.contains("locked by another owner") && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("writer could not persist record: {error}"),
+            }
+        }
+    }
+
+    let dir = TempDir::new("two-process-writers");
+    let session_file = dir.path.join("shared.jsonl");
+    let release_file = dir.path.join("release.marker");
+    save_session(&session_file, &header(), &messages(0), &CodingPlanState::default()).unwrap();
+
+    let mut children = Vec::new();
+    let mut result_files = Vec::new();
+    for writer in ["writer-a", "writer-b"] {
+        let result_file = dir.path.join(format!("{writer}.result"));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("two_process_writers_preserve_each_acknowledged_record")
+            .arg("--nocapture")
+            .env("RLA_WRITER_SESSION", &session_file)
+            .env("RLA_WRITER_RELEASE", &release_file)
+            .env("RLA_WRITER_ID", writer)
+            .env("RLA_WRITER_RESULT", &result_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        children.push(child);
+        result_files.push(result_file);
+    }
+    fs::write(&release_file, b"go").unwrap();
+    for mut child in children {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("writer child did not finish before deadline");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "writer child failed: {status}");
+    }
+    for result_file in result_files {
+        assert_eq!(fs::read_to_string(result_file).unwrap(), "inserted");
+    }
+
+    let mut loaded = load_session(&session_file).unwrap();
+    assert_eq!(loaded.inbox.entries.len(), 2);
+    for id in ["writer-a", "writer-b"] {
+        assert_eq!(loaded.inbox.entries.iter().filter(|entry| entry.id == id).count(), 1);
+        assert!(ack_inbox_atomic(&session_file, id).unwrap());
+    }
+    loaded = load_session(&session_file).unwrap();
+    assert!(loaded.inbox.entries.iter().all(|entry| entry.acked));
 }

@@ -16,8 +16,57 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Parses a remote skill digest (`sha256:<64-hex>` or bare `<64-hex>`) and returns lowercase hex.
+pub fn parse_remote_skill_digest(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let hex = if let Some(rest) = trimmed.strip_prefix("sha256:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("SHA256:") {
+        rest
+    } else if trimmed.contains(':') {
+        return Err(format!("Unsupported remote skill digest algorithm in {trimmed:?}"));
+    } else {
+        trimmed
+    };
+    if !is_valid_sha256_hex(hex) {
+        return Err("Invalid remote skill SHA-256 digest".into());
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// Validates a remote skill URI: non-empty scheme `://`, no whitespace/controls/backslashes/`..`.
+pub fn validate_remote_skill_uri(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err("Invalid remote skill URI".into());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return Err("Remote skill URI contains invalid characters".into());
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err("Remote skill URI must include a scheme (scheme://...)".into());
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err("Invalid remote skill URI scheme".into());
+    }
+    if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+        return Err("Invalid remote skill URI path".into());
+    }
+    if rest.split('/').any(|seg| seg == "..") {
+        return Err("Remote skill URI must not contain '..' segments".into());
+    }
+    Ok(())
+}
+
 pub fn is_remote_skill_source(source: &str) -> bool {
-    source == "remote" || source.starts_with("mcp:")
+    source == "remote" || source.starts_with("remote:") || source.starts_with("mcp:")
 }
 
 pub fn is_remote_skill(skill: &Skill) -> bool {

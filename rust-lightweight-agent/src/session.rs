@@ -237,9 +237,32 @@ pub struct ToolJournalEntry {
 pub struct SessionJournal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ToolJournalEntry>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    next_turn_sequence: u64,
 }
 
 impl SessionJournal {
+    pub fn allocate_turn_id(&mut self) -> Result<String, String> {
+        self.next_turn_sequence = self
+            .next_turn_sequence
+            .checked_add(1)
+            .ok_or_else(|| "Session turn sequence exhausted".to_owned())?;
+        Ok(format!("turn-{}", self.next_turn_sequence))
+    }
+
+    pub fn next_turn_sequence(&self) -> u64 {
+        self.next_turn_sequence
+    }
+
+    fn observe_turn_id(&mut self, turn_id: &str) {
+        if let Some(sequence) = turn_id
+            .strip_prefix("turn-")
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+        {
+            self.next_turn_sequence = self.next_turn_sequence.max(sequence);
+        }
+    }
+
     fn find_index(&self, session_id: &str, turn_id: &str, call_id: &str) -> Option<usize> {
         self.entries.iter().position(|e| {
             e.session_id == session_id && e.turn_id == turn_id && e.call_id == call_id
@@ -273,12 +296,22 @@ impl SessionJournal {
     /// intent was recorded; existing uncertain intent returns `Recovery::Reconcile`; recorded
     /// result returns `Recovery::Reuse`; conflicting `args_sha256` returns `Err`.
     pub fn record_intent(&mut self, key: &ToolJournalKey, tool_name: &str) -> Result<Recovery, String> {
+        self.observe_turn_id(&key.turn_id);
         if let Some(idx) = self.find_index(&key.session_id, &key.turn_id, &key.call_id) {
             let entry = &mut self.entries[idx];
             if entry.args_sha256 != key.args_sha256 {
                 return Err(format!(
                     "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: args_sha256 mismatch (recorded {}, got {})",
                     key.call_id, key.session_id, key.turn_id, entry.args_sha256, key.args_sha256
+                ));
+            }
+            if !entry.tool_name.is_empty()
+                && !tool_name.is_empty()
+                && !entry.tool_name.eq_ignore_ascii_case(tool_name)
+            {
+                return Err(format!(
+                    "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: tool name mismatch (recorded {:?}, got {:?})",
+                    key.call_id, key.session_id, key.turn_id, entry.tool_name, tool_name
                 ));
             }
             if entry.tool_name.is_empty() && !tool_name.is_empty() {
@@ -313,12 +346,22 @@ impl SessionJournal {
         result: Option<Value>,
         is_error: bool,
     ) -> Result<(), String> {
+        self.observe_turn_id(&key.turn_id);
         if let Some(idx) = self.find_index(&key.session_id, &key.turn_id, &key.call_id) {
             let entry = &mut self.entries[idx];
             if entry.args_sha256 != key.args_sha256 {
                 return Err(format!(
                     "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: args_sha256 mismatch (recorded {}, got {})",
                     key.call_id, key.session_id, key.turn_id, entry.args_sha256, key.args_sha256
+                ));
+            }
+            if !entry.tool_name.is_empty()
+                && !tool_name.is_empty()
+                && !entry.tool_name.eq_ignore_ascii_case(tool_name)
+            {
+                return Err(format!(
+                    "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: tool name mismatch (recorded {:?}, got {:?})",
+                    key.call_id, key.session_id, key.turn_id, entry.tool_name, tool_name
                 ));
             }
             if entry.tool_name.is_empty() && !tool_name.is_empty() {
@@ -535,6 +578,14 @@ pub struct SessionHeader {
     pub model_id: String,
     pub provider: String,
     pub thinking_level: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub turn_sequence: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -685,6 +736,67 @@ pub fn save_session_with_jobs(
     }
     let content = prepare_save_with_jobs(path, Some(header), messages, plan, journal, inbox, jobs)?;
     write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+/// Saves while the caller holds the matching session lock and rejects a stale snapshot.
+/// Returns the revision written to the new checkpoint.
+pub fn save_session_with_jobs_cas(
+    lock: &SessionLock,
+    path: &Path,
+    expected_revision: u64,
+    header: &SessionHeader,
+    messages: &[Message],
+    plan: &CodingPlanState,
+    journal: &SessionJournal,
+    inbox: &InboxJournal,
+    jobs: &[JobRecord],
+) -> Result<u64, String> {
+    if lock.path() != lock_path_for(path) {
+        return Err(format!(
+            "Session lock does not own checkpoint {}",
+            path.display()
+        ));
+    }
+    if header.revision != expected_revision {
+        return Err(format!(
+            "Stale session header revision: expected {expected_revision}, got {}",
+            header.revision
+        ));
+    }
+    let current_revision = if path.is_file() {
+        load_session(path)?
+            .header
+            .map(|current| current.revision)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if current_revision != expected_revision {
+        return Err(format!(
+            "Stale session checkpoint {}: expected revision {expected_revision}, current revision {current_revision}",
+            path.display()
+        ));
+    }
+    let next_revision = current_revision
+        .checked_add(1)
+        .ok_or_else(|| "Session revision exhausted".to_owned())?;
+    let mut next_header = header.clone();
+    next_header.revision = next_revision;
+    next_header.turn_sequence = next_header.turn_sequence.max(journal.next_turn_sequence());
+    if !journal.is_empty() || !inbox.is_empty() || !jobs.is_empty() || next_header.turn_sequence > 0 {
+        ensure_legacy_backup(path)?;
+    }
+    let content = prepare_save_with_jobs(
+        path,
+        Some(&next_header),
+        messages,
+        plan,
+        journal,
+        inbox,
+        jobs,
+    )?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))?;
+    Ok(next_revision)
 }
 
 fn load_or_empty(path: &Path) -> Result<LoadedSession, String> {
@@ -1110,6 +1222,10 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
                 }
             }
         }
+    }
+
+    if let Some(hdr) = &header {
+        journal.next_turn_sequence = journal.next_turn_sequence.max(hdr.turn_sequence);
     }
 
     Ok(LoadedSession {

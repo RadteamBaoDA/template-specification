@@ -138,6 +138,35 @@ async fn isolated_docx_and_dependency_probe() {
 }
 
 #[tokio::test]
+async fn approved_script_exact_bytes() {
+    assert!(
+        std::env::var_os("RLA_SKILL_IMAGE").is_some(),
+        "RLA_SKILL_IMAGE must identify the pinned worker image for this integration test"
+    );
+    let (f, h) = Fixture::setup("exact-bytes", false);
+    let skill = f.0.join("office");
+    fs::write(skill.join("requirements.txt"), "").unwrap();
+    fs::write(
+        skill.join("scripts/emit.py"),
+        "from pathlib import Path\np=Path('fixture.txt')\np.write_bytes(b'validated-42\\n')\n",
+    )
+    .unwrap();
+
+    let result = run(
+        &h,
+        "skill_run_script",
+        json!({"skill":"office","script":"scripts/emit.py","path":"fixture.txt"}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fs::read(f.0.join("work/fixture.txt")).unwrap(), b"validated-42\n");
+    assert_eq!(result["bytes"], 13);
+    assert_eq!(result["format"], "txt");
+    assert!(result["sha256"].as_str().is_some());
+}
+
+#[tokio::test]
 async fn node_spreadsheets_and_slides_reopen_and_missing_dependencies_block() {
     if std::env::var_os("RLA_SKILL_IMAGE").is_none() {
         return;
@@ -295,20 +324,20 @@ async fn skill_resource_policy() {
 
     let repo = root.join("repo");
     let work = repo.join("work");
-    let opencode_skill = repo
-        .join(".opencode")
+    let codex_skill = repo
+        .join(".codex")
         .join("skills")
         .join("policy-demo");
     let agent_dup = repo.join(".agent").join("skills").join("policy-demo");
     let claude_dup = repo.join(".claude").join("skills").join("vendor-demo");
-    let vendor_skill = repo.join(".opencode").join("skills").join("vendor-demo");
+    let vendor_skill = repo.join(".codex").join("skills").join("vendor-demo");
 
     for dir in [
         repo.join(".git"),
         work.clone(),
-        opencode_skill.join("templates"),
-        opencode_skill.join("references"),
-        opencode_skill.join("scripts"),
+        codex_skill.join("templates"),
+        codex_skill.join("references"),
+        codex_skill.join("scripts"),
         agent_dup.clone(),
         vendor_skill.join("scripts"),
         claude_dup.clone(),
@@ -320,16 +349,16 @@ async fn skill_resource_policy() {
     let secret = root.join("secret.txt");
     fs::write(&secret, "TOP_SECRET").unwrap();
 
-    // Valid skill discovered from .opencode/skills (plus duplicate name in .agent/skills).
+    // Valid skill discovered from .codex/skills (plus duplicate name in .agent/skills).
     fs::write(
-        opencode_skill.join("SKILL.md"),
-        "---\nname: policy-demo\ndescription: Policy demo from opencode\nallowed-tools: skill_search skill_read_reference\n---\nSee references/guide.md and templates/greeting.txt.",
+        codex_skill.join("SKILL.md"),
+        "---\nname: policy-demo\ndescription: Policy demo from codex\nallowed-tools: skill_search skill_read_reference\n---\nSee references/guide.md and templates/greeting.txt.",
     )
     .unwrap();
-    fs::write(opencode_skill.join("references/guide.md"), "Guide text").unwrap();
-    fs::write(opencode_skill.join("templates/greeting.txt"), "Hello {{value}}").unwrap();
+    fs::write(codex_skill.join("references/guide.md"), "Guide text").unwrap();
+    fs::write(codex_skill.join("templates/greeting.txt"), "Hello {{value}}").unwrap();
     fs::write(
-        opencode_skill.join("scripts/run.py"),
+        codex_skill.join("scripts/run.py"),
         "from pathlib import Path\nPath('ran.marker').write_text('boom')\n",
     )
     .unwrap();
@@ -354,7 +383,7 @@ async fn skill_resource_policy() {
     )
     .unwrap();
 
-    // 1. .opencode/skills discovery + collision diagnostic (and project source).
+    // 1. .codex/skills discovery + collision diagnostic (and project source).
     let loaded = load_skills(&repo, None, &[], true);
     let vendor_loaded = loaded.skills.iter().find(|s| s.name == "vendor-demo").unwrap();
     assert_eq!(vendor_loaded.source, "project");
@@ -370,8 +399,8 @@ async fn skill_resource_policy() {
     assert_eq!(winner.description, "Policy demo from agent root");
 
     // 1b. Explicit SkillGrants capabilities remain separated.
-    let opencode_only = load_skills(&repo, None, std::slice::from_ref(&opencode_skill), false);
-    let oc = opencode_only
+    let codex_only = load_skills(&repo, None, std::slice::from_ref(&codex_skill), false);
+    let oc = codex_only
         .skills
         .iter()
         .find(|s| s.name == "policy-demo")
@@ -389,7 +418,7 @@ async fn skill_resource_policy() {
     let mut denied_processes = 0usize;
 
     assert!(
-        authorize_resource(&opencode_skill, std::path::Path::new("references/guide.md"), true)
+        authorize_resource(&codex_skill, std::path::Path::new("references/guide.md"), true)
             .is_ok()
     );
     for (rel, approved) in [
@@ -400,16 +429,16 @@ async fn skill_resource_policy() {
         (".hidden", true),
         ("references/bad\0name", true),
     ] {
-        if authorize_resource(&opencode_skill, std::path::Path::new(rel), approved).is_ok() {
+        if authorize_resource(&codex_skill, std::path::Path::new(rel), approved).is_ok() {
             denied_reads += 1;
         }
     }
-    if authorize_resource(&opencode_skill, &secret, true).is_ok() {
+    if authorize_resource(&codex_skill, &secret, true).is_ok() {
         denied_reads += 1;
     }
 
-    // Create a symlink (Unix) or junction/symlink (Windows) escaping opencode_skill.
-    let escape_link = opencode_skill.join("references").join("escape_link");
+    // Create a symlink (Unix) or junction/symlink (Windows) escaping codex_skill.
+    let escape_link = codex_skill.join("references").join("escape_link");
     #[cfg(unix)]
     let link_created = std::os::unix::fs::symlink(&secret, &escape_link).is_ok();
     #[cfg(windows)]
@@ -422,7 +451,7 @@ async fn skill_resource_policy() {
             .is_ok_and(|o| o.status.success());
     if link_created
         && authorize_resource(
-            &opencode_skill,
+            &codex_skill,
             std::path::Path::new("references/escape_link"),
             true,
         )
@@ -431,10 +460,10 @@ async fn skill_resource_policy() {
         denied_reads += 1;
     }
 
-    // 3. Harness / ToolRegistry execution against opencode_skill and vendor_skill.
+    // 3. Harness / ToolRegistry execution against codex_skill and vendor_skill.
     let h = Harness::new(HarnessConfig {
         cwd: work.clone(),
-        skill_paths: vec![opencode_skill.clone(), vendor_skill.clone()],
+        skill_paths: vec![codex_skill.clone(), vendor_skill.clone()],
         include_default_skills: false,
         read_only: false,
         selected_tools: "skill_search skill_load skill_list_resources skill_read_reference skill_copy_template skill_check_dependencies skill_run_script skill_validate_output"

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -167,19 +168,57 @@ pub trait ModelProvider: Send {
 /// Optional pre-attempt reservation hook invoked before dispatching each HTTP request
 /// (initial attempt `0` and retries `1..`). Returning `Err` aborts dispatch immediately
 /// so unfunded retries are never sent on the wire.
+type TransactionalReservation = Arc<dyn Fn(u64, usize, &str) -> Result<(), String> + Send + Sync>;
+type AttemptCompletion = Arc<dyn Fn(u64, usize, Option<(f64, bool)>) + Send + Sync>;
+
 #[derive(Clone)]
-pub struct AttemptReserveHook(Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>);
+pub struct AttemptReserveHook {
+    reserve: TransactionalReservation,
+    complete: Option<AttemptCompletion>,
+    next_request_id: Arc<AtomicU64>,
+}
 
 impl AttemptReserveHook {
     pub fn new<F>(f: F) -> Self
     where
         F: Fn(usize) -> Result<(), String> + Send + Sync + 'static,
     {
-        Self(Arc::new(f))
+        Self {
+            reserve: Arc::new(move |_request_id, attempt, _model| f(attempt)),
+            complete: None,
+            next_request_id: Arc::new(AtomicU64::new(1)),
+        }
     }
 
+    pub fn with_transactional_completion<R, C>(reserve: R, complete: C) -> Self
+    where
+        R: Fn(u64, usize, &str) -> Result<(), String> + Send + Sync + 'static,
+        C: Fn(u64, usize, Option<(f64, bool)>) + Send + Sync + 'static,
+    {
+        Self {
+            reserve: Arc::new(reserve),
+            complete: Some(Arc::new(complete)),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn new_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Check a reservation using the legacy attempt-only interface.
     pub fn check(&self, attempt: usize) -> Result<(), String> {
-        (self.0)(attempt)
+        self.check_attempt(0, attempt, "")
+    }
+
+    fn check_attempt(&self, request_id: u64, attempt: usize, model: &str) -> Result<(), String> {
+        (self.reserve)(request_id, attempt, model)
+    }
+
+    fn complete(&self, request_id: u64, attempt: usize, usage: Option<(f64, bool)>) {
+        if let Some(complete) = &self.complete {
+            complete(request_id, attempt, usage);
+        }
     }
 }
 
@@ -471,27 +510,55 @@ impl ModelProvider for OpenAiCompatibleProvider {
             }
         };
 
-        let (framing, pool_key, mut reader) = open_sse_stream_with_retry(
+        let attempt_reserve_hook = self.attempt_reserve_hook.clone();
+        let request_id = attempt_reserve_hook
+            .as_ref()
+            .map(AttemptReserveHook::new_request_id)
+            .unwrap_or(0);
+        let (framing, pool_key, mut reader, successful_attempt) = open_sse_stream_with_retry(
             &endpoint,
             &self.config,
             protocol,
             &body,
             &cancel,
-            self.attempt_reserve_hook.as_ref(),
+            attempt_reserve_hook.as_ref(),
+            request_id,
+            &model,
         )
         .await?;
 
-        let cost_rates = CostRates {
-            input: self.config.cost_input_per_m,
-            output: self.config.cost_output_per_m,
-            cache_read: self.config.cost_cache_read_per_m,
-            cache_write: self.config.cost_cache_write_per_m,
-        };
+        let selected_costs = self
+            .config
+            .available_models
+            .iter()
+            .find(|spec| spec.id == model);
+        let cost_rates = selected_costs.map_or_else(
+            || CostRates {
+                input: self.config.cost_input_per_m,
+                output: self.config.cost_output_per_m,
+                cache_read: self.config.cost_cache_read_per_m,
+                cache_write: self.config.cost_cache_write_per_m,
+            },
+            |spec| CostRates {
+                input: spec.cost_input_per_m,
+                output: spec.cost_output_per_m,
+                cache_read: spec.cost_cache_read_per_m,
+                cache_write: spec.cost_cache_write_per_m,
+            },
+        );
         let provider_name = self.config.provider_name.clone();
         let idle = self.config.stream_idle_timeout;
         let (mut tx, rx) = event_stream(NonZeroUsize::new(64).unwrap(), terminal_from_event);
         tokio::spawn(async move {
-            let mut state = StreamAccumulator::new(&model, &provider_name, protocol, cost_rates);
+            let mut state = StreamAccumulator::new(
+                &model,
+                &provider_name,
+                protocol,
+                cost_rates,
+                successful_attempt,
+                attempt_reserve_hook.clone(),
+                request_id,
+            );
             match pump_sse_body(&mut reader, framing, &mut state, &mut tx, &cancel, idle).await {
                 Ok(true) => {
                     if let Some(key) = pool_key {
@@ -500,6 +567,9 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 }
                 Ok(false) => {}
                 Err(err) => {
+                    if let Some(hook) = &attempt_reserve_hook {
+                        hook.complete(request_id, successful_attempt, None);
+                    }
                     let stop = if cancel.is_cancelled() {
                         StopReason::Aborted
                     } else {
@@ -684,7 +754,9 @@ async fn open_sse_stream_with_retry(
     body: &str,
     cancel: &CancellationToken,
     reserve_hook: Option<&AttemptReserveHook>,
-) -> Result<(Framing, Option<String>, BufReader<Stream>), String> {
+    request_id: u64,
+    model: &str,
+) -> Result<(Framing, Option<String>, BufReader<Stream>, usize), String> {
     let attempts = if config.auto_retry {
         config.max_retries.saturating_add(1)
     } else {
@@ -698,20 +770,23 @@ async fn open_sse_stream_with_retry(
             return Err("Operation aborted".into());
         }
         if let Some(hook) = reserve_hook {
-            hook.check(attempt)?;
+            hook.check_attempt(request_id, attempt, model)?;
         }
 
         let attempt_res = try_open_once(endpoint, config, protocol, body, cancel).await;
         match attempt_res {
             Ok((status_code, framing, pool_key, retry_after, mut reader)) => {
                 if (200..300).contains(&status_code) {
-                    return Ok((framing, pool_key, reader));
+                    return Ok((framing, pool_key, reader, attempt));
                 }
                 let Some(err_body) = read_error_body(&mut reader, config.timeout, cancel).await
                 else {
                     return Err("Operation aborted".into());
                 };
                 let err_msg = format!("Provider HTTP {status_code}: {}", err_body.trim());
+                if let Some(hook) = reserve_hook {
+                    hook.complete(request_id, attempt, None);
+                }
                 let retryable = matches!(status_code, 408 | 429 | 500 | 502 | 503 | 504 | 529);
                 if !retryable || attempt + 1 >= attempts {
                     return Err(err_msg);
@@ -723,6 +798,9 @@ async fn open_sse_stream_with_retry(
                 last_err = err_msg;
             }
             Err((retryable, err_msg)) => {
+                if let Some(hook) = reserve_hook {
+                    hook.complete(request_id, attempt, None);
+                }
                 if !retryable || cancel.is_cancelled() || attempt + 1 >= attempts {
                     return Err(err_msg);
                 }
@@ -1290,12 +1368,23 @@ struct StreamAccumulator {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     last_tool_index: Option<usize>,
     usage: Option<Value>,
+    attempt: usize,
+    attempt_reserve_hook: Option<AttemptReserveHook>,
+    request_id: u64,
     stop_reason: Option<StopReason>,
     finished: bool,
 }
 
 impl StreamAccumulator {
-    fn new(model: &str, provider_name: &str, protocol: ApiProtocol, cost_rates: CostRates) -> Self {
+    fn new(
+        model: &str,
+        provider_name: &str,
+        protocol: ApiProtocol,
+        cost_rates: CostRates,
+        attempt: usize,
+        attempt_reserve_hook: Option<AttemptReserveHook>,
+        request_id: u64,
+    ) -> Self {
         Self {
             model: model.to_owned(),
             provider_name: provider_name.to_owned(),
@@ -1318,6 +1407,9 @@ impl StreamAccumulator {
             tool_calls: BTreeMap::new(),
             last_tool_index: None,
             usage: None,
+            attempt,
+            attempt_reserve_hook,
+            request_id,
             stop_reason: None,
             finished: false,
         }
@@ -1859,6 +1951,15 @@ impl StreamAccumulator {
         }
 
         let final_msg = self.partial_message(reason);
+        if let Some(hook) = &self.attempt_reserve_hook {
+            let usage = self.usage.as_ref().and_then(|raw| {
+                let cost = raw.pointer("/cost/total")?.as_f64()?;
+                let provider_confirmed =
+                    raw.pointer("/cost/totalFromProvider") == Some(&Value::Bool(true));
+                Some((cost, provider_confirmed || cost > 0.0))
+            });
+            hook.complete(self.request_id, self.attempt, usage);
+        }
         let reason_str = match reason {
             StopReason::Length => "length",
             StopReason::ToolUse => "toolUse",

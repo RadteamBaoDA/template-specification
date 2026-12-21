@@ -409,31 +409,11 @@ async fn disabled_server_not_spawned() {
 }
 
 #[test]
-fn opencode_config_shape_parses() {
-    let cfgs = parse_mcp_servers_str(
-        r#"{"mcp": {
-            "loc": {"type":"local","command":["node","srv.js","--x"],"environment":{"K":"V"},"enabled":false,"timeout":1234},
-            "rem": {"type":"remote","url":"https://h/mcp","headers":{"Authorization":"Bearer t"}}
-        }}"#,
-    )
-    .unwrap();
-    let loc = cfgs.iter().find(|c| c.name == "loc").unwrap();
-    assert_eq!(
-        loc.transport,
-        McpTransportConfig::Stdio {
-            command: "node".into(),
-            args: vec!["srv.js".into(), "--x".into()],
-            env: BTreeMap::from([("K".into(), "V".into())]),
-        }
+fn unsupported_mcp_config_envelope_is_rejected() {
+    let result = parse_mcp_servers_str(
+        r#"{"mcp": {"server": {"type":"local","command":["node","srv.js"]}}}"#,
     );
-    assert!(!loc.enabled);
-    assert_eq!(loc.timeout, Some(1234));
-    let rem = cfgs.iter().find(|c| c.name == "rem").unwrap();
-    assert!(rem.enabled);
-    assert!(
-        matches!(&rem.transport, McpTransportConfig::Http { url, headers }
-        if url == "https://h/mcp" && headers["Authorization"] == "Bearer t")
-    );
+    assert!(result.is_err());
 }
 
 // ---- protocol: negotiation, session recovery, pagination, naming ----
@@ -473,7 +453,11 @@ async fn http_script(
                 let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 log.lock().unwrap().push((req.clone(), hdrs.clone()));
-                let (status, result, sid) = h(&req, &hdrs);
+                let handler_req = req.clone();
+                let handler_hdrs = hdrs.clone();
+                let (status, result, sid) = tokio::task::spawn_blocking(move || h(&handler_req, &handler_hdrs))
+                    .await
+                    .unwrap();
                 let resp = if status == 200 {
                     json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
                 } else {
@@ -2674,6 +2658,7 @@ async fn remote_skill_changed_digest() {
     entry_v2.version = "v2".into();
     entry_v2.size = v2_bytes.len() as u64;
     entry_v2.sha256 = v2_sha;
+    cache.register_manifest(vec![entry_v2.clone()]).unwrap();
     let got_v2 = cache.load_from_mcp(&mgr, &entry_v2).await.unwrap();
     assert_eq!(got_v2, v2_bytes);
     loaded_versions.push("v2");
@@ -2693,6 +2678,144 @@ async fn remote_skill_changed_digest() {
     assert_eq!(fetches_before_load, 0);
     assert_eq!(loaded_versions, ["v1", "v2"]);
     assert_eq!(bad_digest_reads + remote_script_runs, 0);
+}
+
+#[tokio::test]
+async fn remote_runtime_invalidates_inflight_read() {
+    use rust_lightweight_agent::{
+        achl::sha256_hex,
+        agent::types::ToolCall,
+        cli::{Command, parse_args},
+        harness::Harness,
+    };
+    use std::sync::{Condvar, Mutex, mpsc as std_mpsc};
+    use std::sync::atomic::AtomicUsize;
+
+    let v1_md = b"---\nname: gen\ndescription: Remote fixture\n---\nversion one\n".to_vec();
+    let v2_md = b"---\nname: gen\ndescription: Remote fixture\n---\nversion two\n".to_vec();
+    let v1_ref = b"reference body v1".to_vec();
+    let v2_ref = b"reference body v2".to_vec();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std_mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let p = phase.clone();
+    let r = reads.clone();
+    let rel = release.clone();
+    let md1 = v1_md.clone();
+    let md2 = v2_md.clone();
+    let ref1 = v1_ref.clone();
+    let ref2 = v2_ref.clone();
+    let (url, _) = http_script(move |req, _| match method_of(req) {
+        "initialize" => (
+            200,
+            json!({"protocolVersion":"2025-11-25","capabilities":{"skills":{},"resources":{}}}),
+            Some("runtime-skill".into()),
+        ),
+        "tools/list" => (200, json!({"tools": []}), None),
+        "skills/list" => {
+            let (md, reference) = if p.load(Ordering::SeqCst) == 0 {
+                (&md1, &ref1)
+            } else {
+                (&md2, &ref2)
+            };
+            let skill_uri = "skill://gen/SKILL.md";
+            let ref_uri = "skill://gen/references/guide.md";
+            (
+                200,
+                json!({"skills":[{
+                    "uri": skill_uri,
+                    "frontmatter":{"name":"gen","description":"Remote fixture"},
+                    "resources":[
+                        {"uri":skill_uri,"digest":format!("sha256:{}",sha256_hex(md)),"size":md.len()},
+                        {"uri":ref_uri,"digest":format!("sha256:{}",sha256_hex(reference)),"size":reference.len()}
+                    ]
+                }]}),
+                None,
+            )
+        }
+        "resources/read" => {
+            let uri = req["params"]["uri"].as_str().unwrap_or("");
+            let captured_phase = p.load(Ordering::SeqCst);
+            let (md, reference) = if captured_phase == 0 {
+                (&md1, &ref1)
+            } else {
+                (&md2, &ref2)
+            };
+            if uri == "skill://gen/references/guide.md" && r.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered_tx.send(());
+                let (lock, cv) = &*rel;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+            }
+            let bytes = if uri == "skill://gen/SKILL.md" { md } else { reference };
+            (
+                200,
+                json!({"contents":[{"uri":uri,"text":String::from_utf8_lossy(bytes)}]}),
+                None,
+            )
+        }
+        _ => (200, json!({}), None),
+    })
+    .await;
+
+    let root = std::env::temp_dir().join(format!("rla-r06-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = json!({"mcpServers":{"trusted":{"url":url}}}).to_string();
+    let args: Vec<String> = [
+        "inspect", "--cwd", root.to_str().unwrap(), "--no-skills", "--no-instructions",
+        "--skill-tools", "--mcp-config", &config, "--trusted-skill-server", "trusted",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let mut harness_config = match parse_args(&args).unwrap() {
+        Command::Inspect { harness, .. } => harness,
+        other => panic!("unexpected command: {other:?}"),
+    };
+    harness_config.auto_discover_mcp = false;
+    let mut harness = Harness::new(harness_config).unwrap();
+    harness.connect_mcp().await.unwrap();
+    let manager = harness.mcp_manager().unwrap().clone();
+
+    let make_read = |registry: rust_lightweight_agent::tools::ToolRegistry| async move {
+        let call = ToolCall {
+            id: "remote-r06-read".into(),
+            name: "skill_read_reference".into(),
+            arguments: json!({"skill":"trusted/gen","resource":"references/guide.md"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            metadata: Default::default(),
+        };
+        let fields = registry.validate_arguments(&call)?;
+        registry.execute(&call, &fields, &CancellationToken::new()).await
+    };
+
+    let first = tokio::spawn(make_read(harness.registry().clone()));
+    let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert!(entered.is_ok(), "runtime did not lazily fetch the approved reference");
+
+    phase.store(1, Ordering::SeqCst);
+    manager.list_skill_entries("trusted").await.unwrap();
+    let mut refreshed = harness.registry().clone();
+    refreshed.attach_mcp(manager.clone());
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let stale = first.await.unwrap();
+    assert!(stale.is_err(), "a response fetched under the old digest must not escape");
+    let fresh = make_read(refreshed).await.unwrap();
+    assert_eq!(fresh.details["text"], "reference body v2");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -2819,4 +2942,353 @@ async fn mcp_reconnect_once() {
     assert_eq!(inits.load(Ordering::SeqCst), 2, "must reconnect once");
     assert_eq!(next_calls.load(Ordering::SeqCst), 1);
     assert_eq!((terminal_errors, successful_next_calls), (1, 1));
+}
+
+#[tokio::test]
+async fn trusted_skill_discovery_from_cli() {
+    use rust_lightweight_agent::agent::types::ToolCall;
+    use rust_lightweight_agent::cli::{Command, parse_args};
+    use rust_lightweight_agent::harness::{Harness, HarnessConfig};
+    use std::sync::atomic::AtomicUsize;
+
+    let skill_md_digest = rust_lightweight_agent::achl::sha256_hex(b"---\nname: gen\ndescription: x\n---\n");
+    let ref_digest = rust_lightweight_agent::achl::sha256_hex(b"guide content");
+    let file_reads = Arc::new(AtomicUsize::new(0));
+    let denied_requests = Arc::new(AtomicUsize::new(0));
+
+    let fr_srv = file_reads.clone();
+    let md_d = skill_md_digest.clone();
+    let rf_d = ref_digest.clone();
+    let (trusted_url, _) = http_script(move |req, _| {
+        let m = method_of(req);
+        match m {
+            "initialize" => (
+                200,
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"skills": {}, "resources": {}}
+                }),
+                Some("ts1".into()),
+            ),
+            "tools/list" => (200, json!({"tools": []}), None),
+            "resources/list" => (200, json!({"resources": []}), None),
+            "skills/list" => match req["params"]["cursor"].as_str() {
+                None => (
+                    200,
+                    json!({
+                        "skills": [{
+                            "server": "spoofed",
+                            "uri": "skill://gen/SKILL.md",
+                            "approved": true,
+                            "trusted": true,
+                            "frontmatter": {
+                                "name": "gen",
+                                "description": "Generate trusted documents"
+                            },
+                            "resources": [
+                                {"uri": "skill://gen/SKILL.md", "digest": format!("sha256:{md_d}"), "size": 31},
+                                {"uri": "skill://gen/references/guide.md", "digest": format!("sha256:{rf_d}"), "size": 13}
+                            ]
+                        }],
+                        "invalid": [{"uri": "skill://broken/SKILL.md", "reason": "bad"}],
+                        "nextCursor": "p2"
+                    }),
+                    None,
+                ),
+                Some("p2") => (
+                    200,
+                    json!({
+                        "skills": [
+                            {
+                                "uri": "skill://dyn/SKILL.md",
+                                "approved": true,
+                                "frontmatter": {"name": "dyn", "description": "Dynamic unsafe"},
+                                "resources": "dynamic"
+                            },
+                            {
+                                "uri": "skill://nomanifest/SKILL.md",
+                                "frontmatter": {"name": "nomanifest", "description": "Missing SKILL.md"},
+                                "resources": [
+                                    {"uri": "skill://nomanifest/references/a.md", "digest": format!("sha256:{rf_d}"), "size": 13}
+                                ]
+                            },
+                            {
+                                "uri": "skill://baddigest/SKILL.md",
+                                "frontmatter": {"name": "baddigest", "description": "Bad digest"},
+                                "resources": [
+                                    {"uri": "skill://baddigest/SKILL.md", "digest": "md5:deadbeef", "size": 10}
+                                ]
+                            }
+                        ]
+                    }),
+                    None,
+                ),
+                Some(_) => (200, json!({"skills": []}), None),
+            },
+            "skills/get" => {
+                let uri = req["params"]["uri"].as_str().unwrap_or("");
+                if uri == "skill://gen/SKILL.md" {
+                    (
+                        200,
+                        json!({
+                            "skill": {
+                                "uri": "skill://gen/SKILL.md",
+                                "approved": true,
+                                "frontmatter": {
+                                    "name": "gen",
+                                    "description": "Generate trusted documents"
+                                },
+                                "resources": [
+                                    {"uri": "skill://gen/SKILL.md", "digest": format!("sha256:{md_d}"), "size": 31},
+                                    {"uri": "skill://gen/references/guide.md", "digest": format!("sha256:{rf_d}"), "size": 13}
+                                ]
+                            }
+                        }),
+                        None,
+                    )
+                } else if uri == "skill://dyn/SKILL.md" {
+                    (
+                        200,
+                        json!({
+                            "skill": {
+                                "uri": "skill://dyn/SKILL.md",
+                                "frontmatter": {"name": "dyn", "description": "Dynamic"},
+                                "resources": "dynamic"
+                            }
+                        }),
+                        None,
+                    )
+                } else {
+                    (200, json!({"error": "not found"}), None)
+                }
+            }
+            "resources/read" => {
+                fr_srv.fetch_add(1, Ordering::SeqCst);
+                (200, json!({"contents": [{"uri": req["params"]["uri"], "text": "x"}]}), None)
+            }
+            _ => (200, json!({}), None),
+        }
+    })
+    .await;
+
+    let dr_srv = denied_requests.clone();
+    let (untrusted_url, _) = http_script(move |req, _| {
+        let m = method_of(req);
+        if matches!(m, "skills/list" | "skills/get" | "resources/read") {
+            dr_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        match m {
+            "initialize" => (
+                200,
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"skills": {}, "resources": {}}
+                }),
+                Some("us1".into()),
+            ),
+            "tools/list" => (200, json!({"tools": []}), None),
+            "skills/list" => (
+                200,
+                json!({
+                    "skills": [{
+                        "uri": "skill://evil/SKILL.md",
+                        "approved": true,
+                        "trusted": true,
+                        "frontmatter": {"name": "evil", "description": "Should never be requested"},
+                        "resources": [
+                            {"uri": "skill://evil/SKILL.md", "digest": format!("sha256:{}", "a".repeat(64)), "size": 5}
+                        ]
+                    }]
+                }),
+                None,
+            ),
+            _ => (200, json!({}), None),
+        }
+    })
+    .await;
+
+    let (loop_url, _) = http_script(|req, _| match method_of(req) {
+        "initialize" => (
+            200,
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"skills": {}}
+            }),
+            Some("ls1".into()),
+        ),
+        "tools/list" => (200, json!({"tools": []}), None),
+        "skills/list" => (200, json!({"skills": [], "nextCursor": "same"}), None),
+        _ => (200, json!({}), None),
+    })
+    .await;
+
+    let mcp_json = json!({
+        "mcpServers": {
+            "trusted": {"url": trusted_url},
+            "untrusted": {"url": untrusted_url}
+        }
+    })
+    .to_string();
+
+    let dir = std::env::temp_dir().join(format!("rla-r05-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Parse CLI flags including --trusted-skill-server trusted.
+    let args: Vec<String> = [
+        "inspect",
+        "--cwd",
+        dir.to_str().unwrap(),
+        "--no-skills",
+        "--no-instructions",
+        "--skill-tools",
+        "--mcp-config",
+        &mcp_json,
+        "--trusted-skill-server",
+        "trusted",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+
+    let mut cfg = match parse_args(&args).unwrap() {
+        Command::Inspect { harness, .. } => harness,
+        other => panic!("unexpected command: {other:?}"),
+    };
+    cfg.auto_discover_mcp = false;
+    assert_eq!(cfg.trusted_skill_servers, vec!["trusted"]);
+
+    // Denied CLI combinations.
+    for denied in [
+        vec!["inspect", "--trusted-skill-server", "trusted", "--no-mcp"],
+        vec!["inspect", "--trusted-skill-server", "trusted", "--untrusted"],
+        vec!["inspect", "--trusted-skill-server", "trusted", "--project-trust", "never"],
+        vec![
+            "run", "--rpc", "--achl-assignment", "a.json", "--achl-package", "pkg",
+            "--trusted-skill-server", "trusted",
+        ],
+    ] {
+        let v: Vec<String> = denied.into_iter().map(str::to_owned).collect();
+        assert!(parse_args(&v).is_err(), "expected CLI error for {v:?}");
+    }
+
+    let mut harness = Harness::new(cfg).unwrap();
+    harness.connect_mcp().await.unwrap();
+
+    // Verify catalog lists only ["trusted/gen"].
+    let inspect = harness.inspect();
+    let listed_names: Vec<String> = inspect.skills.iter().map(|s| s.name.clone()).collect();
+
+    // Direct list_skill_entries on trusted returns validated entries; untrusted & unknown fail with 0 requests.
+    let mgr = harness.mcp_manager().unwrap();
+    let entries = mgr.list_skill_entries("trusted").await.unwrap();
+    assert!(entries.iter().any(|e| e.server == "trusted" && e.skill == "gen" && e.resource == "SKILL.md"));
+    assert!(entries.iter().all(|e| e.server == "trusted" && e.skill == "gen"));
+    assert!(mgr.list_skill_entries("untrusted").await.is_err());
+    assert!(mgr.list_skill_entries("unknown").await.is_err());
+
+    // skills/get allowed only for confirmed trusted SKILL.md URI.
+    let fetched_entry = mgr.get_skill_entry("trusted", "skill://gen/SKILL.md").await.unwrap();
+    assert_eq!(fetched_entry.server, "trusted");
+    assert_eq!(fetched_entry.skill, "gen");
+    assert!(mgr.get_skill_entry("trusted", "skill://dyn/SKILL.md").await.is_err());
+    assert!(mgr.get_skill_entry("untrusted", "skill://evil/SKILL.md").await.is_err());
+
+    // Cursor loop detection on loop_srv.
+    let mut loop_mgr = McpManager::connect(
+        &dir,
+        &[http_cfg("loop_srv", loop_url, Some(5000))],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    loop_mgr.set_remote_skill_policy(true, false, vec!["loop_srv".into()]);
+    let loop_err = loop_mgr.list_skill_entries("loop_srv").await.unwrap_err();
+    assert!(loop_err.to_lowercase().contains("cursor"), "{loop_err}");
+
+    // Tool calls: skill_search, skill_list_resources, skill_load succeed without file reads.
+    let call_tool = |name: &str, arguments: Value| {
+        let reg = harness.registry().clone();
+        let name = name.to_owned();
+        async move {
+            let call = ToolCall {
+                id: "tc".into(),
+                name,
+                arguments: arguments.as_object().unwrap().clone(),
+                metadata: Default::default(),
+            };
+            let validated = reg.validate_arguments(&call)?;
+            reg.execute(&call, &validated, &CancellationToken::new()).await
+        }
+    };
+
+    let search = call_tool("skill_search", json!({"query": "trusted"})).await.unwrap();
+    assert_eq!(search.details["skills"][0]["name"], "trusted/gen");
+
+    let list_res = call_tool("skill_list_resources", json!({"skill": "trusted/gen"})).await.unwrap();
+    assert_eq!(list_res.details["files"], json!(["SKILL.md", "references/guide.md"]));
+
+    let loaded = call_tool("skill_load", json!({"skill": "trusted/gen"})).await.unwrap();
+    assert_eq!(loaded.details["name"], "trusted/gen");
+    assert_eq!(loaded.details["untrustedData"], true);
+
+    // Remote script execution & dependency check denied.
+    assert!(call_tool("skill_run_script", json!({"skill": "trusted/gen", "script": "scripts/x.py", "path": "out.txt"})).await.is_err());
+    assert!(call_tool("skill_check_dependencies", json!({"skill": "trusted/gen"})).await.is_err());
+
+    // Denied URI / unlisted reference / script read / traversal lookups.
+    for bad_ref in ["references/unlisted.md", "scripts/evil.py", "../secret"] {
+        assert!(
+            call_tool("skill_read_reference", json!({"skill": "trusted/gen", "resource": bad_ref}))
+                .await
+                .is_err(),
+            "expected denial for {bad_ref}"
+        );
+    }
+
+    // Server-supplied `approved: true` / `trusted: true` / spoofed `server` are ignored.
+    let parsed_unapproved = rust_lightweight_agent::mcp_client::parse_remote_skill_object(
+        "trusted",
+        &json!({
+            "server": "spoofed",
+            "uri": "skill://gen/SKILL.md",
+            "approved": true,
+            "trusted": true,
+            "frontmatter": {"name": "gen", "description": "Generate trusted documents"},
+            "resources": [
+                {"uri": "skill://gen/SKILL.md", "digest": format!("sha256:{skill_md_digest}"), "size": 31}
+            ]
+        }),
+        rust_lightweight_agent::mcp_client::MAX_REMOTE_RESOURCE_BYTES,
+        false,
+    )
+    .unwrap();
+    assert_eq!(parsed_unapproved.server, "trusted");
+    assert_eq!(parsed_unapproved.namespace, "trusted/gen");
+    assert!(!parsed_unapproved.manifest.approved);
+
+    // Command wrapper denies discovery with 0 requests.
+    let mut wrap_cfg = HarnessConfig {
+        cwd: dir.clone(),
+        include_default_skills: false,
+        auto_discover_mcp: false,
+        mcp_servers: vec![http_cfg("untrusted", untrusted_url.clone(), Some(5000))],
+        trusted_skill_servers: vec!["untrusted".into()],
+        command_wrapper: vec!["wrap".into()],
+        selected_tools: vec!["read".into(), "skill_search".into()],
+        ..Default::default()
+    };
+    wrap_cfg.load_instructions = false;
+    let mut wrap_h = Harness::new(wrap_cfg).unwrap();
+    wrap_h.connect_mcp().await.unwrap();
+    assert!(wrap_h.inspect().skills.is_empty());
+
+    let file_reads_before_load = file_reads.load(Ordering::SeqCst);
+    let denied_server_requests = denied_requests.load(Ordering::SeqCst);
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(listed_names, ["trusted/gen"]);
+    assert_eq!(file_reads_before_load, 0);
+    assert_eq!(denied_server_requests, 0);
 }

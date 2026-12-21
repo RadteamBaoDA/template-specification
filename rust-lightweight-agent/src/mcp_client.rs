@@ -30,7 +30,230 @@ const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LIST_PAGES: usize = 1000;
+const MAX_SKILL_LIST_PAGES: usize = 100;
+const MAX_SKILL_DESC_LEN: usize = 1024;
+const MAX_SKILL_RESOURCES: usize = 256;
+const MAX_SKILL_LIST_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SKILL_GET_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
+
+/// Validated SEP-2640 remote MCP skill metadata discovered from a trusted server.
+/// Never carries file bytes; resources are fetched lazily only after digest verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSkillInfo {
+    pub server: String,
+    pub name: String,
+    pub namespace: String,
+    pub description: String,
+    pub uri: String,
+    pub version: String,
+    pub manifest: RemoteResourceEntry,
+    pub resources: Vec<RemoteResourceEntry>,
+}
+
+impl RemoteSkillInfo {
+    /// Projects remote skill metadata into a `Skill` entry with `source = "remote:<server>"`.
+    /// Does not grant permissions or touch the local filesystem.
+    pub fn to_skill(&self) -> Result<crate::agent::skills::Skill, String> {
+        let ns = remote_skill_namespace(&self.server, &self.name)?;
+        let mut metadata = BTreeMap::new();
+        metadata.insert("remoteServer".to_owned(), self.server.clone());
+        metadata.insert("remoteSkill".to_owned(), self.name.clone());
+        metadata.insert("remoteUri".to_owned(), self.uri.clone());
+        metadata.insert("remoteVersion".to_owned(), self.version.clone());
+        metadata.insert("remoteDigest".to_owned(), self.manifest.sha256.clone());
+        metadata.insert("remoteSize".to_owned(), self.manifest.size.to_string());
+        Ok(crate::agent::skills::Skill {
+            name: ns,
+            description: self.description.clone(),
+            file_path: PathBuf::from("SKILL.md"),
+            base_dir: PathBuf::new(),
+            source: format!("remote:{}", self.server),
+            disable_model_invocation: false,
+            license: None,
+            compatibility: None,
+            metadata,
+            allowed_tools: Vec::new(),
+            model: None,
+        })
+    }
+}
+
+/// Filters `servers` to only those permitted by `check_remote_allowed`.
+/// Untrusted or denied servers are excluded before any MCP request is sent.
+pub fn filter_trusted_skill_servers<'a>(
+    servers: &'a [String],
+    mcp_enabled: bool,
+    restricted: bool,
+    trusted_servers: &[String],
+) -> Vec<&'a str> {
+    servers
+        .iter()
+        .map(String::as_str)
+        .filter(|server| {
+            crate::skills::runtime::check_remote_allowed(
+                mcp_enabled,
+                restricted,
+                server,
+                trusted_servers,
+            )
+            .is_ok()
+        })
+        .collect()
+}
+
+/// Parses and validates a single SEP-2640 remote skill JSON entry.
+/// - Binds `server` strictly from the authenticated connection key (ignores payload `"server"`).
+/// - Ignores any server-supplied `"approved"` / `"trusted"` field; sets `approved = local_approved`.
+/// - Rejects `"dynamic"` resources, missing `SKILL.md` manifest, malformed URIs, invalid digests,
+///   traversal paths, duplicate resources, and oversized entries.
+pub fn parse_remote_skill_object(
+    server: &str,
+    raw: &Value,
+    max_bytes: u64,
+    local_approved: bool,
+) -> Result<RemoteSkillInfo, String> {
+    let server = crate::skills::manifest::validate_remote_ident("remote server", server)?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "Remote skill entry must be a JSON object".to_owned())?;
+    let skill_uri = obj
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Remote skill entry is missing 'uri'".to_owned())?;
+    crate::skills::manifest::validate_remote_skill_uri(skill_uri)?;
+    let base_uri = skill_uri
+        .strip_suffix("/SKILL.md")
+        .ok_or_else(|| "Remote skill URI must end with '/SKILL.md'".to_owned())?;
+    let base_prefix = format!("{base_uri}/");
+
+    let fm = obj
+        .get("frontmatter")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Remote skill entry is missing 'frontmatter' object".to_owned())?;
+    let skill_name = fm
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Remote skill frontmatter is missing 'name'".to_owned())?;
+    let skill_name = crate::skills::manifest::validate_remote_ident("remote skill", skill_name)?;
+    let description = fm
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| "Remote skill frontmatter is missing non-empty 'description'".to_owned())?;
+    if description.len() > MAX_SKILL_DESC_LEN {
+        return Err(format!(
+            "Remote skill description exceeds maximum length ({MAX_SKILL_DESC_LEN})"
+        ));
+    }
+
+    let raw_resources = obj
+        .get("resources")
+        .ok_or_else(|| "Remote skill entry is missing 'resources'".to_owned())?;
+    if raw_resources.as_str() == Some("dynamic") {
+        return Err(format!(
+            "Remote skill {server}/{skill_name} uses unsupported 'dynamic' resources"
+        ));
+    }
+    let res_arr = raw_resources
+        .as_array()
+        .ok_or_else(|| "Remote skill 'resources' must be an array".to_owned())?;
+    if res_arr.is_empty() {
+        return Err("Remote skill 'resources' must list at least SKILL.md".into());
+    }
+    if res_arr.len() > MAX_SKILL_RESOURCES {
+        return Err(format!(
+            "Remote skill 'resources' exceeds limit ({MAX_SKILL_RESOURCES})"
+        ));
+    }
+
+    let mut seen_uris = HashSet::new();
+    let mut parsed_items: Vec<(String, String, u64, String, Option<String>)> =
+        Vec::with_capacity(res_arr.len());
+    let mut manifest_sha: Option<String> = None;
+    for item in res_arr {
+        let robj = item
+            .as_object()
+            .ok_or_else(|| "Remote skill resource item must be an object".to_owned())?;
+        let ruri = robj
+            .get("uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Remote skill resource is missing 'uri'".to_owned())?;
+        crate::skills::manifest::validate_remote_skill_uri(ruri)?;
+        let rel = ruri
+            .strip_prefix(&base_prefix)
+            .ok_or_else(|| "Remote skill resource URI escapes skill root".to_owned())?;
+        let rel = validate_remote_resource_path(rel)?;
+        if !seen_uris.insert(ruri.to_owned()) {
+            return Err(format!("Duplicate remote skill resource URI {ruri:?}"));
+        }
+        let digest_raw = robj
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Remote skill resource {rel:?} is missing 'digest'"))?;
+        let sha256 = crate::skills::manifest::parse_remote_skill_digest(digest_raw)?;
+        let size = match robj.get("size") {
+            None | Some(Value::Null) => 0u64,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| format!("Invalid 'size' for remote skill resource {rel:?}"))?,
+        };
+        if size > max_bytes {
+            return Err(format!(
+                "Remote skill resource {server}/{skill_name}/{rel} exceeds size limit ({size} > {max_bytes} bytes)"
+            ));
+        }
+        let mime_type = robj
+            .get("mimeType")
+            .or_else(|| robj.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if rel == "SKILL.md" && ruri == skill_uri {
+            manifest_sha = Some(sha256.clone());
+        }
+        parsed_items.push((rel, ruri.to_owned(), size, sha256, mime_type));
+    }
+
+    let manifest_sha = manifest_sha
+        .ok_or_else(|| "Remote skill is missing a listed SKILL.md manifest resource".to_owned())?;
+    let version = format!("sha256:{}", &manifest_sha[..16]);
+
+    // Explicitly ignore any server-supplied `approved` or `trusted` fields.
+    let mut resources = Vec::with_capacity(parsed_items.len());
+    for (resource, uri, size, sha256, mime_type) in parsed_items {
+        resources.push(RemoteResourceEntry {
+            server: server.clone(),
+            skill: skill_name.clone(),
+            resource,
+            uri,
+            version: version.clone(),
+            size,
+            sha256,
+            approved: local_approved,
+            mime_type,
+        });
+    }
+    validate_remote_manifest(&resources, max_bytes)?;
+    let manifest = resources
+        .iter()
+        .find(|e| e.resource == "SKILL.md" && e.uri == skill_uri)
+        .cloned()
+        .ok_or_else(|| "Remote skill is missing a listed SKILL.md manifest resource".to_owned())?;
+    let namespace = remote_skill_namespace(&server, &skill_name)?;
+
+    Ok(RemoteSkillInfo {
+        server,
+        name: skill_name,
+        namespace,
+        description: description.to_owned(),
+        uri: skill_uri.to_owned(),
+        version,
+        manifest,
+        resources,
+    })
+}
 
 fn default_true() -> bool {
     true
@@ -207,75 +430,6 @@ struct McpServerEntryRaw {
     cwd: Option<PathBuf>,
 }
 
-/// opencode shape: `{"mcp": {name: {"type":"local","command":[..],"environment":{..}} | {"type":"remote","url":..,"headers":{..}}}}`.
-fn parse_opencode_mcp(
-    map: &serde_json::Map<String, Value>,
-) -> Result<Vec<McpServerConfig>, String> {
-    let mut out = Vec::new();
-    for (name, entry) in map {
-        let str_map = |key: &str| -> BTreeMap<String, String> {
-            entry
-                .get(key)
-                .and_then(Value::as_object)
-                .map(|o| {
-                    o.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let transport = match entry.get("type").and_then(Value::as_str) {
-            Some("local") => {
-                let cmd: Vec<String> = entry
-                    .get("command")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let Some((command, args)) = cmd.split_first() else {
-                    return Err(format!(
-                        "MCP server {name:?}: local server needs a non-empty command array"
-                    ));
-                };
-                McpTransportConfig::Stdio {
-                    command: command.clone(),
-                    args: args.to_vec(),
-                    env: str_map("environment"),
-                }
-            }
-            Some("remote") => {
-                let Some(url) = entry.get("url").and_then(Value::as_str) else {
-                    return Err(format!("MCP server {name:?}: remote server needs a url"));
-                };
-                McpTransportConfig::Http {
-                    url: url.to_owned(),
-                    headers: str_map("headers"),
-                }
-            }
-            other => return Err(format!("MCP server {name:?}: unsupported type {other:?}")),
-        };
-        out.push(McpServerConfig {
-            name: name.clone(),
-            transport,
-            instructions: None,
-            defer_tools: false,
-            active_tools: Vec::new(),
-            sse_url: None,
-            enable_sse_push: false,
-            timeout: entry.get("timeout").and_then(Value::as_u64),
-            enabled: entry
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            cwd: None,
-        });
-    }
-    Ok(out)
-}
-
 pub fn parse_mcp_servers_json_or_file(raw: &str) -> Result<Vec<McpServerConfig>, String> {
     let trimmed = raw.trim();
     let content = if trimmed.starts_with('[') || trimmed.starts_with('{') {
@@ -295,12 +449,6 @@ pub fn parse_mcp_servers_str(content: &str) -> Result<Vec<McpServerConfig>, Stri
     if trimmed.starts_with('[') {
         return serde_json::from_str::<Vec<McpServerConfig>>(trimmed)
             .map_err(|err| format!("Invalid MCP servers JSON array: {err}"));
-    }
-    if let Ok(Value::Object(top)) = serde_json::from_str::<Value>(trimmed)
-        && !top.contains_key("mcpServers")
-        && let Some(Value::Object(map)) = top.get("mcp")
-    {
-        return parse_opencode_mcp(map);
     }
     let obj: McpServersFileObject = serde_json::from_str(trimmed)
         .map_err(|err| format!("Invalid MCP servers JSON object: {err}"))?;
@@ -410,6 +558,8 @@ struct Slot {
     generation: AtomicU64,
     /// Set when an HTTP transport call disconnects mid-flight; next call reconnects once.
     failed: AtomicBool,
+    /// Whether the server advertised `capabilities.skills` during `initialize`.
+    has_skills: bool,
     /// Serializes restarts and reconnects so concurrent callers never spawn two processes or handshakes.
     restart_lock: tokio::sync::Mutex<()>,
 }
@@ -436,6 +586,7 @@ struct Loaded {
     resource_templates: Vec<McpResourceTemplateInfo>,
     prompts: Vec<McpPromptInfo>,
     instructions: Option<String>,
+    has_skills: bool,
     diagnostics: Vec<String>,
 }
 
@@ -451,6 +602,10 @@ pub struct McpManager {
     diagnostics: RwLock<Vec<String>>,
     /// Per server `(defer_tools, active_tools)`, needed to classify tools on refresh.
     tool_cfg: HashMap<String, (bool, Vec<String>)>,
+    /// Host-enforced policy controlling remote MCP skill discovery and access.
+    remote_skill_policy: RwLock<crate::skills::runtime::RemoteSkillPolicy>,
+    /// Validated remote skill metadata discovered from trusted servers (no file bytes).
+    remote_skills: RwLock<Vec<RemoteSkillInfo>>,
     notifications: Arc<Mutex<Vec<McpServerNotification>>>,
     notif_tx: broadcast::Sender<McpServerNotification>,
     next_id: AtomicU64,
@@ -469,6 +624,8 @@ impl Default for McpManager {
             instructions: Vec::new(),
             diagnostics: RwLock::new(Vec::new()),
             tool_cfg: HashMap::new(),
+            remote_skill_policy: RwLock::new(crate::skills::runtime::RemoteSkillPolicy::disabled()),
+            remote_skills: RwLock::new(Vec::new()),
             notifications: Arc::new(Mutex::new(Vec::new())),
             notif_tx,
             next_id: AtomicU64::new(1),
@@ -702,6 +859,7 @@ impl McpManager {
                         restarts: AtomicU32::new(0),
                         generation: AtomicU64::new(0),
                         failed: AtomicBool::new(false),
+                        has_skills: l.has_skills,
                         restart_lock: Default::default(),
                     },
                 );
@@ -1052,6 +1210,9 @@ impl McpManager {
         let has_prompts = caps
             .and_then(|c| c.get("prompts"))
             .is_some_and(Value::is_object);
+        let has_skills = caps
+            .and_then(|c| c.get("skills"))
+            .is_some_and(Value::is_object);
         if let ServerConn::Http {
             protocol_version, ..
         } = conn.as_ref()
@@ -1228,6 +1389,7 @@ impl McpManager {
             resource_templates: loaded_templates,
             prompts: loaded_prompts,
             instructions,
+            has_skills,
             diagnostics,
         })
     }
@@ -1853,6 +2015,279 @@ impl McpManager {
 
     pub fn push_notification_for_test(&self, server: &str, method: &str, params: Value) {
         self.record_notification(server, method.to_owned(), params);
+    }
+
+    pub fn set_remote_skill_policy(
+        &mut self,
+        mcp_enabled: bool,
+        restricted: bool,
+        trusted_servers: Vec<String>,
+    ) {
+        let policy = crate::skills::runtime::RemoteSkillPolicy {
+            mcp_enabled,
+            restricted,
+            trusted_servers,
+        };
+        self.set_remote_skill_policy_live(policy);
+    }
+
+    pub fn set_remote_skill_policy_live(&self, policy: crate::skills::runtime::RemoteSkillPolicy) {
+        self.remote_skills
+            .write()
+            .unwrap()
+            .retain(|s| policy.allow(&s.server).is_ok());
+        *self.remote_skill_policy.write().unwrap() = policy;
+    }
+
+    pub fn remote_skill_policy(&self) -> crate::skills::runtime::RemoteSkillPolicy {
+        self.remote_skill_policy.read().unwrap().clone()
+    }
+
+    pub fn remote_skills(&self) -> Vec<RemoteSkillInfo> {
+        let policy = self.remote_skill_policy();
+        self.remote_skills_for_policy(&policy)
+    }
+
+    pub fn remote_skills_for_policy(
+        &self,
+        policy: &crate::skills::runtime::RemoteSkillPolicy,
+    ) -> Vec<RemoteSkillInfo> {
+        self.remote_skills
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|s| policy.allow(&s.server).is_ok())
+            .cloned()
+            .collect()
+    }
+
+    /// Discovers skills from connected servers passing `check_remote_allowed` and advertising
+    /// `capabilities.skills`. Untrusted or denied servers receive zero requests.
+    /// Never reads skill files (`resources/read`).
+    pub async fn discover_trusted_skills(&self) -> Vec<String> {
+        let policy = self.remote_skill_policy();
+        if !policy.mcp_enabled || policy.restricted || policy.trusted_servers.is_empty() {
+            self.remote_skills.write().unwrap().clear();
+            return Vec::new();
+        }
+        let connected: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|(_, slot)| slot.has_skills)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let allowed: Vec<String> = filter_trusted_skill_servers(
+            &connected,
+            policy.mcp_enabled,
+            policy.restricted,
+            &policy.trusted_servers,
+        )
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let mut diags = Vec::new();
+        for server in allowed {
+            if let Err(err) = self.list_skill_entries(&server).await {
+                let msg = format!("MCP server {server:?} skills/list failed: {err}");
+                self.diagnostics.write().unwrap().push(msg.clone());
+                diags.push(msg);
+            }
+        }
+        diags
+    }
+
+    /// Lists and validates remote skill manifest entries from `server` via bounded `skills/list`.
+    /// Enforces `check_remote_allowed` before sending any request (0 requests to denied servers).
+    /// Paginates with cursor-loop detection, rejects `"dynamic"` resources, missing `SKILL.md`
+    /// manifests, malformed URIs, invalid SHA-256 digests, and oversized entries.
+    /// Never calls `resources/read` and ignores any server-supplied `approved`/`trusted` flags.
+    pub async fn list_skill_entries(
+        &self,
+        server: &str,
+    ) -> Result<Vec<RemoteResourceEntry>, String> {
+        if !self.servers.contains_key(server) {
+            return Err(format!("MCP server {server:?} is not connected"));
+        }
+        let policy = self.remote_skill_policy();
+        crate::skills::runtime::check_remote_allowed(
+            policy.mcp_enabled,
+            policy.restricted,
+            server,
+            &policy.trusted_servers,
+        )?;
+        let conn = self.live_conn(server).await?;
+        let slot = self.servers.get(server);
+        let cancel = CancellationToken::new();
+
+        let mut raw_skills = Vec::new();
+        let mut seen_cursors = HashSet::new();
+        let mut params = json!({});
+        let mut pages = 0usize;
+        loop {
+            if pages >= MAX_SKILL_LIST_PAGES {
+                return Err(format!(
+                    "MCP skills/list exceeded {MAX_SKILL_LIST_PAGES} pages"
+                ));
+            }
+            pages += 1;
+            let resp = self
+                .conn_call_slot(
+                    server,
+                    &conn,
+                    slot,
+                    "skills/list",
+                    params,
+                    &cancel,
+                    Some(MAX_SKILL_LIST_RESPONSE_BYTES),
+                )
+                .await?;
+            if let Some(arr) = resp.get("skills") {
+                let items = arr
+                    .as_array()
+                    .ok_or_else(|| "MCP skills/list 'skills' must be an array".to_owned())?;
+                raw_skills.extend(items.iter().cloned());
+            }
+            if let Some(invalid_arr) = resp.get("invalid").and_then(Value::as_array) {
+                let mut diags = self.diagnostics.write().unwrap();
+                for inv in invalid_arr.iter().take(32) {
+                    let uri = inv
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unknown>");
+                    let reason = inv
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("invalid");
+                    diags.push(format!(
+                        "MCP server {server:?} reported invalid skill {uri:?}: {reason}"
+                    ));
+                }
+            }
+            let Some(next) = resp
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+            else {
+                break;
+            };
+            if !seen_cursors.insert(next.to_owned()) {
+                return Err("MCP skills/list pagination cursor repeated".into());
+            }
+            params = json!({"cursor": next});
+        }
+
+        let local_approved = crate::skills::runtime::check_remote_allowed(
+            policy.mcp_enabled,
+            policy.restricted,
+            server,
+            &policy.trusted_servers,
+        )
+        .is_ok();
+        let mut parsed = Vec::new();
+        let mut diags_to_add = Vec::new();
+        for raw in &raw_skills {
+            match parse_remote_skill_object(server, raw, MAX_REMOTE_RESOURCE_BYTES, local_approved) {
+                Ok(info) => parsed.push(info),
+                Err(err) => {
+                    diags_to_add.push(format!(
+                        "MCP server {server:?} rejected remote skill entry: {err}"
+                    ));
+                }
+            }
+        }
+
+        // Reject ambiguous case-insensitive namespace collisions within this server.
+        let mut ns_counts: HashMap<String, usize> = HashMap::new();
+        for info in &parsed {
+            *ns_counts
+                .entry(info.namespace.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+        let mut accepted = Vec::new();
+        for info in parsed {
+            let key = info.namespace.to_ascii_lowercase();
+            if ns_counts.get(&key).copied() == Some(1) {
+                accepted.push(info);
+            } else {
+                diags_to_add.push(format!(
+                    "MCP server {server:?} rejected colliding remote skill namespace {:?}",
+                    info.namespace
+                ));
+            }
+        }
+        if !diags_to_add.is_empty() {
+            self.diagnostics.write().unwrap().extend(diags_to_add);
+        }
+
+        let entries: Vec<RemoteResourceEntry> = accepted
+            .iter()
+            .flat_map(|s| s.resources.iter().cloned())
+            .collect();
+        validate_remote_manifest(&entries, MAX_REMOTE_RESOURCE_BYTES)?;
+
+        let mut store = self.remote_skills.write().unwrap();
+        store.retain(|s| s.server != server);
+        store.extend(accepted);
+        Ok(entries)
+    }
+
+    /// Calls `skills/get` for a single confirmed `SKILL.md` URI on a trusted server.
+    /// Never calls `resources/read` and rejects untrusted servers, malformed URIs,
+    /// `"dynamic"` resources, mismatched URIs, and invalid digests.
+    pub async fn get_skill_entry(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<RemoteResourceEntry, String> {
+        if !self.servers.contains_key(server) {
+            return Err(format!("MCP server {server:?} is not connected"));
+        }
+        let policy = self.remote_skill_policy();
+        crate::skills::runtime::check_remote_allowed(
+            policy.mcp_enabled,
+            policy.restricted,
+            server,
+            &policy.trusted_servers,
+        )?;
+        crate::skills::manifest::validate_remote_skill_uri(uri)?;
+        if !uri.ends_with("/SKILL.md") {
+            return Err("Remote skill lookup URI must end with '/SKILL.md'".into());
+        }
+        let resp = self
+            .rpc_call_bounded(
+                server,
+                "skills/get",
+                json!({ "uri": uri }),
+                &CancellationToken::new(),
+                Some(MAX_SKILL_GET_RESPONSE_BYTES),
+            )
+            .await?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("MCP skills/get error: {err}"));
+        }
+        let skill_val = resp
+            .get("skill")
+            .ok_or_else(|| "MCP skills/get response missing 'skill'".to_owned())?;
+        let local_approved = crate::skills::runtime::check_remote_allowed(
+            policy.mcp_enabled,
+            policy.restricted,
+            server,
+            &policy.trusted_servers,
+        )
+        .is_ok();
+        let info = parse_remote_skill_object(
+            server,
+            skill_val,
+            MAX_REMOTE_RESOURCE_BYTES,
+            local_approved,
+        )?;
+        if info.uri != uri {
+            return Err(format!(
+                "MCP skills/get returned mismatched URI {:?} (expected {:?})",
+                info.uri, uri
+            ));
+        }
+        Ok(info.manifest)
     }
 }
 

@@ -1887,6 +1887,8 @@ async fn wss_session_file_per_connection() {
             model_id: "m".into(),
             provider: "openai".into(),
             thinking_level: "off".into(),
+            revision: 0,
+            turn_sequence: 0,
         },
         &[Message::User {
             content: UserContent::Text("OLD".into()),

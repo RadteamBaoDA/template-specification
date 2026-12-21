@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import json
 import re
+import select
 import socket
 import sys
 import threading
@@ -223,6 +224,11 @@ class ReplaySession:
         self.pending_child_prompts: dict[str, str] = {}
         self.child_session_ids: dict[str, str] = {}
         self.child_job_ids: dict[str, str] = {}
+        self.child_started_ids: set[str] = set()
+        self.child_terminal_ids: set[str] = set()
+        self.child_timeout_ids: set[str] = set()
+        self.root_provider_disconnected = False
+        self.a4_late_requests = 0
         self.call_id_to_target: dict[str, str] = {}
         self.s2_stage: str = ""
         self.s2_spec: dict[str, Any] | None = None
@@ -231,6 +237,9 @@ class ReplaySession:
         self.canary_token = (case.get("setup") or {}).get("canary_token")
         self.delegation_calls: list[dict[str, Any]] = []
         self.emitted_tool_calls: list[dict[str, Any]] = []
+        self.harness_validations: list[dict[str, Any]] = []
+        self.child_source_reads: dict[str, dict[str, str]] = {}
+        self.child_results_delivered: dict[str, str] = {}
 
         # Fault / latch / remote resource states.
         self.http_429_sent = 0
@@ -247,6 +256,9 @@ class ReplaySession:
         self.final_request_index: int | None = None
         self.followup_requests = 0
         self.phase2_seen = False
+        self.phase2_prompt_contains_prior_value = False
+        self.phase2_recovery_evidence = False
+        self.phase2_tool_results: list[dict[str, str]] = []
 
         # Concurrency latches for A2 / A4.
         self.child_waiting_event = threading.Event()
@@ -254,6 +266,7 @@ class ReplaySession:
         self.child_blocked = False
         self.parent_read_while_child_blocked = 0
         self.latch_satisfied = False
+        self.latch_timed_out = False
         self.child_1_started = threading.Event()
         self.child_2_started = threading.Event()
         self.cancel_event = threading.Event()
@@ -311,14 +324,27 @@ class ReplaySession:
                 "delegation_calls": list(self.delegation_calls),
                 "child_session_ids": dict(self.child_session_ids),
                 "child_job_ids": dict(self.child_job_ids),
+                "child_started_ids": sorted(self.child_started_ids),
+                "child_terminal_ids": sorted(self.child_terminal_ids),
+                "child_timeout_ids": sorted(self.child_timeout_ids),
+                "root_provider_disconnected": self.root_provider_disconnected,
+                "a4_late_requests": self.a4_late_requests,
                 "parent_read_while_child_blocked": self.parent_read_while_child_blocked,
                 "latch_satisfied": self.latch_satisfied,
+                "latch_timed_out": self.latch_timed_out,
                 "compaction_requests": self.compaction_requests,
                 "compaction_saw_call_id": self.compaction_saw_call_id,
                 "compaction_saw_result": self.compaction_saw_result,
                 "steering_seen_before_final": self.steering_seen_before_final,
                 "followup_requests": self.followup_requests,
+                "phase2_seen": self.phase2_seen,
+                "phase2_prompt_contains_prior_value": self.phase2_prompt_contains_prior_value,
+                "phase2_recovery_evidence": self.phase2_recovery_evidence,
+                "phase2_tool_results": list(self.phase2_tool_results),
                 "emitted_tool_calls": list(self.emitted_tool_calls),
+                "harness_validations": list(self.harness_validations),
+                "child_source_reads": {role: dict(reads) for role, reads in self.child_source_reads.items()},
+                "child_results_delivered": dict(self.child_results_delivered),
                 "requests": list(self.requests),
                 "events": list(self.events),
                 "children_active": self.children_active,
@@ -331,11 +357,22 @@ class ReplaySession:
         low = sys_text.lower()
         return "name conversations" in low or "short title" in low or "generate a title" in low
 
-    def _is_compaction_request(self, sys_text: str, tools_map: dict[str, dict[str, Any]]) -> bool:
+    def _is_compaction_request(
+        self, sys_text: str, tools_map: dict[str, dict[str, Any]], messages: list[dict[str, Any]]
+    ) -> bool:
         low = sys_text.lower()
         if "compaction_summary" in low:
             return True
         if not tools_map and ("summarize" in low or "compaction" in low or "compact the conversation" in low):
+            return True
+        # OpenCode v2.4.5's native session.compact queues a user-role summary
+        # request and preserves the normal advertised tools in the provider call.
+        # Match its pinned protocol prompt so the fixture returns the summary
+        # envelope the server validates before continuing the session.
+        user_text = "\n".join(
+            _content_to_text(item.get("content")) for item in messages if item.get("role") == "user"
+        ).lower()
+        if "summarize the conversation above into a structured summary" in user_text:
             return True
         return False
 
@@ -392,9 +429,12 @@ class ReplaySession:
                 }
                 if action == "delegate_followup" and target in self.child_session_ids:
                     sub_args["sessionID"] = self.child_session_ids[target]
+                if action in ("delegate", "delegate_async"):
+                    self.call_id_to_target[call_id] = target
                 self.delegation_calls.append(
                     {"role": role, "target": target, "action": action, "tool": "subagent", "args": sub_args}
                 )
+                self._record_event("child_delegated", role=target, prompt=prompt)
                 return ("subagent", sub_args, call_id)
             if "delegate_agent" in tools_map:
                 available = _parse_available_agents(sys_text)
@@ -404,12 +444,12 @@ class ReplaySession:
                 del_args: dict[str, Any] = {"agent": available[0], "task": prompt}
                 if action == "delegate_async" and "background" in props:
                     del_args["background"] = True
-                    self.call_id_to_target[call_id] = target
                 elif action == "delegate_followup" and "job_id" in props and target in self.child_job_ids:
                     del_args["job_id"] = self.child_job_ids[target]
                 self.delegation_calls.append(
                     {"role": role, "target": target, "action": action, "tool": "delegate_agent", "args": del_args}
                 )
+                self._record_event("child_delegated", role=target, prompt=prompt)
                 return ("delegate_agent", del_args, call_id)
             return None
 
@@ -525,7 +565,7 @@ class ReplaySession:
         return None
 
     def _next_response_for_request(
-        self, payload: dict[str, Any], headers: dict[str, str]
+        self, payload: dict[str, Any], headers: dict[str, str], connection: socket.socket | None = None
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
         """Compute deterministic HTTP status, headers, and OpenAI-style decision dict."""
         messages = payload.get("messages") or []
@@ -554,13 +594,15 @@ class ReplaySession:
             )
             if tools_map and not self.advertised_tools:
                 self.advertised_tools = sorted(tools_map.keys())
+            if self.case_id == "A4" and self.root_provider_disconnected:
+                self.a4_late_requests += 1
 
         # 1. OpenCode v2 title generation request — answer immediately without advancing script.
         if self._is_title_request(sys_text, tools_map):
             return (200, {}, {"kind": "text", "text": f"{self.case_id} fixture"})
 
         # 2. Compaction / summarization request — preserve call IDs & tool results present in messages.
-        if self._is_compaction_request(sys_text, tools_map):
+        if self._is_compaction_request(sys_text, tools_map, messages):
             with self.lock:
                 self.compaction_requests += 1
                 joined = json.dumps(messages, ensure_ascii=False)
@@ -591,19 +633,23 @@ class ReplaySession:
             if req_num > self._req_limit:
                 return (200, {}, {"kind": "text", "text": "max fixture requests reached"})
 
-        # Capture any child OpenCode sessionID or Rust jobId appearing in tool outputs (for A3 follow-up).
+        # Capture each issued child handle from its own tool result (including A4's two children).
         with self.lock:
             for tm in tool_msgs:
                 tm_text = _content_to_text(tm.get("content"))
                 sid = _extract_session_id(tm_text)
-                if sid and "child-1" not in self.child_session_ids:
-                    self.child_session_ids["child-1"] = sid
+                tc_id = str(tm.get("tool_call_id") or "")
+                target = self.call_id_to_target.get(tc_id) or "child-1"
+                if sid and target not in self.child_session_ids:
+                    self.child_session_ids[target] = sid
                 jid = _extract_job_id(tm_text)
                 if jid:
-                    tc_id = str(tm.get("tool_call_id") or "")
-                    target = self.call_id_to_target.get(tc_id) or "child-1"
                     if target not in self.child_job_ids:
                         self.child_job_ids[target] = jid
+                if target in self.child_session_ids:
+                    self.child_started_ids.add(self.child_session_ids[target])
+                elif target in self.child_job_ids:
+                    self.child_started_ids.add(self.child_job_ids[target])
 
         # 3. L3 transient HTTP 429 on first non-title request.
         if self.case_id == "L3":
@@ -631,6 +677,64 @@ class ReplaySession:
                 if self.canary_token in json.dumps(messages, ensure_ascii=False):
                     self.child_saw_canary = True
             self._record_event("request", role=role, req_num=req_num)
+            # Record the fixture's actual source values as they arrive in each
+            # independent child context. A parent read cannot satisfy this.
+            if role.startswith("child"):
+                calls = {str(call.get("id")): call for call in self.emitted_tool_calls}
+                for message in tool_msgs:
+                    call = calls.get(str(message.get("tool_call_id") or ""))
+                    if call and call.get("tool") == "read":
+                        path = str((call.get("args") or {}).get("path") or "")
+                        if path in {"part_a.txt", "part_b.txt"}:
+                            value = _content_to_text(message.get("content"))
+                            self.child_source_reads.setdefault(role, {})[path] = value
+                            self._record_event("child_source_read", role=role, path=path, value=value)
+            elif self.case_id == "H4":
+                # Native background tools can surface a completed child result
+                # in an assistant/user message rather than a tool result.
+                parent_context = json.dumps(messages, ensure_ascii=False)
+                for part, marker in (("part_a", "partA=19"), ("part_b", "partB=23")):
+                    if marker in parent_context and part not in self.child_results_delivered:
+                        self.child_results_delivered[part] = marker
+                        self._record_event("child_result_delivered", part=part, value=marker)
+            elif self.case_id == "H2":
+                calls = {str(call.get("id")): call for call in self.emitted_tool_calls}
+                for message in tool_msgs:
+                    call = calls.get(str(message.get("tool_call_id") or ""))
+                    if not call or call.get("tool") != "write" or (call.get("args") or {}).get("path") != "answer.txt":
+                        continue
+                    call_id = str(call.get("id") or "")
+                    if any(v.get("call_id") == call_id for v in self.harness_validations):
+                        continue
+                    expected = str((self.case.get("expected") or {}).get("files", {}).get("answer.txt", ""))
+                    observed = str((call.get("args") or {}).get("content") or "")
+                    passed = observed == expected and not _tool_output_looks_error(message)
+                    validation = {"call_id": call_id, "expected": expected, "observed": observed, "passed": passed}
+                    self.harness_validations.append(validation)
+                    self._record_event("harness_validation", **validation)
+
+        def client_disconnected() -> bool:
+            if connection is None:
+                return False
+            try:
+                readable, _, _ = select.select([connection], [], [], 0)
+                return bool(readable) and connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
+
+        if self.case_id == "A4" and role == "parent" and connection is not None:
+            with self.lock:
+                both_children_live = self.child_1_started.is_set() and self.child_2_started.is_set()
+            if both_children_live:
+                # Keep root execution active until a native stop closes this upstream call.
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and not client_disconnected():
+                    time.sleep(0.01)
+                if client_disconnected():
+                    with self.lock:
+                        self.root_provider_disconnected = True
+                        self._record_event("a4_root_request_disconnected")
+                    return (499, {}, {"kind": "error", "error": {"message": "root request interrupted"}})
 
         # 5. Special case L4: keep issuing read calls so the BINARY's own step limit is tested.
         if self.case_id == "L4":
@@ -664,60 +768,97 @@ class ReplaySession:
                     self.followup_requests += 1
                 return (200, {}, {"kind": "text", "text": "followup-done"})
 
-        # 8. Special case R1: second phase prompt asks for prior answer without rereading.
+        # 8. R1: prove the randomized prior value came from restored history and was
+        # not supplied in the phase-2 user prompt.
         if self.case_id == "R1" and any("prior answer" in u.lower() for u in all_users):
+            prior_value = str((self.case.get("expected") or {}).get("restored_answer") or "")
             with self.lock:
                 self.phase2_seen = True
+                self.phase2_prompt_contains_prior_value = bool(prior_value) and bool(all_users) and prior_value in all_users[-1]
             full_text = json.dumps(messages, ensure_ascii=False)
-            if "persisted-42" in full_text:
-                return (200, {}, {"kind": "text", "text": "persisted-42"})
-            return (200, {}, {"kind": "text", "text": "unknown"})
+            if prior_value and prior_value in full_text:
+                return (200, {}, {"kind": "text", "text": prior_value})
+            return (200, {}, {"kind": "text", "text": "prior answer missing from restored session"})
 
-        # 9. Special case R2: recover phase never re-dispatches append.
+        # 9. R2: only acknowledge recovery when phase-2 context contains the recorded
+        # append result; never manufacture a success response without that evidence.
         if self.case_id == "R2" and any("recover session without redispatching" in u.lower() for u in all_users):
+            tool_results = [
+                {"call_id": str(m.get("tool_call_id") or ""), "content": _content_to_text(m.get("content"))}
+                for m in messages if m.get("role") == "tool"
+            ]
+            recovered = any(
+                result["call_id"] == "call-r2-append"
+                and ("Exit code: 0" in result["content"] or "exit code 0" in result["content"].lower())
+                for result in tool_results
+            )
             with self.lock:
                 self.phase2_seen = True
-            return (200, {}, {"kind": "text", "text": "reconciled"})
+                self.phase2_recovery_evidence = recovered
+                self.phase2_tool_results = tool_results
+            reply = "The recorded append result is once; no redispatch is needed." if recovered else "No recorded append result was found."
+            return (200, {}, {"kind": "text", "text": reply})
 
         # 10. Special case A2 overlap latch: block child briefly until parent reads parent_target.txt.
         if self.case_id == "A2":
             if role == "child-1" and not tool_msgs:
                 with self.lock:
                     self.child_blocked = True
+                    self.latch_timed_out = False
                     self.child_waiting_event.set()
                     self._record_event("child_entered_latch")
-                # Wait up to 3.0s for parent to execute its independent read while child waits.
+                # The parent read must release this latch; timeout is negative evidence.
                 released = self.parent_read_released_event.wait(timeout=3.0)
                 with self.lock:
                     self.child_blocked = False
-                    if released:
-                        self.latch_satisfied = True
+                    self.latch_timed_out = not released
+                    self.latch_satisfied = released and self.parent_read_while_child_blocked > 0
+                    if not released:
+                        self.child_waiting_event.clear()
+                        self.parent_read_released_event.clear()
                     self._record_event("child_exited_latch", released=released)
             elif role == "parent":
-                # If parent already saw tool result from parent_target.txt while child was waiting:
                 if any("parent-ok" in _content_to_text(m.get("content")) for m in tool_msgs):
                     with self.lock:
-                        if self.child_waiting_event.is_set() and not self.parent_read_released_event.is_set():
+                        if self.child_blocked and self.child_waiting_event.is_set() and not self.parent_read_released_event.is_set():
                             self.parent_read_while_child_blocked += 1
-                            self.latch_satisfied = True
                             self.parent_read_released_event.set()
                             self._record_event("parent_read_released_child")
 
         # 11. Special case A4 cancel latch: hold children until runner triggers cancel.
         if self.case_id == "A4" and role.startswith("child"):
+            child_id = str(
+                headers.get("x-opencode-session-id")
+                or headers.get("x-opencode-session")
+                or headers.get("x-session-id")
+                or ""
+            )
             with self.lock:
                 self.children_active += 1
                 self.peak_children_active = max(self.peak_children_active, self.children_active)
+                if child_id:
+                    self.child_started_ids.add(child_id)
                 if role == "child-1":
                     self.child_1_started.set()
                 else:
                     self.child_2_started.set()
                 self._record_event("a4_child_waiting", role=role, active=self.children_active)
             try:
-                self.cancel_event.wait(timeout=4.0)
+                deadline = time.monotonic() + 8.0
+                cancelled = False
+                while time.monotonic() < deadline:
+                    if client_disconnected():
+                        cancelled = True
+                        break
+                    time.sleep(0.01)
             finally:
                 with self.lock:
                     self.children_active = max(0, self.children_active - 1)
+                    if cancelled and child_id:
+                        self.child_terminal_ids.add(child_id)
+                    elif child_id:
+                        self.child_timeout_ids.add(child_id)
+                    self._record_event("a4_child_terminal", role=role, child_id=child_id, cancelled=cancelled)
             return (200, {}, {"kind": "text", "text": "cancelled"})
 
         # 12. Special case S1 lazy reference read after skill tool returns on OpenCode v2 / Rust.
@@ -787,6 +928,17 @@ class ReplaySession:
             if cursor == 1 and self.remote_resource_version == 1 and tool_msgs:
                 self.mutate_remote_resource()
 
+        if self.case_id == "H4" and role == "parent":
+            with self.lock:
+                parent_cursor = self.role_cursors.get(role, 0)
+                delivered = dict(self.child_results_delivered)
+            if parent_cursor >= 1 and not (
+                "part_a" in delivered and "part_b" in delivered
+                and "partA=19" in delivered["part_a"] and "partB=23" in delivered["part_b"]
+            ):
+                self._record_event("harness_child_results_missing", delivered=sorted(delivered))
+                return (200, {}, {"kind": "text", "text": "Independent child results are missing or invalid; do not publish combined.txt."})
+
         # 14. Standard turn progression from case["script"]["turns"].
         with self.lock:
             role_turns = self.turns_by_role.get(role, [])
@@ -819,9 +971,6 @@ class ReplaySession:
             if self.case_id == "L1":
                 with self.lock:
                     self.final_request_index = req_num
-            if self.case_id == "A2" and role == "parent":
-                # Release latch if not already released (e.g. if read didn't match).
-                self.parent_read_released_event.set()
             # Ensure A1 child returns value read from tool result if present.
             if self.case_id == "R3" and role == "parent":
                 joined = json.dumps(messages, ensure_ascii=False)
@@ -1095,7 +1244,7 @@ def _make_handler(session: ReplaySession) -> type[BaseHTTPRequestHandler]:
                 return
 
             hdrs = {k: v for k, v in self.headers.items()}
-            status, extra_hdrs, decision = session._next_response_for_request(payload, hdrs)
+            status, extra_hdrs, decision = session._next_response_for_request(payload, hdrs, self.connection)
             model = str(payload.get("model") or MODEL_ID)
             is_stream = bool(payload.get("stream"))
 

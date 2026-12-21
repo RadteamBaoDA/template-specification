@@ -27,7 +27,7 @@ const ERR_DISPROPORTIONATE: &str = "Refusing replacement because the matched spa
 
 type Replacer = for<'a> fn(&'a str, &'a str) -> Vec<&'a str>;
 
-/// Opencode-style chain subset: each replacer yields candidate substrings of the body.
+/// Chained replacement subset: each replacer yields candidate substrings of the body.
 const REPLACERS: [Replacer; 5] = [
     simple,
     line_trimmed,

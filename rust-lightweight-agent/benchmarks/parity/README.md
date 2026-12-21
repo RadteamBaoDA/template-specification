@@ -11,6 +11,7 @@ This directory contains the deterministic loopback behavioral parity harness com
 - `provider.py` — Loopback OpenAI-compatible + MCP + remote resource replay server (zero external network calls).
 - `adapters.py` — Isolated workspace runner, capability detection via `--help`, and strict effect-based oracles.
 - `run.py` — Paired runner emitting `traces.jsonl`, `details.jsonl`, `manifests.json`, `scorecard.json`, `report.json`, and `report.md`.
+- `proof.py` — Hash-bound evidence bundle verifier. `proof.json` seals the run identity and hashes every artifact used by release gates; it detects accidental mixing but is not a producer signature.
 - `test_score.py`, `test_run.py` — Unit tests for the scorer, gates, replay server, and runner.
 
 ## Frozen Binaries & Manifest
@@ -26,6 +27,14 @@ python -B -m unittest discover -s benchmarks/parity -v
 ```
 
 ## Control Baseline & Focused Reruns
+
+Full scoring requires an operator-provided receipt for a disposable VM with
+external interfaces disabled, or a network-disabled container that exposes
+the fixture provider only on loopback. Bind its `run_id` with `--run-id`.
+The receipt records the blocked route probe, active request and tool-call
+limits, observed counts, and process-tree cleanup. The runner returns
+`INCOMPLETE` without this receipt. Focused runs may omit it for diagnostics
+and are never accepted as release evidence.
 
 Run the frozen control baseline once into a fresh directory:
 
@@ -46,39 +55,33 @@ From `rust-lightweight-agent/` on a clean candidate checkout with Docker and the
 ```powershell
 $ErrorActionPreference = 'Stop'
 $proof = Join-Path $env:TEMP ("rla-proof-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $proof | Out-Null
 $env:RLA_SKILL_IMAGE = docker.exe image inspect rust-agent-office:v2 --format '{{.Id}}'
 if ($LASTEXITCODE -ne 0 -or $env:RLA_SKILL_IMAGE -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing worker image' }
 $env:RLA_DOCUMENT_IMAGE = $env:RLA_SKILL_IMAGE
 $env:ACHL_CONTRACT_DRIVER = (Resolve-Path benchmarks/achl/mock-contract-driver.mjs).Path
-
-cargo build --locked --all-features --config profile.dev.package.rust-lightweight-agent.debug=1
-if ($LASTEXITCODE) { throw 'Build failed' }
-$bin = (Resolve-Path target/debug/rust-lightweight-agent.exe).Path
-Get-FileHash $bin | ConvertTo-Json | Set-Content "$proof/build.json" -Encoding utf8
-
-cargo test --config profile.test.package.rust-lightweight-agent.debug=1 --locked --all-features `
-  --test turn_loop --test tool_execution --test tool_loop_unit --test tool_parity --test code_tools `
-  --test harness_e2e --test mcp_parity --test skill_runtime --test skills_instructions --test business `
-  --test session_store --test provider_resilience --test achl_lifecycle `
-  --no-fail-fast -- --test-threads=4 | Tee-Object -FilePath "$proof/tests.log"
-if ($LASTEXITCODE) { throw 'Regression failed' }
-
-foreach ($mode in 'parallel','sequential') {
-  python -B benchmarks/adaptive/run.py --business --study --k 2 --mode $mode --seed 713 --output "$proof/$mode.json" --binary $bin
-  if ($LASTEXITCODE) { throw 'Study failed' }
-}
-
-python -B benchmarks/parity/run.py --rust $bin --opencode "$env:OC_V2" --control "$env:TEMP/parity-control" --proof $proof --out "$proof/paired"
+$env:RLA_WORKER_RECEIPT = (Resolve-Path $env:RLA_WORKER_RECEIPT).Path
+python -B benchmarks/parity/proof.py capture --out $proof --reviewed $env:RLA_REVIEWED_MANIFEST --isolation $env:RLA_ISOLATION_RECEIPT
+if ($LASTEXITCODE -eq 2) { throw 'Proof capture incomplete; inspect the reported missing evidence' }
+if ($LASTEXITCODE) { throw 'Proof capture failed' }
+python -B benchmarks/parity/proof.py verify --proof $proof
+if ($LASTEXITCODE) { throw 'Invalid proof bundle' }
+$bundle = Get-Content "$proof/proof.json" -Raw | ConvertFrom-Json
+python -B benchmarks/parity/run.py --rust $bundle.executable --opencode "$env:OC_V2" --control "$env:TEMP/parity-control" --proof $proof --run-id $bundle.run_id --out "$proof/paired"
 ```
 
 ### Hard Release Gates
 
-`run.py --proof <dir>` validates all 8 required gates and writes `report.json` and `report.md`:
+`run.py --proof <dir>` requires a valid `proof.json` bundle before evaluating any proof-backed gate. Verify a captured bundle with:
 
-- `authorization`, `cost`, `mutation_safety`, `recovery`, `artifact_integrity`, `restricted_profiles` — Bound to candidate `build.json` SHA-256 and exact named tests passing (`... ok`) in `tests.log`.
+```powershell
+python -B benchmarks/parity/proof.py verify --proof "$proof"
+```
+
+The manifest must bind the run ID, candidate SHA-256, source revision, suite-qualified test identities, both study modes, worker receipts, traces, and every artifact hash. Missing, stale, or changed artifacts yield `INCOMPLETE`; a hash-bound test failure yields `FAIL`. `run.py` then validates all 8 required gates and writes `report.json` and `report.md`:
+
+- `authorization`, `cost`, `mutation_safety`, `recovery`, `artifact_integrity`, `restricted_profiles` — Bound to the sealed proof inventory, candidate SHA-256, and exact named tests passing (`... ok`) in `tests.log`.
 - `control_regression` — Requires `--control <dir>` with matching `manifest_digest` and zero case, dimension, or total regressions versus the frozen control binary.
-- `suite_completion` — Requires all 13 regression suites to run with zero failed/ignored/filtered/zero-test suites (`total_passed >= 314`), plus `parallel.json` and `sequential.json` matching candidate `binary_sha256` with `5/5` on both `baseline` and `adaptive` arms.
+- `suite_completion` — Requires all 13 regression suites and their frozen identities, zero failed/ignored/filtered/zero-test suites, hash-bound worker/trace evidence, plus `parallel.json` and `sequential.json` matching candidate `binary_sha256` with `5/5` on both `baseline` and `adaptive` arms.
 
 Missing, skipped, stale, or mismatched proof artifacts omit the affected gate and force `INCOMPLETE`.
 
@@ -91,3 +94,26 @@ For full parity runs:
 - `2` — `INCOMPLETE` (missing/invalid/stale evidence or incomplete observations)
 
 Focused reruns (`--cases`) exit `0` when all requested case IDs are valid.
+
+## Frozen Four-Role Cohort
+
+After `proof.py capture` and `proof.py verify` pass, run the full release
+cohort with the clean role manifests for the original control, reviewed
+control, candidate and pinned reference:
+
+```powershell
+python -B benchmarks/parity/run.py --cohort `
+  --control-manifest $env:RLA_CONTROL_MANIFEST `
+  --reviewed-manifest $env:RLA_REVIEWED_MANIFEST `
+  --candidate-manifest "$proof/candidate.json" `
+  --opencode-manifest $env:OC_V2_MANIFEST `
+  --proof $proof --out "$proof/cohort"
+```
+
+The cohort evaluates all 24 cases with all three frozen seeds on all four
+roles (288 rows). Each Rust role is compared against the same reference rows.
+`cohort.json`, `cohort.md`, `cohort-traces.jsonl` and `details.jsonl` retain
+the role and seed outcomes; the reports include losses against both Rust
+controls and the reference. Focused cohorts and missing proof/manifests return
+`2` (`INCOMPLETE`). A complete cohort with a failed release gate or regression
+returns `1`; a clean passing cohort returns `0`.

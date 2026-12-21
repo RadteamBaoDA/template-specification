@@ -53,7 +53,7 @@ use crate::session::{
     Recovery, SessionHeader, SessionJournal, SessionLock, ToolJournalEntry, ToolJournalKey,
     apply_compaction_summary, canonical_args_sha256, compact_messages, estimate_context_tokens,
     estimate_json_tokens, estimate_text_tokens, format_messages_for_summarizer, load_session,
-    save_session_with_jobs, select_compaction_split,
+    select_compaction_split,
 };
 use crate::tools::ask_user;
 use crate::tools::path::{WorkspaceRoot, clean_path};
@@ -541,6 +541,8 @@ pub struct Harness {
     shared_budget: SharedBudget,
     /// Durable tool intent/result journal loaded from and persisted with the session.
     session_journal: SessionJournal,
+    /// Checkpoint revision expected by this in-memory snapshot.
+    session_revision: u64,
     /// Durable inbound command inbox loaded from and persisted with the session.
     session_inbox: InboxJournal,
     /// Stable session identifier used for job ownership and durable journaling.
@@ -565,6 +567,7 @@ impl Harness {
             config.session_path = None;
             config.sessions_dir = None;
             config.auto_discover_mcp = false;
+            config.trusted_skill_servers.clear();
             config.mcp_servers = launch.mcp_servers().to_vec();
             config.deferred_tools = launch
                 .deferred_tools()
@@ -694,6 +697,10 @@ impl Harness {
             ToolRegistry::coding(workspace.clone(), &config.selected_tools, config.read_only)?
                 .with_shell_env(shell_env.clone());
         registry.skills = crate::skills::discovery::visible(&skill_res.skills).into();
+        registry.set_remote_skill_policy(Self::build_remote_skill_policy(
+            &config,
+            &project_trust,
+        ));
         if !config.command_wrapper.is_empty()
             && registry.selected_names().iter().any(|t| {
                 matches!(
@@ -948,6 +955,7 @@ impl Harness {
             achl_budget,
             shared_budget,
             session_journal: SessionJournal::default(),
+            session_revision: 0,
             session_inbox: InboxJournal::default(),
             session_id,
             jobs,
@@ -1077,8 +1085,32 @@ impl Harness {
         }))
     }
 
+    fn build_remote_skill_policy(
+        config: &HarnessConfig,
+        project_trust: &ProjectTrustDecisionInfo,
+    ) -> crate::skills::runtime::RemoteSkillPolicy {
+        let restricted = config.achl.is_some()
+            || !config.command_wrapper.is_empty()
+            || !project_trust.trusted
+            || config.trust_override == Some(false)
+            || config.default_project_trust == DefaultProjectTrust::Never;
+        let mcp_enabled = config.auto_discover_mcp || !config.mcp_servers.is_empty();
+        crate::skills::runtime::RemoteSkillPolicy {
+            mcp_enabled,
+            restricted,
+            trusted_servers: if restricted {
+                Vec::new()
+            } else {
+                config.trusted_skill_servers.clone()
+            },
+        }
+    }
+
     /// Adopt a connected manager: instructions, diagnostics, tools, system message.
     pub fn attach_mcp(&mut self, mgr: McpManager) -> Result<(), String> {
+        let policy = Self::build_remote_skill_policy(&self.config, &self.project_trust);
+        mgr.set_remote_skill_policy_live(policy.clone());
+        self.registry.set_remote_skill_policy(policy);
         let mgr = Arc::new(mgr);
         if self.config.achl.is_some() {
             let statuses = mgr.server_statuses();
@@ -1119,6 +1151,9 @@ impl Harness {
             return Ok(());
         };
         let mgr = task.await.map_err(|e| format!("mcp connect failed: {e}"))?;
+        let policy = Self::build_remote_skill_policy(&self.config, &self.project_trust);
+        mgr.set_remote_skill_policy_live(policy);
+        let _ = mgr.discover_trusted_skills().await;
         self.attach_mcp(mgr)
     }
 
@@ -1157,11 +1192,17 @@ impl Harness {
     }
 
     pub fn inspect(&self) -> HarnessInspection {
+        let mut skills = self.skills.clone();
+        for remote in self.registry.skills.iter() {
+            if crate::skills::manifest::is_remote_skill(remote) {
+                skills.push(remote.clone());
+            }
+        }
         HarnessInspection {
             cwd: self.workspace.root().to_path_buf(),
             read_only: self.config.read_only,
             instructions: self.context_files.iter().map(|c| c.path.clone()).collect(),
-            skills: self.skills.clone(),
+            skills,
             custom_agents: self.custom_agents.clone(),
             mcp_instructions: self.mcp_instructions.clone(),
             mcp_resources: self
@@ -1432,17 +1473,28 @@ impl Harness {
             model_id: self.config.model.id.clone(),
             provider: self.config.model.provider.clone(),
             thinking_level: self.config.thinking_level.clone(),
+            revision: self.session_revision,
+            turn_sequence: self.session_journal.next_turn_sequence(),
         }
     }
 
-    pub fn save_session(&self, path: Option<&Path>) -> Result<PathBuf, String> {
+    pub fn save_session(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
         let target = path
             .map(Path::to_path_buf)
             .or_else(|| self.config.session_path.clone())
             .ok_or_else(|| "No session path configured".to_owned())?;
+        let lock = SessionLock::acquire(&target)?;
+        self.save_session_locked(&lock, &target)?;
+        self.config.session_path = Some(target.clone());
+        Ok(target)
+    }
+
+    fn save_session_locked(&mut self, lock: &SessionLock, target: &Path) -> Result<(), String> {
         let header = self.session_header();
-        save_session_with_jobs(
-            &target,
+        self.session_revision = crate::session::save_session_with_jobs_cas(
+            lock,
+            target,
+            self.session_revision,
             &header,
             &self.messages,
             &self.plan(),
@@ -1450,7 +1502,7 @@ impl Harness {
             &self.session_inbox,
             &self.jobs.snapshot(),
         )?;
-        Ok(target)
+        Ok(())
     }
 
     pub fn session_journal(&self) -> &SessionJournal {
@@ -1543,6 +1595,7 @@ impl Harness {
     }
 
     pub fn load_session_from(&mut self, path: &Path) -> Result<(), String> {
+        let _lock = SessionLock::acquire(path)?;
         let loaded = load_session(path)?;
         let non_sys: Vec<Message> = loaded
             .messages
@@ -1553,8 +1606,10 @@ impl Harness {
         self.messages.extend(non_sys);
         self.registry.set_plan_state(loaded.plan);
         self.session_journal = loaded.journal;
+        self.session_revision = loaded.header.as_ref().map(|h| h.revision).unwrap_or(0);
         self.session_inbox = loaded.inbox;
         self.jobs.restore_from_session(loaded.jobs);
+        self.config.session_path = Some(path.to_path_buf());
         Ok(())
     }
 
@@ -2028,8 +2083,8 @@ impl Harness {
             })
         ) {
             self.messages.pop();
-            if let Some(ref session_file) = self.config.session_path {
-                let _ = self.save_session(Some(session_file));
+            if let Some(session_file) = self.config.session_path.clone() {
+                self.save_session(Some(&session_file))?;
             }
         }
         self.run_with_loop(LoopEntry::Continue, provider, events_tx, cancel)
@@ -2044,6 +2099,20 @@ impl Harness {
         cancel: CancellationToken,
     ) -> Result<Vec<Message>, String> {
         let started_at = Instant::now();
+        let run_session_lock = if let Some(path) = self.config.session_path.as_deref() {
+            let lock = SessionLock::acquire(path)?;
+            let persisted_revision = if path.is_file() {
+                load_session(path)?.header.map(|header| header.revision).unwrap_or(0)
+            } else {
+                0
+            };
+            if persisted_revision != self.session_revision {
+                return Err(format!("Session revision conflict: expected {}, found {persisted_revision}", self.session_revision));
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let mut activity = AdaptiveActivity::default();
         self.shared_budget = match self
             .config
@@ -2203,11 +2272,11 @@ impl Harness {
             .auto_compaction
             .then(|| self.effective_auto_compact_at());
         let keep_recent_tokens = self.compaction_keep_recent_tokens();
+        let turn_id = self.session_journal.allocate_turn_id()?;
+        if let Some(path) = self.config.session_path.clone() {
+            self.save_session_locked(run_session_lock.as_ref().expect("session lock acquired"), &path)?;
+        }
         let checkpoint_header = self.session_header();
-        let _session_lock = match self.config.session_path.as_deref() {
-            Some(path) => Some(SessionLock::acquire(path)?),
-            None => None,
-        };
         let session_id = self.session_id.clone();
         self.jobs.set_owner_session_id(session_id.clone());
         let _ = self.jobs.deliver_completed_into(&mut self.session_inbox);
@@ -2261,6 +2330,9 @@ impl Harness {
             session_id,
             session_journal: &mut self.session_journal,
             session_inbox: &mut self.session_inbox,
+            session_revision: &mut self.session_revision,
+            session_lock: run_session_lock.as_ref(),
+            turn_id,
             jobs: self.jobs.clone(),
         };
 
@@ -2341,8 +2413,8 @@ impl Harness {
                     // D-12: persisted history agrees with the compacted context.
                     self.compact(None);
                 }
-                if let Some(ref session_file) = self.config.session_path {
-                    let _ = self.save_session(Some(session_file));
+                if let Some(session_file) = self.config.session_path.clone() {
+                    self.save_session_locked(run_session_lock.as_ref().expect("session lock acquired"), &session_file)?;
                 }
                 Ok(new_msgs)
             }
@@ -2357,8 +2429,10 @@ impl Harness {
                     self.compact(None);
                 }
                 self.error_message = Some(err.clone());
-                if let Some(ref session_file) = self.config.session_path {
-                    let _ = self.save_session(Some(session_file));
+                if let Some(session_file) = self.config.session_path.clone() {
+                    if let Err(save_err) = self.save_session_locked(run_session_lock.as_ref().expect("session lock acquired"), &session_file) {
+                        return Err(format!("{err}; failed to save session: {save_err}"));
+                    }
                 }
                 Err(err)
             }
@@ -2424,7 +2498,38 @@ struct HarnessLoopHost<'a, P: ModelProvider + 'static> {
     session_id: String,
     session_journal: &'a mut SessionJournal,
     session_inbox: &'a mut InboxJournal,
+    session_revision: &'a mut u64,
+    session_lock: Option<&'a SessionLock>,
+    turn_id: String,
     jobs: JobManager,
+}
+
+fn save_host_checkpoint(
+    path: &Path,
+    header: &SessionHeader,
+    lock: &SessionLock,
+    revision: &mut u64,
+    messages: &[Message],
+    plan: &CodingPlanState,
+    journal: &SessionJournal,
+    inbox: &InboxJournal,
+    jobs: &[JobRecord],
+) -> Result<(), String> {
+    let mut current_header = header.clone();
+    current_header.revision = *revision;
+    current_header.turn_sequence = current_header.turn_sequence.max(journal.next_turn_sequence());
+    *revision = crate::session::save_session_with_jobs_cas(
+        lock,
+        path,
+        *revision,
+        &current_header,
+        messages,
+        plan,
+        journal,
+        inbox,
+        jobs,
+    )?;
+    Ok(())
 }
 
 impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
@@ -2522,15 +2627,17 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
                     let _ = self.jobs.deliver_completed_into(self.session_inbox);
                     let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
                     let all = [self.base_messages, out].concat();
-                    let _ = save_session_with_jobs(
+                    save_host_checkpoint(
                         path,
                         header,
+                        self.session_lock.ok_or_else(|| "Session checkpoint has no held lock".to_owned())?,
+                        self.session_revision,
                         &all,
                         &self.registry.plan_snapshot(),
                         self.session_journal,
                         self.session_inbox,
                         &self.jobs.snapshot(),
-                    );
+                    )?;
                 }
             }
             AgentEvent::AgentEnd { messages } => {
@@ -2682,6 +2789,19 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
+        let write_lock = self.jobs.workspace_write_lock();
+        let _guard = if self.registry.is_tool_read_only(&tool_call.name) {
+            None
+        } else {
+            Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("Operation aborted".into()),
+                guard = write_lock.lock() => guard,
+            })
+        };
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         if let Some(plan) = self.adaptive {
             if self.repairing {
                 let Some(draft) = &self.activity.draft else {
@@ -2795,6 +2915,19 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
             }
             return Ok(None);
         }
+        let write_lock = self.jobs.workspace_write_lock();
+        let _guard = if self.registry.is_tool_read_only(&tool_call.name) {
+            None
+        } else {
+            Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("Operation aborted".into()),
+                guard = write_lock.lock() => guard,
+            })
+        };
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         let patch =
             post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await;
         if let Some(plan) = self.adaptive {
@@ -2890,17 +3023,37 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
             if let Some((path, header)) = &self.checkpoint {
                 let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
                 let all = [self.base_messages, out].concat();
-                let _ = save_session_with_jobs(
+                save_host_checkpoint(
                     path,
                     header,
+                    self.session_lock.ok_or_else(|| "Session checkpoint has no held lock".to_owned())?,
+                    self.session_revision,
                     &all,
                     &self.registry.plan_snapshot(),
                     self.session_journal,
                     self.session_inbox,
                     &self.jobs.snapshot(),
-                );
+                )?;
             }
             return res;
+        }
+
+        // Every harness in this job manager shares the same workspace lock.  Acquire it
+        // only for effectful tools, after delegation has returned above, so parent,
+        // inline child, resumed child and background child cannot race workspace writes.
+        // A cancelled waiter must never dispatch after it eventually reaches the lock.
+        let workspace_write_lock = self.jobs.workspace_write_lock();
+        let _workspace_write_guard = if self.registry.is_tool_read_only(&tool_call.name) {
+            None
+        } else {
+            Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("Operation aborted".into()),
+                guard = workspace_write_lock.lock() => guard,
+            })
+        };
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
         }
 
         if self.adaptive.is_some_and(|plan| plan.observes_sources()) {
@@ -2911,7 +3064,7 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
         let journal_key = if self.checkpoint.is_some() {
             let key = ToolJournalKey {
                 session_id: self.session_id.clone(),
-                turn_id: format!("turn-{}", *self.turns),
+                turn_id: self.turn_id.clone(),
                 call_id: tool_call.id.clone(),
                 args_sha256: canonical_args_sha256(&Value::Object(args.clone())),
             };
@@ -2920,9 +3073,11 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
                     if let Some((path, header)) = &self.checkpoint {
                         let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
                         let all = [self.base_messages, out].concat();
-                        save_session_with_jobs(
+                        save_host_checkpoint(
                             path,
                             header,
+                            self.session_lock.ok_or_else(|| "Session checkpoint has no held lock".to_owned())?,
+                            self.session_revision,
                             &all,
                             &self.registry.plan_snapshot(),
                             self.session_journal,
@@ -2987,6 +3142,7 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
                 }
             }
         };
+        drop(_workspace_write_guard);
         if let Some(ref key) = journal_key {
             let (val, is_err) = match &res {
                 Ok(ok_res) => (serde_json::to_value(ok_res).ok(), false),
@@ -2997,9 +3153,11 @@ impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
             if let Some((path, header)) = &self.checkpoint {
                 let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
                 let all = [self.base_messages, out].concat();
-                save_session_with_jobs(
+                save_host_checkpoint(
                     path,
                     header,
+                    self.session_lock.ok_or_else(|| "Session checkpoint has no held lock".to_owned())?,
+                    self.session_revision,
                     &all,
                     &self.registry.plan_snapshot(),
                     self.session_journal,
@@ -3171,6 +3329,21 @@ impl<P: ModelProvider> Tools for SubagentHost<P> {
         tool_call: &ToolCall,
         args: &Fields,
     ) -> Result<Option<ToolBlock>, String> {
+        let write_lock = self.workspace_write_lock.clone();
+        let _guard = if self.registry.is_tool_read_only(&tool_call.name) {
+            None
+        } else if write_lock.is_some() {
+            Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("Operation aborted".into()),
+                guard = write_lock.as_ref().expect("write lock checked").lock() => guard,
+            })
+        } else {
+            None
+        };
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         hooked_authorize(
             &self.hooks,
             &self.interactions,
@@ -3191,6 +3364,21 @@ impl<P: ModelProvider> Tools for SubagentHost<P> {
         result: &AgentToolResult,
         is_error: bool,
     ) -> Result<Option<ToolResultPatch>, String> {
+        let write_lock = self.workspace_write_lock.clone();
+        let _guard = if self.registry.is_tool_read_only(&tool_call.name) {
+            None
+        } else if write_lock.is_some() {
+            Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("Operation aborted".into()),
+                guard = write_lock.as_ref().expect("write lock checked").lock() => guard,
+            })
+        } else {
+            None
+        };
+        if self.cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
         Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
@@ -3231,6 +3419,7 @@ impl<P: ModelProvider> Tools for SubagentHost<P> {
                 None
             };
             let res = registry.execute(&tool_call, &args, &cancel).await;
+            drop(_write_guard);
             // `tool_search` may have activated deferred tools for the next request.
             *declarations_slot = registry.declarations();
             res
@@ -3278,7 +3467,12 @@ impl<P: ModelProvider> Agent for SubagentHost<P> {
         let upper = self
             .shared_budget
             .is_capped()
-            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .then(|| {
+                estimate_request_upper_micros(
+                    provider_model_spec(&self.provider, &req.model).as_ref(),
+                    &req,
+                )
+            })
             .flatten();
         self.shared_budget
             .reserve_attempt(&attempt_id, upper)
@@ -3377,6 +3571,14 @@ fn estimate_request_upper_micros(spec: Option<&ModelSpec>, req: &ProviderRequest
     Some(micros.ceil() as u64)
 }
 
+fn provider_model_spec<P: ModelProvider>(provider: &P, model: &str) -> Option<ModelSpec> {
+    provider
+        .available_models()
+        .into_iter()
+        .find(|spec| spec.id == model)
+        .or_else(|| provider.active_model().filter(|spec| spec.id == model))
+}
+
 fn install_retry_hook<P: ModelProvider>(
     provider: &mut P,
     budget: &SharedBudget,
@@ -3388,15 +3590,28 @@ fn install_retry_hook<P: ModelProvider>(
     }
     let b = budget.clone();
     let base_id = attempt_id.to_owned();
-    provider.set_attempt_reserve_hook(Some(crate::provider::AttemptReserveHook::new(
-        move |attempt| {
-            if attempt == 0 {
-                return Ok(());
-            }
-            let retry_id = format!("{base_id}-retry-{attempt}");
-            b.reserve_attempt(&retry_id, upper)
-        },
-    )));
+    let reserve_base = base_id.clone();
+    let complete_base = base_id;
+    let reserve_budget = b.clone();
+    provider.set_attempt_reserve_hook(Some(
+        crate::provider::AttemptReserveHook::with_transactional_completion(
+            move |_request_id, attempt, _model| {
+                if attempt == 0 {
+                    return Ok(());
+                }
+                let retry_id = format!("{reserve_base}-retry-{attempt}");
+                reserve_budget.reserve_attempt(&retry_id, upper)
+            },
+            move |_request_id, attempt, receipt| {
+                let id = if attempt == 0 {
+                    complete_base.clone()
+                } else {
+                    format!("{complete_base}-retry-{attempt}")
+                };
+                settle_attempt_receipt(&b, &id, receipt);
+            },
+        ),
+    ));
     true
 }
 
@@ -3408,14 +3623,46 @@ fn install_capped_hook<P: ModelProvider>(
     if !budget.is_capped() {
         return false;
     }
-    let upper = estimate_model_upper_micros(provider.active_model().as_ref());
+    let mut model_upper = BTreeMap::new();
+    for spec in provider.available_models() {
+        model_upper.insert(spec.id.clone(), estimate_model_upper_micros(Some(&spec)));
+    }
+    if let Some(spec) = provider.active_model() {
+        model_upper
+            .entry(spec.id.clone())
+            .or_insert_with(|| estimate_model_upper_micros(Some(&spec)));
+    }
     let b = budget.clone();
-    provider.set_attempt_reserve_hook(Some(crate::provider::AttemptReserveHook::new(
-        move |attempt| {
-            let id = b.next_attempt_id(&format!("{prefix}-a{attempt}"));
-            b.reserve_attempt(&id, upper)
-        },
-    )));
+    let reserve_budget = b.clone();
+    let settle_budget = b;
+    let attempt_ids = Arc::new(Mutex::new(BTreeMap::<(u64, usize), VecDeque<String>>::new()));
+    let reserve_ids = attempt_ids.clone();
+    provider.set_attempt_reserve_hook(Some(
+        crate::provider::AttemptReserveHook::with_transactional_completion(
+            move |request_id, attempt, model| {
+                let id = reserve_budget.next_attempt_id(&format!("{prefix}-a{attempt}"));
+                let upper = model_upper.get(model).copied().flatten();
+                reserve_budget.reserve_attempt(&id, upper)?;
+                reserve_ids
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .entry((request_id, attempt))
+                    .or_default()
+                    .push_back(id);
+                Ok(())
+            },
+            move |request_id, attempt, receipt| {
+                let id = attempt_ids
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_mut(&(request_id, attempt))
+                    .and_then(VecDeque::pop_front);
+                if let Some(id) = id {
+                    settle_attempt_receipt(&settle_budget, &id, receipt);
+                }
+            },
+        ),
+    ));
     true
 }
 
@@ -3425,14 +3672,25 @@ fn settle_usage_for_attempt(
     usage: &Usage,
     saw_usage: bool,
 ) {
-    let valid_cost = usage.cost.total.is_finite() && usage.cost.total >= 0.0;
-    let confirmed = !budget.is_capped()
-        || usage.cost.total_from_provider == Some(true)
-        || usage.cost.total > 0.0;
-    if saw_usage
-        && valid_cost
+    let receipt = saw_usage.then_some((
+        usage.cost.total,
+        !budget.is_capped()
+            || usage.cost.total_from_provider == Some(true)
+            || usage.cost.total > 0.0,
+    ));
+    settle_attempt_receipt(budget, attempt_id, receipt);
+}
+
+fn settle_attempt_receipt(
+    budget: &SharedBudget,
+    attempt_id: &str,
+    receipt: Option<(f64, bool)>,
+) {
+    if let Some((cost, confirmed)) = receipt
+        && cost.is_finite()
+        && cost >= 0.0
         && confirmed
-        && let Ok(micros) = SharedBudget::usd_to_micros(usage.cost.total)
+        && let Ok(micros) = SharedBudget::usd_to_micros(cost)
     {
         let _ = budget.settle_attempt(attempt_id, micros);
     } else {
@@ -3523,9 +3781,7 @@ fn prepare_subagent_runtime(
         }
     }
     let mut granted = crate::tools::child_grants(&parent_grants, &requested);
-    if let Some(prev) = existing_granted
-        && !prev.is_empty()
-    {
+    if let Some(prev) = existing_granted {
         granted = crate::tools::child_grants(&granted, prev);
     }
     for t in &requested {
@@ -3590,6 +3846,22 @@ fn prepare_subagent_runtime(
         }
     }
     sub_reg.restrict_to_grants(&allowed_final, parent_grants.contains("tool_search"));
+    let child_has_skill_tools = allowed_final.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "skill_search" | "skill_load" | "skill_list_resources" | "skill_read_reference"
+        )
+    });
+    let child_remote_policy = if child_has_skill_tools
+        && config.achl.is_none()
+        && config.command_wrapper.is_empty()
+        && shell_env.command_wrapper.is_empty()
+    {
+        parent_registry.remote_skill_policy().clone()
+    } else {
+        crate::skills::runtime::RemoteSkillPolicy::disabled()
+    };
+    sub_reg.set_remote_skill_policy(child_remote_policy);
     let visible_skills: Vec<String> = sub_reg.skills.iter().map(|s| s.name.clone()).collect();
 
     // D-34: `inherit`, or an id the provider does not list, runs on the parent's model.
@@ -3781,7 +4053,7 @@ impl<P: ModelProvider + 'static> HarnessLoopHost<'_, P> {
                 usage: create_usage_totals(),
                 shared_budget: self.shared_budget.clone(),
                 active_attempt_id: None,
-                workspace_write_lock: None,
+                workspace_write_lock: Some(self.jobs.workspace_write_lock()),
             };
             let outcome = Box::pin(run_agent_loop(
                 &mut host,
@@ -3928,6 +4200,7 @@ impl<P: ModelProvider + 'static> HarnessLoopHost<'_, P> {
             &self.cancel,
             self.usage,
             self.shared_budget.clone(),
+            self.jobs.workspace_write_lock(),
         ))
         .await
     }
@@ -4017,6 +4290,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
     cancel: &CancellationToken,
     parent_usage: &mut UsageTotals,
     shared_budget: SharedBudget,
+    workspace_write_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<AgentToolResult, String> {
     let catalog = provider.available_models();
     let prep = prepare_subagent_runtime(
@@ -4045,7 +4319,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
         usage: create_usage_totals(),
         shared_budget,
         active_attempt_id: None,
-        workspace_write_lock: None,
+        workspace_write_lock: Some(workspace_write_lock),
     };
     let ctx = AgentContext {
         messages: vec![prep.system_message],
@@ -5043,7 +5317,12 @@ impl<P: ModelProvider + 'static> Agent for HarnessLoopHost<'_, P> {
         let upper = self
             .shared_budget
             .is_capped()
-            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .then(|| {
+                estimate_request_upper_micros(
+                    provider_model_spec(&*self.provider, &req.model).as_ref(),
+                    &req,
+                )
+            })
             .flatten();
         self.shared_budget
             .reserve_attempt(&attempt_id, upper)
@@ -5110,7 +5389,12 @@ impl<P: ModelProvider + 'static> Agent for HarnessLoopHost<'_, P> {
         let overflow_upper = self
             .shared_budget
             .is_capped()
-            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .then(|| {
+                estimate_request_upper_micros(
+                    provider_model_spec(&*self.provider, &req.model).as_ref(),
+                    &req,
+                )
+            })
             .flatten();
         self.shared_budget
             .reserve_attempt(&overflow_attempt_id, overflow_upper)

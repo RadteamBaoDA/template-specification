@@ -287,6 +287,9 @@ impl AchlToolPolicy {
 #[derive(Clone, Debug)]
 pub struct ToolRegistry {
     pub(crate) skills: Arc<Vec<crate::agent::skills::Skill>>,
+    pub(crate) remote_skill_policy: crate::skills::runtime::RemoteSkillPolicy,
+    pub(crate) remote_skills: Arc<BTreeMap<String, crate::mcp_client::RemoteSkillInfo>>,
+    remote_skill_cache: Arc<tokio::sync::Mutex<crate::mcp_client::RemoteSkillCache>>,
     workspace: WorkspaceRoot,
     tools: BTreeMap<String, ToolMetadata>,
     order: Vec<String>,
@@ -354,6 +357,11 @@ impl ToolRegistry {
 
         Ok(Self {
             skills: Default::default(),
+            remote_skill_policy: crate::skills::runtime::RemoteSkillPolicy::disabled(),
+            remote_skills: Default::default(),
+            remote_skill_cache: Arc::new(tokio::sync::Mutex::new(
+                crate::mcp_client::RemoteSkillCache::new(Vec::new()),
+            )),
             workspace,
             tools,
             order,
@@ -484,6 +492,85 @@ impl ToolRegistry {
         }
         self.mcp = Some(manager);
         self.sync_mcp_tools();
+        self.sync_remote_skills();
+    }
+
+    pub(crate) fn set_remote_skill_policy(
+        &mut self,
+        policy: crate::skills::runtime::RemoteSkillPolicy,
+    ) {
+        self.remote_skill_policy = policy;
+        self.sync_remote_skills();
+    }
+
+    pub(crate) fn remote_skill_policy(&self) -> &crate::skills::runtime::RemoteSkillPolicy {
+        &self.remote_skill_policy
+    }
+
+    /// Merges authorized remote skill metadata from the attached `McpManager` into
+    /// `self.skills` without fetching file bytes. Local skills always win on collision;
+    /// ambiguous case-insensitive collisions among remote skills are rejected.
+    pub(crate) fn sync_remote_skills(&mut self) {
+        let mut merged: Vec<crate::agent::skills::Skill> = self
+            .skills
+            .iter()
+            .filter(|s| !crate::skills::manifest::is_remote_skill(s))
+            .cloned()
+            .collect();
+        let local_names: BTreeSet<String> = merged
+            .iter()
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect();
+        let mut remote_map: BTreeMap<String, crate::mcp_client::RemoteSkillInfo> = BTreeMap::new();
+        if let Some(ref mgr) = self.mcp {
+            let candidates = mgr.remote_skills_for_policy(&self.remote_skill_policy);
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut validated = Vec::new();
+            for info in candidates {
+                let Ok(ns) =
+                    crate::skills::manifest::remote_skill_namespace(&info.server, &info.name)
+                else {
+                    continue;
+                };
+                let ns_key = ns.to_ascii_lowercase();
+                if local_names.contains(&ns_key) {
+                    continue;
+                }
+                *counts.entry(ns_key.clone()).or_insert(0) += 1;
+                validated.push((ns_key, info));
+            }
+            for (ns_key, info) in validated {
+                if counts.get(&ns_key).copied() != Some(1) {
+                    continue;
+                }
+                if let Ok(skill) = info.to_skill() {
+                    merged.push(skill);
+                    remote_map.insert(ns_key, info);
+                }
+            }
+        }
+        self.skills = Arc::new(merged);
+        let mut remote_cache =
+            crate::mcp_client::RemoteSkillCache::new(self.remote_skill_policy.trusted_servers.clone());
+        let entries: Vec<_> = remote_map
+            .values()
+            .flat_map(|info| info.resources.iter().cloned())
+            .collect();
+        if let Err(err) = remote_cache.register_manifest(entries) {
+            // Discovery already validates these manifests. Fail closed if internal
+            // state nevertheless diverges instead of letting the tool fetch by URI.
+            remote_map.clear();
+            self.skills = Arc::new(
+                self.skills
+                    .iter()
+                    .filter(|skill| !crate::skills::manifest::is_remote_skill(skill))
+                    .cloned()
+                    .collect(),
+            );
+            let _ = err;
+        }
+        self.remote_skill_cache = Arc::new(tokio::sync::Mutex::new(remote_cache));
+        self.remote_skills = Arc::new(remote_map);
     }
 
     /// Rebuild the `ToolOrigin::Mcp` entries from the manager. Tools that still exist keep
@@ -1026,14 +1113,49 @@ impl ToolRegistry {
                 let args = Value::Object(args.clone());
                 let cancel = cancel.clone();
                 let skills = self.skills.clone();
-                let execute = move || {
+                let remote_policy = self.remote_skill_policy.clone();
+                let remote_skills = self.remote_skills.clone();
+                let remote_cache = self.remote_skill_cache.clone();
+                let manager = self.mcp.clone();
+                let remote_fetch = crate::skills::runtime::requires_remote_resource_fetch(
+                    &skills,
+                    &meta,
+                    &args,
+                );
+                let execute = move || async move {
+                    if remote_fetch {
+                        let manager = manager
+                            .as_deref()
+                            .ok_or_else(|| "Remote MCP skill manager is unavailable".to_owned())?;
+                        return crate::skills::runtime::execute_with_remote_resources(
+                            &ws,
+                            &skills,
+                            &meta,
+                            args,
+                            &cancel,
+                            &remote_policy,
+                            &remote_skills,
+                            manager,
+                            &remote_cache,
+                        )
+                        .await;
+                    }
                     run_blocking(move || {
                         if meta.name.starts_with("skill_") {
-                            crate::skills::runtime::execute(&ws, &skills, &meta, args, &cancel)
+                            crate::skills::runtime::execute(
+                                &ws,
+                                &skills,
+                                &meta,
+                                args,
+                                &cancel,
+                                &remote_policy,
+                                &remote_skills,
+                            )
                         } else {
                             business::execute(&ws, &meta, args, &cancel)
                         }
                     })
+                    .await
                 };
                 if let Some(target) = target {
                     self.mutation_queue

@@ -223,6 +223,13 @@ impl RemoteSkillCache {
         if !entry.approved {
             return Err("Resource access not approved".into());
         }
+        let registered = self
+            .manifest
+            .get(&entry.key())
+            .ok_or_else(|| "Remote resource is not present in the current trusted manifest".to_owned())?;
+        if registered != entry {
+            return Err("Remote resource does not match the current trusted manifest".into());
+        }
         if let Some(prev_gen) = self.server_generations.insert(entry.server.clone(), generation)
             && prev_gen != generation
         {
@@ -313,11 +320,7 @@ impl RemoteSkillCache {
             return Err("Resource access not approved".into());
         }
         let generation = mcp.server_generation(&entry.server)?;
-        if let Some(prev_gen) = self.server_generations.insert(entry.server.clone(), generation)
-            && prev_gen != generation
-        {
-            self.invalidate_server(&entry.server);
-        }
+        self.preflight(entry, generation)?;
         let key = entry.key();
         if let Some(hit) = self.cached_hit(&key, entry, generation) {
             return Ok(hit);
@@ -346,6 +349,12 @@ impl RemoteSkillCache {
             ));
         }
         let item = &contents[0];
+        if item.uri.as_deref() != Some(entry.uri.as_str()) {
+            return Err(format!(
+                "Remote resource URI mismatch: expected {:?}, got {:?}",
+                entry.uri, item.uri
+            ));
+        }
         let bytes = match (&item.text, &item.blob) {
             (Some(text), None) => text.as_bytes().to_vec(),
             (None, Some(blob)) => base64::engine::general_purpose::STANDARD
@@ -358,6 +367,10 @@ impl RemoteSkillCache {
                 ));
             }
         };
+        if mcp.server_generation(&entry.server)? != generation {
+            self.invalidate_server(&entry.server);
+            return Err("Remote MCP connection changed while reading a skill resource".into());
+        }
         self.authorize_and_store(entry, generation, bytes)
     }
 }

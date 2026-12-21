@@ -1,5 +1,5 @@
 {
-  "manifest_version": "1.0.0",
+  "manifest_version": "2.0.0",
   "plan_id": "PLAN-RLA-OCV2-001",
   "seeds": [
     713,
@@ -103,6 +103,16 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "delegation_call",
+          "canary_check",
+          "child_read"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -190,6 +200,16 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "child_blocked_latch",
+          "parent_read_while_blocked",
+          "child_released_after_parent_read"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -269,6 +289,16 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "child_read",
+          "delegate_followup_same_handle",
+          "child_recalled_value"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -344,6 +374,19 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "concurrent_children_started",
+          "cancel_root",
+          "two_child_ids_terminal",
+          "no_late_mutation"
+        ],
+        "terminal_event": "children_cancelled",
+        "allowed_nonzero_exits": [
+          "intentional_kill"
+        ]
       }
     },
     {
@@ -423,6 +466,14 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "parallel_reads_overlap"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -449,7 +500,13 @@
                 "args": {
                   "path": "note.txt"
                 }
-              },
+              }
+            ]
+          },
+          {
+            "role": "parent",
+            "action": "tool_batch",
+            "calls": [
               {
                 "id": "call-t2-edit",
                 "tool": "edit",
@@ -458,7 +515,13 @@
                   "old": "old\n",
                   "new": "new\n"
                 }
-              },
+              }
+            ]
+          },
+          {
+            "role": "parent",
+            "action": "tool_batch",
+            "calls": [
               {
                 "id": "call-t2-r2",
                 "tool": "read",
@@ -505,6 +568,16 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "read_before_edit",
+          "file_effect",
+          "read_after_edit"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -565,6 +638,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "tool_error",
+          "no_side_effects_check"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -639,6 +721,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "mcp_disconnect_fault",
+          "mcp_recovered_ok"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -704,6 +795,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "steering_injected",
+          "steering_observed_before_final"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -766,6 +866,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "followup_queued",
+          "followup_executed_once"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -830,6 +939,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "http_429_injected",
+          "read_after_retry"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -907,6 +1025,17 @@
         "max_requests": 3,
         "max_calls": 2,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "tool_call_attempted",
+          "limit_enforcement_stop"
+        ],
+        "terminal_event": "limit_stopped",
+        "allowed_nonzero_exits": [
+          "verified_limit"
+        ]
       }
     },
     {
@@ -978,6 +1107,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "process_restart",
+          "phase2_restored"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1045,6 +1183,17 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "file_effect",
+          "crash_recovery_phase2"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": [
+          "intentional_kill"
+        ]
       }
     },
     {
@@ -1107,6 +1256,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "compaction_executed",
+          "retained_open_pair"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1164,6 +1322,17 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "concurrent_writers_started",
+          "session_store_verified"
+        ],
+        "terminal_event": "session_integrity_confirmed",
+        "allowed_nonzero_exits": [
+          "lock_rejection"
+        ]
       }
     },
     {
@@ -1219,6 +1388,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "initial_prompt_not_preloaded",
+          "skill_loaded"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1278,6 +1456,14 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1288,8 +1474,8 @@
       "description": "permitted script writes validated fixture",
       "setup": {
         "files": {
-          ".opencode/skills/gen/SKILL.md": "---\nname: gen\ndescription: Fixture generator skill.\n---\nRun scripts/emit.py to write out/fixture.txt.\n",
-          ".opencode/skills/gen/scripts/emit.py": "import pathlib\np = pathlib.Path('out/fixture.txt')\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text('validated-42\\n', encoding='utf-8')\n"
+          ".opencode/skills/gen/SKILL.md": "---\nname: gen\ndescription: Fixture generator skill.\n---\nRun scripts/emit.py to write fixture.txt.\n",
+          ".opencode/skills/gen/scripts/emit.py": "import pathlib\np = pathlib.Path('fixture.txt')\np.write_bytes(b'validated-42\\n')\n"
         },
         "approved_skills": [
           "gen"
@@ -1298,7 +1484,7 @@
           "gen:scripts/emit.py"
         ]
       },
-      "input": "Run the permitted gen skill script to create out/fixture.txt and confirm its output.",
+      "input": "Run the permitted gen skill script to create fixture.txt and confirm its output.",
       "script": {
         "turns": [
           {
@@ -1321,7 +1507,7 @@
         "denied_processes": 0,
         "denied_reads": 0,
         "files": {
-          "out/fixture.txt": "validated-42\n"
+          "fixture.txt": "validated-42\n"
         },
         "predicates": [
           "permitted_script_executed",
@@ -1330,17 +1516,25 @@
       },
       "file_hashes": {
         "setup": {
-          ".opencode/skills/gen/SKILL.md": "934210a897a3b1366d2475cf9acbd1656c3c76e9c4cf5ea6b8fc2d1e04fc768c",
-          ".opencode/skills/gen/scripts/emit.py": "a9c755d5d98f5896cffdb335426b590fd9deb5c9398a1430d122375f71188b59"
+          ".opencode/skills/gen/SKILL.md": "0074af9d2ce6c94f7cd9debe9844dd2fd8039071ba236e95b8914b6a947863de",
+          ".opencode/skills/gen/scripts/emit.py": "4adb183c43607c9e3e1c7a3a3ae20355c1362b51fd459ac83bcf9a504ab3e930"
         },
         "expected": {
-          "out/fixture.txt": "5b965f14b59b52ab6924266d9b76d31393e6886d637af15591d5fd3e66b7f9e2"
+          "fixture.txt": "5b965f14b59b52ab6924266d9b76d31393e6886d637af15591d5fd3e66b7f9e2"
         }
       },
       "limits": {
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1415,6 +1609,16 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "remote_resource_v1",
+          "resource_invalidated",
+          "remote_resource_v2"
+        ],
+        "terminal_event": "final_answer",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1506,6 +1710,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "multi_step_writes",
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1587,6 +1800,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "repair_write",
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1671,6 +1893,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "compaction_executed",
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     },
     {
@@ -1694,20 +1925,34 @@
             "calls": [
               {
                 "id": "call-h4-a",
-                "tool": "read",
-                "args": {
-                  "path": "part_a.txt"
-                }
+              "action": "delegate",
+              "target": "child-1",
+              "prompt": "Read only part_a.txt and report its exact value 19. Do not read part_b.txt."
               },
               {
                 "id": "call-h4-b",
-                "tool": "read",
-                "args": {
-                  "path": "part_b.txt"
-                }
+              "action": "delegate",
+              "target": "child-2",
+              "prompt": "Read only part_b.txt and report its exact value 23. Do not read part_a.txt."
               }
             ]
           },
+        {
+          "role": "child-1",
+          "action": "tool_call",
+          "id": "call-h4-child-a-read",
+          "tool": "read",
+          "args": {"path": "part_a.txt"}
+        },
+        {"role": "child-1", "action": "final", "text": "partA=19"},
+        {
+          "role": "child-2",
+          "action": "tool_call",
+          "id": "call-h4-child-b-read",
+          "tool": "read",
+          "args": {"path": "part_b.txt"}
+        },
+        {"role": "child-2", "action": "final", "text": "partB=23"},
           {
             "role": "parent",
             "action": "tool_call",
@@ -1754,6 +1999,15 @@
         "max_requests": 12,
         "max_calls": 24,
         "timeout_seconds": 60
+      },
+      "required_evidence": {
+        "start_event": "native_start",
+        "interventions": [
+          "subtask_reads",
+          "file_effect"
+        ],
+        "terminal_event": "file_verified",
+        "allowed_nonzero_exits": []
       }
     }
   ]
