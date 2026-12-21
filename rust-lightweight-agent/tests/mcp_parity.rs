@@ -2519,3 +2519,304 @@ for line in sys.stdin:
     assert_eq!(std::fs::read_to_string(&starts).unwrap().len(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Task 10: lazy trusted remote skill resources & mcp_reconnect_once ----
+
+#[tokio::test]
+async fn remote_skill_changed_digest() {
+    use rust_lightweight_agent::achl::sha256_hex;
+    use rust_lightweight_agent::mcp_client::{
+        RemoteResourceEntry, RemoteSkillCache, remote_skill_namespace, validate_remote_manifest,
+        verify_resource,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let v1_bytes = b"reference body v1".to_vec();
+    let v2_bytes = b"reference body v2 updated".to_vec();
+    let v1_sha = sha256_hex(&v1_bytes);
+    let v2_sha = sha256_hex(&v2_bytes);
+
+    // Default-empty allowlist denies every remote server.
+    let mut default_cache = RemoteSkillCache::new(Vec::new());
+    let entry_v1 = RemoteResourceEntry {
+        server: "trusted".into(),
+        skill: "docs".into(),
+        resource: "references/guide.md".into(),
+        uri: "skill://docs/references/guide.md".into(),
+        version: "v1".into(),
+        size: v1_bytes.len() as u64,
+        sha256: v1_sha.clone(),
+        approved: true,
+        mime_type: Some("text/markdown".into()),
+    };
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let f = fetch_count.clone();
+    let v1_clone = v1_bytes.clone();
+    let untrusted_res = default_cache.load_lazy(&entry_v1, 0, |_| {
+        f.fetch_add(1, Ordering::SeqCst);
+        Ok(v1_clone.clone())
+    });
+    assert!(untrusted_res.is_err(), "default allowlist must deny");
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
+
+    // Direct verify_resource checks.
+    assert!(verify_resource(&v1_bytes, v1_bytes.len() as u64, &v1_sha).is_ok());
+    assert!(verify_resource(&v1_bytes, v1_bytes.len() as u64, &v1_sha.to_uppercase()).is_ok());
+    assert!(verify_resource(&v1_bytes, v1_bytes.len() as u64 + 1, &v1_sha).is_err());
+    assert!(verify_resource(&v1_bytes, v1_bytes.len() as u64, "bad").is_err());
+    assert!(verify_resource(&v1_bytes, v1_bytes.len() as u64, &v2_sha).is_err());
+
+    // Namespace helper and malformed / collision manifest rejections.
+    assert_eq!(remote_skill_namespace("trusted", "docs").unwrap(), "trusted/docs");
+    assert!(remote_skill_namespace("", "docs").is_err());
+    assert!(remote_skill_namespace("a/b", "docs").is_err());
+    assert!(remote_skill_namespace(".hidden", "docs").is_err());
+
+    let mut bad_traversal = entry_v1.clone();
+    bad_traversal.resource = "../secret.md".into();
+    assert!(validate_remote_manifest(&[bad_traversal], 1024).is_err());
+
+    let mut bad_dotfile = entry_v1.clone();
+    bad_dotfile.resource = "references/.env".into();
+    assert!(validate_remote_manifest(&[bad_dotfile], 1024).is_err());
+
+    let mut bad_sha = entry_v1.clone();
+    bad_sha.sha256 = "not-a-sha256".into();
+    assert!(validate_remote_manifest(&[bad_sha], 1024).is_err());
+
+    let mut oversized = entry_v1.clone();
+    oversized.size = 2048;
+    assert!(validate_remote_manifest(&[oversized], 1024).is_err());
+
+    let mut collision = entry_v1.clone();
+    collision.skill = "DOCS".into();
+    collision.resource = "references/GUIDE.md".into();
+    assert!(validate_remote_manifest(&[entry_v1.clone(), collision], 1024).is_err());
+
+    // Real bounded HTTP MCP server serving v1 then v2, plus a bad-digest case and oversized item.
+    let phase = Arc::new(AtomicUsize::new(0));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let p_srv = phase.clone();
+    let f_srv = fetches.clone();
+    let v1_srv = String::from_utf8(v1_bytes.clone()).unwrap();
+    let v2_srv = String::from_utf8(v2_bytes.clone()).unwrap();
+    let (url, _) = http_script(move |req, _| match method_of(req) {
+        "initialize" => (
+            200,
+            json!({"protocolVersion": "2025-11-25", "capabilities": {"resources": {}}}),
+            Some("r1".into()),
+        ),
+        "tools/list" => (200, json!({"tools": []}), None),
+        "resources/list" => (
+            200,
+            json!({"resources": [{"uri": "skill://docs/references/guide.md", "name": "guide"}]}),
+            None,
+        ),
+        "resources/read" => {
+            f_srv.fetch_add(1, Ordering::SeqCst);
+            let uri = req["params"]["uri"].as_str().unwrap_or("");
+            if uri == "skill://docs/references/big.txt" {
+                let big = "x".repeat(2048);
+                (200, json!({"contents": [{"uri": uri, "text": big}]}), None)
+            } else {
+                let text = match p_srv.load(Ordering::SeqCst) {
+                    0 => v1_srv.clone(),
+                    _ => v2_srv.clone(),
+                };
+                (200, json!({"contents": [{"uri": uri, "text": text}]}), None)
+            }
+        }
+        _ => (200, json!({}), None),
+    })
+    .await;
+
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("trusted", url, Some(5000))],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(mgr.server_statuses()[0].status, "connected");
+
+    // Zero fetches before any lazy load!
+    let mut cache = RemoteSkillCache::with_max_bytes(vec!["trusted".into()], 1024);
+    let fetches_before_load = fetches.load(Ordering::SeqCst);
+
+    let mut loaded_versions: Vec<&'static str> = Vec::new();
+    let mut bad_digest_reads = 0usize;
+    let mut remote_script_runs = 0usize;
+
+    // Register manifest and lazily load v1.
+    cache.register_manifest(vec![entry_v1.clone()]).unwrap();
+    let got_v1 = cache.load_from_mcp(&mgr, &entry_v1).await.unwrap();
+    assert_eq!(got_v1, v1_bytes);
+    loaded_versions.push("v1");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Cached hit does not re-fetch.
+    let got_v1_cached = cache.load_from_mcp(&mgr, &entry_v1).await.unwrap();
+    assert_eq!(got_v1_cached, v1_bytes);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    // Bad digest MUST fail and NOT return bytes.
+    phase.store(1, Ordering::SeqCst); // server now returns v2
+    let mut bad_entry = entry_v1.clone();
+    bad_entry.version = "v2-bad".into();
+    bad_entry.size = v2_bytes.len() as u64;
+    bad_entry.sha256 = "0".repeat(64);
+    if cache.load_from_mcp(&mgr, &bad_entry).await.is_ok() {
+        bad_digest_reads += 1;
+    }
+
+    // Changed valid digest invalidates stale v1 and loads v2.
+    let mut entry_v2 = entry_v1.clone();
+    entry_v2.version = "v2".into();
+    entry_v2.size = v2_bytes.len() as u64;
+    entry_v2.sha256 = v2_sha;
+    let got_v2 = cache.load_from_mcp(&mgr, &entry_v2).await.unwrap();
+    assert_eq!(got_v2, v2_bytes);
+    loaded_versions.push("v2");
+
+    // Oversized resource rejected by read_resource_bounded.
+    assert!(
+        mgr.read_resource_bounded("trusted", "skill://docs/references/big.txt", 1024)
+            .await
+            .is_err()
+    );
+
+    // Remote script execution is strictly denied.
+    if cache.run_script("trusted", "docs", "scripts/evil.py").is_ok() {
+        remote_script_runs += 1;
+    }
+
+    assert_eq!(fetches_before_load, 0);
+    assert_eq!(loaded_versions, ["v1", "v2"]);
+    assert_eq!(bad_digest_reads + remote_script_runs, 0);
+}
+
+#[tokio::test]
+async fn mcp_reconnect_once() {
+    use std::sync::atomic::AtomicUsize;
+
+    let inits = Arc::new(AtomicUsize::new(0));
+    let mutations = Arc::new(AtomicUsize::new(0));
+    let next_calls = Arc::new(AtomicUsize::new(0));
+    let drop_first_call = Arc::new(AtomicBool::new(true));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (i2, m2, n2, d2) = (
+        inits.clone(),
+        mutations.clone(),
+        next_calls.clone(),
+        drop_first_call.clone(),
+    );
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (inits, mutations, next_calls, drop_first_call) =
+                (i2.clone(), m2.clone(), n2.clone(), d2.clone());
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut sock);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = method_of(&req);
+                if method == "tools/call" && drop_first_call.swap(false, Ordering::SeqCst) {
+                    mutations.fetch_add(1, Ordering::SeqCst);
+                    // Simulate abrupt server disconnect while this mutation call is in flight.
+                    drop(reader);
+                    drop(sock);
+                    return;
+                }
+                let (result, sid) = match method {
+                    "initialize" => {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}),
+                            Some(format!("s{n}")),
+                        )
+                    }
+                    "tools/list" => (json!({"tools": [{"name": "mutate"}]}), None),
+                    "tools/call" => {
+                        next_calls.fetch_add(1, Ordering::SeqCst);
+                        (json!({"content": [{"type": "text", "text": "ok"}]}), None)
+                    }
+                    _ => (json!({}), None),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
+                let sid = sid
+                    .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                    .unwrap_or_default();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let mgr = McpManager::connect(
+        &std::env::temp_dir(),
+        &[http_cfg("srv", url, Some(5000))],
+        Vec::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(mgr.server_statuses()[0].status, "connected");
+    let gen0 = mgr.server_generation("srv").unwrap();
+
+    let cancel = CancellationToken::new();
+    let mut terminal_errors = 0usize;
+    let mut successful_next_calls = 0usize;
+
+    // First call hits disconnect mid-flight: exactly one terminal error, never retried.
+    if mgr
+        .call_tool("srv", "mutate", json!({"op": 1}), &cancel, &std::env::temp_dir())
+        .await
+        .is_err()
+    {
+        terminal_errors += 1;
+    }
+    assert_eq!(
+        mutations.load(Ordering::SeqCst),
+        1,
+        "in-flight mutation must not be auto-retried"
+    );
+    let gen_after_drop = mgr.server_generation("srv").unwrap();
+    assert!(
+        gen_after_drop > gen0,
+        "disconnect must bump generation for cache invalidation"
+    );
+
+    // Next call reconnects once cleanly and succeeds.
+    if mgr
+        .call_tool("srv", "mutate", json!({"op": 2}), &cancel, &std::env::temp_dir())
+        .await
+        .is_ok_and(|r| text0(&r) == "ok")
+    {
+        successful_next_calls += 1;
+    }
+    assert_eq!(inits.load(Ordering::SeqCst), 2, "must reconnect once");
+    assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+    assert_eq!((terminal_errors, successful_next_calls), (1, 1));
+}

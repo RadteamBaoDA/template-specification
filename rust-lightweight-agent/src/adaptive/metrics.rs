@@ -2,6 +2,218 @@
 use super::options::Options;
 use crate::agent::usage::Usage;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const MICROS_PER_USD: u64 = 1_000_000;
+
+/// Atomically deducts `upper` microdollars from `remaining` using checked subtraction.
+/// Callers must hold the run synchronization boundary (e.g. `SharedBudget`'s mutex).
+pub fn reserve(remaining: &mut u64, upper: u64) -> Result<(), String> {
+    match remaining.checked_sub(upper) {
+        Some(next) => {
+            *remaining = next;
+            Ok(())
+        }
+        None => Err("COST_BUDGET".to_owned()),
+    }
+}
+
+#[derive(Debug)]
+struct BudgetState {
+    capped: bool,
+    remaining_micros: u64,
+    charged_micros: u64,
+    active_reservations: BTreeMap<String, u64>,
+    finalized_attempts: BTreeSet<String>,
+    successful_reservations: u64,
+    rejected_reservations: u64,
+    uncertain_attempts: u64,
+}
+
+/// Shared, thread-safe integer-microdollar ledger shared across parent turns,
+/// delegated subagents, adaptive auxiliary/refinement calls, and retries.
+#[derive(Clone, Debug)]
+pub struct SharedBudget {
+    inner: Arc<Mutex<BudgetState>>,
+    serial: Arc<AtomicU64>,
+}
+
+impl Default for SharedBudget {
+    fn default() -> Self {
+        Self::new_uncapped()
+    }
+}
+
+impl SharedBudget {
+    pub fn new_capped(cap_micros: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BudgetState {
+                capped: true,
+                remaining_micros: cap_micros,
+                charged_micros: 0,
+                active_reservations: BTreeMap::new(),
+                finalized_attempts: BTreeSet::new(),
+                successful_reservations: 0,
+                rejected_reservations: 0,
+                uncertain_attempts: 0,
+            })),
+            serial: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn new_uncapped() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BudgetState {
+                capped: false,
+                remaining_micros: 0,
+                charged_micros: 0,
+                active_reservations: BTreeMap::new(),
+                finalized_attempts: BTreeSet::new(),
+                successful_reservations: 0,
+                rejected_reservations: 0,
+                uncertain_attempts: 0,
+            })),
+            serial: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn usd_to_micros(usd: f64) -> Result<u64, String> {
+        if !usd.is_finite() || usd < 0.0 {
+            return Err("COST_INVALID".to_owned());
+        }
+        let scaled = usd * (MICROS_PER_USD as f64);
+        let rounded = scaled.round();
+        // `u64::MAX as f64` rounds up to 2^64, so reject anything >= 2^64.
+        let max_exclusive = (1u128 << 64) as f64;
+        if !rounded.is_finite() || rounded < 0.0 || rounded >= max_exclusive {
+            return Err("COST_OVERFLOW".to_owned());
+        }
+        Ok(rounded as u64)
+    }
+
+    pub fn is_capped(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).capped
+    }
+
+    pub fn next_attempt_id(&self, prefix: &str) -> String {
+        let id = self.serial.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{id}")
+    }
+
+    pub fn reserve_attempt(
+        &self,
+        attempt_id: &str,
+        upper_micros: Option<u64>,
+    ) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if attempt_id.is_empty() {
+            state.rejected_reservations = state.rejected_reservations.saturating_add(1);
+            return Err("INVALID_ATTEMPT_ID".to_owned());
+        }
+        if state.active_reservations.contains_key(attempt_id) {
+            state.rejected_reservations = state.rejected_reservations.saturating_add(1);
+            return Err("DUPLICATE_ATTEMPT".to_owned());
+        }
+        if state.finalized_attempts.contains(attempt_id) {
+            state.rejected_reservations = state.rejected_reservations.saturating_add(1);
+            return Err("ATTEMPT_ALREADY_FINALIZED".to_owned());
+        }
+        if !state.capped {
+            state
+                .active_reservations
+                .insert(attempt_id.to_owned(), upper_micros.unwrap_or(0));
+            state.successful_reservations = state.successful_reservations.saturating_add(1);
+            return Ok(());
+        }
+        let Some(upper) = upper_micros else {
+            state.rejected_reservations = state.rejected_reservations.saturating_add(1);
+            return Err("USAGE_UNAVAILABLE".to_owned());
+        };
+        if let Err(err) = reserve(&mut state.remaining_micros, upper) {
+            state.rejected_reservations = state.rejected_reservations.saturating_add(1);
+            return Err(err);
+        }
+        state.active_reservations.insert(attempt_id.to_owned(), upper);
+        state.successful_reservations = state.successful_reservations.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn settle_attempt(&self, attempt_id: &str, actual_micros: u64) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.finalized_attempts.contains(attempt_id) {
+            return Ok(());
+        }
+        let Some(upper) = state.active_reservations.get(attempt_id).copied() else {
+            return Err("UNKNOWN_ATTEMPT".to_owned());
+        };
+        let new_charged = state
+            .charged_micros
+            .checked_add(actual_micros)
+            .ok_or_else(|| "COST_OVERFLOW".to_owned())?;
+        state.active_reservations.remove(attempt_id);
+        state.finalized_attempts.insert(attempt_id.to_owned());
+        state.charged_micros = new_charged;
+        if state.capped {
+            if actual_micros <= upper {
+                let refund = upper - actual_micros;
+                state.remaining_micros = state.remaining_micros.saturating_add(refund);
+            } else {
+                let overrun = actual_micros - upper;
+                state.remaining_micros = state.remaining_micros.saturating_sub(overrun);
+            }
+        }
+        Ok(())
+    }
+
+    /// On disconnect / missing usage / uncertain outcome: keep the reserved `upper`
+    /// deducted (never refund uncertain spend) and mark the attempt finalized.
+    pub fn retain_uncertain(&self, attempt_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.finalized_attempts.contains(attempt_id) {
+            return;
+        }
+        if state.active_reservations.remove(attempt_id).is_some() {
+            state.finalized_attempts.insert(attempt_id.to_owned());
+            state.uncertain_attempts = state.uncertain_attempts.saturating_add(1);
+        }
+    }
+
+    pub fn charged_micros(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .charged_micros
+    }
+
+    pub fn remaining_micros(&self) -> Option<u64> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.capped.then_some(state.remaining_micros)
+    }
+
+    pub fn successful_reservations(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .successful_reservations
+    }
+
+    pub fn rejected_reservations(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rejected_reservations
+    }
+
+    pub fn uncertain_attempts(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uncertain_attempts
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metrics {

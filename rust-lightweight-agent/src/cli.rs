@@ -143,9 +143,11 @@ COMMON HARNESS OPTIONS:
                  Business tools: calculator,csv_aggregate,json_schema,citation_check,html_extract
                  With documents feature: xlsx_read,xlsx_write,docx_read,docx_write,pdf_extract,document_inspect,document_render,vision_extract,vision_analyze,chart_extract,spreadsheet_recalculate,spreadsheet_validate)
   --defer-tools <LIST>         Comma-separated tool names to defer until tool_search activates them (or AGENT_DEFER_TOOLS)
+  --background-agents          Opt in to resumable background delegate_agent children (max 2 active; disallowed in restricted modes)
   --agent-path <PATH>          Additional custom subagent markdown dir/file (repeatable)
   --mcp-config <JSON|PATH>     MCP servers JSON config or file path (or AGENT_MCP_SERVERS_JSON)
   --no-mcp                     Disable automatic discovery of .mcp.json / .agent/mcp.json
+  --trusted-skill-server <ID>  Allow lazy remote skill resources from configured MCP server ID (repeatable; default: none)
   --tool-execution <MODE>      parallel | sequential (default: parallel, or AGENT_TOOL_EXECUTION)
   --trust                      Explicitly trust workspace project resources (.agent/*, .mcp.json)
   --untrusted                  Do not load workspace project-local .agent/*, .mcp.json, .agents/*
@@ -732,6 +734,8 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
     let mut ca_file = None;
     let mut no_shell = false;
     let mut allow_shell = false;
+    let mut no_mcp = false;
+    let mut trusted_skill_servers: Vec<String> = Vec::new();
     let mut rest = Vec::new();
     let mut i = 0;
 
@@ -938,7 +942,17 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
             }
             "--no-mcp" => {
                 harness.auto_discover_mcp = false;
+                no_mcp = true;
                 i += 1;
+            }
+            "--trusted-skill-server" => {
+                let raw = next(i)?;
+                let server_id =
+                    crate::skills::manifest::validate_remote_ident("trusted skill server", raw)?;
+                if !trusted_skill_servers.contains(&server_id) {
+                    trusted_skill_servers.push(server_id);
+                }
+                i += 2;
             }
             "--defer-tools" => {
                 harness.deferred_tools = next(i)?
@@ -948,6 +962,10 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
                     .map(ToOwned::to_owned)
                     .collect();
                 i += 2;
+            }
+            "--background-agents" => {
+                harness.background_agents = true;
+                i += 1;
             }
             "--agent-path" => {
                 harness.custom_agent_paths.push(PathBuf::from(next(i)?));
@@ -1068,6 +1086,26 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
     {
         return Err("adaptive options require --adaptive".into());
     }
+    if !trusted_skill_servers.is_empty() {
+        if no_mcp {
+            return Err("--trusted-skill-server cannot be used with --no-mcp".into());
+        }
+        if harness.trust_override == Some(false) {
+            return Err("--trusted-skill-server cannot be used with --untrusted".into());
+        }
+        if harness.default_project_trust == DefaultProjectTrust::Never {
+            return Err(
+                "--trusted-skill-server cannot be used when --project-trust is never".into(),
+            );
+        }
+        if harness.achl.is_some() {
+            return Err("--trusted-skill-server is forbidden in ACHL mode".into());
+        }
+    }
+    harness.trusted_skill_servers = trusted_skill_servers;
+    if harness.background_agents {
+        validate_background_agents(&harness)?;
+    }
     Ok(CommonOptions {
         harness,
         api_url,
@@ -1090,6 +1128,28 @@ fn parse_common_with(args: &[String], bypass_implies_trust: bool) -> Result<Comm
         trust_explicit,
         rest,
     })
+}
+
+fn validate_background_agents(harness: &HarnessConfig) -> Result<(), String> {
+    if harness.achl.is_some() {
+        return Err("--background-agents is forbidden in ACHL mode".into());
+    }
+    if harness.trust_override == Some(false) {
+        return Err("--background-agents cannot be used with --untrusted".into());
+    }
+    if harness.default_project_trust == DefaultProjectTrust::Never {
+        return Err("--background-agents cannot be used when --project-trust is never".into());
+    }
+    if harness.read_only {
+        return Err("--background-agents cannot be used with --read-only".into());
+    }
+    if harness.lock_permissions {
+        return Err("--background-agents cannot be used with --lock-permissions".into());
+    }
+    if !harness.command_wrapper.is_empty() {
+        return Err("--background-agents cannot be used with command_wrapper".into());
+    }
+    Ok(())
 }
 
 /// Why one `wss-serve` client could read another's files (D-67, D-76). Every client answers
@@ -1619,6 +1679,12 @@ fn parse_wss_serve(args: &[String]) -> Result<Command, String> {
         }
     }
     apply_shell_flags(&mut common.harness, common.no_shell, common.allow_shell);
+    if common.harness.background_agents {
+        validate_background_agents(&common.harness)?;
+        if !client_wrapper.is_empty() {
+            return Err("--background-agents cannot be used with --client-wrapper".into());
+        }
+    }
     let provider = build_provider_config(&common)?;
     Ok(Command::WssServe {
         listen,
@@ -1992,4 +2058,115 @@ async fn execute_chat(
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod trusted_skill_server_tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn trusted_skill_server_flag_rules() {
+        let empty = parse_common(&s(&[])).unwrap();
+        assert!(empty.harness.trusted_skill_servers.is_empty());
+
+        let parsed = parse_common(&s(&[
+            "--trusted-skill-server",
+            "alpha",
+            "--trusted-skill-server",
+            "beta",
+            "--trusted-skill-server",
+            "alpha",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.harness.trusted_skill_servers, vec!["alpha", "beta"]);
+
+        assert!(parse_common(&s(&["--trusted-skill-server", ""])).is_err());
+        assert!(parse_common(&s(&["--trusted-skill-server", "a/b"])).is_err());
+        assert!(parse_common(&s(&["--trusted-skill-server", ".hidden"])).is_err());
+        assert!(parse_common(&s(&["--trusted-skill-server", "alpha", "--no-mcp"])).is_err());
+        assert!(parse_common(&s(&["--no-mcp", "--trusted-skill-server", "alpha"])).is_err());
+        assert!(parse_common(&s(&["--trusted-skill-server", "alpha", "--untrusted"])).is_err());
+        assert!(
+            parse_common(&s(&[
+                "--trusted-skill-server",
+                "alpha",
+                "--project-trust",
+                "never"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_run(&s(&[
+                "--rpc",
+                "--achl-assignment",
+                "a.json",
+                "--achl-package",
+                "pkg",
+                "--trusted-skill-server",
+                "alpha"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn background_agents_flag_rules() {
+        let default = parse_common(&s(&[])).unwrap();
+        assert!(!default.harness.background_agents);
+
+        let enabled = parse_common(&s(&["--background-agents"])).unwrap();
+        assert!(enabled.harness.background_agents);
+
+        assert!(parse_common(&s(&["--background-agents", "--untrusted"])).is_err());
+        assert!(
+            parse_common(&s(&["--background-agents", "--project-trust", "never"])).is_err()
+        );
+        assert!(parse_common(&s(&["--background-agents", "--read-only"])).is_err());
+        assert!(
+            parse_wss_serve(&s(&[
+                "--background-agents",
+                "--lock-permissions",
+                "--api-url",
+                "http://127.0.0.1:9",
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--token-file",
+                "t.txt",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_wss_serve(&s(&[
+                "--background-agents",
+                "--client-wrapper",
+                "wrap",
+                "--api-url",
+                "http://127.0.0.1:9",
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--token-file",
+                "t.txt",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_run(&s(&[
+                "--rpc",
+                "--achl-assignment",
+                "a.json",
+                "--achl-package",
+                "pkg",
+                "--background-agents",
+            ]))
+            .is_err()
+        );
+    }
 }

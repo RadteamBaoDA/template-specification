@@ -73,20 +73,36 @@ impl<P: ModelProvider> Auxiliary<'_, P> {
         let mut content = UserContent::Text(body.clone());
         let model = match phase {
             Phase::Analysis => {
+                let m = match self.options.analyzer.as_deref() {
+                    Some(m) if !m.trim().is_empty() => m,
+                    _ if self.options.strict_models => return Err("ANALYZER_MODEL_REQUIRED"),
+                    _ => self.model,
+                };
                 metrics.analysis_calls += 1;
-                self.options.analyzer.as_deref()
+                m
             }
             Phase::Document => {
                 if metrics.document_calls >= 16 {
                     return Err("DOCUMENT_LIMIT");
                 }
+                let m = match self.options.analyzer.as_deref() {
+                    Some(m) if !m.trim().is_empty() => m,
+                    _ if self.options.strict_models => return Err("ANALYZER_MODEL_REQUIRED"),
+                    _ => self.model,
+                };
                 metrics.document_calls += 1;
-                self.options.analyzer.as_deref()
+                m
             }
             Phase::Vision(image) => {
                 if metrics.vision_calls >= 16 {
                     return Err("VISION_LIMIT");
                 }
+                let m = self
+                    .options
+                    .vision
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or("VISION_MODEL_REQUIRED")?;
                 metrics.vision_calls += 1;
                 content = UserContent::Blocks(vec![
                     Block::Text {
@@ -95,29 +111,29 @@ impl<P: ModelProvider> Auxiliary<'_, P> {
                     },
                     image,
                 ]);
-                Some(
-                    self.options
-                        .vision
-                        .as_deref()
-                        .ok_or("VISION_MODEL_REQUIRED")?,
-                )
+                m
             }
             Phase::Verification => {
+                let m = match self.options.reviewer_model.as_deref() {
+                    Some(m) if !m.trim().is_empty() => m,
+                    _ if self.options.strict_models => return Err("REVIEWER_MODEL_REQUIRED"),
+                    _ => self.model,
+                };
                 metrics.verification_calls += 1;
-                metrics.separate_reviewer = self
-                    .options
-                    .reviewer_model
-                    .as_deref()
-                    .is_some_and(|m| m != self.model);
-                self.options.reviewer_model.as_deref()
+                metrics.separate_reviewer = m != self.model;
+                m
             }
             Phase::Adversarial => {
+                let m = match self.options.adversary.as_deref() {
+                    Some(m) if !m.trim().is_empty() => m,
+                    _ if self.options.strict_models => return Err("ADVERSARIAL_MODEL_REQUIRED"),
+                    _ => self.model,
+                };
                 metrics.adversarial_calls += 1;
                 metrics.verification_calls += 1;
-                self.options.adversary.as_deref()
+                m
             }
-        }
-        .unwrap_or(self.model);
+        };
         let token = self.cancel.child_token();
         let req = ProviderRequest {
             model: model.into(),
@@ -205,5 +221,109 @@ impl<P: ModelProvider> Auxiliary<'_, P> {
         }
         crate::achl::reject_duplicate_json_keys(text.as_bytes()).map_err(|_| "INVALID_RESPONSE")?;
         serde_json::from_str(text).map_err(|_| "INVALID_RESPONSE")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::events::{EventStream, event_stream};
+    use std::num::NonZeroUsize;
+
+    struct CountingProvider {
+        calls: usize,
+    }
+
+    impl ModelProvider for CountingProvider {
+        async fn stream(
+            &mut self,
+            request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> Result<EventStream<serde_json::Value, Message>, String> {
+            self.calls += 1;
+            let (mut sink, stream) = event_stream(NonZeroUsize::new(2).unwrap(), |_| None);
+            sink.end(Some(Message::Assistant {
+                content: vec![Block::Text {
+                    text: format!(r#"{{"model":"{}"}}"#, request.model),
+                    metadata: Default::default(),
+                }],
+                stop_reason: StopReason::Stop,
+                metadata: serde_json::json!({
+                    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            }));
+            Ok(stream)
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_models_fail_closed_without_fallback() {
+        let mut options = Options::default();
+        options.configure("--strict-models", "true").unwrap();
+        let mut provider = CountingProvider { calls: 0 };
+        let mut usage = UsageTotals::default();
+        let cancel = CancellationToken::new();
+        let mut metrics = Metrics::default();
+        let mut aux = Auxiliary {
+            options: &options,
+            provider: &mut provider,
+            model: "solver",
+            window: 8192,
+            usage: &mut usage,
+            cancel: &cancel,
+        };
+        let cases = vec![
+            (Phase::Analysis, "ANALYZER_MODEL_REQUIRED"),
+            (Phase::Document, "ANALYZER_MODEL_REQUIRED"),
+            (
+                Phase::Vision(Block::Image {
+                    data: "aGVsbG8=".into(),
+                    mime_type: "image/png".into(),
+                }),
+                "VISION_MODEL_REQUIRED",
+            ),
+            (Phase::Verification, "REVIEWER_MODEL_REQUIRED"),
+            (Phase::Adversarial, "ADVERSARIAL_MODEL_REQUIRED"),
+        ];
+        for (phase, expected) in cases {
+            let err = aux
+                .ask::<serde_json::Value>("check", serde_json::json!({}), &mut metrics, phase)
+                .await
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
+        assert_eq!(aux.provider.calls, 0);
+        assert_eq!(metrics.analysis_calls, 0);
+        assert_eq!(metrics.document_calls, 0);
+        assert_eq!(metrics.vision_calls, 0);
+        assert_eq!(metrics.verification_calls, 0);
+        assert_eq!(metrics.adversarial_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn non_strict_models_preserve_fallback() {
+        let options = Options::default();
+        let mut provider = CountingProvider { calls: 0 };
+        let mut usage = UsageTotals::default();
+        let cancel = CancellationToken::new();
+        let mut metrics = Metrics::default();
+        let mut aux = Auxiliary {
+            options: &options,
+            provider: &mut provider,
+            model: "solver",
+            window: 8192,
+            usage: &mut usage,
+            cancel: &cancel,
+        };
+        let out: serde_json::Value = aux
+            .ask("check", serde_json::json!({}), &mut metrics, Phase::Verification)
+            .await
+            .unwrap();
+        assert_eq!(out["model"], "solver");
+        assert_eq!(aux.provider.calls, 1);
+        assert!(!metrics.separate_reviewer);
     }
 }

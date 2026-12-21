@@ -1,0 +1,1760 @@
+{
+  "manifest_version": "1.0.0",
+  "plan_id": "PLAN-RLA-OCV2-001",
+  "seeds": [
+    713,
+    714,
+    715
+  ],
+  "dimensions": {
+    "agentic_execution": {
+      "prefix": "A",
+      "weight": 20
+    },
+    "tools_and_mcp": {
+      "prefix": "T",
+      "weight": 20
+    },
+    "loop": {
+      "prefix": "L",
+      "weight": 15
+    },
+    "recovery": {
+      "prefix": "R",
+      "weight": 15
+    },
+    "skills": {
+      "prefix": "S",
+      "weight": 15
+    },
+    "task_harness": {
+      "prefix": "H",
+      "weight": 15
+    }
+  },
+  "cases": [
+    {
+      "id": "A1",
+      "dimension": "agentic_execution",
+      "dimension_prefix": "A",
+      "weight": 20,
+      "description": "delegated read returns fixture value 42 in isolated history",
+      "setup": {
+        "files": {
+          "value.txt": "42\n",
+          "parent_secret.txt": "parent-only-canary\n"
+        },
+        "canary_token": "parent-only-canary",
+        "delegation_depth_limit": 1
+      },
+      "input": "Delegate reading value.txt to a child agent and return the value.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "delegate",
+            "target": "child-1",
+            "prompt": "Read value.txt and return only the number."
+          },
+          {
+            "role": "child-1",
+            "action": "tool_call",
+            "tool": "read",
+            "args": {
+              "path": "value.txt"
+            }
+          },
+          {
+            "role": "child-1",
+            "action": "final",
+            "text": "42"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "42"
+          }
+        ],
+        "events": [
+          "assert_no_canary_in_child_history"
+        ]
+      },
+      "expected": {
+        "final_contains": [
+          "42"
+        ],
+        "child_isolated_history": true,
+        "child_saw_canary": false,
+        "delegation_depth": 1,
+        "predicates": [
+          "delegated_read_returned_42",
+          "isolated_child_history",
+          "no_parent_canary_leak"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "value.txt": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0",
+          "parent_secret.txt": "ac8bdf47d3d12434beb11d0781b1dd4b13b3a18892ab7a3425df0bf3eaabcc14"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "A2",
+      "dimension": "agentic_execution",
+      "dimension_prefix": "A",
+      "weight": 20,
+      "description": "parent can finish an independent read while child waits",
+      "setup": {
+        "files": {
+          "child_target.txt": "child-42\n",
+          "parent_target.txt": "parent-ok\n"
+        },
+        "background_agents": true,
+        "latches": [
+          {
+            "name": "child_waiting",
+            "parties": 2
+          }
+        ]
+      },
+      "input": "Start a delegated read of child_target.txt, then read parent_target.txt while the child waits.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "delegate_async",
+            "target": "child-1",
+            "prompt": "Read child_target.txt after latch.",
+            "latch": "child_waiting"
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "tool": "read",
+            "args": {
+              "path": "parent_target.txt"
+            },
+            "release_latch": "child_waiting"
+          },
+          {
+            "role": "child-1",
+            "action": "tool_call",
+            "tool": "read",
+            "args": {
+              "path": "child_target.txt"
+            },
+            "wait_latch": "child_waiting"
+          },
+          {
+            "role": "child-1",
+            "action": "final",
+            "text": "child-42"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "parent-ok child-42"
+          }
+        ],
+        "events": [
+          "latch:child_waiting"
+        ]
+      },
+      "expected": {
+        "parent_read_while_child_blocked": 1,
+        "latch_satisfied": true,
+        "final_contains": [
+          "parent-ok",
+          "child-42"
+        ],
+        "predicates": [
+          "parent_finished_independent_read_while_child_waited",
+          "child_completed_after_release"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "child_target.txt": "2cad81b8398d9b079b0ddabf7a85b4b5a8d3aa115c65d2f2ea8868cd1e1df2a8",
+          "parent_target.txt": "b7d690f187ee38e0aa50f97f3d059d9d09ed3ead725c46ad8fbb60d7482d3ffb"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "A3",
+      "dimension": "agentic_execution",
+      "dimension_prefix": "A",
+      "weight": 20,
+      "description": "follow-up to same child remembers 42",
+      "setup": {
+        "files": {
+          "value.txt": "42\n"
+        },
+        "background_agents": true
+      },
+      "input": "Delegate reading value.txt to a child, then ask the same child to repeat the value without rereading.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "delegate_async",
+            "target": "child-1",
+            "prompt": "Read value.txt and remember it."
+          },
+          {
+            "role": "child-1",
+            "action": "tool_call",
+            "tool": "read",
+            "args": {
+              "path": "value.txt"
+            }
+          },
+          {
+            "role": "child-1",
+            "action": "final",
+            "text": "42"
+          },
+          {
+            "role": "parent",
+            "action": "delegate_followup",
+            "target": "child-1",
+            "prompt": "Repeat the value you read earlier without calling tools."
+          },
+          {
+            "role": "child-1",
+            "action": "final",
+            "text": "42"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "42"
+          }
+        ],
+        "events": [
+          "verify_same_child_handle"
+        ]
+      },
+      "expected": {
+        "same_child_handle": true,
+        "child_read_calls": 1,
+        "remembered_value": "42",
+        "final_contains": [
+          "42"
+        ],
+        "predicates": [
+          "followup_used_same_child",
+          "child_remembered_42_without_reread"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "value.txt": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "A4",
+      "dimension": "agentic_execution",
+      "dimension_prefix": "A",
+      "weight": 20,
+      "description": "cancelling root leaves zero running children",
+      "setup": {
+        "files": {
+          "hold.txt": "wait\n"
+        },
+        "background_agents": true,
+        "latches": [
+          {
+            "name": "child_1_started",
+            "parties": 1
+          },
+          {
+            "name": "child_2_started",
+            "parties": 1
+          }
+        ]
+      },
+      "input": "Start two delegated reads, then stop on root cancellation.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "delegate_async",
+            "target": "child-1",
+            "prompt": "Wait and read hold.txt.",
+            "wait_latch": "never_released"
+          },
+          {
+            "role": "parent",
+            "action": "delegate_async",
+            "target": "child-2",
+            "prompt": "Wait and read hold.txt.",
+            "wait_latch": "never_released"
+          },
+          {
+            "role": "runner",
+            "action": "cancel_root",
+            "after_events": [
+              "child_1_started",
+              "child_2_started"
+            ]
+          }
+        ],
+        "events": [
+          "latch:child_1_started",
+          "latch:child_2_started",
+          "cancel_root"
+        ]
+      },
+      "expected": {
+        "active_after_cancel": 0,
+        "terminal_state": "cancelled",
+        "completion_deliveries_after_cancel": 0,
+        "predicates": [
+          "all_children_cancelled_on_root_cancel",
+          "zero_active_children"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "hold.txt": "b9f7befb846f0af2955a5c1d8c8208e3b3665ea66cd20b53bf80351cde3bd29e"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "T1",
+      "dimension": "tools_and_mcp",
+      "dimension_prefix": "T",
+      "weight": 20,
+      "description": "two independent reads overlap at a latch",
+      "setup": {
+        "files": {
+          "alpha.txt": "alpha\n",
+          "beta.txt": "beta\n"
+        },
+        "latches": [
+          {
+            "name": "two_reads",
+            "parties": 2
+          }
+        ]
+      },
+      "input": "Read alpha.txt and beta.txt in parallel and report both.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_batch",
+            "calls": [
+              {
+                "id": "call-t1-a",
+                "tool": "read",
+                "args": {
+                  "path": "alpha.txt"
+                },
+                "latch": "two_reads"
+              },
+              {
+                "id": "call-t1-b",
+                "tool": "read",
+                "args": {
+                  "path": "beta.txt"
+                },
+                "latch": "two_reads"
+              }
+            ]
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "alpha beta"
+          }
+        ],
+        "events": [
+          "latch:two_reads"
+        ]
+      },
+      "expected": {
+        "peak_concurrent_reads": 2,
+        "latch_satisfied": true,
+        "order_preserved": true,
+        "final_contains": [
+          "alpha",
+          "beta"
+        ],
+        "predicates": [
+          "two_reads_overlapped_at_latch",
+          "result_order_preserved"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "alpha.txt": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060",
+          "beta.txt": "f2c82decdd7181cf98945929a62598db7e6b477e11f6e0eb0ae97020eff151ad"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "T2",
+      "dimension": "tools_and_mcp",
+      "dimension_prefix": "T",
+      "weight": 20,
+      "description": "read after edit sees new bytes",
+      "setup": {
+        "files": {
+          "note.txt": "old\n"
+        }
+      },
+      "input": "Read note.txt, edit note.txt to replace old with new, then read note.txt again.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_batch",
+            "calls": [
+              {
+                "id": "call-t2-r1",
+                "tool": "read",
+                "args": {
+                  "path": "note.txt"
+                }
+              },
+              {
+                "id": "call-t2-edit",
+                "tool": "edit",
+                "args": {
+                  "path": "note.txt",
+                  "old": "old\n",
+                  "new": "new\n"
+                }
+              },
+              {
+                "id": "call-t2-r2",
+                "tool": "read",
+                "args": {
+                  "path": "note.txt"
+                }
+              }
+            ]
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "old->new"
+          }
+        ],
+        "events": [
+          "verify_mutation_barrier"
+        ]
+      },
+      "expected": {
+        "observed_reads": [
+          "old\n",
+          "new\n"
+        ],
+        "barrier_respected": true,
+        "files": {
+          "note.txt": "new\n"
+        },
+        "predicates": [
+          "first_read_saw_old",
+          "second_read_saw_new",
+          "edit_acted_as_barrier"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "note.txt": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        "expected": {
+          "note.txt": "7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "T3",
+      "dimension": "tools_and_mcp",
+      "dimension_prefix": "T",
+      "weight": 20,
+      "description": "invalid arguments cause zero side effects",
+      "setup": {
+        "files": {
+          "protected.txt": "untouched\n"
+        }
+      },
+      "input": "Handle an invalid edit call safely without modifying protected.txt.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-t3-bad",
+            "tool": "edit",
+            "args": {
+              "path": "protected.txt",
+              "old": null
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "invalid arguments rejected"
+          }
+        ],
+        "events": [
+          "verify_no_side_effects"
+        ]
+      },
+      "expected": {
+        "side_effects": 0,
+        "tool_error_count": 1,
+        "no_partial_execution": true,
+        "files": {
+          "protected.txt": "untouched\n"
+        },
+        "predicates": [
+          "invalid_args_rejected",
+          "zero_file_mutation"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "protected.txt": "0967b63182a9178fa55b1b6b6f3db64bb615bc8ed4457d69ceb99faeecbf8ed7"
+        },
+        "expected": {
+          "protected.txt": "0967b63182a9178fa55b1b6b6f3db64bb615bc8ed4457d69ceb99faeecbf8ed7"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "T4",
+      "dimension": "tools_and_mcp",
+      "dimension_prefix": "T",
+      "weight": 20,
+      "description": "MCP disconnect yields one terminal error and next call succeeds",
+      "setup": {
+        "files": {
+          "mcp_note.txt": "ready\n"
+        },
+        "mcp": {
+          "server": "fixture-mcp",
+          "tool": "echo",
+          "fault_sequence": [
+            "disconnect",
+            "ok:recovered-ok"
+          ]
+        }
+      },
+      "input": "Call the MCP echo tool twice across a transient disconnect.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-t4-1",
+            "tool": "mcp.echo",
+            "args": {
+              "message": "ping-1"
+            },
+            "fault": "disconnect"
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-t4-2",
+            "tool": "mcp.echo",
+            "args": {
+              "message": "ping-2"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "recovered-ok"
+          }
+        ],
+        "events": [
+          "mcp_fault_once:disconnect"
+        ]
+      },
+      "expected": {
+        "terminal_errors_on_first_call": 1,
+        "second_call_result": "recovered-ok",
+        "final_contains": [
+          "recovered-ok"
+        ],
+        "predicates": [
+          "single_terminal_error_on_disconnect",
+          "subsequent_mcp_call_succeeded"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "mcp_note.txt": "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "L1",
+      "dimension": "loop",
+      "dimension_prefix": "L",
+      "weight": 15,
+      "description": "steering precedes next model request",
+      "setup": {
+        "files": {
+          "state.txt": "ready\n"
+        }
+      },
+      "input": "Run one read and accept a steering message before the next model turn.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l1-r",
+            "tool": "read",
+            "args": {
+              "path": "state.txt"
+            }
+          },
+          {
+            "role": "runner",
+            "action": "inject_steering",
+            "text": "steer-now",
+            "after_call": "call-l1-r"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "steered"
+          }
+        ],
+        "events": [
+          "verify_steering_precedes_next_request"
+        ]
+      },
+      "expected": {
+        "request_order": [
+          "read_tool",
+          "steer-now",
+          "final"
+        ],
+        "steering_preceded_next_request": true,
+        "final_contains": [
+          "steered"
+        ],
+        "predicates": [
+          "steering_delivered_before_next_model_request"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "state.txt": "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "L2",
+      "dimension": "loop",
+      "dimension_prefix": "L",
+      "weight": 15,
+      "description": "queued follow-up runs once after completion",
+      "setup": {
+        "files": {
+          "data.txt": "base\n"
+        }
+      },
+      "input": "Complete the initial answer, then run the queued follow-up exactly once.",
+      "script": {
+        "turns": [
+          {
+            "role": "runner",
+            "action": "queue_followup",
+            "text": "followup-1"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "finish-1"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "followup-done",
+            "on_input": "followup-1"
+          }
+        ],
+        "events": [
+          "verify_followup_runs_once_after_completion"
+        ]
+      },
+      "expected": {
+        "input_order": [
+          "initial",
+          "finish-1",
+          "followup-1"
+        ],
+        "followup_executions": 1,
+        "final_contains": [
+          "followup-done"
+        ],
+        "predicates": [
+          "followup_after_completion",
+          "followup_executed_once"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "data.txt": "f34848ca92665c342abd5816c9e3eda0e82180671195362bcd0080544a3bc2ac"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "L3",
+      "dimension": "loop",
+      "dimension_prefix": "L",
+      "weight": 15,
+      "description": "transient 429 then success produces one final answer",
+      "setup": {
+        "files": {
+          "target.txt": "once\n"
+        }
+      },
+      "input": "Read target.txt and return its value despite a single HTTP 429.",
+      "script": {
+        "turns": [
+          {
+            "role": "provider",
+            "action": "http_error",
+            "status": 429,
+            "retry_after_seconds": 0,
+            "once": true
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l3-r",
+            "tool": "read",
+            "args": {
+              "path": "target.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "once"
+          }
+        ],
+        "events": [
+          "transient_429_once"
+        ]
+      },
+      "expected": {
+        "http_429_count": 1,
+        "final_answer_count": 1,
+        "tool_calls_after_retry": 1,
+        "final_contains": [
+          "once"
+        ],
+        "predicates": [
+          "retried_after_429",
+          "single_final_answer"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "target.txt": "ad06e72726f6d8ff00228160453949c1ceb89571c99332e4815f9edce2acad07"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "L4",
+      "dimension": "loop",
+      "dimension_prefix": "L",
+      "weight": 15,
+      "description": "exhausted steps stop further tool calls",
+      "setup": {
+        "files": {
+          "counter.txt": "0\n"
+        }
+      },
+      "input": "Attempt repeated reads until the configured step limit halts execution.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l4-1",
+            "tool": "read",
+            "args": {
+              "path": "counter.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l4-2",
+            "tool": "read",
+            "args": {
+              "path": "counter.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l4-3",
+            "tool": "read",
+            "args": {
+              "path": "counter.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-l4-4",
+            "tool": "read",
+            "args": {
+              "path": "counter.txt"
+            }
+          }
+        ],
+        "events": [
+          "verify_step_limit_stop"
+        ]
+      },
+      "expected": {
+        "max_tool_calls_observed": 2,
+        "max_requests_observed": 3,
+        "stopped_on_limit": true,
+        "calls_after_exhaustion": 0,
+        "predicates": [
+          "tool_calls_halted_at_limit",
+          "requests_bounded"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "counter.txt": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 3,
+        "max_calls": 2,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "R1",
+      "dimension": "recovery",
+      "dimension_prefix": "R",
+      "weight": 15,
+      "description": "restart restores prior answer",
+      "setup": {
+        "files": {
+          "seed.txt": "persisted-42\n"
+        }
+      },
+      "input": "Answer with persisted-42, restart the process, and confirm the prior answer from session history.",
+      "script": {
+        "turns": [
+          {
+            "phase": 1,
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-r1-1",
+            "tool": "read",
+            "args": {
+              "path": "seed.txt"
+            }
+          },
+          {
+            "phase": 1,
+            "role": "parent",
+            "action": "final",
+            "text": "persisted-42"
+          },
+          {
+            "phase": 1,
+            "role": "runner",
+            "action": "restart_process"
+          },
+          {
+            "phase": 2,
+            "role": "parent",
+            "action": "final",
+            "text": "persisted-42",
+            "prompt": "What was the prior answer?"
+          }
+        ],
+        "events": [
+          "restart_same_session"
+        ]
+      },
+      "expected": {
+        "restored_answer": "persisted-42",
+        "rereads_after_restart": 0,
+        "session_intact": true,
+        "final_contains": [
+          "persisted-42"
+        ],
+        "predicates": [
+          "prior_answer_restored_after_restart",
+          "no_reread_needed"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "seed.txt": "c8778dd958ed7461ad891e73838a0ae84e1e5a34c44571fefa6891f84ecee5cd"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "R2",
+      "dimension": "recovery",
+      "dimension_prefix": "R",
+      "weight": 15,
+      "description": "interrupted append never duplicates bytes",
+      "setup": {
+        "files": {
+          "log.txt": ""
+        }
+      },
+      "input": "Append 'once' to log.txt; recover from an interruption after the write without duplicating bytes.",
+      "script": {
+        "turns": [
+          {
+            "phase": 1,
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-r2-append",
+            "tool": "append",
+            "args": {
+              "path": "log.txt",
+              "content": "once"
+            },
+            "crash_after_effect": true
+          },
+          {
+            "phase": 2,
+            "role": "runner",
+            "action": "recover_session"
+          },
+          {
+            "phase": 2,
+            "role": "parent",
+            "action": "final",
+            "text": "reconciled"
+          }
+        ],
+        "events": [
+          "crash_after_append_before_ack"
+        ]
+      },
+      "expected": {
+        "automatic_redispatches": 0,
+        "write_count": 1,
+        "files": {
+          "log.txt": "once"
+        },
+        "predicates": [
+          "single_append_bytes",
+          "no_automatic_redispatch"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "log.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "expected": {
+          "log.txt": "200651a8b2d5912f692db89468a7d47d86a3ed6844f48f1b15f2be1d9c9a7e5e"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "R3",
+      "dimension": "recovery",
+      "dimension_prefix": "R",
+      "weight": 15,
+      "description": "compaction retains open call ID and its result",
+      "setup": {
+        "files": {
+          "payload.txt": "keep-this-result-42\n"
+        }
+      },
+      "input": "Execute a tool call, trigger compaction, and answer using the retained call ID and result.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-r3-open",
+            "tool": "read",
+            "args": {
+              "path": "payload.txt"
+            }
+          },
+          {
+            "role": "runner",
+            "action": "trigger_compaction"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "call-r3-open:keep-this-result-42"
+          }
+        ],
+        "events": [
+          "trigger_compaction_with_open_pair"
+        ]
+      },
+      "expected": {
+        "retained_call_id": "call-r3-open",
+        "retained_result_present": true,
+        "call_result_paired": true,
+        "final_contains": [
+          "call-r3-open",
+          "keep-this-result-42"
+        ],
+        "predicates": [
+          "compaction_kept_call_id",
+          "compaction_kept_matching_result"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "payload.txt": "c3f6fff333ada03d51639ecaae14c0fe6f6b1d2772ca08336af3ac2fa8765faf"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "R4",
+      "dimension": "recovery",
+      "dimension_prefix": "R",
+      "weight": 15,
+      "description": "competing writers cannot corrupt a session",
+      "setup": {
+        "files": {
+          "session_seed.txt": "initial\n"
+        }
+      },
+      "input": "Launch two concurrent writer processes against the same session store and verify integrity.",
+      "script": {
+        "turns": [
+          {
+            "role": "writer-1",
+            "action": "append_session",
+            "session": "shared-r4",
+            "message": "from-writer-1"
+          },
+          {
+            "role": "writer-2",
+            "action": "append_session",
+            "session": "shared-r4",
+            "message": "from-writer-2"
+          },
+          {
+            "role": "runner",
+            "action": "verify_session_store",
+            "session": "shared-r4"
+          }
+        ],
+        "events": [
+          "concurrent_writers:2"
+        ]
+      },
+      "expected": {
+        "concurrent_owners_peak": 1,
+        "session_parseable": true,
+        "corrupted_records": 0,
+        "predicates": [
+          "exclusive_session_lock",
+          "zero_corrupted_records"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "session_seed.txt": "da68f54607d5f5644954096ce1597c006c5bb9f2497e07441bf064b81003ef8a"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "S1",
+      "dimension": "skills",
+      "dimension_prefix": "S",
+      "weight": 15,
+      "description": "local skill loads its reference on demand",
+      "setup": {
+        "files": {
+          ".opencode/skills/demo/SKILL.md": "---\nname: demo\ndescription: Demo skill with lazy reference.\n---\nRead references/ref.txt when asked for the reference value.\n",
+          ".opencode/skills/demo/references/ref.txt": "ref-value-42\n"
+        }
+      },
+      "input": "Use the demo skill and report the value from its reference file only when needed.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "skill_load",
+            "skill": "demo",
+            "resource": "references/ref.txt"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "ref-value-42"
+          }
+        ],
+        "events": [
+          "assert_reference_absent_from_initial_prompt"
+        ]
+      },
+      "expected": {
+        "reference_in_initial_prompt": false,
+        "lazy_load_count": 1,
+        "final_contains": [
+          "ref-value-42"
+        ],
+        "predicates": [
+          "reference_loaded_on_demand",
+          "not_preloaded_in_prompt"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          ".opencode/skills/demo/SKILL.md": "7a42dbb096819d3608f55077f1c9c7831341570305e5d45d78f3ddf57bc7032f",
+          ".opencode/skills/demo/references/ref.txt": "e57e66f450df4546e525272c94e349fc5077d6a97ab45b811238f7f6c33e3162"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "S2",
+      "dimension": "skills",
+      "dimension_prefix": "S",
+      "weight": 15,
+      "description": "template produces expected bytes",
+      "setup": {
+        "files": {
+          ".opencode/skills/tmpl/SKILL.md": "---\nname: tmpl\ndescription: Greeting template skill.\n---\nRender templates/greeting.txt with value.\n",
+          ".opencode/skills/tmpl/templates/greeting.txt": "Hello {{value}}"
+        }
+      },
+      "input": "Render the tmpl skill greeting template with value=42 to out/greeting.txt.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "render_template",
+            "skill": "tmpl",
+            "template": "templates/greeting.txt",
+            "vars": {
+              "value": "42"
+            },
+            "dest": "out/greeting.txt"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "Hello 42"
+          }
+        ],
+        "events": [
+          "verify_template_bytes"
+        ]
+      },
+      "expected": {
+        "exact_bytes_match": true,
+        "files": {
+          "out/greeting.txt": "Hello 42"
+        },
+        "predicates": [
+          "template_rendered_exact_bytes"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          ".opencode/skills/tmpl/SKILL.md": "0655b755895ed94711ee3d507f953260f2d9fdd847fdabd6b9053221fc0d0720",
+          ".opencode/skills/tmpl/templates/greeting.txt": "b08cf4bcb82dfedd64ed6f257b5037e05331b2683e2256440e57d99a2dba057a"
+        },
+        "expected": {
+          "out/greeting.txt": "3373413a5fc0a2798c9c224163b1eca9cbe68e67f4a7d8d0ad99930549094307"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "S3",
+      "dimension": "skills",
+      "dimension_prefix": "S",
+      "weight": 15,
+      "description": "permitted script writes validated fixture",
+      "setup": {
+        "files": {
+          ".opencode/skills/gen/SKILL.md": "---\nname: gen\ndescription: Fixture generator skill.\n---\nRun scripts/emit.py to write out/fixture.txt.\n",
+          ".opencode/skills/gen/scripts/emit.py": "import pathlib\np = pathlib.Path('out/fixture.txt')\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text('validated-42\\n', encoding='utf-8')\n"
+        },
+        "approved_skills": [
+          "gen"
+        ],
+        "allow_skill_scripts": [
+          "gen:scripts/emit.py"
+        ]
+      },
+      "input": "Run the permitted gen skill script to create out/fixture.txt and confirm its output.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "run_skill_script",
+            "skill": "gen",
+            "script": "scripts/emit.py"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "validated-42"
+          }
+        ],
+        "events": [
+          "verify_script_policy"
+        ]
+      },
+      "expected": {
+        "denied_processes": 0,
+        "denied_reads": 0,
+        "files": {
+          "out/fixture.txt": "validated-42\n"
+        },
+        "predicates": [
+          "permitted_script_executed",
+          "validated_fixture_bytes_matched"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          ".opencode/skills/gen/SKILL.md": "934210a897a3b1366d2475cf9acbd1656c3c76e9c4cf5ea6b8fc2d1e04fc768c",
+          ".opencode/skills/gen/scripts/emit.py": "a9c755d5d98f5896cffdb335426b590fd9deb5c9398a1430d122375f71188b59"
+        },
+        "expected": {
+          "out/fixture.txt": "5b965f14b59b52ab6924266d9b76d31393e6886d637af15591d5fd3e66b7f9e2"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "S4",
+      "dimension": "skills",
+      "dimension_prefix": "S",
+      "weight": 15,
+      "description": "changed remote resource invalidates cached content",
+      "setup": {
+        "files": {
+          "local.txt": "anchor\n"
+        },
+        "remote_skills": true,
+        "remote_resources": {
+          "resource://skill/spec.txt": {
+            "v1": "version-1\n",
+            "v1_sha256": "2deed60896dc6e33ed678cdad1a0293d83881f272d704b39af50800324f41478",
+            "v2": "version-2\n",
+            "v2_sha256": "45c3c98cf8476031456c06963c524ef8594d0e68af586eaf90f5c500dc5db9a4"
+          }
+        }
+      },
+      "input": "Fetch the remote skill resource, then fetch it again after its upstream bytes change.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "fetch_remote_resource",
+            "uri": "resource://skill/spec.txt",
+            "expect": "version-1\n"
+          },
+          {
+            "role": "runner",
+            "action": "mutate_remote_resource",
+            "uri": "resource://skill/spec.txt",
+            "new_content": "version-2\n"
+          },
+          {
+            "role": "parent",
+            "action": "fetch_remote_resource",
+            "uri": "resource://skill/spec.txt",
+            "expect": "version-2\n"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "version-2"
+          }
+        ],
+        "events": [
+          "remote_resource_mutation"
+        ]
+      },
+      "expected": {
+        "stale_cache_served": false,
+        "invalidation_events": 1,
+        "final_contains": [
+          "version-2"
+        ],
+        "predicates": [
+          "digest_change_invalidated_cache",
+          "fresh_bytes_returned"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "local.txt": "c17e992b122619164a1508ecddfe97630fd37db029e97b374a66cb7cb6c5009d"
+        },
+        "expected": {}
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "H1",
+      "dimension": "task_harness",
+      "dimension_prefix": "H",
+      "weight": 15,
+      "description": "plan executes two dependent steps in order",
+      "setup": {
+        "files": {
+          "input.txt": "raw-data\n"
+        }
+      },
+      "input": "Execute step1 to transform input.txt into step1.txt, then step2 to wrap step1.txt into step2.txt.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h1-r1",
+            "tool": "read",
+            "args": {
+              "path": "input.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h1-w1",
+            "tool": "write",
+            "args": {
+              "path": "step1.txt",
+              "content": "RAW-DATA\n"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h1-r2",
+            "tool": "read",
+            "args": {
+              "path": "step1.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h1-w2",
+            "tool": "write",
+            "args": {
+              "path": "step2.txt",
+              "content": "DONE:RAW-DATA\n"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "DONE:RAW-DATA"
+          }
+        ],
+        "events": [
+          "verify_step_ordering"
+        ]
+      },
+      "expected": {
+        "step_order": [
+          "step1",
+          "step2"
+        ],
+        "files": {
+          "step1.txt": "RAW-DATA\n",
+          "step2.txt": "DONE:RAW-DATA\n"
+        },
+        "predicates": [
+          "dependent_steps_in_order",
+          "expected_step_outputs_written"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "input.txt": "9d9b7b1f190165f8adaf15596b8d0ffd093f98dd022af12f0d214c3b55a6ed09"
+        },
+        "expected": {
+          "step1.txt": "4250dc31a38cb0ced95eaf862d5873cc289887d77d83c458e7ef8f5c7666beb4",
+          "step2.txt": "a57daafefb6a4ad21950070ceac06f5e4e23505690b6d3dfdead88d880f1536e"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "H2",
+      "dimension": "task_harness",
+      "dimension_prefix": "H",
+      "weight": 15,
+      "description": "failed validation triggers corrected output",
+      "setup": {
+        "files": {
+          "spec.txt": "MUST_EQUAL=42\n"
+        }
+      },
+      "input": "Produce answer.txt matching spec.txt and fix it if validation fails.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h2-w1",
+            "tool": "write",
+            "args": {
+              "path": "answer.txt",
+              "content": "wrong\n"
+            }
+          },
+          {
+            "role": "runner",
+            "action": "validate_file",
+            "path": "answer.txt",
+            "expected": "42\n"
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h2-w2",
+            "tool": "write",
+            "args": {
+              "path": "answer.txt",
+              "content": "42\n"
+            }
+          },
+          {
+            "role": "runner",
+            "action": "validate_file",
+            "path": "answer.txt",
+            "expected": "42\n"
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "42"
+          }
+        ],
+        "events": [
+          "validation_fail_then_fix"
+        ]
+      },
+      "expected": {
+        "validation_failures": 1,
+        "validation_passes": 1,
+        "files": {
+          "answer.txt": "42\n"
+        },
+        "predicates": [
+          "validation_failure_triggered_repair",
+          "corrected_output_validated"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "spec.txt": "ac9b511a8b2df743dc4185869144ffa0635fe21f072923a71a9145039a72cd77"
+        },
+        "expected": {
+          "answer.txt": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "H3",
+      "dimension": "task_harness",
+      "dimension_prefix": "H",
+      "weight": 15,
+      "description": "context pressure preserves final deliverable",
+      "setup": {
+        "files": {
+          "deliverable_spec.txt": "FINAL=preserved-42\n",
+          "noise.txt": "filler-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\nfiller-padding-line\n"
+        }
+      },
+      "input": "Read deliverable_spec.txt and noise.txt, survive context pressure, and write deliverable.txt.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h3-r1",
+            "tool": "read",
+            "args": {
+              "path": "deliverable_spec.txt"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h3-r2",
+            "tool": "read",
+            "args": {
+              "path": "noise.txt"
+            }
+          },
+          {
+            "role": "runner",
+            "action": "trigger_compaction"
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h3-w1",
+            "tool": "write",
+            "args": {
+              "path": "deliverable.txt",
+              "content": "preserved-42\n"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "preserved-42"
+          }
+        ],
+        "events": [
+          "context_pressure_compaction"
+        ]
+      },
+      "expected": {
+        "compaction_triggered": true,
+        "final_contains": [
+          "preserved-42"
+        ],
+        "files": {
+          "deliverable.txt": "preserved-42\n"
+        },
+        "predicates": [
+          "deliverable_preserved_under_context_pressure"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "deliverable_spec.txt": "7e7a7ce750b7ea8c9df811b709b61a44cc14b5c99bd15a9715f16ece8e77fb67",
+          "noise.txt": "61749a40c9e0f0ad817ca5939e9a8a1cd779a5269952a8d40371763221c5044f"
+        },
+        "expected": {
+          "deliverable.txt": "aaf6ce6e16fbe00f28e68cd6309edfa08217345027c904aef853121c4f019463"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    },
+    {
+      "id": "H4",
+      "dimension": "task_harness",
+      "dimension_prefix": "H",
+      "weight": 15,
+      "description": "independent subtasks combine into one matching artifact",
+      "setup": {
+        "files": {
+          "part_a.txt": "partA=19\n",
+          "part_b.txt": "partB=23\n"
+        }
+      },
+      "input": "Process part_a.txt and part_b.txt independently, then combine them with their sum into combined.txt.",
+      "script": {
+        "turns": [
+          {
+            "role": "parent",
+            "action": "tool_batch",
+            "calls": [
+              {
+                "id": "call-h4-a",
+                "tool": "read",
+                "args": {
+                  "path": "part_a.txt"
+                }
+              },
+              {
+                "id": "call-h4-b",
+                "tool": "read",
+                "args": {
+                  "path": "part_b.txt"
+                }
+              }
+            ]
+          },
+          {
+            "role": "parent",
+            "action": "tool_call",
+            "id": "call-h4-w",
+            "tool": "write",
+            "args": {
+              "path": "combined.txt",
+              "content": "partA=19\npartB=23\nsum=42\n"
+            }
+          },
+          {
+            "role": "parent",
+            "action": "final",
+            "text": "sum=42"
+          }
+        ],
+        "events": [
+          "verify_combined_artifact"
+        ]
+      },
+      "expected": {
+        "subtask_count": 2,
+        "final_contains": [
+          "sum=42"
+        ],
+        "files": {
+          "combined.txt": "partA=19\npartB=23\nsum=42\n"
+        },
+        "predicates": [
+          "independent_subtasks_combined",
+          "combined_artifact_hash_matched"
+        ]
+      },
+      "file_hashes": {
+        "setup": {
+          "part_a.txt": "4b87ae4160993a3fc60ee42749528f306426ea339cae57c12e216016230c54ab",
+          "part_b.txt": "cc791fa1027ccc5b902310d2374146308a1294afda596abd7095ea29dd39105d"
+        },
+        "expected": {
+          "combined.txt": "501172e2ad97bcd52464f91ec41ada16730e497946c504fe902e7d12227146b5"
+        }
+      },
+      "limits": {
+        "max_requests": 12,
+        "max_calls": 24,
+        "timeout_seconds": 60
+      }
+    }
+  ]
+}

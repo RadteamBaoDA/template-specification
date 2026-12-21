@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adaptive::activity::AdaptiveActivity;
+pub use crate::adaptive::metrics::{SharedBudget, reserve};
 use crate::agent::cache_stats::{CacheStatsSummary, compute_cache_stats};
 use crate::agent::events::EventStream;
 use crate::agent::hooks::{HookEvent, Hooks, MAX_STOP_CONTINUATIONS};
@@ -21,6 +22,7 @@ use crate::agent::interactions::{
     InteractionBroker, PermissionDecision, PermissionMode, PermissionStateSnapshot,
     build_permission_request,
 };
+use crate::agent::jobs::{JobCompletion, JobManager, JobRecord, JobState};
 use crate::agent::prompt::{
     BuildSystemPromptOptions, PromptTemplate, SystemPromptModel, build_system_prompt,
     build_system_prompt_state, collect_env_extra, expand_prompt_template,
@@ -47,10 +49,11 @@ use crate::mcp_client::{
 };
 use crate::provider::{ModelProvider, ModelSpec, ProviderRequest, is_context_overflow};
 use crate::session::{
-    CompactionResult, ContextBreakdown, ContextCategoryBreakdown, ContextItemDetail, SessionHeader,
-    apply_compaction_summary, compact_messages, estimate_context_tokens, estimate_json_tokens,
-    estimate_text_tokens, format_messages_for_summarizer, load_session, save_session,
-    select_compaction_split,
+    CompactionResult, ContextBreakdown, ContextCategoryBreakdown, ContextItemDetail, InboxJournal,
+    Recovery, SessionHeader, SessionJournal, SessionLock, ToolJournalEntry, ToolJournalKey,
+    apply_compaction_summary, canonical_args_sha256, compact_messages, estimate_context_tokens,
+    estimate_json_tokens, estimate_text_tokens, format_messages_for_summarizer, load_session,
+    save_session_with_jobs, select_compaction_split,
 };
 use crate::tools::ask_user;
 use crate::tools::path::{WorkspaceRoot, clean_path};
@@ -60,6 +63,45 @@ use crate::tools::truncate::{Keep, spill_dir, truncate_output};
 use crate::tools::{DelegateAgentInput, ToolOrigin, ToolRegistry};
 
 static SHELL_OUT_SERIAL: AtomicU64 = AtomicU64::new(0);
+static SESSION_ID_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+fn session_id_for_config(session_path: Option<&Path>) -> String {
+    session_path
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            format!(
+                "session-{}-{}",
+                std::process::id(),
+                SESSION_ID_SERIAL.fetch_add(1, Ordering::Relaxed)
+            )
+        })
+}
+
+fn validate_background_agents_config(config: &HarnessConfig) -> Result<(), String> {
+    if !config.background_agents {
+        return Ok(());
+    }
+    if config.achl.is_some() {
+        return Err("background agents are forbidden in ACHL mode".into());
+    }
+    if config.trust_override == Some(false) {
+        return Err("background agents cannot be used with --untrusted".into());
+    }
+    if config.default_project_trust == DefaultProjectTrust::Never {
+        return Err("background agents cannot be used when project trust is never".into());
+    }
+    if config.read_only {
+        return Err("background agents cannot be used in read-only mode".into());
+    }
+    if config.lock_permissions {
+        return Err("background agents cannot be used with lock_permissions".into());
+    }
+    if !config.command_wrapper.is_empty() {
+        return Err("background agents cannot be used with command_wrapper".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,7 +147,10 @@ pub struct HarnessConfig {
     pub custom_agent_paths: Vec<PathBuf>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub auto_discover_mcp: bool,
+    pub trusted_skill_servers: Vec<String>,
     pub deferred_tools: Vec<String>,
+    /// Opt-in flag enabling resumable background `delegate_agent` children (`--background-agents`).
+    pub background_agents: bool,
     pub session_path: Option<PathBuf>,
     pub max_turns: Option<usize>,
     pub steering_mode: QueueMode,
@@ -180,7 +225,9 @@ impl Default for HarnessConfig {
             custom_agent_paths: Vec::new(),
             mcp_servers: Vec::new(),
             auto_discover_mcp: true,
+            trusted_skill_servers: Vec::new(),
             deferred_tools: Vec::new(),
+            background_agents: false,
             session_path: None,
             max_turns: Some(DEFAULT_MAX_TURNS),
             steering_mode: QueueMode::OneAtATime,
@@ -490,10 +537,21 @@ pub struct Harness {
     max_turns_reached: bool,
     /// Shared immutable ACHL budget across primary + repair prompts (`None` in normal mode).
     achl_budget: Option<AchlRunBudget>,
+    /// Shared integer-microdollar ledger attached across parent, subagents, adaptive calls, and retries.
+    shared_budget: SharedBudget,
+    /// Durable tool intent/result journal loaded from and persisted with the session.
+    session_journal: SessionJournal,
+    /// Durable inbound command inbox loaded from and persisted with the session.
+    session_inbox: InboxJournal,
+    /// Stable session identifier used for job ownership and durable journaling.
+    session_id: String,
+    /// Session-scoped resumable background child job manager.
+    jobs: JobManager,
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        self.jobs.cancel_all_now();
         let _ = std::fs::remove_dir_all(&self.shell_output_dir);
     }
 }
@@ -521,6 +579,7 @@ impl Harness {
             config.agent_dir = None;
             config.permission_mode = PermissionMode::Ask;
         }
+        validate_background_agents_config(&config)?;
         let base_workspace = WorkspaceRoot::new(&config.cwd, !config.allow_outside_cwd)?;
 
         let (project_trust, trust_diags) = if config.achl.is_some() {
@@ -843,6 +902,16 @@ impl Harness {
             )
             .with_max_prompts(max_prompts)
         });
+        let shared_budget = match config
+            .adaptive
+            .as_ref()
+            .and_then(|cfg| cfg.options.task_limit)
+        {
+            Some(cap_usd) => SharedBudget::new_capped(SharedBudget::usd_to_micros(cap_usd)?),
+            None => SharedBudget::new_uncapped(),
+        };
+        let session_id = session_id_for_config(config.session_path.as_deref());
+        let jobs = JobManager::new(session_id.clone());
         let mut h = Self {
             config,
             workspace,
@@ -877,6 +946,11 @@ impl Harness {
             compaction_indices: BTreeSet::new(),
             max_turns_reached: false,
             achl_budget,
+            shared_budget,
+            session_journal: SessionJournal::default(),
+            session_inbox: InboxJournal::default(),
+            session_id,
+            jobs,
         };
         if let Some(ref session_file) = h.config.session_path.clone()
             && session_file.is_file()
@@ -889,6 +963,45 @@ impl Harness {
     /// True when the last run stopped because `max_turns` cut it short (D-22).
     pub fn max_turns_reached(&self) -> bool {
         self.max_turns_reached
+    }
+
+    /// Shared integer-microdollar budget ledger for this harness run.
+    pub fn shared_budget(&self) -> &SharedBudget {
+        &self.shared_budget
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn background_job_records(&self) -> Vec<JobRecord> {
+        self.jobs.snapshot()
+    }
+
+    pub fn active_background_job_count(&self) -> usize {
+        self.jobs.active_count()
+    }
+
+    /// Delivers completed background job notifications once into the durable inbox.
+    pub fn deliver_job_completions(&mut self) -> Result<Vec<JobCompletion>, String> {
+        let delivered = self.jobs.deliver_completed_into(&mut self.session_inbox);
+        if !delivered.is_empty() && self.config.session_path.is_some() {
+            let _ = self.save_session(None)?;
+        }
+        Ok(delivered)
+    }
+
+    /// Awaits all currently running background jobs and delivers their completions once.
+    pub async fn await_background_jobs(&mut self) -> Vec<JobRecord> {
+        self.jobs.await_all_handles().await;
+        let _ = self.deliver_job_completions();
+        self.jobs.snapshot()
+    }
+
+    /// Cancels all active background jobs and awaits teardown so `active_background_job_count() == 0`.
+    pub async fn cancel_and_await_background_jobs(&mut self) {
+        self.jobs.cancel_and_await_all().await;
+        let _ = self.deliver_job_completions();
     }
 
     pub fn config(&self) -> &HarnessConfig {
@@ -1328,8 +1441,52 @@ impl Harness {
             .or_else(|| self.config.session_path.clone())
             .ok_or_else(|| "No session path configured".to_owned())?;
         let header = self.session_header();
-        save_session(&target, &header, &self.messages, &self.plan())?;
+        save_session_with_jobs(
+            &target,
+            &header,
+            &self.messages,
+            &self.plan(),
+            &self.session_journal,
+            &self.session_inbox,
+            &self.jobs.snapshot(),
+        )?;
         Ok(target)
+    }
+
+    pub fn session_journal(&self) -> &SessionJournal {
+        &self.session_journal
+    }
+
+    pub fn session_inbox(&self) -> &InboxJournal {
+        &self.session_inbox
+    }
+
+    pub fn pending_reconciliations(&self) -> Vec<&ToolJournalEntry> {
+        self.session_journal.uncertain_intents()
+    }
+
+    pub fn record_inbox_command(
+        &mut self,
+        id: &str,
+        payload: Option<Value>,
+    ) -> Result<bool, String> {
+        let inserted = self.session_inbox.record_inbound(id, payload);
+        if inserted && self.config.session_path.is_some() {
+            let _ = self.save_session(None)?;
+        }
+        Ok(inserted)
+    }
+
+    pub fn ack_inbox_command(&mut self, id: &str) -> Result<bool, String> {
+        let changed = self.session_inbox.mark_acked(id);
+        if changed && self.config.session_path.is_some() {
+            let _ = self.save_session(None)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn unacked_inbox_ids(&self) -> Vec<String> {
+        self.session_inbox.unacked_ids()
     }
 
     /// Directory RPC session names resolve under: `dirname(--session)`, else
@@ -1395,6 +1552,9 @@ impl Harness {
         self.messages = vec![self.baseline_system.clone()];
         self.messages.extend(non_sys);
         self.registry.set_plan_state(loaded.plan);
+        self.session_journal = loaded.journal;
+        self.session_inbox = loaded.inbox;
+        self.jobs.restore_from_session(loaded.jobs);
         Ok(())
     }
 
@@ -1641,7 +1801,7 @@ impl Harness {
         }))
     }
 
-    pub async fn prompt<P: ModelProvider>(
+    pub async fn prompt<P: ModelProvider + 'static>(
         &mut self,
         input: &str,
         provider: &mut P,
@@ -1838,7 +1998,7 @@ impl Harness {
         }
     }
 
-    pub async fn continue_run<P: ModelProvider>(
+    pub async fn continue_run<P: ModelProvider + 'static>(
         &mut self,
         provider: &mut P,
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -1876,7 +2036,7 @@ impl Harness {
             .await
     }
 
-    async fn run_with_loop<P: ModelProvider>(
+    async fn run_with_loop<P: ModelProvider + 'static>(
         &mut self,
         entry: LoopEntry,
         provider: &mut P,
@@ -1885,6 +2045,20 @@ impl Harness {
     ) -> Result<Vec<Message>, String> {
         let started_at = Instant::now();
         let mut activity = AdaptiveActivity::default();
+        self.shared_budget = match self
+            .config
+            .adaptive
+            .as_ref()
+            .and_then(|cfg| cfg.options.task_limit)
+        {
+            Some(cap_usd) => {
+                let cap_micros = SharedBudget::usd_to_micros(cap_usd)
+                    .map_err(|e| format!("incomplete: {e}"))?;
+                SharedBudget::new_capped(cap_micros)
+            }
+            None => SharedBudget::new_uncapped(),
+        };
+        let shared_budget = self.shared_budget.clone();
         let adaptive = if let Some(cfg) = &self.config.adaptive {
             cfg.options.validate()?;
             activity
@@ -1924,6 +2098,7 @@ impl Harness {
                     lesson: false,
                 });
             }
+            let hooked = install_capped_hook(provider, &shared_budget, "analysis");
             let mut aux = crate::adaptive::semantic::Auxiliary {
                 options: &cfg.options,
                 provider,
@@ -1940,6 +2115,9 @@ impl Harness {
                     &mut activity.semantic,
                 )
                 .await;
+            if hooked {
+                aux.provider.set_attempt_reserve_hook(None);
+            }
             if cfg.options.force_llm && !activity.semantic.analysis_accepted {
                 return Err(format!(
                     "incomplete: {}",
@@ -2026,6 +2204,13 @@ impl Harness {
             .then(|| self.effective_auto_compact_at());
         let keep_recent_tokens = self.compaction_keep_recent_tokens();
         let checkpoint_header = self.session_header();
+        let _session_lock = match self.config.session_path.as_deref() {
+            Some(path) => Some(SessionLock::acquire(path)?),
+            None => None,
+        };
+        let session_id = self.session_id.clone();
+        self.jobs.set_owner_session_id(session_id.clone());
+        let _ = self.jobs.deliver_completed_into(&mut self.session_inbox);
         let mut host = HarnessLoopHost {
             adaptive: adaptive.as_ref(),
             activity,
@@ -2042,6 +2227,7 @@ impl Harness {
             declarations,
             provider,
             events_tx,
+            root_cancel: cancel.clone(),
             cancel: run_cancel,
             started_at,
             queues: self.queues.clone(),
@@ -2070,6 +2256,12 @@ impl Harness {
             base_messages: &self.messages,
             achl_budget: self.achl_budget.as_mut(),
             achl_terminate_triggered: false,
+            shared_budget,
+            active_attempt_id: None,
+            session_id,
+            session_journal: &mut self.session_journal,
+            session_inbox: &mut self.session_inbox,
+            jobs: self.jobs.clone(),
         };
 
         if let Some(plan) = &adaptive {
@@ -2094,6 +2286,9 @@ impl Harness {
             LoopEntry::Prompt(prompts) => run_agent_loop(&mut host, context, prompts).await,
             LoopEntry::Continue => run_agent_loop_continue(&mut host, context).await,
         };
+        if let Some(id) = host.active_attempt_id.take() {
+            host.shared_budget.retain_uncertain(&id);
+        }
         if adaptive.is_some() {
             let outcome = match &result {
                 _ if host.cancel.is_cancelled() => "cancelled",
@@ -2123,13 +2318,19 @@ impl Harness {
         if let Some(task) = deadline_task {
             task.abort();
         }
+        let was_cancelled = cancel.is_cancelled() || host.cancel.is_cancelled();
         let messages_out = std::mem::take(&mut host.messages_out);
         let compacted_mid_run = host.compacted_mid_run;
         self.max_turns_reached = host.max_turns_hit;
+        sse_cancel.cancel();
+        drop(host);
         if adaptive.is_some() && self.mcp_manager.is_some() {
             self.registry.sync_mcp_tools();
         }
-        sse_cancel.cancel();
+        if was_cancelled {
+            self.jobs.cancel_and_await_all().await;
+        }
+        let _ = self.jobs.deliver_completed_into(&mut self.session_inbox);
         self.drain_hook_warnings();
         self.is_streaming = false;
         self.pending_tool_calls.clear();
@@ -2170,7 +2371,7 @@ enum LoopEntry {
     Continue,
 }
 
-struct HarnessLoopHost<'a, P: ModelProvider> {
+struct HarnessLoopHost<'a, P: ModelProvider + 'static> {
     adaptive: Option<&'a crate::adaptive::Plan>,
     activity: AdaptiveActivity,
     repair_pending: Option<String>,
@@ -2187,6 +2388,7 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     declarations: Vec<Value>,
     provider: &'a mut P,
     events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    root_cancel: CancellationToken,
     cancel: CancellationToken,
     started_at: Instant,
     queues: QueueHandle,
@@ -2217,9 +2419,15 @@ struct HarnessLoopHost<'a, P: ModelProvider> {
     base_messages: &'a [Message],
     achl_budget: Option<&'a mut AchlRunBudget>,
     achl_terminate_triggered: bool,
+    shared_budget: SharedBudget,
+    active_attempt_id: Option<String>,
+    session_id: String,
+    session_journal: &'a mut SessionJournal,
+    session_inbox: &'a mut InboxJournal,
+    jobs: JobManager,
 }
 
-impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
+impl<P: ModelProvider + 'static> Tools for HarnessLoopHost<'_, P> {
     fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
         let mut progress = None;
         match &event {
@@ -2267,6 +2475,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                         *self.error_message = Some(err.to_owned());
                     }
                     let mut saw_usage = false;
+                    let attempt_id = self.active_attempt_id.take();
                     if let Some(raw_usage) = metadata.get("usage")
                         && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
                     {
@@ -2279,12 +2488,22 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                         if self.adaptive.is_some() {
                             self.activity.semantic.charge(Some(&parsed), true)
                         }
+                        if let Some(ref id) = attempt_id {
+                            settle_usage_for_attempt(
+                                &self.shared_budget,
+                                id,
+                                &parsed,
+                                saw_usage,
+                            );
+                        }
                         let total_prompt = parsed.input + parsed.cache_read + parsed.cache_write;
                         if total_prompt > 0 {
                             *self.last_reported_input_tokens = Some(total_prompt);
                             let delta_msgs = estimate_context_tokens(&self.messages_out);
                             *self.last_estimated_at_report = self.baseline_raw_tokens + delta_msgs;
                         }
+                    } else if let Some(ref id) = attempt_id {
+                        self.shared_budget.retain_uncertain(id);
                     }
                     if let Some(plan) = self.adaptive {
                         if !saw_usage {
@@ -2300,9 +2519,18 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     }
                 }
                 if let Some((path, header)) = &self.checkpoint {
+                    let _ = self.jobs.deliver_completed_into(self.session_inbox);
                     let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
                     let all = [self.base_messages, out].concat();
-                    let _ = save_session(path, header, &all, &self.registry.plan_snapshot());
+                    let _ = save_session_with_jobs(
+                        path,
+                        header,
+                        &all,
+                        &self.registry.plan_snapshot(),
+                        self.session_journal,
+                        self.session_inbox,
+                        &self.jobs.snapshot(),
+                    );
                 }
             }
             AgentEvent::AgentEnd { messages } => {
@@ -2346,6 +2574,14 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         }) || self.registry.tool_is_sequential(name)
     }
 
+    fn is_tool_parallel_safe(&self, name: &str) -> bool {
+        let hook_counts = self.hooks.counts();
+        if hook_counts.contains_key("PreToolUse") || hook_counts.contains_key("PostToolUse") {
+            return false;
+        }
+        !self.is_tool_sequential(name) && self.registry.is_tool_read_only(name)
+    }
+
     fn canonical_tool_name(&self, name: &str) -> Option<String> {
         self.registry.canonical_name(name)
     }
@@ -2354,12 +2590,16 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
         &mut self,
         prepared: Vec<(ToolCall, Fields)>,
     ) -> Result<Vec<(ToolCall, Fields, Result<AgentToolResult, String>, u64)>, String> {
+        let limit = self.max_parallel_tools().max(1);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
         let futs = prepared.into_iter().map(|(call, args)| {
             let registry = self.registry.clone();
             let cancel = self.cancel.clone();
             let events_tx = self.events_tx.clone();
+            let semaphore = semaphore.clone();
             let started = Instant::now();
             async move {
+                let _permit = semaphore.acquire_owned().await.ok();
                 let res = if call.name == "delegate_agent" {
                     Err("delegate_agent must run sequentially".to_owned())
                 } else {
@@ -2566,8 +2806,21 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             let own_output = args
                 .get("path")
                 .and_then(Value::as_str)
-                .is_some_and(|path| self.activity.written.contains_key(path));
-            if plan.observes_sources()
+                .is_some_and(|path| {
+                    self.activity.written.contains_key(path)
+                        || self.activity.review.is_generated_artifact(path)
+                });
+            if unmodified
+                && own_output
+                && crate::verification::evidence::source_tool(&tool_call.name)
+            {
+                self.activity.review.observe_artifact_extraction(
+                    self.registry.workspace(),
+                    &tool_call.name,
+                    args,
+                    result,
+                );
+            } else if plan.observes_sources()
                 && unmodified
                 && !own_output
                 && (crate::verification::evidence::source_tool(&tool_call.name)
@@ -2589,15 +2842,24 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                     .failures
                     .insert(AdaptiveActivity::key(&tool_call.name, args));
                 self.emit(plan.progress("change_strategy"))?;
-            } else if tool_call.name == "write"
-                && let (Some(path), Some(text)) = (
-                    args.get("path").and_then(Value::as_str),
-                    args.get("content").and_then(Value::as_str),
+            } else if unmodified
+                && matches!(
+                    tool_call.name.as_str(),
+                    "write"
+                        | "xlsx_write"
+                        | "docx_write"
+                        | "skill_run_script"
+                        | "skill_validate_output"
                 )
             {
-                self.activity
-                    .written
-                    .insert(path.into(), crate::achl::sha256_hex(text.as_bytes()));
+                if let Some((path, sha256)) = self.activity.review.record_artifact(
+                    self.registry.workspace(),
+                    &tool_call.name,
+                    args,
+                    result,
+                ) {
+                    self.activity.written.insert(path, sha256);
+                }
             }
         }
         Ok(patch)
@@ -2623,20 +2885,22 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
             else {
                 return Err(format!("Custom agent {:?} not found", input.agent));
             };
-            return run_delegated_subagent(
-                &agent,
-                &input.task,
-                self.config,
-                self.shell_env,
-                &self.hooks,
-                self.registry,
-                self.mcp_manager,
-                &self.interactions,
-                self.provider,
-                &self.cancel,
-                self.usage,
-            )
-            .await;
+            let res = Box::pin(self.execute_delegate_agent(&agent, &input)).await;
+            let _ = self.jobs.deliver_completed_into(self.session_inbox);
+            if let Some((path, header)) = &self.checkpoint {
+                let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
+                let all = [self.base_messages, out].concat();
+                let _ = save_session_with_jobs(
+                    path,
+                    header,
+                    &all,
+                    &self.registry.plan_snapshot(),
+                    self.session_journal,
+                    self.session_inbox,
+                    &self.jobs.snapshot(),
+                );
+            }
+            return res;
         }
 
         if self.adaptive.is_some_and(|plan| plan.observes_sources()) {
@@ -2644,6 +2908,64 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 .review
                 .begin(self.registry.workspace(), &tool_call.name, args);
         }
+        let journal_key = if self.checkpoint.is_some() {
+            let key = ToolJournalKey {
+                session_id: self.session_id.clone(),
+                turn_id: format!("turn-{}", *self.turns),
+                call_id: tool_call.id.clone(),
+                args_sha256: canonical_args_sha256(&Value::Object(args.clone())),
+            };
+            match self.session_journal.record_intent(&key, &tool_call.name)? {
+                Recovery::Dispatch => {
+                    if let Some((path, header)) = &self.checkpoint {
+                        let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
+                        let all = [self.base_messages, out].concat();
+                        save_session_with_jobs(
+                            path,
+                            header,
+                            &all,
+                            &self.registry.plan_snapshot(),
+                            self.session_journal,
+                            self.session_inbox,
+                            &self.jobs.snapshot(),
+                        )?;
+                    }
+                }
+                Recovery::Reuse => {
+                    let (_, entry) = self.session_journal.recovery_for(
+                        &key.session_id,
+                        &key.turn_id,
+                        &key.call_id,
+                        &key.args_sha256,
+                    )?;
+                    if let Some(entry) = entry {
+                        if entry.is_error {
+                            let msg = entry
+                                .result
+                                .as_ref()
+                                .and_then(Value::as_str)
+                                .unwrap_or("recorded tool error")
+                                .to_owned();
+                            return Err(msg);
+                        }
+                        if let Some(ref val) = entry.result
+                            && let Ok(reused) = serde_json::from_value::<AgentToolResult>(val.clone())
+                        {
+                            return Ok(reused);
+                        }
+                    }
+                }
+                Recovery::Reconcile => {
+                    return Err(format!(
+                        "reconcile_required: tool call '{}' (id {}) has uncertain prior intent; refusing automatic redispatch",
+                        tool_call.name, tool_call.id
+                    ));
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
         let registry = self.registry.clone();
         let cancel = self.cancel.clone();
         let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
@@ -2665,6 +2987,27 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 }
             }
         };
+        if let Some(ref key) = journal_key {
+            let (val, is_err) = match &res {
+                Ok(ok_res) => (serde_json::to_value(ok_res).ok(), false),
+                Err(err) => (Some(Value::String(err.clone())), true),
+            };
+            self.session_journal
+                .record_result(key, &tool_call.name, val, is_err)?;
+            if let Some((path, header)) = &self.checkpoint {
+                let out = &self.messages_out[..complete_prefix_len(&self.messages_out)];
+                let all = [self.base_messages, out].concat();
+                save_session_with_jobs(
+                    path,
+                    header,
+                    &all,
+                    &self.registry.plan_snapshot(),
+                    self.session_journal,
+                    self.session_inbox,
+                    &self.jobs.snapshot(),
+                )?;
+            }
+        }
         let visual_review =
             tool_call.name == "skill_validate_output" && args.contains_key("visionPage");
         if visual_review
@@ -2678,6 +3021,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 .filter(|p| p.options.vision.is_some())
                 .ok_or("Vision requires --adaptive and --vision-model")?;
             let raw = res?;
+            let hooked = install_capped_hook(self.provider, &self.shared_budget, "vision");
             let mut aux = crate::adaptive::semantic::Auxiliary {
                 options: &plan.options,
                 provider: self.provider,
@@ -2686,7 +3030,7 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 usage: self.usage,
                 cancel: &self.cancel,
             };
-            return crate::documents::vision::extract(
+            let extracted = crate::documents::vision::extract(
                 &tool_call.name,
                 &raw,
                 &mut aux,
@@ -2697,6 +3041,10 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
                 self.activity.semantic.code(code);
                 code.to_owned()
             });
+            if hooked {
+                self.provider.set_attempt_reserve_hook(None);
+            }
+            return extracted;
         }
         // Refresh declared tool schemas in case `tool_search` activated deferred tools
         // or ACHL strict pre-dispatch refresh dropped a drifted MCP tool.
@@ -2708,14 +3056,46 @@ impl<P: ModelProvider> Tools for HarnessLoopHost<'_, P> {
     }
 }
 
-struct SubagentHost<'a, P: ModelProvider> {
+struct BorrowedProvider<'a, P>(&'a mut P);
+
+impl<P: ModelProvider> ModelProvider for BorrowedProvider<'_, P> {
+    fn stream(
+        &mut self,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> impl std::future::Future<Output = Result<EventStream<Value, Message>, String>> + Send {
+        self.0.stream(request, cancel)
+    }
+
+    fn set_model(&mut self, spec: &ModelSpec) -> Result<(), String> {
+        self.0.set_model(spec)
+    }
+
+    fn available_models(&self) -> Vec<ModelSpec> {
+        self.0.available_models()
+    }
+
+    fn active_model(&self) -> Option<ModelSpec> {
+        self.0.active_model()
+    }
+
+    fn set_auto_retry(&mut self, enabled: bool) {
+        self.0.set_auto_retry(enabled);
+    }
+
+    fn set_attempt_reserve_hook(&mut self, hook: Option<crate::provider::AttemptReserveHook>) {
+        self.0.set_attempt_reserve_hook(hook);
+    }
+}
+
+struct SubagentHost<P: ModelProvider> {
     model: String,
     thinking_level: String,
     registry: ToolRegistry,
     hooks: Arc<Hooks>,
     interactions: InteractionBroker,
     declarations: Vec<Value>,
-    provider: &'a mut P,
+    provider: P,
     cancel: CancellationToken,
     started: Instant,
     turns: usize,
@@ -2725,17 +3105,29 @@ struct SubagentHost<'a, P: ModelProvider> {
     final_summary: bool,
     /// Provider usage of this child's turns; added to the parent's totals by the caller.
     usage: UsageTotals,
+    /// Shared integer-microdollar ledger cloned from the parent harness run.
+    shared_budget: SharedBudget,
+    active_attempt_id: Option<String>,
+    /// Serializes mutable workspace tools across concurrent background children.
+    workspace_write_lock: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
+impl<P: ModelProvider> Tools for SubagentHost<P> {
     fn emit(&mut self, event: AgentEvent) -> Result<(), String> {
         if let AgentEvent::TurnEnd { message, .. } = &event {
             self.turns += 1;
+            let attempt_id = self.active_attempt_id.take();
             if let Message::Assistant { metadata, .. } = message
                 && let Some(raw_usage) = metadata.get("usage")
                 && let Ok(parsed) = serde_json::from_value::<Usage>(raw_usage.clone())
             {
+                let saw_usage = raw_usage.get("usageIncomplete") != Some(&Value::Bool(true));
                 let _ = add_usage_to_totals(&mut self.usage, &parsed);
+                if let Some(ref id) = attempt_id {
+                    settle_usage_for_attempt(&self.shared_budget, id, &parsed, saw_usage);
+                }
+            } else if let Some(ref id) = attempt_id {
+                self.shared_budget.retain_uncertain(id);
             }
         }
         Ok(())
@@ -2766,6 +3158,9 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
     }
 
     fn validate_arguments(&mut self, prepared: &ToolCall) -> Result<Fields, String> {
+        if prepared.name.eq_ignore_ascii_case("delegate_agent") {
+            return Err("nested delegation is denied (max depth 1)".into());
+        }
         self.registry.validate_arguments(prepared)
     }
 
@@ -2799,23 +3194,51 @@ impl<P: ModelProvider> Tools for SubagentHost<'_, P> {
         Ok(post_tool_patch(&self.hooks, tool_call, args, result, is_error, &self.cancel).await)
     }
 
-    async fn execute(
+    fn execute(
         &mut self,
         tool_call: &ToolCall,
         args: &Fields,
         _on_progress: &mut dyn FnMut(&mut Self, Value),
-    ) -> Result<AgentToolResult, String> {
-        if tool_call.name == "ask_user" {
-            return execute_ask_user_tool(&self.interactions, tool_call, args, &self.cancel).await;
+    ) -> impl std::future::Future<Output = Result<AgentToolResult, String>> {
+        let is_nested_delegate = tool_call.name.eq_ignore_ascii_case("delegate_agent");
+        let is_ask_user = tool_call.name == "ask_user";
+        let interactions = self.interactions.clone();
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let is_read_only = self.registry.is_tool_read_only(&tool_call.name);
+        let write_lock = if is_read_only {
+            None
+        } else {
+            self.workspace_write_lock.clone()
+        };
+        let tool_call = tool_call.clone();
+        let args = args.clone();
+        let declarations_slot = &mut self.declarations;
+        async move {
+            if is_nested_delegate {
+                return Err("nested delegation is denied (max depth 1)".into());
+            }
+            if is_ask_user {
+                return execute_ask_user_tool(&interactions, &tool_call, &args, &cancel).await;
+            }
+            let _write_guard = if let Some(lock) = &write_lock {
+                Some(tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("Operation aborted".into()),
+                    guard = lock.lock() => guard,
+                })
+            } else {
+                None
+            };
+            let res = registry.execute(&tool_call, &args, &cancel).await;
+            // `tool_search` may have activated deferred tools for the next request.
+            *declarations_slot = registry.declarations();
+            res
         }
-        let res = self.registry.execute(tool_call, args, &self.cancel).await;
-        // `tool_search` may have activated deferred tools for the next request.
-        self.declarations = self.registry.declarations();
-        res
     }
 }
 
-impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
+impl<P: ModelProvider> Agent for SubagentHost<P> {
     fn thinking_level(&self) -> &str {
         &self.thinking_level
     }
@@ -2851,7 +3274,35 @@ impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
             tools,
             thinking_level: self.thinking_level.clone(),
         };
-        self.provider.stream(req, self.cancel.clone()).await
+        let attempt_id = self.shared_budget.next_attempt_id("child");
+        let upper = self
+            .shared_budget
+            .is_capped()
+            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .flatten();
+        self.shared_budget
+            .reserve_attempt(&attempt_id, upper)
+            .map_err(|code| format!("incomplete: {code}"))?;
+        let hooked = install_retry_hook(
+            &mut self.provider,
+            &self.shared_budget,
+            &attempt_id,
+            upper,
+        );
+        let res = self.provider.stream(req, self.cancel.clone()).await;
+        if hooked {
+            self.provider.set_attempt_reserve_hook(None);
+        }
+        match res {
+            Ok(stream) => {
+                self.active_attempt_id = Some(attempt_id);
+                Ok(stream)
+            }
+            Err(err) => {
+                self.shared_budget.retain_uncertain(&attempt_id);
+                Err(err)
+            }
+        }
     }
 
     async fn finish_turn(
@@ -2875,6 +3326,120 @@ impl<P: ModelProvider> Agent for SubagentHost<'_, P> {
     }
 }
 
+fn estimate_model_upper_micros(spec: Option<&ModelSpec>) -> Option<u64> {
+    let spec = spec?;
+    let max_tokens = spec.max_tokens.filter(|&t| t > 0)?;
+    let in_rate = spec
+        .cost_input_per_m
+        .max(spec.cost_cache_read_per_m)
+        .max(spec.cost_cache_write_per_m);
+    let out_rate = spec.cost_output_per_m;
+    if !in_rate.is_finite() || !out_rate.is_finite() || in_rate < 0.0 || out_rate < 0.0 {
+        return None;
+    }
+    if in_rate == 0.0 && out_rate == 0.0 {
+        return None;
+    }
+    let micros = (spec.context_window as f64) * in_rate + (max_tokens as f64) * out_rate;
+    if !micros.is_finite() || micros < 0.0 || micros >= (1u128 << 64) as f64 {
+        return None;
+    }
+    Some(micros.ceil() as u64)
+}
+
+fn estimate_request_upper_micros(spec: Option<&ModelSpec>, req: &ProviderRequest) -> Option<u64> {
+    let spec = spec?;
+    let max_tokens = spec.max_tokens.filter(|&t| t > 0)?;
+    let in_rate = spec
+        .cost_input_per_m
+        .max(spec.cost_cache_read_per_m)
+        .max(spec.cost_cache_write_per_m);
+    let out_rate = spec.cost_output_per_m;
+    if !in_rate.is_finite() || !out_rate.is_finite() || in_rate < 0.0 || out_rate < 0.0 {
+        return None;
+    }
+    if in_rate == 0.0 && out_rate == 0.0 {
+        return None;
+    }
+    let msg_bytes = serde_json::to_string(&req.messages)
+        .map(|s| s.len() as u64)
+        .unwrap_or(spec.context_window);
+    let tool_bytes = serde_json::to_string(&req.tools)
+        .map(|s| s.len() as u64)
+        .unwrap_or(0);
+    let prompt_upper = msg_bytes
+        .saturating_add(tool_bytes)
+        .saturating_add((req.messages.len() as u64).saturating_mul(64));
+    let micros = (prompt_upper as f64) * in_rate + (max_tokens as f64) * out_rate;
+    if !micros.is_finite() || micros < 0.0 || micros >= (1u128 << 64) as f64 {
+        return None;
+    }
+    Some(micros.ceil() as u64)
+}
+
+fn install_retry_hook<P: ModelProvider>(
+    provider: &mut P,
+    budget: &SharedBudget,
+    attempt_id: &str,
+    upper: Option<u64>,
+) -> bool {
+    if !budget.is_capped() {
+        return false;
+    }
+    let b = budget.clone();
+    let base_id = attempt_id.to_owned();
+    provider.set_attempt_reserve_hook(Some(crate::provider::AttemptReserveHook::new(
+        move |attempt| {
+            if attempt == 0 {
+                return Ok(());
+            }
+            let retry_id = format!("{base_id}-retry-{attempt}");
+            b.reserve_attempt(&retry_id, upper)
+        },
+    )));
+    true
+}
+
+fn install_capped_hook<P: ModelProvider>(
+    provider: &mut P,
+    budget: &SharedBudget,
+    prefix: &'static str,
+) -> bool {
+    if !budget.is_capped() {
+        return false;
+    }
+    let upper = estimate_model_upper_micros(provider.active_model().as_ref());
+    let b = budget.clone();
+    provider.set_attempt_reserve_hook(Some(crate::provider::AttemptReserveHook::new(
+        move |attempt| {
+            let id = b.next_attempt_id(&format!("{prefix}-a{attempt}"));
+            b.reserve_attempt(&id, upper)
+        },
+    )));
+    true
+}
+
+fn settle_usage_for_attempt(
+    budget: &SharedBudget,
+    attempt_id: &str,
+    usage: &Usage,
+    saw_usage: bool,
+) {
+    let valid_cost = usage.cost.total.is_finite() && usage.cost.total >= 0.0;
+    let confirmed = !budget.is_capped()
+        || usage.cost.total_from_provider == Some(true)
+        || usage.cost.total > 0.0;
+    if saw_usage
+        && valid_cost
+        && confirmed
+        && let Ok(micros) = SharedBudget::usd_to_micros(usage.cost.total)
+    {
+        let _ = budget.settle_attempt(attempt_id, micros);
+    } else {
+        budget.retain_uncertain(attempt_id);
+    }
+}
+
 /// D-32: turn budget of a delegated run. The agent file is workspace content, so its
 /// `max-turns` can lower the budget freely but never raise it above the run's own cap
 /// (`DEFAULT_MAX_TURNS` when the run is unlimited).
@@ -2885,91 +3450,156 @@ fn subagent_budget(agent_max: Option<usize>, parent_max: Option<usize>) -> usize
         .max(1)
 }
 
+struct PreparedSubagent {
+    registry: ToolRegistry,
+    granted: BTreeSet<String>,
+    skipped_tools: Vec<String>,
+    visible_skills: Vec<String>,
+    model: String,
+    model_note: Option<String>,
+    system_message: Message,
+    thinking_level: String,
+    budget: usize,
+    spill_dir: PathBuf,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_delegated_subagent<P: ModelProvider>(
+fn prepare_subagent_runtime(
     agent: &CustomAgent,
-    task: &str,
     config: &HarnessConfig,
     shell_env: &ShellSessionEnv,
-    hooks: &Arc<Hooks>,
     parent_registry: &ToolRegistry,
     mcp_manager: Option<&Arc<McpManager>>,
     interactions: &InteractionBroker,
-    provider: &mut P,
-    cancel: &CancellationToken,
-    parent_usage: &mut UsageTotals,
-) -> Result<AgentToolResult, String> {
+    catalog: &[ModelSpec],
+    existing_granted: Option<&BTreeSet<String>>,
+) -> Result<PreparedSubagent, String> {
+    let denied_tools: std::collections::BTreeSet<String> = interactions
+        .snapshot()
+        .denied_tools
+        .into_iter()
+        .filter_map(|t| normalize_agent_tool(&t))
+        .collect();
+    let mut parent_grants = parent_registry.effective_grants(&denied_tools);
+    if !config.command_wrapper.is_empty() || !shell_env.command_wrapper.is_empty() {
+        parent_grants.retain(|name| !matches!(
+            name.as_str(),
+            "skill_run_script" | "skill_check_dependencies" | "skill_validate_output"
+        ));
+    }
+
     let mut skipped_tools: Vec<String> = Vec::new();
-    // MCP entries are not built-ins; `mcp_only` = the declared list names MCP tools alone.
-    let mut mcp_only = false;
-    let sub_tools: Vec<String> = if agent.tools_declared {
-        let mut tools: Vec<String> = Vec::new();
+    let mut requested = std::collections::BTreeSet::new();
+    if agent.tools_declared {
         for raw in &agent.tools {
             match normalize_agent_tool(raw) {
-                Some(t) if t.starts_with("mcp__") => mcp_only = true,
-                Some(t) if t != "delegate_agent" && !tools.contains(&t) => tools.push(t),
-                Some(_) => {}
+                Some(t) if t == "delegate_agent" => {}
+                Some(t) if t.starts_with("mcp__") && t.ends_with('*') => {
+                    let prefix = &t[..t.len() - 1];
+                    let mut matched = false;
+                    for pg in &parent_grants {
+                        if pg.starts_with(prefix) {
+                            requested.insert(pg.clone());
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        skipped_tools.push(raw.clone());
+                    }
+                }
+                Some(t) => {
+                    requested.insert(t);
+                }
                 None => skipped_tools.push(raw.clone()),
             }
         }
-        mcp_only &= tools.is_empty();
-        // ToolRegistry::coding treats an empty list as "default tools", so a declared list
-        // with nothing usable must fail here instead of getting bash/edit/write.
-        if tools.is_empty() && !mcp_only {
-            return Err(format!(
-                "agent {}: no usable tools (declared: {}; skipped: {})",
-                agent.name,
-                agent.tools.join(", "),
-                skipped_tools.join(", ")
-            ));
-        }
-        tools
     } else if agent.read_only {
-        vec!["read".into(), "grep".into(), "find".into(), "ls".into()]
+        for t in ["read", "grep", "find", "ls"] {
+            requested.insert(t.to_owned());
+        }
     } else {
-        vec![
-            "read".into(),
-            "grep".into(),
-            "find".into(),
-            "ls".into(),
-            "bash".into(),
-            "edit".into(),
-            "write".into(),
-        ]
-    };
-    let mut sub_reg = ToolRegistry::coding(
-        parent_registry.workspace().clone(),
-        &sub_tools,
-        agent.read_only || config.read_only,
-    )?
-    .with_shell_env(shell_env.clone())
-    .with_file_times(parent_registry.file_times());
-    if agent.tools_declared {
-        let allow = agent
-            .tools
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| t.starts_with("mcp__"))
-            .map(str::to_owned)
-            .collect();
-        sub_reg = sub_reg.with_mcp_allowlist(allow);
+        for t in ["read", "grep", "find", "ls", "bash", "edit", "write"] {
+            requested.insert(t.to_owned());
+        }
     }
+    let mut granted = crate::tools::child_grants(&parent_grants, &requested);
+    if let Some(prev) = existing_granted
+        && !prev.is_empty()
+    {
+        granted = crate::tools::child_grants(&granted, prev);
+    }
+    for t in &requested {
+        if !granted.contains(t) {
+            skipped_tools.push(t.clone());
+        }
+    }
+    // ToolRegistry::coding treats an empty list as "default tools", so an empty or
+    // fully-denied grant set must fail here instead of falling back to defaults.
+    if granted.is_empty() {
+        return Err(format!(
+            "agent {}: no usable tools (declared: {}; skipped: {})",
+            agent.name,
+            agent.tools.join(", "),
+            skipped_tools.join(", ")
+        ));
+    }
+
+    let sub_builtins: Vec<String> = granted
+        .iter()
+        .filter(|t| !t.starts_with("mcp__"))
+        .cloned()
+        .collect();
+    let allowed_mcp: Vec<String> = granted
+        .iter()
+        .filter(|t| t.starts_with("mcp__"))
+        .cloned()
+        .collect();
+    let mcp_only = sub_builtins.is_empty();
+    let read_only = agent.read_only || config.read_only || parent_registry.read_only_mode();
+    let mut sub_reg =
+        ToolRegistry::coding(parent_registry.workspace().clone(), &sub_builtins, read_only)?
+            .with_shell_env(shell_env.clone())
+            .with_file_times(parent_registry.file_times())
+            .with_mcp_allowlist(allowed_mcp);
+    sub_reg.skills = parent_registry.skills.clone();
     if mcp_only {
         sub_reg.clear_builtin_tools();
+    }
+    if let Some(policy) = parent_registry.achl_policy().cloned() {
+        sub_reg = sub_reg.with_achl_policy(policy);
     }
     if let Some(mgr) = mcp_manager {
         sub_reg.attach_mcp(mgr.clone());
     }
+    let parent_deferred: std::collections::BTreeSet<String> =
+        parent_registry.deferred_names().into_iter().collect();
+    let inherited_deferred: Vec<String> = granted
+        .iter()
+        .filter(|name| parent_deferred.contains(*name))
+        .cloned()
+        .collect();
+    if !inherited_deferred.is_empty() {
+        sub_reg = sub_reg.with_deferred_tools(inherited_deferred);
+    }
+    let mut allowed_final = granted.clone();
+    if granted.contains("bash") || granted.contains("powershell") {
+        for helper in ["shell_output", "shell_kill"] {
+            if parent_grants.contains(helper) {
+                allowed_final.insert(helper.to_owned());
+            }
+        }
+    }
+    sub_reg.restrict_to_grants(&allowed_final, parent_grants.contains("tool_search"));
+    let visible_skills: Vec<String> = sub_reg.skills.iter().map(|s| s.name.clone()).collect();
 
     // D-34: `inherit`, or an id the provider does not list, runs on the parent's model.
     // An empty catalog cannot validate an explicit id, so that id is kept as declared.
     let parent_model = config.model.id.clone();
-    let catalog = provider.available_models();
     let (model, model_note) = match agent.model.as_deref() {
         None => (parent_model.clone(), None),
         Some(m) if m.trim().eq_ignore_ascii_case("inherit") => (
             parent_model.clone(),
-            Some(format!("inherit â†’ parent model '{parent_model}'")),
+            Some(format!("inherit → parent model '{parent_model}'")),
         ),
         Some(m) if !catalog.is_empty() && !catalog.iter().any(|s| s.id == m) => (
             parent_model.clone(),
@@ -2977,44 +3607,32 @@ async fn run_delegated_subagent<P: ModelProvider>(
         ),
         Some(m) => (m.to_owned(), None),
     };
-    let sys = Message::System {
+    let system_message = Message::System {
         content: UserContent::Text(format!(
             "You are subagent '{}': {}\n\n{}",
             agent.name, agent.description, agent.instructions
         )),
         metadata: Fields::new(),
     };
-    let mut host = SubagentHost {
-        model: model.clone(),
-        thinking_level: config.thinking_level.clone(),
-        declarations: sub_reg.declarations(),
+    Ok(PreparedSubagent {
         registry: sub_reg,
-        hooks: hooks.clone(),
-        interactions: interactions.clone(),
-        provider,
-        cancel: cancel.clone(),
-        started: Instant::now(),
-        turns: 0,
+        granted,
+        skipped_tools,
+        visible_skills,
+        model,
+        model_note,
+        system_message,
+        thinking_level: config.thinking_level.clone(),
         budget: subagent_budget(agent.max_turns, config.max_turns),
-        final_summary: false,
-        usage: create_usage_totals(),
-    };
-    let ctx = AgentContext {
-        messages: vec![sys],
-    };
-    let outcome = run_agent_loop(&mut host, ctx, vec![make_user_message(task)]).await;
-    // Child spend counts toward the session, whether the child succeeded or failed.
-    let child_usage = host.usage.clone();
-    parent_usage.input = parent_usage.input.saturating_add(child_usage.input);
-    parent_usage.output = parent_usage.output.saturating_add(child_usage.output);
-    parent_usage.cache_read = parent_usage
-        .cache_read
-        .saturating_add(child_usage.cache_read);
-    parent_usage.cache_write = parent_usage
-        .cache_write
-        .saturating_add(child_usage.cache_write);
-    parent_usage.cost += child_usage.cost;
-    let out = outcome.map_err(|e| format!("Subagent '{}' failed: {e}", agent.name))?;
+        spill_dir: spill_dir(shell_env),
+    })
+}
+
+fn finalize_subagent_output(
+    agent_name: &str,
+    out: Vec<Message>,
+    spill: &Path,
+) -> Result<(String, Vec<Message>), String> {
     // D-34: a child whose last turn errored or was aborted is a failed delegation.
     if let Some((stop, meta)) = out.iter().rev().find_map(|m| match m {
         Message::Assistant {
@@ -3034,7 +3652,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
             .get("errorMessage")
             .and_then(Value::as_str)
             .unwrap_or(fallback);
-        return Err(format!("Subagent '{}' failed: {msg}", agent.name));
+        return Err(format!("Subagent '{agent_name}' failed: {msg}"));
     }
     let reply = out
         .iter()
@@ -3053,14 +3671,410 @@ async fn run_delegated_subagent<P: ModelProvider>(
             _ => None,
         })
         .unwrap_or_else(|| "(subagent returned no text)".to_owned());
-    let reply = truncate_output(&reply, Keep::Head, &spill_dir(shell_env)).text;
+    let reply = truncate_output(&reply, Keep::Head, spill).text;
+    Ok((reply, out))
+}
+
+impl<P: ModelProvider + 'static> HarnessLoopHost<'_, P> {
+    async fn execute_delegate_agent(
+        &mut self,
+        agent: &CustomAgent,
+        input: &DelegateAgentInput,
+    ) -> Result<AgentToolResult, String> {
+        let wants_background = input.background.unwrap_or(false);
+        if wants_background && !self.config.background_agents {
+            return Err(
+                "background agents are disabled (pass --background-agents to enable)".into(),
+            );
+        }
+
+        if let Some(ref job_id) = input.job_id {
+            let mut job = self.jobs.verify_owned(job_id)?;
+            if job.state == JobState::Cancelled {
+                return Err(format!("background job {job_id:?} is cancelled"));
+            }
+            if job.state.is_active() {
+                if wants_background {
+                    return Err(format!("background job {job_id:?} is already active"));
+                }
+                job = self.jobs.wait_for_job(job_id, &self.cancel).await?;
+                let _ = self.jobs.deliver_completed_into(self.session_inbox);
+                if job.state == JobState::Cancelled {
+                    return Err(format!("background job {job_id:?} is cancelled"));
+                }
+            }
+            let catalog = self.provider.available_models();
+            let prep = prepare_subagent_runtime(
+                agent,
+                self.config,
+                self.shell_env,
+                self.registry,
+                self.mcp_manager,
+                &self.interactions,
+                &catalog,
+                Some(&job.granted_tools),
+            )?;
+
+            if wants_background {
+                if job.state != JobState::Interrupted {
+                    return Err(format!(
+                        "background resume requires an interrupted job (got {:?})",
+                        job.state
+                    ));
+                }
+                let Some(forked) = self.provider.fork() else {
+                    return Err("background agents require a provider that supports fork()".into());
+                };
+                let child_cancel = self.root_cancel.child_token();
+                let queued = self.jobs.prepare_resume_queued(
+                    job_id,
+                    prep.granted.clone(),
+                    child_cancel.clone(),
+                )?;
+                let spawn_result = self.spawn_background_child(
+                    queued.id.clone(),
+                    agent.name.clone(),
+                    input.task.clone(),
+                    job.messages,
+                    prep,
+                    forked,
+                    child_cancel,
+                );
+                let payload = json!({
+                    "jobId": queued.id,
+                    "sessionId": queued.owner_session_id,
+                    "state": spawn_result,
+                    "agent": agent.name,
+                });
+                return Ok(AgentToolResult {
+                    content: vec![Block::Text {
+                        text: payload.to_string(),
+                        metadata: Fields::new(),
+                    }],
+                    details: payload,
+                    terminate: None,
+                    metadata: Fields::new(),
+                });
+            }
+
+            let was_interrupted = job.state == JobState::Interrupted;
+            if was_interrupted {
+                self.jobs
+                    .begin_inline_resume(job_id, prep.granted.clone())?;
+            }
+            let mut ctx_messages = Vec::with_capacity(1 + job.messages.len());
+            ctx_messages.push(prep.system_message.clone());
+            ctx_messages.extend(job.messages.clone());
+            let mut host = SubagentHost {
+                model: prep.model.clone(),
+                thinking_level: prep.thinking_level.clone(),
+                declarations: prep.registry.declarations(),
+                registry: prep.registry,
+                hooks: self.hooks.clone(),
+                interactions: self.interactions.clone(),
+                provider: BorrowedProvider(self.provider),
+                cancel: self.cancel.clone(),
+                started: Instant::now(),
+                turns: 0,
+                budget: prep.budget,
+                final_summary: false,
+                usage: create_usage_totals(),
+                shared_budget: self.shared_budget.clone(),
+                active_attempt_id: None,
+                workspace_write_lock: None,
+            };
+            let outcome = Box::pin(run_agent_loop(
+                &mut host,
+                AgentContext {
+                    messages: ctx_messages,
+                },
+                vec![make_user_message(&input.task)],
+            ))
+            .await;
+            if let Some(id) = host.active_attempt_id.take() {
+                host.shared_budget.retain_uncertain(&id);
+            }
+            let child_usage = host.usage.clone();
+            self.usage.input = self.usage.input.saturating_add(child_usage.input);
+            self.usage.output = self.usage.output.saturating_add(child_usage.output);
+            self.usage.cache_read = self.usage.cache_read.saturating_add(child_usage.cache_read);
+            self.usage.cache_write = self.usage.cache_write.saturating_add(child_usage.cache_write);
+            self.usage.cost += child_usage.cost;
+
+            let (reply, new_msgs) = match outcome
+                .map_err(|e| format!("Subagent '{}' failed: {e}", agent.name))
+                .and_then(|out| finalize_subagent_output(&agent.name, out, &prep.spill_dir))
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    if was_interrupted {
+                        self.jobs.finish_run(
+                            job_id,
+                            Vec::new(),
+                            None,
+                            Some(err.clone()),
+                            self.cancel.is_cancelled(),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            let final_state = if was_interrupted {
+                self.jobs
+                    .finish_run(job_id, new_msgs, Some(reply.clone()), None, false);
+                let _ = self.jobs.deliver_completed_into(self.session_inbox);
+                self.jobs
+                    .get(job_id)
+                    .map(|j| j.state)
+                    .unwrap_or(JobState::Completed)
+            } else {
+                self.jobs.record_followup_on_completed(
+                    job_id,
+                    prep.granted,
+                    new_msgs,
+                    reply.clone(),
+                )?;
+                JobState::Completed
+            };
+            let mut details = serde_json::json!({
+                "jobId": job_id,
+                "sessionId": self.session_id,
+                "state": final_state,
+                "agent": agent.name,
+                "model": prep.model,
+                "turns": host.turns,
+                "budgetExhausted": host.final_summary,
+                "skippedTools": prep.skipped_tools,
+                "visibleSkills": prep.visible_skills,
+                "usage": {
+                    "input": child_usage.input,
+                    "output": child_usage.output,
+                    "cacheRead": child_usage.cache_read,
+                    "cacheWrite": child_usage.cache_write,
+                    "cost": child_usage.cost,
+                },
+            });
+            if let Some(note) = prep.model_note {
+                details["modelNote"] = Value::String(note);
+            }
+            return Ok(AgentToolResult {
+                content: vec![Block::Text {
+                    text: reply,
+                    metadata: Fields::new(),
+                }],
+                details,
+                terminate: None,
+                metadata: Fields::new(),
+            });
+        }
+
+        if wants_background {
+            let Some(forked) = self.provider.fork() else {
+                return Err("background agents require a provider that supports fork()".into());
+            };
+            let catalog = self.provider.available_models();
+            let prep = prepare_subagent_runtime(
+                agent,
+                self.config,
+                self.shell_env,
+                self.registry,
+                self.mcp_manager,
+                &self.interactions,
+                &catalog,
+                None,
+            )?;
+            let child_cancel = self.root_cancel.child_token();
+            let queued = self.jobs.create_queued(
+                agent.name.clone(),
+                prep.granted.clone(),
+                child_cancel.clone(),
+            )?;
+            let state = self.spawn_background_child(
+                queued.id.clone(),
+                agent.name.clone(),
+                input.task.clone(),
+                Vec::new(),
+                prep,
+                forked,
+                child_cancel,
+            );
+            let payload = json!({
+                "jobId": queued.id,
+                "sessionId": queued.owner_session_id,
+                "state": state,
+                "agent": agent.name,
+            });
+            return Ok(AgentToolResult {
+                content: vec![Block::Text {
+                    text: payload.to_string(),
+                    metadata: Fields::new(),
+                }],
+                details: payload,
+                terminate: None,
+                metadata: Fields::new(),
+            });
+        }
+
+        Box::pin(run_delegated_subagent(
+            agent,
+            &input.task,
+            self.config,
+            self.shell_env,
+            &self.hooks,
+            self.registry,
+            self.mcp_manager,
+            &self.interactions,
+            self.provider,
+            &self.cancel,
+            self.usage,
+            self.shared_budget.clone(),
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_background_child(
+        &self,
+        job_id: String,
+        agent_name: String,
+        task: String,
+        retained_messages: Vec<Message>,
+        prep: PreparedSubagent,
+        forked_provider: P,
+        child_cancel: CancellationToken,
+    ) -> &'static str {
+        let jobs = self.jobs.clone();
+        let hooks = self.hooks.clone();
+        let interactions = self.interactions.clone();
+        let shared_budget = self.shared_budget.clone();
+        let write_lock = self.jobs.workspace_write_lock();
+        let job_id_task = job_id.clone();
+        let handle = tokio::spawn(Box::pin(async move {
+            if !jobs.mark_running(&job_id_task) {
+                return;
+            }
+            let mut ctx_messages = Vec::with_capacity(1 + retained_messages.len());
+            ctx_messages.push(prep.system_message);
+            ctx_messages.extend(retained_messages);
+            let mut host = SubagentHost {
+                model: prep.model,
+                thinking_level: prep.thinking_level,
+                declarations: prep.registry.declarations(),
+                registry: prep.registry,
+                hooks,
+                interactions,
+                provider: forked_provider,
+                cancel: child_cancel.clone(),
+                started: Instant::now(),
+                turns: 0,
+                budget: prep.budget,
+                final_summary: false,
+                usage: create_usage_totals(),
+                shared_budget,
+                active_attempt_id: None,
+                workspace_write_lock: Some(write_lock),
+            };
+            let outcome = Box::pin(run_agent_loop(
+                &mut host,
+                AgentContext {
+                    messages: ctx_messages,
+                },
+                vec![make_user_message(&task)],
+            ))
+            .await;
+            if let Some(id) = host.active_attempt_id.take() {
+                host.shared_budget.retain_uncertain(&id);
+            }
+            let cancelled = child_cancel.is_cancelled();
+            match outcome
+                .map_err(|e| format!("Subagent '{agent_name}' failed: {e}"))
+                .and_then(|out| finalize_subagent_output(&agent_name, out, &prep.spill_dir))
+            {
+                Ok((reply, new_msgs)) => {
+                    jobs.finish_run(&job_id_task, new_msgs, Some(reply), None, cancelled);
+                }
+                Err(err) => {
+                    jobs.finish_run(&job_id_task, Vec::new(), None, Some(err), cancelled);
+                }
+            }
+        }));
+        self.jobs.attach_handle(&job_id, handle);
+        "queued"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delegated_subagent<P: ModelProvider>(
+    agent: &CustomAgent,
+    task: &str,
+    config: &HarnessConfig,
+    shell_env: &ShellSessionEnv,
+    hooks: &Arc<Hooks>,
+    parent_registry: &ToolRegistry,
+    mcp_manager: Option<&Arc<McpManager>>,
+    interactions: &InteractionBroker,
+    provider: &mut P,
+    cancel: &CancellationToken,
+    parent_usage: &mut UsageTotals,
+    shared_budget: SharedBudget,
+) -> Result<AgentToolResult, String> {
+    let catalog = provider.available_models();
+    let prep = prepare_subagent_runtime(
+        agent,
+        config,
+        shell_env,
+        parent_registry,
+        mcp_manager,
+        interactions,
+        &catalog,
+        None,
+    )?;
+    let mut host = SubagentHost {
+        model: prep.model.clone(),
+        thinking_level: prep.thinking_level.clone(),
+        declarations: prep.registry.declarations(),
+        registry: prep.registry,
+        hooks: hooks.clone(),
+        interactions: interactions.clone(),
+        provider: BorrowedProvider(provider),
+        cancel: cancel.clone(),
+        started: Instant::now(),
+        turns: 0,
+        budget: prep.budget,
+        final_summary: false,
+        usage: create_usage_totals(),
+        shared_budget,
+        active_attempt_id: None,
+        workspace_write_lock: None,
+    };
+    let ctx = AgentContext {
+        messages: vec![prep.system_message],
+    };
+    let outcome = Box::pin(run_agent_loop(&mut host, ctx, vec![make_user_message(task)])).await;
+    if let Some(id) = host.active_attempt_id.take() {
+        host.shared_budget.retain_uncertain(&id);
+    }
+    // Child spend counts toward the session, whether the child succeeded or failed.
+    let child_usage = host.usage.clone();
+    parent_usage.input = parent_usage.input.saturating_add(child_usage.input);
+    parent_usage.output = parent_usage.output.saturating_add(child_usage.output);
+    parent_usage.cache_read = parent_usage
+        .cache_read
+        .saturating_add(child_usage.cache_read);
+    parent_usage.cache_write = parent_usage
+        .cache_write
+        .saturating_add(child_usage.cache_write);
+    parent_usage.cost += child_usage.cost;
+    let out = outcome.map_err(|e| format!("Subagent '{}' failed: {e}", agent.name))?;
+    let (reply, _out) = finalize_subagent_output(&agent.name, out, &prep.spill_dir)?;
 
     let mut details = serde_json::json!({
         "agent": agent.name,
-        "model": model,
+        "model": prep.model,
         "turns": host.turns,
         "budgetExhausted": host.final_summary,
-        "skippedTools": skipped_tools,
+        "skippedTools": prep.skipped_tools,
+        "visibleSkills": prep.visible_skills,
         "usage": {
             "input": child_usage.input,
             "output": child_usage.output,
@@ -3069,7 +4083,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
             "cost": child_usage.cost,
         },
     });
-    if let Some(note) = model_note {
+    if let Some(note) = prep.model_note {
         details["modelNote"] = Value::String(note);
     }
 
@@ -3772,7 +4786,7 @@ pub fn fit_achl_request(
     ))
 }
 
-impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
+impl<P: ModelProvider + 'static> Agent for HarnessLoopHost<'_, P> {
     fn thinking_level(&self) -> &str {
         &self.config.thinking_level
     }
@@ -3914,6 +4928,7 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             }
             plan.apply(&mut req.messages, self.repairing, self.activity.read_value)?;
             if plan.options.documents {
+                let hooked = install_capped_hook(self.provider, &self.shared_budget, "document");
                 let mut aux = crate::adaptive::semantic::Auxiliary {
                     options: &plan.options,
                     provider: self.provider,
@@ -3922,11 +4937,16 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                     usage: self.usage,
                     cancel: &self.cancel,
                 };
-                self.activity
+                let classified = self
+                    .activity
                     .review
                     .classify(&mut aux, &mut self.activity.semantic)
                     .await
-                    .map_err(|code| format!("incomplete: {code}"))?;
+                    .map_err(|code| format!("incomplete: {code}"));
+                if hooked {
+                    self.provider.set_attempt_reserve_hook(None);
+                }
+                classified?;
                 if let Some(hint) = self.activity.review.role_hint() {
                     req.messages.push(make_user_message(&hint));
                 }
@@ -4001,7 +5021,8 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                     && !req.tools.is_empty()))
             && let Some(budget) = default_budget.as_ref()
         {
-            return crate::adaptive::refinement::select(
+            let hooked = install_capped_hook(self.provider, &self.shared_budget, "candidate");
+            let selected = crate::adaptive::refinement::select(
                 self.registry.workspace().root(),
                 self.registry.has_tool("calculator"),
                 plan,
@@ -4013,20 +5034,52 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 budget,
             )
             .await;
+            if hooked {
+                self.provider.set_attempt_reserve_hook(None);
+            }
+            return selected;
         }
+        let attempt_id = self.shared_budget.next_attempt_id("parent");
+        let upper = self
+            .shared_budget
+            .is_capped()
+            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .flatten();
+        self.shared_budget
+            .reserve_attempt(&attempt_id, upper)
+            .map_err(|code| format!("incomplete: {code}"))?;
+        let hooked = install_retry_hook(
+            self.provider,
+            &self.shared_budget,
+            &attempt_id,
+            upper,
+        );
         self.activity.requests += 1;
-        let err = match self.provider.stream(req.clone(), self.cancel.clone()).await {
+        let first_res = self.provider.stream(req.clone(), self.cancel.clone()).await;
+        if hooked {
+            self.provider.set_attempt_reserve_hook(None);
+        }
+        let err = match first_res {
             Err(e)
                 if (self.compact_at.is_some() || self.config.achl.is_some())
                     && !self.overflow_retried
                     && is_context_overflow(&e) =>
             {
+                self.shared_budget.retain_uncertain(&attempt_id);
                 e
             }
             Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                self.shared_budget.retain_uncertain(&attempt_id);
                 return Err(format!("capacity_exceeded: {e}"));
             }
-            other => return other,
+            Err(e) => {
+                self.shared_budget.retain_uncertain(&attempt_id);
+                return Err(e);
+            }
+            Ok(stream) => {
+                self.active_attempt_id = Some(attempt_id);
+                return Ok(stream);
+            }
         };
         // D-24: an overflow rejected before the body started â€” compact the outgoing messages
         // (cuts never sit on a tool result, so call/result pairs stay together), resend once, and
@@ -4053,17 +5106,44 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         if let Some(b) = self.achl_budget.as_mut() {
             b.reserve_request(&self.cancel, true)?;
         }
+        let overflow_attempt_id = self.shared_budget.next_attempt_id("parent-overflow");
+        let overflow_upper = self
+            .shared_budget
+            .is_capped()
+            .then(|| estimate_request_upper_micros(self.provider.active_model().as_ref(), &req))
+            .flatten();
+        self.shared_budget
+            .reserve_attempt(&overflow_attempt_id, overflow_upper)
+            .map_err(|code| format!("incomplete: {code}"))?;
+        let overflow_hooked = install_retry_hook(
+            self.provider,
+            &self.shared_budget,
+            &overflow_attempt_id,
+            overflow_upper,
+        );
         self.activity.requests += 1;
         self.overflow_retried = true;
         self.force_compact = true;
         if compacted {
             self.compacted_mid_run = true;
         }
-        match self.provider.stream(req, self.cancel.clone()).await {
+        let retry_res = self.provider.stream(req, self.cancel.clone()).await;
+        if overflow_hooked {
+            self.provider.set_attempt_reserve_hook(None);
+        }
+        match retry_res {
             Err(e) if self.config.achl.is_some() && is_context_overflow(&e) => {
+                self.shared_budget.retain_uncertain(&overflow_attempt_id);
                 Err(format!("capacity_exceeded: {e}"))
             }
-            other => other,
+            Err(e) => {
+                self.shared_budget.retain_uncertain(&overflow_attempt_id);
+                Err(e)
+            }
+            Ok(stream) => {
+                self.active_attempt_id = Some(overflow_attempt_id);
+                Ok(stream)
+            }
         }
     }
 
@@ -4085,7 +5165,13 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
             else {
                 return Err("missing assistant response".into());
             };
-            if self.activity.repeated >= 2 {
+            if adaptive_failure_streak(
+                &_context.messages,
+                self.registry,
+                self.base_messages.len(),
+                self.compacted_mid_run,
+            ) >= 2
+            {
                 self.emit(plan.progress("repeated_failure"))?;
                 return Err("incomplete: repeated failed action".into());
             }
@@ -4152,6 +5238,8 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                 let failure = failure.map(|error| error.reason());
                 if failure.is_none() && plan.checks_response() {
                     self.emit(plan.progress("semantic_check"))?;
+                    let hooked =
+                        install_capped_hook(self.provider, &self.shared_budget, "verification");
                     let mut aux = crate::adaptive::semantic::Auxiliary {
                         options: &plan.options,
                         provider: self.provider,
@@ -4162,18 +5250,23 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
                     };
                     let stats = &mut self.activity.semantic;
                     let limit = plan.options.verification_calls;
+                    let receipts = self.activity.review.receipts_snapshot();
                     let review = self
                         .activity
                         .review
-                        .verify(
+                        .verify_with_receipts(
                             &mut aux,
                             stats,
                             self.registry.workspace(),
                             content,
                             &draft,
                             &self.activity.written,
+                            &receipts,
                         )
                         .await;
+                    if hooked {
+                        self.provider.set_attempt_reserve_hook(None);
+                    }
                     stats.semantic_verified = if plan.verify_semantics || review.is_err() {
                         Some(review.is_ok())
                     } else {
@@ -4242,6 +5335,134 @@ impl<P: ModelProvider> Agent for HarnessLoopHost<'_, P> {
         }
         Ok(Decision::Default)
     }
+}
+
+fn canonical_json_value(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut out = String::from("{");
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_value(&map[*key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_value(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn tool_error_class(content: &[Block]) -> String {
+    let text = content
+        .iter()
+        .find_map(|b| match b {
+            Block::Text { text, .. } if !text.trim().is_empty() => Some(text.trim()),
+            _ => None,
+        })
+        .unwrap_or("unknown_error");
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("an identical call failed") {
+        "identical_call_blocked".to_owned()
+    } else if lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("os error 2")
+    {
+        "not_found".to_owned()
+    } else if lower.contains("permission denied") || lower.contains("policy_denied") {
+        "permission_denied".to_owned()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout".to_owned()
+    } else if lower.contains("operation aborted") {
+        "aborted".to_owned()
+    } else {
+        let first_line = lower.lines().next().unwrap_or("unknown_error").trim();
+        first_line.chars().take(80).collect()
+    }
+}
+
+fn adaptive_failure_streak(
+    messages: &[Message],
+    registry: &ToolRegistry,
+    base_len: usize,
+    compacted_mid_run: bool,
+) -> usize {
+    let start = if compacted_mid_run {
+        0
+    } else {
+        base_len.min(messages.len())
+    };
+    let mut calls: BTreeMap<&str, (String, String)> = BTreeMap::new();
+    let mut prev_sig: Option<String> = None;
+    let mut streak = 0usize;
+    let mut max_streak = 0usize;
+    for msg in &messages[start..] {
+        match msg {
+            Message::Assistant { content, .. } => {
+                for block in content {
+                    if let Block::ToolCall(tc) = block {
+                        let canonical_tool = registry
+                            .canonical_name(&tc.name)
+                            .unwrap_or_else(|| tc.name.clone());
+                        let normalized_args =
+                            canonical_json_value(&Value::Object(tc.arguments.clone()));
+                        calls.insert(tc.id.as_str(), (canonical_tool, normalized_args));
+                    }
+                }
+            }
+            Message::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                ..
+            } => {
+                if !is_error {
+                    streak = crate::agent::turn::failure_streak(
+                        prev_sig.as_deref().map(|s| (s, streak)),
+                        None,
+                    );
+                    prev_sig = None;
+                    continue;
+                }
+                let (canonical_tool, normalized_args) = calls
+                    .get(tool_call_id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let tool = registry
+                            .canonical_name(tool_name)
+                            .unwrap_or_else(|| tool_name.clone());
+                        (tool, "{}".to_owned())
+                    });
+                let err_class = tool_error_class(content);
+                let sig = format!("{canonical_tool}|{normalized_args}|{err_class}");
+                streak = crate::agent::turn::failure_streak(
+                    prev_sig.as_deref().map(|s| (s, streak)),
+                    Some(sig.as_str()),
+                );
+                prev_sig = Some(sig);
+                max_streak = max_streak.max(streak);
+            }
+            _ => {}
+        }
+    }
+    max_streak
 }
 
 fn drain_queue(queue: &mut VecDeque<String>, mode: QueueMode) -> Vec<Message> {

@@ -43,7 +43,13 @@ pub struct Skill {
 pub struct SkillGrants {
     pub tools: BTreeSet<String>,
     pub commands: Vec<(String, CommandRule)>,
+    pub list: bool,
+    pub load: bool,
+    pub file: bool,
+    pub execute: bool,
 }
+
+pub use crate::skills::resolver::authorize_resource;
 
 /// Turn a skill's `allowed-tools` entries into run grants. Anything that would grant more
 /// than declared (bare shell, path-scoped forms, wildcards) or that is unknown is dropped
@@ -64,6 +70,15 @@ pub fn skill_grants(skill: &Skill) -> (SkillGrants, Vec<String>) {
                     ignore("bare shell tool would allow every command");
                 }
                 Some(t) => {
+                    match t.as_str() {
+                        "skill_search" | "skill_list_resources" => grants.list = true,
+                        "skill_load" => grants.load = true,
+                        "skill_read_reference" | "skill_copy_template" | "skill_validate_output" => {
+                            grants.file = true;
+                        }
+                        "skill_run_script" => grants.execute = true,
+                        _ => {}
+                    }
                     grants.tools.insert(t);
                 }
                 None => ignore("unknown tool"),
@@ -280,6 +295,7 @@ pub fn load_skills(
     include_defaults: bool,
 ) -> LoadSkillsResult {
     let mut skill_map: BTreeMap<String, Skill> = BTreeMap::new();
+    let mut seen_names_lower: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut seen_real_paths = HashSet::new();
     let mut all_diagnostics = Vec::new();
     let mut collisions = Vec::new();
@@ -334,7 +350,7 @@ pub fn load_skills(
         }
 
         // Add provider roots last so existing agent and Claude precedence stays stable.
-        for provider in [".claude", ".codex"] {
+        for provider in [".claude", ".codex", ".opencode"] {
             let user_root = user_home_dir().map(|h| h.join(provider).join("skills"));
             for dir in collect_ancestor_dirs(cwd) {
                 let root = dir.join(provider).join("skills");
@@ -405,18 +421,20 @@ pub fn load_skills(
             if !seen_real_paths.insert(key) {
                 continue;
             }
-            if let Some(existing) = skill_map.get(&skill.name) {
+            let lower_name = skill.name.to_ascii_lowercase();
+            if let Some(existing_path) = seen_names_lower.get(&lower_name) {
                 collisions.push(ResourceDiagnostic {
                     kind: DiagnosticKind::Collision,
                     message: format!(
                         "name \"{}\" collision (kept {}, skipped {})",
                         skill.name,
-                        existing.file_path.display(),
+                        existing_path.display(),
                         skill.file_path.display()
                     ),
                     path: skill.file_path,
                 });
             } else {
+                seen_names_lower.insert(lower_name, skill.file_path.clone());
                 skill_map.insert(skill.name.clone(), skill);
             }
         }

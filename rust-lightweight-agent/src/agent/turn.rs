@@ -15,6 +15,21 @@ pub enum Decision {
     Continue,
 }
 
+/// Compute the consecutive identical failure streak for a canonical failure signature
+/// (`canonical_tool + normalized_args + error_class`).
+/// - `current == None` (success) resets the streak to `0`.
+/// - `Some(sig)` matching `previous == Some((prev, count))` increments to `count + 1`.
+/// - Otherwise returns `1`.
+pub fn failure_streak(previous: Option<(&str, usize)>, current: Option<&str>) -> usize {
+    let Some(sig) = current else {
+        return 0;
+    };
+    match previous {
+        Some((prev, count)) if prev == sig => count.saturating_add(1),
+        _ => 1,
+    }
+}
+
 /// Policy and transport stay with the host. No provider credentials in the core.
 #[allow(async_fn_in_trait)]
 pub trait Agent: Tools {

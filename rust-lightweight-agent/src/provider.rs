@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -157,6 +158,35 @@ pub trait ModelProvider: Send {
     }
 
     fn set_auto_retry(&mut self, _enabled: bool) {}
+
+    /// Optional pre-attempt budget reservation hook checked before dispatching each
+    /// HTTP attempt (including retries). Default is a no-op for backward compatibility.
+    fn set_attempt_reserve_hook(&mut self, _hook: Option<AttemptReserveHook>) {}
+}
+
+/// Optional pre-attempt reservation hook invoked before dispatching each HTTP request
+/// (initial attempt `0` and retries `1..`). Returning `Err` aborts dispatch immediately
+/// so unfunded retries are never sent on the wire.
+#[derive(Clone)]
+pub struct AttemptReserveHook(Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>);
+
+impl AttemptReserveHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(usize) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn check(&self, attempt: usize) -> Result<(), String> {
+        (self.0)(attempt)
+    }
+}
+
+impl std::fmt::Debug for AttemptReserveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttemptReserveHook(..)")
+    }
 }
 
 fn env_secs(name: &str) -> Result<Option<Duration>, String> {
@@ -374,11 +404,20 @@ pub fn parse_models_json_or_file(raw: &str) -> Result<Vec<ModelSpec>, String> {
 #[derive(Clone, Debug)]
 pub struct OpenAiCompatibleProvider {
     config: OpenAiCompatibleConfig,
+    attempt_reserve_hook: Option<AttemptReserveHook>,
 }
 
 impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiCompatibleConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            attempt_reserve_hook: None,
+        }
+    }
+
+    pub fn with_attempt_reserve_hook(mut self, hook: AttemptReserveHook) -> Self {
+        self.attempt_reserve_hook = Some(hook);
+        self
     }
 
     pub fn config(&self) -> &OpenAiCompatibleConfig {
@@ -432,8 +471,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
             }
         };
 
-        let (framing, pool_key, mut reader) =
-            open_sse_stream_with_retry(&endpoint, &self.config, protocol, &body, &cancel).await?;
+        let (framing, pool_key, mut reader) = open_sse_stream_with_retry(
+            &endpoint,
+            &self.config,
+            protocol,
+            &body,
+            &cancel,
+            self.attempt_reserve_hook.as_ref(),
+        )
+        .await?;
 
         let cost_rates = CostRates {
             input: self.config.cost_input_per_m,
@@ -531,6 +577,10 @@ impl ModelProvider for OpenAiCompatibleProvider {
 
     fn set_auto_retry(&mut self, enabled: bool) {
         self.config.auto_retry = enabled;
+    }
+
+    fn set_attempt_reserve_hook(&mut self, hook: Option<AttemptReserveHook>) {
+        self.attempt_reserve_hook = hook;
     }
 }
 
@@ -633,6 +683,7 @@ async fn open_sse_stream_with_retry(
     protocol: ApiProtocol,
     body: &str,
     cancel: &CancellationToken,
+    reserve_hook: Option<&AttemptReserveHook>,
 ) -> Result<(Framing, Option<String>, BufReader<Stream>), String> {
     let attempts = if config.auto_retry {
         config.max_retries.saturating_add(1)
@@ -645,6 +696,9 @@ async fn open_sse_stream_with_retry(
         let mut hint = Duration::ZERO;
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
+        }
+        if let Some(hook) = reserve_hook {
+            hook.check(attempt)?;
         }
 
         let attempt_res = try_open_once(endpoint, config, protocol, body, cancel).await;

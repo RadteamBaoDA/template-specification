@@ -16,14 +16,22 @@ pub struct Options {
     pub analyzer: Option<String>,
     pub adversary: Option<String>,
     pub vision: Option<String>,
+    /// Opt-in strict role-model selection: when `true`, auxiliary calls fail closed
+    /// instead of silently falling back to the primary solver model.
+    pub strict_models: bool,
     pub scope: crate::execution::Scope,
+    /// Repair candidate budget (separate from task analysis/verification budgets).
     pub candidate_tokens: Option<u64>,
     pub candidate_image: Option<String>,
+    /// Repair candidate count (separate from task recursion and auxiliary call budgets).
     pub candidates: usize,
     pub parallel: bool,
     pub verification: Verification,
+    /// Task analysis call budget (separate from repair attempts).
     pub analysis_calls: u8,
+    /// Verification call budget (separate from repair attempts).
     pub verification_calls: u8,
+    /// Bounded repair attempt budget (separate from task recursion and analysis calls).
     pub repairs: u8,
     pub reviewer_model: Option<String>,
     pub token_limit: Option<u64>,
@@ -39,6 +47,7 @@ impl Default for Options {
             analyzer: None,
             adversary: None,
             vision: None,
+            strict_models: false,
             scope: Default::default(),
             candidate_tokens: None,
             candidate_image: None,
@@ -148,6 +157,13 @@ impl Options {
                         .ok_or_else(invalid)?,
                 )
             }
+            "--strict-models" => {
+                self.strict_models = match value {
+                    "true" | "1" | "on" | "yes" => true,
+                    "false" | "0" | "off" | "no" => false,
+                    _ => return Err(invalid()),
+                }
+            }
             "--max-analysis-calls" => self.analysis_calls = count(1)?,
             "--max-verification-calls" => self.verification_calls = count(12)?,
             "--max-repair-attempts" => self.repairs = count(1)?,
@@ -177,6 +193,15 @@ impl Options {
         }
         if self.candidate_image.is_some() && self.scope != crate::execution::Scope::Isolated {
             return Err("candidate image requires isolated scope".into());
+        }
+        if self.strict_models {
+            let missing = |slot: &Option<String>| slot.as_deref().is_none_or(|m| m.trim().is_empty());
+            if (self.force_llm || self.documents) && missing(&self.analyzer) {
+                return Err("ANALYZER_MODEL_REQUIRED: strict models requires --analyzer-model".into());
+            }
+            if self.verification == Verification::Required && missing(&self.reviewer_model) {
+                return Err("REVIEWER_MODEL_REQUIRED: strict models requires --reviewer-model".into());
+            }
         }
         Ok(())
     }

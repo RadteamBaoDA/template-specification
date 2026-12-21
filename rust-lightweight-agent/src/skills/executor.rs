@@ -28,12 +28,29 @@ pub(super) fn run(
     args: &Value,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, String> {
-    let script = super::compatibility::resource(skill, args["script"].as_str().unwrap())?;
+    let script_raw = args["script"].as_str().ok_or("Missing script path")?;
+    let script = super::compatibility::resource(skill, script_raw)?;
     if !script.starts_with("scripts/")
         || !matches!(script.rsplit('.').next(), Some("py" | "js" | "mjs" | "cjs"))
     {
         return Err("Expected a packaged Python or Node script".into());
     }
+    let requirements = dependencies::requirements(skill)?;
+    let preflight = dependencies::preflight(&requirements);
+    if preflight["ready"] != true {
+        let missing: Vec<&str> = preflight["missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        return Err(format!(
+            "Missing or unsupported runtime/dependencies (auto-install disabled): {}",
+            missing.join(", ")
+        ));
+    }
+    let _authorized_script =
+        resolver::authorize_resource(&skill.base_dir, std::path::Path::new(&script), true)?;
     let mut files = serde_json::Map::new();
     let mut remaining = 16 * 1024 * 1024u64;
     let mut add = |name: String, data: Vec<u8>| -> Result<(), String> {
@@ -62,7 +79,8 @@ pub(super) fn run(
         add(path, bytes)?;
     }
     for input in args["inputs"].as_array().into_iter().flatten() {
-        let name = security::relative(input.as_str().unwrap())?;
+        let raw_input = input.as_str().ok_or("Invalid input filename")?;
+        let name = security::relative(raw_input)?;
         if name.contains('/')
             || matches!(name.as_str(), "package.json" | "node_modules" | "SKILL.md")
         {
@@ -74,7 +92,7 @@ pub(super) fn run(
     if !files.contains_key(&script) {
         return Err("Script unavailable".into());
     }
-    let request = json!({"script":script,"files":files,"args":args["args"],"output":args["path"],"requirements":dependencies::requirements(skill)?});
+    let request = json!({"script":script,"files":files,"args":args["args"],"output":args["path"],"requirements":requirements});
     worker(
         "run",
         &serde_json::to_vec(&request).unwrap(),

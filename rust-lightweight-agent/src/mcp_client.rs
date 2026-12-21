@@ -19,6 +19,12 @@ use crate::mcp_stdio::{ClientCtx, StdioRpc};
 use crate::tools::shell::is_secret_env_name;
 use crate::tools::truncate::{Keep, truncate_output};
 
+pub use crate::skills::manifest::{
+    MAX_REMOTE_RESOURCE_BYTES, RemoteResourceEntry, RemoteResourceKey, RemoteSkillCache,
+    parse_remote_skill_manifest, remote_skill_namespace, validate_remote_manifest,
+    validate_remote_resource_path, verify_resource,
+};
+
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -400,7 +406,11 @@ struct Slot {
     conn: RwLock<Arc<ServerConn>>,
     respawn: Option<Respawn>,
     restarts: AtomicU32,
-    /// Serializes restarts so concurrent callers never spawn two processes.
+    /// Bumped on every disconnect / reconnect so lazy remote skill caches invalidate immediately.
+    generation: AtomicU64,
+    /// Set when an HTTP transport call disconnects mid-flight; next call reconnects once.
+    failed: AtomicBool,
+    /// Serializes restarts and reconnects so concurrent callers never spawn two processes or handshakes.
     restart_lock: tokio::sync::Mutex<()>,
 }
 
@@ -690,6 +700,8 @@ impl McpManager {
                         conn: RwLock::new(l.conn),
                         respawn: l.respawn,
                         restarts: AtomicU32::new(0),
+                        generation: AtomicU64::new(0),
+                        failed: AtomicBool::new(false),
                         restart_lock: Default::default(),
                     },
                 );
@@ -1258,6 +1270,19 @@ impl McpManager {
         &self.instructions
     }
 
+    pub fn server_generation(&self, server: &str) -> Result<u64, String> {
+        self.servers
+            .get(server)
+            .map(|slot| slot.generation.load(Ordering::SeqCst))
+            .ok_or_else(|| format!("MCP server {server:?} is not connected"))
+    }
+
+    pub fn is_server_failed(&self, server: &str) -> bool {
+        self.servers
+            .get(server)
+            .is_some_and(|slot| slot.failed.load(Ordering::SeqCst))
+    }
+
     pub fn diagnostics(&self) -> Vec<String> {
         self.diagnostics.read().unwrap().clone()
     }
@@ -1354,9 +1379,31 @@ impl McpManager {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
+        self.conn_call_slot(server, conn, None, method, params, cancel, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn conn_call_slot(
+        &self,
+        server: &str,
+        conn: &ServerConn,
+        slot: Option<&Slot>,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Value, String> {
         match conn {
             ServerConn::Stdio { rpc, timeout, .. } => {
-                rpc.request(method, params, *timeout, cancel).await
+                let res = rpc.request(method, params, *timeout, cancel).await;
+                if res.is_err()
+                    && rpc.is_closed()
+                    && let Some(slot) = slot
+                {
+                    slot.generation.fetch_add(1, Ordering::SeqCst);
+                }
+                res
             }
             ServerConn::Http {
                 session_id,
@@ -1364,7 +1411,9 @@ impl McpManager {
                 ..
             } => {
                 let had_session = session_id.lock().unwrap().is_some();
-                let first = self.http_once(server, conn, method, params.clone()).await;
+                let first = self
+                    .http_once_bounded(server, conn, method, params.clone(), max_response_bytes)
+                    .await;
                 // Expired session: clear it, re-initialize, retry once.
                 if had_session
                     && method != "initialize"
@@ -1372,12 +1421,32 @@ impl McpManager {
                 {
                     *session_id.lock().unwrap() = None;
                     *protocol_version.lock().unwrap() = None;
+                    if let Some(slot) = slot {
+                        slot.generation.fetch_add(1, Ordering::SeqCst);
+                    }
                     let init = self
-                        .http_once(server, conn, "initialize", init_params())
+                        .http_once_bounded(server, conn, "initialize", init_params(), None)
                         .await?;
                     *protocol_version.lock().unwrap() = Some(negotiate_version(&init)?);
                     let _ = self.notify_initialized(server, conn).await;
-                    return self.http_once(server, conn, method, params).await;
+                    if let Some(slot) = slot {
+                        slot.failed.store(false, Ordering::SeqCst);
+                    }
+                    return self
+                        .http_once_bounded(server, conn, method, params, max_response_bytes)
+                        .await;
+                }
+                // Transport disconnect mid-flight: fail cleanly with one terminal error,
+                // clear stale session state, bump generation, and NEVER auto-retry.
+                if let Err(ref e) = first
+                    && is_http_disconnect_error(e)
+                {
+                    *session_id.lock().unwrap() = None;
+                    *protocol_version.lock().unwrap() = None;
+                    if let Some(slot) = slot {
+                        slot.failed.store(true, Ordering::SeqCst);
+                        slot.generation.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 first
             }
@@ -1391,6 +1460,18 @@ impl McpManager {
         conn: &ServerConn,
         method: &str,
         params: Value,
+    ) -> Result<Value, String> {
+        self.http_once_bounded(server, conn, method, params, None)
+            .await
+    }
+
+    async fn http_once_bounded(
+        &self,
+        server: &str,
+        conn: &ServerConn,
+        method: &str,
+        params: Value,
+        max_response_bytes: Option<usize>,
     ) -> Result<Value, String> {
         let ServerConn::Http {
             url,
@@ -1413,7 +1494,7 @@ impl McpManager {
         let pv = protocol_version.lock().unwrap().clone();
         let (res, new_sid, srv_reqs) = tokio::time::timeout(
             *timeout,
-            rpc_http_async(
+            rpc_http_async_bounded(
                 server,
                 url,
                 headers,
@@ -1423,6 +1504,7 @@ impl McpManager {
                 Some(&self.notifications),
                 Some(&self.notif_tx),
                 tools_changed,
+                max_response_bytes,
             ),
         )
         .await
@@ -1534,17 +1616,54 @@ impl McpManager {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
+        self.rpc_call_bounded(server, method, params, cancel, None)
+            .await
+    }
+
+    async fn rpc_call_bounded(
+        &self,
+        server: &str,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Value, String> {
+        let slot = self.servers.get(server);
         let conn = self.live_conn(server).await?;
-        self.conn_call(server, &conn, method, params, cancel).await
+        self.conn_call_slot(server, &conn, slot, method, params, cancel, max_response_bytes)
+            .await
     }
 
     /// The server's connection. A stdio process found dead is respawned first (at most
-    /// `MAX_STDIO_RESTARTS` times); the call that was in flight when it died is never resent.
+    /// `MAX_STDIO_RESTARTS` times), and an HTTP connection marked failed after a disconnect
+    /// reconnects once cleanly; the call that was in flight when it died is never resent.
     async fn live_conn(&self, server: &str) -> Result<Arc<ServerConn>, String> {
         let Some(slot) = self.servers.get(server) else {
             return Err(format!("MCP server {server:?} is not connected"));
         };
         let conn = slot.current();
+        if let ServerConn::Http {
+            session_id,
+            protocol_version,
+            ..
+        } = conn.as_ref()
+            && slot.failed.load(Ordering::SeqCst)
+        {
+            let _guard = slot.restart_lock.lock().await;
+            if slot.failed.load(Ordering::SeqCst) {
+                *session_id.lock().unwrap() = None;
+                *protocol_version.lock().unwrap() = None;
+                let init = self
+                    .http_once_bounded(server, &conn, "initialize", init_params(), None)
+                    .await?;
+                *protocol_version.lock().unwrap() = Some(negotiate_version(&init)?);
+                let _ = self.notify_initialized(server, &conn).await;
+                slot.failed.store(false, Ordering::SeqCst);
+                slot.generation.fetch_add(1, Ordering::SeqCst);
+                conn.tools_changed().store(true, Ordering::SeqCst);
+            }
+            return Ok(conn);
+        }
         let Some(rz) = slot.respawn.as_ref().filter(|_| Slot::is_dead(&conn)) else {
             return Ok(conn);
         };
@@ -1566,6 +1685,7 @@ impl McpManager {
             .map_err(|e| format!("MCP server {server:?} crashed; restart failed: {e}"))?
             .conn;
         fresh.tools_changed().store(true, Ordering::SeqCst);
+        slot.generation.fetch_add(1, Ordering::SeqCst);
         *slot.conn.write().unwrap() = fresh.clone();
         Ok(fresh)
     }
@@ -1594,8 +1714,40 @@ impl McpManager {
         server: &str,
         uri: &str,
     ) -> Result<Vec<McpResourceContent>, String> {
+        self.read_resource_inner(server, uri, None).await
+    }
+
+    /// Reads an MCP resource while enforcing `max_bytes` on both transport reading and decoded payload.
+    pub async fn read_resource_bounded(
+        &self,
+        server: &str,
+        uri: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<McpResourceContent>, String> {
+        self.read_resource_inner(server, uri, Some(max_bytes)).await
+    }
+
+    async fn read_resource_inner(
+        &self,
+        server: &str,
+        uri: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<McpResourceContent>, String> {
+        let envelope_limit = max_bytes.map(|limit| {
+            // Allow base64 expansion plus JSON envelope overhead while bounding memory reads.
+            limit
+                .saturating_mul(4)
+                .saturating_div(3)
+                .saturating_add(64 * 1024)
+        });
         let result = self
-            .rpc_call(server, "resources/read", json!({ "uri": uri }))
+            .rpc_call_bounded(
+                server,
+                "resources/read",
+                json!({ "uri": uri }),
+                &CancellationToken::new(),
+                envelope_limit,
+            )
             .await?;
         let contents = result
             .get("contents")
@@ -1603,7 +1755,47 @@ impl McpManager {
             .cloned()
             .unwrap_or_default();
         let mut out = Vec::with_capacity(contents.len());
+        let mut total_bytes = 0usize;
         for item in contents {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let blob = item
+                .get("blob")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if let Some(limit) = max_bytes {
+                if let Some(ref t) = text {
+                    total_bytes = total_bytes
+                        .checked_add(t.len())
+                        .ok_or_else(|| "MCP resource size overflow".to_owned())?;
+                }
+                if let Some(ref b) = blob {
+                    let max_b64 = limit
+                        .saturating_sub(total_bytes)
+                        .saturating_mul(4)
+                        .saturating_div(3)
+                        .saturating_add(8);
+                    if b.len() > max_b64 {
+                        return Err(format!(
+                            "MCP resource exceeded size limit ({limit} bytes)"
+                        ));
+                    }
+                    use base64::Engine as _;
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(b)
+                        .map_err(|_| "Invalid base64 in MCP resource blob".to_owned())?;
+                    total_bytes = total_bytes
+                        .checked_add(decoded.len())
+                        .ok_or_else(|| "MCP resource size overflow".to_owned())?;
+                }
+                if total_bytes > limit {
+                    return Err(format!(
+                        "MCP resource exceeded size limit ({limit} bytes)"
+                    ));
+                }
+            }
             out.push(McpResourceContent {
                 uri: item
                     .get("uri")
@@ -1613,14 +1805,8 @@ impl McpManager {
                     .get("mimeType")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
-                text: item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                blob: item
-                    .get("blob")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                text,
+                blob,
             });
         }
         Ok(out)
@@ -1909,6 +2095,23 @@ const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 16;
 /// (our response or JSON-RPC error, new session id, server-to-client requests to answer)
 type HttpOut = (Result<Value, String>, Option<String>, Vec<Value>);
 
+fn is_http_disconnect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.starts_with("MCP HTTP 0:")
+        || err.starts_with("MCP HTTP write error:")
+        || err.starts_with("MCP HTTP status read error:")
+        || err.starts_with("MCP HTTP header read error:")
+        || err.starts_with("MCP HTTP body read error:")
+        || err.starts_with("MCP chunk read error:")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("timed out")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rpc_http_async(
     server: &str,
@@ -1920,6 +2123,34 @@ async fn rpc_http_async(
     notifs: Option<&Arc<Mutex<Vec<McpServerNotification>>>>,
     notif_tx: Option<&broadcast::Sender<McpServerNotification>>,
     tools_changed: &AtomicBool,
+) -> Result<HttpOut, String> {
+    rpc_http_async_bounded(
+        server,
+        url,
+        headers,
+        session_id,
+        protocol_version,
+        req,
+        notifs,
+        notif_tx,
+        tools_changed,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rpc_http_async_bounded(
+    server: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    req: &Value,
+    notifs: Option<&Arc<Mutex<Vec<McpServerNotification>>>>,
+    notif_tx: Option<&broadcast::Sender<McpServerNotification>>,
+    tools_changed: &AtomicBool,
+    max_response_bytes: Option<usize>,
 ) -> Result<HttpOut, String> {
     let (host, port, path_and_query, mut stream) = open_http_stream(url).await?;
     let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
@@ -1950,10 +2181,13 @@ async fn rpc_http_async(
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    let _ = reader
+    let status_n = reader
         .read_line(&mut status_line)
         .await
         .map_err(|e| format!("MCP HTTP status read error: {e}"))?;
+    if status_n == 0 {
+        return Err("MCP HTTP status read error: connection closed".into());
+    }
     let status_code: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -2002,6 +2236,11 @@ async fn rpc_http_async(
             if sz == 0 {
                 break;
             }
+            if let Some(limit) = max_response_bytes
+                && resp_bytes.len().saturating_add(sz) > limit
+            {
+                return Err(format!("MCP HTTP response exceeded size limit ({limit} bytes)"));
+            }
             let mut buf = vec![0u8; sz];
             reader
                 .read_exact(&mut buf)
@@ -2012,11 +2251,25 @@ async fn rpc_http_async(
             let _ = reader.read_exact(&mut crlf).await;
         }
     } else if let Some(len) = content_len {
+        if let Some(limit) = max_response_bytes
+            && len > limit
+        {
+            return Err(format!("MCP HTTP response exceeded size limit ({limit} bytes)"));
+        }
         resp_bytes.resize(len, 0);
         reader
             .read_exact(&mut resp_bytes)
             .await
             .map_err(|e| format!("MCP body read error: {e}"))?;
+    } else if let Some(limit) = max_response_bytes {
+        (&mut reader)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut resp_bytes)
+            .await
+            .map_err(|e| format!("MCP body read error: {e}"))?;
+        if resp_bytes.len() > limit {
+            return Err(format!("MCP HTTP response exceeded size limit ({limit} bytes)"));
+        }
     } else {
         reader
             .read_to_end(&mut resp_bytes)

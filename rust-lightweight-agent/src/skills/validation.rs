@@ -14,7 +14,7 @@ pub(super) fn validate(
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    match fmt.as_str() {
+    let validator = match fmt.as_str() {
         "docx" | "xlsx" | "pptx" | "pdf" => {
             let report = executor::worker(&fmt, data, 4096, cancel)?;
             let checked: Value =
@@ -22,6 +22,7 @@ pub(super) fn validate(
             if checked["valid"] != true || checked["format"] != fmt {
                 return Err("Validation failed".into());
             }
+            "skill_worker_validator"
         }
         "txt" | "csv" | "md" | "json" => {
             let text = std::str::from_utf8(data).map_err(|_| "Expected UTF-8")?;
@@ -31,9 +32,18 @@ pub(super) fn validate(
             if fmt == "json" {
                 crate::achl::reject_duplicate_json_keys(data).map_err(|_| "Invalid JSON")?;
                 serde_json::from_slice::<Value>(data).map_err(|_| "Invalid JSON")?;
+                "builtin_json_validator"
+            } else {
+                "builtin_text_validator"
             }
         }
         _ => return Err("Unsupported output format".into()),
-    }
-    Ok(json!({"valid":true,"format":fmt,"bytes":data.len(),"sha256":crate::achl::sha256_hex(data)}))
+    };
+    Ok(json!({
+        "valid": true,
+        "format": fmt,
+        "bytes": data.len() as u64,
+        "sha256": crate::achl::sha256_hex(data),
+        "validator": validator,
+    }))
 }

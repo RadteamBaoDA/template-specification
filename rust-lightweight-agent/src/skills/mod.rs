@@ -4,7 +4,7 @@ mod dependencies;
 pub(crate) mod discovery;
 mod executor;
 pub(crate) mod manifest;
-mod resolver;
+pub(crate) mod resolver;
 mod resources;
 pub(crate) mod runtime;
 mod security;

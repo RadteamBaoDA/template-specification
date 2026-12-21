@@ -47,6 +47,14 @@ pub trait Tools: Sized {
         false
     }
 
+    fn is_tool_parallel_safe(&self, name: &str) -> bool {
+        !self.is_tool_sequential(name)
+    }
+
+    fn max_parallel_tools(&self) -> usize {
+        4
+    }
+
     /// Canonical tool name for a case-variant call name, if any.
     fn canonical_tool_name(&self, _name: &str) -> Option<String> {
         None
@@ -121,6 +129,26 @@ pub trait Tools: Sized {
     }
 }
 
+/// Partition a slice of parallel-safety flags into contiguous parallel runs of
+/// `true` and singleton `i..i+1` barriers for each `false`.
+pub fn batch_ranges(parallel_safe: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < parallel_safe.len() {
+        if parallel_safe[i] {
+            let start = i;
+            while i < parallel_safe.len() && parallel_safe[i] {
+                i += 1;
+            }
+            ranges.push(start..i);
+        } else {
+            ranges.push(i..i + 1);
+            i += 1;
+        }
+    }
+    ranges
+}
+
 pub async fn execute_sequential<T: Tools>(
     host: &mut T,
     assistant: &Message,
@@ -137,46 +165,9 @@ pub async fn execute_sequential<T: Tools>(
         Block::ToolCall(call) => Some(call),
         _ => None,
     }) {
-        host.emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: tool_call.arguments.clone(),
-        })?;
-
-        let outcome = if truncated {
-            ToolOutcome::error(format!(
-                "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                tool_call.name,
-            ))
-        } else {
-            match prepare_tool_call(host, assistant, context, tool_call).await {
-                Err(immediate) => immediate,
-                Ok(args) => {
-                    let executed = execute_prepared_tool_call(host, tool_call, &args).await?;
-                    finalize_executed_tool_call(
-                        host, assistant, context, tool_call, &args, executed,
-                    )
-                    .await
-                }
-            }
-        };
-
-        all_terminate &= outcome.result.terminate == Some(true);
-        host.emit(AgentEvent::ToolExecutionEnd {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            result: outcome.result.clone(),
-            is_error: outcome.is_error,
-            duration_ms: outcome.duration_ms,
-        })?;
-        let message = create_tool_result_message(tool_call, outcome, host.timestamp_ms());
-        host.emit(AgentEvent::MessageStart {
-            message: message.clone(),
-        })?;
-        host.emit(AgentEvent::MessageEnd {
-            message: message.clone(),
-        })?;
-        messages.push(message);
+        let outcome =
+            execute_single_tool_call(host, assistant, context, tool_call, truncated).await?;
+        emit_tool_result_message(host, tool_call, outcome, &mut all_terminate, &mut messages)?;
     }
 
     let terminate = !messages.is_empty() && all_terminate;
@@ -202,94 +193,243 @@ pub async fn execute_parallel<T: Tools>(
             _ => None,
         })
         .collect();
-    if tool_calls.len() <= 1
-        || tool_calls
-            .iter()
-            .any(|tc| host.is_tool_sequential(&tc.name))
-    {
+    if tool_calls.len() <= 1 {
         return execute_sequential(host, assistant, context, false).await;
     }
 
-    let mut slots: Vec<Option<(ToolCall, ToolOutcome)>> =
-        (0..tool_calls.len()).map(|_| None).collect();
-    let mut runnable: Vec<(usize, ToolCall, Fields)> = Vec::new();
+    let parallel_safe: Vec<bool> = tool_calls
+        .iter()
+        .map(|tc| host.is_tool_parallel_safe(&tc.name))
+        .collect();
+    let ranges = batch_ranges(&parallel_safe);
+    let max_parallel = host.max_parallel_tools().max(1);
 
-    for (slot, tool_call) in tool_calls.iter().enumerate() {
+    let mut messages = Vec::with_capacity(tool_calls.len());
+    let mut all_terminate = true;
+
+    for range in ranges {
+        if host.is_aborted() {
+            abort_remaining(
+                host,
+                &tool_calls[range.start..],
+                &mut all_terminate,
+                &mut messages,
+            )?;
+            break;
+        }
+        if range.len() == 1 {
+            let tool_call = tool_calls[range.start];
+            let outcome =
+                execute_single_tool_call(host, assistant, context, tool_call, false).await?;
+            emit_tool_result_message(host, tool_call, outcome, &mut all_terminate, &mut messages)?;
+            continue;
+        }
+
+        let mut chunk_start = range.start;
+        let mut aborted = false;
+        while chunk_start < range.end {
+            if host.is_aborted() {
+                abort_remaining(
+                    host,
+                    &tool_calls[chunk_start..],
+                    &mut all_terminate,
+                    &mut messages,
+                )?;
+                aborted = true;
+                break;
+            }
+            let chunk_end = (chunk_start + max_parallel).min(range.end);
+            let chunk = &tool_calls[chunk_start..chunk_end];
+            if chunk.len() == 1 {
+                let tool_call = chunk[0];
+                let outcome =
+                    execute_single_tool_call(host, assistant, context, tool_call, false).await?;
+                emit_tool_result_message(
+                    host,
+                    tool_call,
+                    outcome,
+                    &mut all_terminate,
+                    &mut messages,
+                )?;
+                chunk_start = chunk_end;
+                continue;
+            }
+
+            let mut slots: Vec<Option<(ToolCall, ToolOutcome)>> =
+                (0..chunk.len()).map(|_| None).collect();
+            let mut runnable: Vec<(usize, ToolCall, Fields)> = Vec::new();
+
+            for (slot, tool_call) in chunk.iter().enumerate() {
+                host.emit(AgentEvent::ToolExecutionStart {
+                    tool_call_id: tool_call.id.clone(),
+                    tool_name: tool_call.name.clone(),
+                    args: tool_call.arguments.clone(),
+                })?;
+                match prepare_tool_call(host, assistant, context, tool_call).await {
+                    Err(immediate) => {
+                        host.emit(AgentEvent::ToolExecutionEnd {
+                            tool_call_id: tool_call.id.clone(),
+                            tool_name: tool_call.name.clone(),
+                            result: immediate.result.clone(),
+                            is_error: immediate.is_error,
+                            duration_ms: immediate.duration_ms,
+                        })?;
+                        slots[slot] = Some(((*tool_call).clone(), immediate));
+                    }
+                    Ok(args) => runnable.push((slot, (*tool_call).clone(), args)),
+                }
+            }
+
+            if !runnable.is_empty() {
+                if host.is_aborted() {
+                    for (slot, call, _) in runnable {
+                        let outcome = ToolOutcome::error("Operation aborted");
+                        host.emit(AgentEvent::ToolExecutionEnd {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            result: outcome.result.clone(),
+                            is_error: outcome.is_error,
+                            duration_ms: outcome.duration_ms,
+                        })?;
+                        slots[slot] = Some((call, outcome));
+                    }
+                } else {
+                    let slot_indices: Vec<usize> =
+                        runnable.iter().map(|(slot, _, _)| *slot).collect();
+                    let batch_input: Vec<(ToolCall, Fields)> = runnable
+                        .into_iter()
+                        .map(|(_, call, args)| (call, args))
+                        .collect();
+                    let batch_out = host.execute_batch_parallel(batch_input).await?;
+                    if batch_out.len() != slot_indices.len() {
+                        return Err(format!(
+                            "execute_batch_parallel returned {} results for {} calls",
+                            batch_out.len(),
+                            slot_indices.len()
+                        ));
+                    }
+                    for (slot, (call, args, executed, duration_ms)) in
+                        slot_indices.into_iter().zip(batch_out)
+                    {
+                        let initial = outcome_from_execution(executed, duration_ms);
+                        let finalized = finalize_executed_tool_call(
+                            host, assistant, context, &call, &args, initial,
+                        )
+                        .await;
+                        host.emit(AgentEvent::ToolExecutionEnd {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            result: finalized.result.clone(),
+                            is_error: finalized.is_error,
+                            duration_ms: finalized.duration_ms,
+                        })?;
+                        slots[slot] = Some((call, finalized));
+                    }
+                }
+            }
+
+            for (tool_call, outcome) in slots.into_iter().flatten() {
+                emit_tool_result_message(
+                    host,
+                    &tool_call,
+                    outcome,
+                    &mut all_terminate,
+                    &mut messages,
+                )?;
+            }
+
+            chunk_start = chunk_end;
+        }
+        if aborted {
+            break;
+        }
+    }
+
+    let terminate = !messages.is_empty() && all_terminate;
+    Ok((messages, terminate))
+}
+
+async fn execute_single_tool_call<T: Tools>(
+    host: &mut T,
+    assistant: &Message,
+    context: &AgentContext,
+    tool_call: &ToolCall,
+    truncated: bool,
+) -> Result<ToolOutcome, String> {
+    host.emit(AgentEvent::ToolExecutionStart {
+        tool_call_id: tool_call.id.clone(),
+        tool_name: tool_call.name.clone(),
+        args: tool_call.arguments.clone(),
+    })?;
+
+    let outcome = if truncated {
+        ToolOutcome::error(format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            tool_call.name,
+        ))
+    } else {
+        match prepare_tool_call(host, assistant, context, tool_call).await {
+            Err(immediate) => immediate,
+            Ok(args) => {
+                let executed = execute_prepared_tool_call(host, tool_call, &args).await?;
+                finalize_executed_tool_call(host, assistant, context, tool_call, &args, executed)
+                    .await
+            }
+        }
+    };
+
+    host.emit(AgentEvent::ToolExecutionEnd {
+        tool_call_id: tool_call.id.clone(),
+        tool_name: tool_call.name.clone(),
+        result: outcome.result.clone(),
+        is_error: outcome.is_error,
+        duration_ms: outcome.duration_ms,
+    })?;
+    Ok(outcome)
+}
+
+fn abort_remaining<T: Tools>(
+    host: &mut T,
+    remaining: &[&ToolCall],
+    all_terminate: &mut bool,
+    messages: &mut Vec<Message>,
+) -> Result<(), String> {
+    for tool_call in remaining {
         host.emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tool_call.id.clone(),
             tool_name: tool_call.name.clone(),
             args: tool_call.arguments.clone(),
         })?;
-        match prepare_tool_call(host, assistant, context, tool_call).await {
-            Err(immediate) => {
-                host.emit(AgentEvent::ToolExecutionEnd {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    result: immediate.result.clone(),
-                    is_error: immediate.is_error,
-                    duration_ms: immediate.duration_ms,
-                })?;
-                slots[slot] = Some(((*tool_call).clone(), immediate));
-            }
-            Ok(args) => runnable.push((slot, (*tool_call).clone(), args)),
-        }
-    }
-
-    if !runnable.is_empty() {
-        if host.is_aborted() {
-            for (slot, call, _) in runnable {
-                let outcome = ToolOutcome::error("Operation aborted");
-                host.emit(AgentEvent::ToolExecutionEnd {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    result: outcome.result.clone(),
-                    is_error: outcome.is_error,
-                    duration_ms: outcome.duration_ms,
-                })?;
-                slots[slot] = Some((call, outcome));
-            }
-        } else {
-            let slot_indices: Vec<usize> = runnable.iter().map(|(slot, _, _)| *slot).collect();
-            let batch_input: Vec<(ToolCall, Fields)> = runnable
-                .into_iter()
-                .map(|(_, call, args)| (call, args))
-                .collect();
-            let batch_out = host.execute_batch_parallel(batch_input).await?;
-            for (slot, (call, args, executed, duration_ms)) in
-                slot_indices.into_iter().zip(batch_out)
-            {
-                let initial = outcome_from_execution(executed, duration_ms);
-                let finalized =
-                    finalize_executed_tool_call(host, assistant, context, &call, &args, initial)
-                        .await;
-                host.emit(AgentEvent::ToolExecutionEnd {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    result: finalized.result.clone(),
-                    is_error: finalized.is_error,
-                    duration_ms: finalized.duration_ms,
-                })?;
-                slots[slot] = Some((call, finalized));
-            }
-        }
-    }
-
-    let mut messages = Vec::with_capacity(slots.len());
-    let mut all_terminate = true;
-    for (tool_call, outcome) in slots.into_iter().flatten() {
-        all_terminate &= outcome.result.terminate == Some(true);
-        let message = create_tool_result_message(&tool_call, outcome, host.timestamp_ms());
-        host.emit(AgentEvent::MessageStart {
-            message: message.clone(),
+        let outcome = ToolOutcome::error("Operation aborted");
+        host.emit(AgentEvent::ToolExecutionEnd {
+            tool_call_id: tool_call.id.clone(),
+            tool_name: tool_call.name.clone(),
+            result: outcome.result.clone(),
+            is_error: outcome.is_error,
+            duration_ms: outcome.duration_ms,
         })?;
-        host.emit(AgentEvent::MessageEnd {
-            message: message.clone(),
-        })?;
-        messages.push(message);
+        emit_tool_result_message(host, tool_call, outcome, all_terminate, messages)?;
     }
+    Ok(())
+}
 
-    let terminate = !messages.is_empty() && all_terminate;
-    Ok((messages, terminate))
+fn emit_tool_result_message<T: Tools>(
+    host: &mut T,
+    tool_call: &ToolCall,
+    outcome: ToolOutcome,
+    all_terminate: &mut bool,
+    messages: &mut Vec<Message>,
+) -> Result<(), String> {
+    *all_terminate &= outcome.result.terminate == Some(true);
+    let message = create_tool_result_message(tool_call, outcome, host.timestamp_ms());
+    host.emit(AgentEvent::MessageStart {
+        message: message.clone(),
+    })?;
+    host.emit(AgentEvent::MessageEnd {
+        message: message.clone(),
+    })?;
+    messages.push(message);
+    Ok(())
 }
 
 struct ToolOutcome {

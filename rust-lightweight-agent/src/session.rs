@@ -7,10 +7,478 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
+use crate::agent::jobs::{JobRecord, JobState, transition as transition_job_state};
 use crate::agent::types::{Block, Fields, Message, UserContent};
 use crate::tools::plan::{CodingPlanState, render_plan_markdown};
+
+/// Recovery action for a side-effecting tool call given whether its intent and
+/// result were durably recorded before interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    Dispatch,
+    Reuse,
+    Reconcile,
+}
+
+/// Maps `(intent_recorded, result_recorded)` to the deterministic recovery action.
+pub fn recovery(intent: bool, result: bool) -> Recovery {
+    match (intent, result) {
+        (false, false) => Recovery::Dispatch,
+        (_, true) => Recovery::Reuse,
+        (true, false) => Recovery::Reconcile,
+    }
+}
+
+/// Lock file path corresponding to a session file: `<session>.lock`.
+pub fn lock_path_for(session_path: &Path) -> PathBuf {
+    let mut os = session_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Backup file path written once before upgrading a legacy v1 session file: `<session>.bak`.
+pub fn backup_path_for(session_path: &Path) -> PathBuf {
+    let mut os = session_path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+/// Process-safe exclusive lock for a session file.
+///
+/// Uses OS-native non-blocking exclusive locking (`share_mode(0)` + `FILE_FLAG_DELETE_ON_CLOSE`
+/// on Windows, `flock(LOCK_EX | LOCK_NB)` on Unix) so the lock is released automatically on drop
+/// or process crash, preventing stale-lock deadlocks and leaving no lock files behind.
+pub struct SessionLock {
+    #[cfg_attr(windows, allow(dead_code))]
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl SessionLock {
+    pub fn acquire(session_path: &Path) -> Result<Self, String> {
+        let lock_path = lock_path_for(session_path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!("Failed to create session lock dir {}: {err}", parent.display())
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&lock_path)
+                .map_err(|err| {
+                    format!(
+                        "Session {} is locked by another owner: {err}",
+                        session_path.display()
+                    )
+                })?;
+            Ok(Self {
+                path: lock_path,
+                _file: file,
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            use std::os::unix::io::AsRawFd;
+            for _ in 0..8 {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(&lock_path)
+                    .map_err(|err| {
+                        format!(
+                            "Failed to open session lock {}: {err}",
+                            lock_path.display()
+                        )
+                    })?;
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "Session {} is locked by another owner: {err}",
+                        session_path.display()
+                    ));
+                }
+                let fd_meta = match file.metadata() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Err(format!(
+                            "Failed to stat session lock fd {}: {err}",
+                            lock_path.display()
+                        ));
+                    }
+                };
+                match fs::metadata(&lock_path) {
+                    Ok(path_meta)
+                        if path_meta.dev() == fd_meta.dev()
+                            && path_meta.ino() == fd_meta.ino() =>
+                    {
+                        return Ok(Self {
+                            path: lock_path,
+                            _file: file,
+                        });
+                    }
+                    // Another owner unlinked the previous lock file while we were acquiring; retry.
+                    _ => continue,
+                }
+            }
+            Err(format!(
+                "Session {} lock contention: failed to stabilize lock file",
+                session_path.display()
+            ))
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|err| {
+                    format!(
+                        "Failed to open session lock {}: {err}",
+                        lock_path.display()
+                    )
+                })?;
+            Ok(Self {
+                path: lock_path,
+                _file: file,
+            })
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // Unlink while still holding the exclusive flock so new contenders verify inode and retry.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Canonical SHA-256 hex digest of a JSON value (object keys sorted recursively).
+pub fn canonical_args_sha256(value: &Value) -> String {
+    let canonical = canonicalize_json(value);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::with_capacity(map.len());
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolJournalKey {
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub args_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolJournalEntry {
+    pub session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub args_sha256: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub intent_recorded: bool,
+    #[serde(default)]
+    pub result_recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub acked: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionJournal {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ToolJournalEntry>,
+}
+
+impl SessionJournal {
+    fn find_index(&self, session_id: &str, turn_id: &str, call_id: &str) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.session_id == session_id && e.turn_id == turn_id && e.call_id == call_id
+        })
+    }
+
+    pub fn recovery_for(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+        args_sha256: &str,
+    ) -> Result<(Recovery, Option<&ToolJournalEntry>), String> {
+        let Some(idx) = self.find_index(session_id, turn_id, call_id) else {
+            return Ok((Recovery::Dispatch, None));
+        };
+        let entry = &self.entries[idx];
+        if entry.args_sha256 != args_sha256 {
+            return Err(format!(
+                "Conflicting tool journal call_id {call_id:?} in session {session_id:?} turn {turn_id:?}: args_sha256 mismatch (recorded {}, got {args_sha256})",
+                entry.args_sha256
+            ));
+        }
+        Ok((
+            recovery(entry.intent_recorded, entry.result_recorded),
+            Some(entry),
+        ))
+    }
+
+    /// Records tool intent before dispatch. Returns `Recovery::Dispatch` only when a fresh
+    /// intent was recorded; existing uncertain intent returns `Recovery::Reconcile`; recorded
+    /// result returns `Recovery::Reuse`; conflicting `args_sha256` returns `Err`.
+    pub fn record_intent(&mut self, key: &ToolJournalKey, tool_name: &str) -> Result<Recovery, String> {
+        if let Some(idx) = self.find_index(&key.session_id, &key.turn_id, &key.call_id) {
+            let entry = &mut self.entries[idx];
+            if entry.args_sha256 != key.args_sha256 {
+                return Err(format!(
+                    "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: args_sha256 mismatch (recorded {}, got {})",
+                    key.call_id, key.session_id, key.turn_id, entry.args_sha256, key.args_sha256
+                ));
+            }
+            if entry.tool_name.is_empty() && !tool_name.is_empty() {
+                entry.tool_name = tool_name.to_owned();
+            }
+            let action = recovery(entry.intent_recorded, entry.result_recorded);
+            if !entry.intent_recorded {
+                entry.intent_recorded = true;
+            }
+            return Ok(action);
+        }
+        self.entries.push(ToolJournalEntry {
+            session_id: key.session_id.clone(),
+            turn_id: key.turn_id.clone(),
+            call_id: key.call_id.clone(),
+            args_sha256: key.args_sha256.clone(),
+            tool_name: tool_name.to_owned(),
+            intent_recorded: true,
+            result_recorded: false,
+            result: None,
+            is_error: false,
+            acked: false,
+        });
+        Ok(Recovery::Dispatch)
+    }
+
+    /// Records tool result before acknowledgment. Rejects conflicting `args_sha256`.
+    pub fn record_result(
+        &mut self,
+        key: &ToolJournalKey,
+        tool_name: &str,
+        result: Option<Value>,
+        is_error: bool,
+    ) -> Result<(), String> {
+        if let Some(idx) = self.find_index(&key.session_id, &key.turn_id, &key.call_id) {
+            let entry = &mut self.entries[idx];
+            if entry.args_sha256 != key.args_sha256 {
+                return Err(format!(
+                    "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: args_sha256 mismatch (recorded {}, got {})",
+                    key.call_id, key.session_id, key.turn_id, entry.args_sha256, key.args_sha256
+                ));
+            }
+            if entry.tool_name.is_empty() && !tool_name.is_empty() {
+                entry.tool_name = tool_name.to_owned();
+            }
+            entry.result_recorded = true;
+            entry.result = result;
+            entry.is_error = is_error;
+            return Ok(());
+        }
+        self.entries.push(ToolJournalEntry {
+            session_id: key.session_id.clone(),
+            turn_id: key.turn_id.clone(),
+            call_id: key.call_id.clone(),
+            args_sha256: key.args_sha256.clone(),
+            tool_name: tool_name.to_owned(),
+            intent_recorded: false,
+            result_recorded: true,
+            result,
+            is_error,
+            acked: false,
+        });
+        Ok(())
+    }
+
+    pub fn ack_result(&mut self, key: &ToolJournalKey) -> Result<(), String> {
+        let Some(idx) = self.find_index(&key.session_id, &key.turn_id, &key.call_id) else {
+            return Err(format!(
+                "Cannot ack unknown tool journal call_id {:?} in session {:?} turn {:?}",
+                key.call_id, key.session_id, key.turn_id
+            ));
+        };
+        let entry = &mut self.entries[idx];
+        if entry.args_sha256 != key.args_sha256 {
+            return Err(format!(
+                "Conflicting tool journal call_id {:?} in session {:?} turn {:?}: args_sha256 mismatch (recorded {}, got {})",
+                key.call_id, key.session_id, key.turn_id, entry.args_sha256, key.args_sha256
+            ));
+        }
+        entry.acked = true;
+        Ok(())
+    }
+
+    pub fn uncertain_intents(&self) -> Vec<&ToolJournalEntry> {
+        self.entries
+            .iter()
+            .filter(|e| recovery(e.intent_recorded, e.result_recorded) == Recovery::Reconcile)
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxEntry {
+    pub id: String,
+    #[serde(default)]
+    pub acked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxJournal {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<InboxEntry>,
+}
+
+impl InboxJournal {
+    /// Records an inbound command ID. Returns `true` if newly inserted, `false` if already seen.
+    pub fn record_inbound(&mut self, id: &str, payload: Option<Value>) -> bool {
+        if self.entries.iter().any(|e| e.id == id) {
+            return false;
+        }
+        self.entries.push(InboxEntry {
+            id: id.to_owned(),
+            acked: false,
+            payload,
+        });
+        true
+    }
+
+    /// Marks an inbound ID as acknowledged. Returns `true` if state changed to acked.
+    pub fn mark_acked(&mut self, id: &str) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            if entry.acked {
+                return false;
+            }
+            entry.acked = true;
+            return true;
+        }
+        self.entries.push(InboxEntry {
+            id: id.to_owned(),
+            acked: true,
+            payload: None,
+        });
+        true
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id)
+    }
+
+    pub fn is_acked(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id && e.acked)
+    }
+
+    pub fn acked_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.acked)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    pub fn unacked_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| !e.acked)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    pub fn upsert(&mut self, id: String, acked: bool, payload: Option<Value>) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.acked |= acked;
+            if entry.payload.is_none() && payload.is_some() {
+                entry.payload = payload;
+            }
+        } else {
+            self.entries.push(InboxEntry { id, acked, payload });
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Returns unacknowledged inbox entries for replay exactly once per `already_replayed` set.
+/// Already-acknowledged IDs and IDs already present in `already_replayed` are skipped.
+pub fn drain_unacked_inbox_for_replay(
+    inbox: &mut InboxJournal,
+    already_replayed: &mut BTreeSet<String>,
+) -> Vec<InboxEntry> {
+    let mut out = Vec::new();
+    for entry in &inbox.entries {
+        if entry.acked {
+            continue;
+        }
+        if already_replayed.insert(entry.id.clone()) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +551,38 @@ pub enum SessionRecord {
         removed_messages: usize,
         summary: String,
     },
+    ToolIntent {
+        session_id: String,
+        turn_id: String,
+        call_id: String,
+        args_sha256: String,
+        #[serde(default)]
+        tool_name: String,
+    },
+    ToolResult {
+        session_id: String,
+        turn_id: String,
+        call_id: String,
+        args_sha256: String,
+        #[serde(default)]
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        acked: bool,
+    },
+    Inbox {
+        id: String,
+        #[serde(default)]
+        acked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
+    Job {
+        job: JobRecord,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +590,9 @@ pub struct LoadedSession {
     pub header: Option<SessionHeader>,
     pub messages: Vec<Message>,
     pub plan: CodingPlanState,
+    pub journal: SessionJournal,
+    pub inbox: InboxJournal,
+    pub jobs: Vec<JobRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -113,6 +616,207 @@ pub fn save_session(
 ) -> Result<(), String> {
     let content = prepare_save(path, header, messages, plan)?;
     write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+/// Returns true if raw JSONL text already contains new-format journal or inbox records.
+fn raw_has_new_format_records(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return false;
+        };
+        matches!(
+            v.get("recordType").and_then(Value::as_str),
+            Some("tool_intent" | "tool_result" | "inbox" | "job")
+        )
+    })
+}
+
+/// Writes a one-time atomic `<session>.bak` backup copy before the first write that
+/// introduces new-format records into an existing legacy v1 session file.
+/// Returns `Ok(Some(backup_path))` when a backup was newly created, `Ok(None)` otherwise.
+pub fn ensure_legacy_backup(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bak = backup_path_for(path);
+    if bak.exists() {
+        return Ok(None);
+    }
+    let existing = fs::read(path)
+        .map_err(|err| format!("Failed to read legacy session {}: {err}", path.display()))?;
+    let text = String::from_utf8_lossy(&existing);
+    if raw_has_new_format_records(&text) {
+        return Ok(None);
+    }
+    write_file_atomic(&bak, &existing, None)
+        .map_err(|err| format!("Failed to write legacy backup {}: {err}", bak.display()))?;
+    Ok(Some(bak))
+}
+
+/// Atomic save including durable tool intent/result journal and inbox records.
+/// When both `journal` and `inbox` are empty, output is byte-identical to `save_session`
+/// and no `.bak` backup is created.
+pub fn save_session_full(
+    path: &Path,
+    header: &SessionHeader,
+    messages: &[Message],
+    plan: &CodingPlanState,
+    journal: &SessionJournal,
+    inbox: &InboxJournal,
+) -> Result<(), String> {
+    save_session_with_jobs(path, header, messages, plan, journal, inbox, &[])
+}
+
+/// Atomic save including durable tool intent/result journal, inbox records, and background jobs.
+/// When `journal`, `inbox`, and `jobs` are all empty, output is byte-identical to `save_session`
+/// and no `.bak` backup is created.
+pub fn save_session_with_jobs(
+    path: &Path,
+    header: &SessionHeader,
+    messages: &[Message],
+    plan: &CodingPlanState,
+    journal: &SessionJournal,
+    inbox: &InboxJournal,
+    jobs: &[JobRecord],
+) -> Result<(), String> {
+    let has_new = !journal.is_empty() || !inbox.is_empty() || !jobs.is_empty();
+    if has_new {
+        ensure_legacy_backup(path)?;
+    }
+    let content = prepare_save_with_jobs(path, Some(header), messages, plan, journal, inbox, jobs)?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+fn load_or_empty(path: &Path) -> Result<LoadedSession, String> {
+    if path.is_file() {
+        load_session(path)
+    } else {
+        Ok(LoadedSession {
+            header: None,
+            messages: Vec::new(),
+            plan: CodingPlanState::default(),
+            journal: SessionJournal::default(),
+            inbox: InboxJournal::default(),
+            jobs: Vec::new(),
+        })
+    }
+}
+
+/// Atomically persists a tool intent record before side-effect dispatch.
+/// Acquires `SessionLock` for the duration of the update, creates a one-time `.bak`
+/// backup if upgrading a legacy v1 file, and rejects conflicting `call_id` digests.
+pub fn record_tool_intent_atomic(
+    path: &Path,
+    key: &ToolJournalKey,
+    tool_name: &str,
+) -> Result<Recovery, String> {
+    let _lock = SessionLock::acquire(path)?;
+    let mut loaded = load_or_empty(path)?;
+    let action = loaded.journal.record_intent(key, tool_name)?;
+    ensure_legacy_backup(path)?;
+    let content = prepare_save_with_jobs(
+        path,
+        loaded.header.as_ref(),
+        &loaded.messages,
+        &loaded.plan,
+        &loaded.journal,
+        &loaded.inbox,
+        &loaded.jobs,
+    )?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))?;
+    Ok(action)
+}
+
+/// Atomically persists a tool result record before acknowledgment.
+pub fn record_tool_result_atomic(
+    path: &Path,
+    key: &ToolJournalKey,
+    tool_name: &str,
+    result: Option<Value>,
+    is_error: bool,
+) -> Result<(), String> {
+    let _lock = SessionLock::acquire(path)?;
+    let mut loaded = load_or_empty(path)?;
+    loaded
+        .journal
+        .record_result(key, tool_name, result, is_error)?;
+    ensure_legacy_backup(path)?;
+    let content = prepare_save_with_jobs(
+        path,
+        loaded.header.as_ref(),
+        &loaded.messages,
+        &loaded.plan,
+        &loaded.journal,
+        &loaded.inbox,
+        &loaded.jobs,
+    )?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+/// Atomically marks a recorded tool result as acknowledged.
+pub fn ack_tool_result_atomic(path: &Path, key: &ToolJournalKey) -> Result<(), String> {
+    let _lock = SessionLock::acquire(path)?;
+    let mut loaded = load_or_empty(path)?;
+    loaded.journal.ack_result(key)?;
+    ensure_legacy_backup(path)?;
+    let content = prepare_save_with_jobs(
+        path,
+        loaded.header.as_ref(),
+        &loaded.messages,
+        &loaded.plan,
+        &loaded.journal,
+        &loaded.inbox,
+        &loaded.jobs,
+    )?;
+    write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))
+}
+
+/// Atomically records an inbound command ID in the durable inbox.
+/// Returns `true` if newly inserted, `false` if already present.
+pub fn record_inbox_atomic(
+    path: &Path,
+    id: &str,
+    payload: Option<Value>,
+) -> Result<bool, String> {
+    let _lock = SessionLock::acquire(path)?;
+    let mut loaded = load_or_empty(path)?;
+    let inserted = loaded.inbox.record_inbound(id, payload);
+    if inserted {
+        ensure_legacy_backup(path)?;
+        let content = prepare_save_with_jobs(
+            path,
+            loaded.header.as_ref(),
+            &loaded.messages,
+            &loaded.plan,
+            &loaded.journal,
+            &loaded.inbox,
+            &loaded.jobs,
+        )?;
+        write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))?;
+    }
+    Ok(inserted)
+}
+
+/// Atomically acknowledges an inbound command ID in the durable inbox.
+/// Returns `true` if state transitioned to acked.
+pub fn ack_inbox_atomic(path: &Path, id: &str) -> Result<bool, String> {
+    let _lock = SessionLock::acquire(path)?;
+    let mut loaded = load_or_empty(path)?;
+    let changed = loaded.inbox.mark_acked(id);
+    if changed {
+        ensure_legacy_backup(path)?;
+        let content = prepare_save_with_jobs(
+            path,
+            loaded.header.as_ref(),
+            &loaded.messages,
+            &loaded.plan,
+            &loaded.journal,
+            &loaded.inbox,
+            &loaded.jobs,
+        )?;
+        write_file_atomic(path, content.as_bytes(), None).map_err(|err| save_err(path, err))?;
+    }
+    Ok(changed)
 }
 
 /// Atomic write to a unique temp file next to `path`. A temp name that already exists
@@ -176,17 +880,41 @@ fn prepare_save(
     messages: &[Message],
     plan: &CodingPlanState,
 ) -> Result<String, String> {
+    prepare_save_with_jobs(
+        path,
+        Some(header),
+        messages,
+        plan,
+        &SessionJournal::default(),
+        &InboxJournal::default(),
+        &[],
+    )
+}
+
+fn prepare_save_with_jobs(
+    path: &Path,
+    header: Option<&SessionHeader>,
+    messages: &[Message],
+    plan: &CodingPlanState,
+    journal: &SessionJournal,
+    inbox: &InboxJournal,
+    jobs: &[JobRecord],
+) -> Result<String, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create session dir {}: {err}", parent.display()))?;
     }
-    let mut lines = Vec::with_capacity(messages.len() + 2);
-    lines.push(
-        serde_json::to_string(&SessionRecord::Header(header.clone()))
-            .map_err(|e| format!("Failed to serialize session header: {e}"))?,
+    let mut lines = Vec::with_capacity(
+        messages.len() + 2 + journal.entries.len() * 2 + inbox.entries.len() + jobs.len(),
     );
+    if let Some(hdr) = header {
+        lines.push(
+            serde_json::to_string(&SessionRecord::Header(hdr.clone()))
+                .map_err(|e| format!("Failed to serialize session header: {e}"))?,
+        );
+    }
     for msg in messages {
         lines.push(
             serde_json::to_string(&SessionRecord::Message {
@@ -199,6 +927,51 @@ fn prepare_save(
         lines.push(
             serde_json::to_string(&SessionRecord::Plan { plan: plan.clone() })
                 .map_err(|e| format!("Failed to serialize session plan: {e}"))?,
+        );
+    }
+    for entry in &journal.entries {
+        if entry.intent_recorded {
+            lines.push(
+                serde_json::to_string(&SessionRecord::ToolIntent {
+                    session_id: entry.session_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    call_id: entry.call_id.clone(),
+                    args_sha256: entry.args_sha256.clone(),
+                    tool_name: entry.tool_name.clone(),
+                })
+                .map_err(|e| format!("Failed to serialize tool intent: {e}"))?,
+            );
+        }
+        if entry.result_recorded {
+            lines.push(
+                serde_json::to_string(&SessionRecord::ToolResult {
+                    session_id: entry.session_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    call_id: entry.call_id.clone(),
+                    args_sha256: entry.args_sha256.clone(),
+                    tool_name: entry.tool_name.clone(),
+                    result: entry.result.clone(),
+                    is_error: entry.is_error,
+                    acked: entry.acked,
+                })
+                .map_err(|e| format!("Failed to serialize tool result: {e}"))?,
+            );
+        }
+    }
+    for entry in &inbox.entries {
+        lines.push(
+            serde_json::to_string(&SessionRecord::Inbox {
+                id: entry.id.clone(),
+                acked: entry.acked,
+                payload: entry.payload.clone(),
+            })
+            .map_err(|e| format!("Failed to serialize inbox record: {e}"))?,
+        );
+    }
+    for job in jobs {
+        lines.push(
+            serde_json::to_string(&SessionRecord::Job { job: job.clone() })
+                .map_err(|e| format!("Failed to serialize job record: {e}"))?,
         );
     }
     Ok(format!("{}\n", lines.join("\n")))
@@ -256,6 +1029,9 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
     let mut header = None;
     let mut messages = Vec::new();
     let mut plan = CodingPlanState::default();
+    let mut journal = SessionJournal::default();
+    let mut inbox = InboxJournal::default();
+    let mut jobs: Vec<JobRecord> = Vec::new();
     // A crash mid-write can leave a partial final line with no trailing newline.
     let lines: Vec<&str> = raw.lines().collect();
     let last_nonempty = lines.iter().rposition(|l| !l.trim().is_empty());
@@ -277,6 +1053,62 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
             SessionRecord::Message { message } => messages.push(message),
             SessionRecord::Plan { plan: p } => plan = p,
             SessionRecord::Compaction { .. } => {}
+            SessionRecord::ToolIntent {
+                session_id,
+                turn_id,
+                call_id,
+                args_sha256,
+                tool_name,
+            } => {
+                let key = ToolJournalKey {
+                    session_id,
+                    turn_id,
+                    call_id,
+                    args_sha256,
+                };
+                journal
+                    .record_intent(&key, &tool_name)
+                    .map_err(|err| format!("Invalid session JSONL line {}: {err}", idx + 1))?;
+            }
+            SessionRecord::ToolResult {
+                session_id,
+                turn_id,
+                call_id,
+                args_sha256,
+                tool_name,
+                result,
+                is_error,
+                acked,
+            } => {
+                let key = ToolJournalKey {
+                    session_id,
+                    turn_id,
+                    call_id,
+                    args_sha256,
+                };
+                journal
+                    .record_result(&key, &tool_name, result, is_error)
+                    .map_err(|err| format!("Invalid session JSONL line {}: {err}", idx + 1))?;
+                if acked {
+                    journal
+                        .ack_result(&key)
+                        .map_err(|err| format!("Invalid session JSONL line {}: {err}", idx + 1))?;
+                }
+            }
+            SessionRecord::Inbox { id, acked, payload } => {
+                inbox.upsert(id, acked, payload);
+            }
+            SessionRecord::Job { mut job } => {
+                if job.state.is_active() {
+                    job.state = transition_job_state(job.state, JobState::Interrupted)
+                        .unwrap_or(JobState::Interrupted);
+                }
+                if let Some(existing) = jobs.iter_mut().find(|j| j.id == job.id) {
+                    *existing = job;
+                } else {
+                    jobs.push(job);
+                }
+            }
         }
     }
 
@@ -284,6 +1116,9 @@ pub fn load_session(path: &Path) -> Result<LoadedSession, String> {
         header,
         messages,
         plan,
+        journal,
+        inbox,
+        jobs,
     })
 }
 
@@ -389,10 +1224,27 @@ pub fn select_compaction_split(
         return None;
     }
     let start_idx = usize::from(matches!(messages.first(), Some(Message::System { .. })));
+    let mut open_tool_calls: BTreeSet<&str> = BTreeSet::new();
     let mut cut_candidates = Vec::new();
-    for (idx, msg) in messages.iter().enumerate().skip(start_idx + 1) {
-        if !matches!(msg, Message::ToolResult { .. }) {
+    for (idx, msg) in messages.iter().enumerate() {
+        if idx >= start_idx + 1
+            && open_tool_calls.is_empty()
+            && !matches!(msg, Message::ToolResult { .. })
+        {
             cut_candidates.push(idx);
+        }
+        match msg {
+            Message::Assistant { content, .. } => {
+                for block in content {
+                    if let Block::ToolCall(tc) = block {
+                        open_tool_calls.insert(tc.id.as_str());
+                    }
+                }
+            }
+            Message::ToolResult { tool_call_id, .. } => {
+                open_tool_calls.remove(tool_call_id.as_str());
+            }
+            _ => {}
         }
     }
     if cut_candidates.is_empty() {

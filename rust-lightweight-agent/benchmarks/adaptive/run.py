@@ -124,9 +124,33 @@ def provider(args):
             server.shutdown()
 
 
+ROLE_OPTION_KEYS = (
+    "analyzer_model",
+    "adversarial_model",
+    "vision_model",
+    "reviewer_model",
+    "semantic_verification",
+    "document_analysis",
+    "refinement_scope",
+    "max_task_cost",
+    "max_candidate_tokens",
+    "candidate_image",
+)
+
+
+def role_args(options: argparse.Namespace) -> list[str]:
+    """Forward only recognized Rust CLI role options from options."""
+    flags: list[str] = []
+    for key in ROLE_OPTION_KEYS:
+        value = getattr(options, key, None)
+        if value is not None:
+            flags.extend(["--" + key.replace("_", "-"), str(value)])
+    return flags
+
+
 def adaptive_flags(args):
-    flags = []
-    for key in ("task_analysis", "semantic_verification", "reviewer_model",
+    flags = role_args(args)
+    for key in ("task_analysis",
                 "max_analysis_calls", "max_verification_calls", "max_repair_attempts",
                 "max_auxiliary_tokens", "max_auxiliary_cost", "refinement", "max_candidates"):
         value = getattr(args, key, None)
@@ -239,6 +263,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--business", action="store_true", help="Both arms get read and calculator, adaptive also enforces a JSON object")
     parser.add_argument("--task-analysis", choices=("local", "hybrid"))
+    parser.add_argument("--analyzer-model", help="Task and document analysis model")
+    parser.add_argument("--adversarial-model", help="Additional independent review model")
+    parser.add_argument("--vision-model", help="OCR and chart vision model")
+    parser.add_argument("--document-analysis", choices=("off", "required"))
+    parser.add_argument("--refinement-scope", choices=("answer", "readonly", "isolated"))
+    parser.add_argument("--max-task-cost", type=float)
+    parser.add_argument("--max-candidate-tokens", type=int)
+    parser.add_argument("--candidate-image", help="Local Docker image SHA-256 digest for isolated Python")
     parser.add_argument("--semantic-verification", choices=("off", "auto", "required"))
     parser.add_argument("--refinement", choices=("parallel","sequential"))
     parser.add_argument("--max-candidates", type=int, choices=range(1,4))

@@ -50,6 +50,26 @@ pub const DEFAULT_CODING_TOOLS: &[&str] = &[
     "web_fetch",
 ];
 pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls", "update_plan", "ask_user"];
+
+/// Intersects parent grants and child requested grants over canonical operation IDs.
+/// Normalizes case and agent tool aliases (`multiedit -> edit`, `glob -> find`,
+/// `todowrite -> update_plan`, `webfetch -> web_fetch`), preserves `mcp__*` IDs,
+/// drops unknown names, and always strips `delegate_agent`.
+pub fn child_grants(
+    parent: &BTreeSet<String>,
+    requested: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let parent_canon: BTreeSet<String> = parent
+        .iter()
+        .filter_map(|raw| crate::agent::subagents::normalize_agent_tool(raw))
+        .filter(|name| name != "delegate_agent")
+        .collect();
+    requested
+        .iter()
+        .filter_map(|raw| crate::agent::subagents::normalize_agent_tool(raw))
+        .filter(|name| name != "delegate_agent" && parent_canon.contains(name))
+        .collect()
+}
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "skill_search",
     "skill_load",
@@ -592,6 +612,73 @@ impl ToolRegistry {
         &self.workspace
     }
 
+    pub fn read_only_mode(&self) -> bool {
+        self.read_only_mode
+    }
+
+    pub(crate) fn is_skill_script_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "skill_run_script" | "skill_check_dependencies" | "skill_validate_output"
+        )
+    }
+
+    /// Computes this registry's effective grants (active + deferred), respecting
+    /// `read_only_mode`, `mcp_allow`, `achl_policy`, `command_wrapper`, and broker
+    /// denied tools. Never includes `delegate_agent`.
+    pub fn effective_grants(&self, denied_tools: &BTreeSet<String>) -> BTreeSet<String> {
+        let has_wrapper = !self.session_env.command_wrapper.is_empty();
+        let mut grants = BTreeSet::new();
+        for name in &self.order {
+            if name == "delegate_agent" || denied_tools.contains(name) {
+                continue;
+            }
+            let Some(meta) = self.tools.get(name) else {
+                continue;
+            };
+            if self.read_only_mode && !meta.read_only {
+                continue;
+            }
+            if has_wrapper && Self::is_skill_script_tool(name) {
+                continue;
+            }
+            if let Some(ref policy) = self.achl_policy
+                && !policy.allows_tool(name)
+            {
+                continue;
+            }
+            if matches!(meta.origin, ToolOrigin::Mcp { .. }) && !self.mcp_allowed(name) {
+                continue;
+            }
+            grants.insert(name.clone());
+        }
+        grants
+    }
+
+    /// Restricts tools, MCP bindings, and deferred entries to `allowed` (keeping
+    /// `tool_search` only when permitted and at least one allowed deferred tool exists).
+    pub(crate) fn restrict_to_grants(
+        &mut self,
+        allowed: &BTreeSet<String>,
+        allow_tool_search: bool,
+    ) {
+        let keep_search = allow_tool_search
+            && self
+                .deferred
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name != "delegate_agent" && allowed.contains(name));
+        let keep = |name: &str| {
+            name != "delegate_agent"
+                && (allowed.contains(name) || (keep_search && name == "tool_search"))
+        };
+        self.order.retain(|name| keep(name));
+        self.tools.retain(|name, _| keep(name));
+        self.mcp_remote.retain(|name, _| keep(name));
+        self.deferred.lock().unwrap().retain(|name| keep(name));
+    }
+
     /// Defer only already visible tools. Never alter the assignment allowlist.
     pub(crate) fn for_task(&self, names: &[String]) -> Self {
         let mut scoped = self.clone();
@@ -852,6 +939,11 @@ impl ToolRegistry {
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
                     if input.agent.trim().is_empty() || input.task.trim().is_empty() {
                         return Err("delegate_agent requires non-empty agent and task".into());
+                    }
+                    if let Some(ref id) = input.job_id
+                        && id.trim().is_empty()
+                    {
+                        return Err("delegate_agent job_id must not be empty".into());
                     }
                 }
                 "list_mcp_resources" | "list_mcp_resource_templates" => {
@@ -1370,6 +1462,10 @@ struct ToolSearchInput {
 pub struct DelegateAgentInput {
     pub agent: String,
     pub task: String,
+    #[serde(default)]
+    pub background: Option<bool>,
+    #[serde(default, alias = "jobId", alias = "sessionID")]
+    pub job_id: Option<String>,
 }
 
 /// `\nDeferred tools: a, b, …` for the `tool_search` description, in registry order, capped at 100 names.
@@ -1547,7 +1643,9 @@ fn builtin_metadata(name: &str) -> Result<ToolMetadata, String> {
                 "type": "object",
                 "properties": {
                     "agent": { "type": "string", "description": "Exact custom agent name from <available_agents>" },
-                    "task": { "type": "string", "description": "Clear self-contained task brief for the subagent" }
+                    "task": { "type": "string", "description": "Clear self-contained task brief for the subagent" },
+                    "background": { "type": "boolean", "description": "Run the subagent in the background (requires --background-agents); returns jobId immediately" },
+                    "job_id": { "type": "string", "description": "Existing session-owned background job ID to resume or follow up with its private history" }
                 },
                 "required": ["agent", "task"],
                 "additionalProperties": false

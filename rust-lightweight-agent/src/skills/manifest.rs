@@ -1,5 +1,147 @@
+pub use super::resources::{
+    MAX_REMOTE_RESOURCE_BYTES, RemoteResourceEntry, RemoteResourceKey, RemoteSkillCache,
+    verify_resource,
+};
+use super::security;
+use crate::agent::skills::Skill;
 use crate::tools::{ToolMetadata, ToolOrigin};
 use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path};
+
+pub const MAX_REMOTE_SERVER_NAME_LEN: usize = 64;
+pub const MAX_REMOTE_SKILL_NAME_LEN: usize = 64;
+
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_remote_skill_source(source: &str) -> bool {
+    source == "remote" || source.starts_with("mcp:")
+}
+
+pub fn is_remote_skill(skill: &Skill) -> bool {
+    is_remote_skill_source(&skill.source)
+        || skill.metadata.contains_key("remoteServer")
+        || skill.metadata.contains_key("mcpServer")
+}
+
+pub fn validate_remote_ident(kind: &str, value: &str) -> Result<String, String> {
+    let max_len = if kind.contains("skill") && !kind.contains("server") {
+        MAX_REMOTE_SKILL_NAME_LEN
+    } else {
+        MAX_REMOTE_SERVER_NAME_LEN
+    };
+    if value.is_empty() {
+        return Err(format!("Empty {kind} name"));
+    }
+    if value.trim() != value {
+        return Err(format!("{kind} name must not have leading or trailing whitespace"));
+    }
+    if value.len() > max_len {
+        return Err(format!("{kind} name exceeds maximum length ({max_len})"));
+    }
+    if value == "." || value == ".." || value.starts_with('.') {
+        return Err(format!("{kind} name must not be '.'/'..' or start with '.'"));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':'))
+    {
+        return Err(format!("{kind} name contains invalid characters"));
+    }
+    Ok(value.to_owned())
+}
+
+pub fn remote_skill_namespace(server: &str, skill: &str) -> Result<String, String> {
+    let s = validate_remote_ident("remote server", server)?;
+    let k = validate_remote_ident("remote skill", skill)?;
+    Ok(format!("{s}/{k}"))
+}
+
+pub fn validate_remote_resource_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Empty resource path".into());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err("Absolute resource path not allowed".into());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err("Absolute resource path not allowed".into());
+    }
+    for comp in path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("Invalid resource path component".into());
+        }
+    }
+    security::relative(raw)
+}
+
+pub fn validate_remote_entry(entry: &RemoteResourceEntry, max_bytes: u64) -> Result<(), String> {
+    let _ = remote_skill_namespace(&entry.server, &entry.skill)?;
+    let _ = validate_remote_resource_path(&entry.resource)?;
+    if entry.uri.trim().is_empty() || entry.uri.chars().any(char::is_control) {
+        return Err("Invalid remote resource URI".into());
+    }
+    if entry.version.trim().is_empty() || entry.version.chars().any(char::is_control) {
+        return Err("Invalid remote resource version".into());
+    }
+    if !is_valid_sha256_hex(&entry.sha256) {
+        return Err("Invalid remote resource SHA-256 digest".into());
+    }
+    if entry.size > max_bytes {
+        return Err(format!(
+            "Remote resource {}/{}/{} exceeds size limit ({} > {max_bytes} bytes)",
+            entry.server, entry.skill, entry.resource, entry.size
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_remote_manifest(
+    entries: &[RemoteResourceEntry],
+    max_bytes: u64,
+) -> Result<(), String> {
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_namespaces: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries {
+        validate_remote_entry(entry, max_bytes)?;
+        let ns = format!("{}/{}", entry.server, entry.skill);
+        let ns_key = ns.to_ascii_lowercase();
+        if let Some(prev) = seen_namespaces.get(&ns_key)
+            && prev != &ns
+        {
+            return Err(format!(
+                "Remote skill namespace collision between {prev:?} and {ns:?}"
+            ));
+        }
+        seen_namespaces.insert(ns_key, ns);
+        let norm_key = (
+            entry.server.to_ascii_lowercase(),
+            entry.skill.to_ascii_lowercase(),
+            entry.resource.to_ascii_lowercase(),
+        );
+        if !seen_keys.insert(norm_key) {
+            return Err(format!(
+                "Remote skill resource collision: {}/{}/{}",
+                entry.server, entry.skill, entry.resource
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_remote_skill_manifest(
+    json_str: &str,
+    max_bytes: u64,
+) -> Result<Vec<RemoteResourceEntry>, String> {
+    let entries: Vec<RemoteResourceEntry> = serde_json::from_str(json_str)
+        .map_err(|err| format!("Invalid remote skill manifest JSON: {err}"))?;
+    validate_remote_manifest(&entries, max_bytes)?;
+    Ok(entries)
+}
+
 pub(crate) fn metadata(name: &str) -> Option<ToolMetadata> {
     let s = json!({"type":"string","minLength":1,"maxLength":512});
     let (desc, props, required) = match name {

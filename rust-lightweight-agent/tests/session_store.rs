@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_lightweight_agent::agent::types::{Block, Message, StopReason, ToolCall, UserContent};
 use rust_lightweight_agent::session::{
-    SessionHeader, SessionRecord, compact_messages, estimate_context_tokens,
-    estimate_messages_tokens, format_messages_for_summarizer, load_session, save_session,
-    save_session_with_temp,
+    Recovery, SessionHeader, SessionLock, SessionRecord, ToolJournalKey, ack_inbox_atomic,
+    backup_path_for, canonical_args_sha256, compact_messages, drain_unacked_inbox_for_replay,
+    estimate_context_tokens, estimate_messages_tokens, format_messages_for_summarizer,
+    load_session, record_inbox_atomic, record_tool_intent_atomic, record_tool_result_atomic,
+    recovery, save_session, save_session_full, save_session_with_temp, select_compaction_split,
 };
 use rust_lightweight_agent::tools::plan::CodingPlanState;
 
@@ -344,4 +347,202 @@ fn context_estimate_ignores_system_metadata() {
     assert_eq!(estimate_context_tokens(std::slice::from_ref(&sys)), 1000);
     // Documents the old double count.
     assert!(estimate_messages_tokens(std::slice::from_ref(&sys)) > 2000);
+}
+
+#[test]
+fn restart_after_append() {
+    let dir = TempDir::new("restart-after-append");
+    let session_file = dir.path.join("s.jsonl");
+    let side_effect_file = dir.path.join("effect.txt");
+
+    // Seed a legacy v1 session checkpoint on disk.
+    save_session(
+        &session_file,
+        &header(),
+        &messages(2),
+        &CodingPlanState::default(),
+    )
+    .unwrap();
+    let legacy_bytes = fs::read(&session_file).unwrap();
+    let bak_path = backup_path_for(&session_file);
+    assert!(!bak_path.exists(), "legacy save must not create .bak");
+
+    // Pure recovery decision table.
+    assert_eq!(recovery(false, false), Recovery::Dispatch);
+    assert_eq!(recovery(false, true), Recovery::Reuse);
+    assert_eq!(recovery(true, true), Recovery::Reuse);
+    assert_eq!(recovery(true, false), Recovery::Reconcile);
+
+    // Process-safe exclusive lock: only one concurrent owner succeeds.
+    let lock1 = SessionLock::acquire(&session_file).expect("first lock should succeed");
+    let lock2 = SessionLock::acquire(&session_file);
+    let concurrent_owners = usize::from(true) + usize::from(lock2.is_ok());
+    assert_eq!(concurrent_owners, 1);
+    drop(lock1);
+
+    // First new-format write to a legacy v1 session creates a one-time .bak backup.
+    let args = serde_json::json!({ "path": "effect.txt", "content": "once" });
+    let args_reordered = serde_json::json!({ "content": "once", "path": "effect.txt" });
+    let sha = canonical_args_sha256(&args);
+    assert_eq!(sha, canonical_args_sha256(&args_reordered));
+
+    let key = ToolJournalKey {
+        session_id: "sess-1".into(),
+        turn_id: "turn-0".into(),
+        call_id: "call-1".into(),
+        args_sha256: sha.clone(),
+    };
+
+    // 1. Persist intent BEFORE dispatch -> execute side effect once -> simulate crash before result.
+    assert_eq!(
+        record_tool_intent_atomic(&session_file, &key, "write").unwrap(),
+        Recovery::Dispatch
+    );
+    assert!(bak_path.exists(), "legacy .bak backup must be written before upgrade");
+    assert_eq!(fs::read(&bak_path).unwrap(), legacy_bytes);
+    fs::write(&side_effect_file, b"once").unwrap();
+
+    // Restart: intent=true, result=false -> Recovery::Reconcile, zero automatic redispatches.
+    let loaded_mid = load_session(&session_file).unwrap();
+    assert_eq!(loaded_mid.messages.len(), 2);
+    let (action_mid, _) = loaded_mid
+        .journal
+        .recovery_for("sess-1", "turn-0", "call-1", &sha)
+        .unwrap();
+    let mut automatic_redispatches = 0usize;
+    if action_mid == Recovery::Dispatch {
+        automatic_redispatches += 1;
+        fs::write(&side_effect_file, b"twice").unwrap();
+    }
+    assert_eq!(action_mid, Recovery::Reconcile);
+    assert_eq!(loaded_mid.journal.uncertain_intents().len(), 1);
+    assert_eq!(automatic_redispatches, 0);
+    let file_bytes = fs::read(&side_effect_file).unwrap();
+    assert_eq!(file_bytes, b"once");
+
+    // 2. Record result atomically, then restart -> Recovery::Reuse without redispatch.
+    let stored_result = serde_json::json!({ "ok": true, "written": 4 });
+    record_tool_result_atomic(
+        &session_file,
+        &key,
+        "write",
+        Some(stored_result.clone()),
+        false,
+    )
+    .unwrap();
+    let loaded_done = load_session(&session_file).unwrap();
+    let (action_done, entry_done) = loaded_done
+        .journal
+        .recovery_for("sess-1", "turn-0", "call-1", &sha)
+        .unwrap();
+    assert_eq!(action_done, Recovery::Reuse);
+    assert_eq!(
+        entry_done.unwrap().result.as_ref(),
+        Some(&stored_result)
+    );
+    let file_bytes = fs::read(&side_effect_file).unwrap();
+    assert_eq!(file_bytes, b"once");
+
+    // 3. Conflicting call_id with different args_sha256 MUST be rejected.
+    let conflict_key = ToolJournalKey {
+        session_id: "sess-1".into(),
+        turn_id: "turn-0".into(),
+        call_id: "call-1".into(),
+        args_sha256: canonical_args_sha256(&serde_json::json!({ "path": "effect.txt", "content": "evil" })),
+    };
+    assert!(
+        record_tool_intent_atomic(&session_file, &conflict_key, "write").is_err(),
+        "conflicting call_id with different args_sha256 must fail"
+    );
+
+    // 4. Durable inbox: unacked ID replayed exactly once, acked ID skipped.
+    assert!(record_inbox_atomic(&session_file, "cmd-acked", Some(serde_json::json!({"n": 1}))).unwrap());
+    assert!(ack_inbox_atomic(&session_file, "cmd-acked").unwrap());
+    assert!(record_inbox_atomic(&session_file, "cmd-unacked", Some(serde_json::json!({"n": 2}))).unwrap());
+    // Duplicate inbound record is ignored.
+    assert!(!record_inbox_atomic(&session_file, "cmd-unacked", Some(serde_json::json!({"n": 2}))).unwrap());
+
+    let mut reloaded_inbox = load_session(&session_file).unwrap().inbox;
+    let mut replayed = BTreeSet::new();
+    let first_pass: Vec<String> = drain_unacked_inbox_for_replay(&mut reloaded_inbox, &mut replayed)
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(first_pass, vec!["cmd-unacked".to_owned()]);
+    let second_pass = drain_unacked_inbox_for_replay(&mut reloaded_inbox, &mut replayed);
+    assert!(second_pass.is_empty(), "unacked inbox ID must only replay once");
+
+    // Backup file remains the original legacy v1 snapshot even after additional writes.
+    let loaded_latest = load_session(&session_file).unwrap();
+    save_session_full(
+        &session_file,
+        &header(),
+        &loaded_latest.messages,
+        &loaded_latest.plan,
+        &loaded_latest.journal,
+        &loaded_latest.inbox,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&bak_path).unwrap(), legacy_bytes);
+
+    // 5. Compaction preserves open tool_call + tool_result pairs even with interleaved messages.
+    let batch_call = Message::Assistant {
+        content: vec![
+            Block::ToolCall(ToolCall {
+                id: "tc-1".into(),
+                name: "read".into(),
+                arguments: serde_json::Map::new(),
+                metadata: Default::default(),
+            }),
+            Block::ToolCall(ToolCall {
+                id: "tc-2".into(),
+                name: "read".into(),
+                arguments: serde_json::Map::new(),
+                metadata: Default::default(),
+            }),
+        ],
+        stop_reason: StopReason::ToolUse,
+        metadata: Default::default(),
+    };
+    let tr1 = Message::ToolResult {
+        tool_call_id: "tc-1".into(),
+        tool_name: "read".into(),
+        content: vec![Block::Text {
+            text: "r1".into(),
+            metadata: Default::default(),
+        }],
+        is_error: false,
+        metadata: Default::default(),
+    };
+    let interleaved = user_msg("interleaved note inside open tool batch");
+    let tr2 = Message::ToolResult {
+        tool_call_id: "tc-2".into(),
+        tool_name: "read".into(),
+        content: vec![Block::Text {
+            text: "r2".into(),
+            metadata: Default::default(),
+        }],
+        is_error: false,
+        metadata: Default::default(),
+    };
+    let msgs = vec![
+        system_msg(),
+        user_msg("task"),
+        batch_call,
+        tr1,
+        interleaved,
+        tr2,
+    ];
+    let split = select_compaction_split(&msgs, 1);
+    if let Some((_, cut_idx)) = split {
+        assert!(
+            cut_idx <= 2,
+            "compaction must not split open tool batch at interleaved index {cut_idx}"
+        );
+    }
+
+    // Re-assert exact required invariants at end of test.
+    assert_eq!(file_bytes, b"once");
+    assert_eq!(automatic_redispatches, 0);
+    assert_eq!(concurrent_owners, 1);
 }

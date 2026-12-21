@@ -1,5 +1,6 @@
 use super::{
-    compatibility, dependencies, discovery, executor, resolver, resources, security, validation,
+    compatibility, dependencies, discovery, executor, manifest, resolver, resources, security,
+    validation,
 };
 use crate::{
     agent::{
@@ -10,6 +11,37 @@ use crate::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+/// Remote skill content is strictly data; executing scripts from remote skills is always denied.
+pub fn deny_remote_script_execution(
+    server: &str,
+    skill: &str,
+    script: &str,
+) -> Result<Vec<u8>, String> {
+    Err(format!(
+        "Remote skill script execution denied for {server}/{skill}:{script}; remote skill content is data only"
+    ))
+}
+
+/// Checks whether remote skill access is allowed under the current MCP and trust policy.
+pub fn check_remote_allowed(
+    mcp_enabled: bool,
+    restricted: bool,
+    server: &str,
+    trusted_servers: &[String],
+) -> Result<(), String> {
+    if !mcp_enabled {
+        return Err("Remote skills are disabled when MCP is disabled".into());
+    }
+    if restricted {
+        return Err("Remote skills are disabled in restricted mode".into());
+    }
+    if !trusted_servers.iter().any(|s| s == server) {
+        return Err(format!("Remote skill server {server:?} is not trusted"));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(
     ws: &WorkspaceRoot,
     skills: &[Skill],
@@ -49,11 +81,24 @@ pub(crate) fn execute(
             json!({"text":String::from_utf8(data).map_err(|_|"Expected UTF-8 reference")?})
         }
         "skill_check_dependencies" => {
-            dependencies::probe(dependencies::requirements(selected()?)?, cancel)?
+            let skill = selected()?;
+            if manifest::is_remote_skill(skill) {
+                return Err(
+                    "Remote skill dependency probing is denied; remote skill content is data only"
+                        .into(),
+                );
+            }
+            dependencies::probe(dependencies::requirements(skill)?, cancel)?
         }
         "skill_copy_template" | "skill_run_script" => {
             let target = security::target(ws, path)?;
             let skill = selected()?;
+            if meta.name == "skill_run_script" && manifest::is_remote_skill(skill) {
+                return Err(
+                    "Remote skill script execution denied; remote skill content is data only"
+                        .into(),
+                );
+            }
             let data = if meta.name == "skill_copy_template" {
                 let extension = path
                     .rsplit_once('.')
@@ -141,4 +186,36 @@ pub(crate) fn execute(
         terminate: None,
         metadata: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn remote_skill_policy_and_script_denial() {
+        assert!(deny_remote_script_execution("srv", "docs", "scripts/run.py").is_err());
+        assert!(check_remote_allowed(false, false, "srv", &["srv".into()]).is_err());
+        assert!(check_remote_allowed(true, true, "srv", &["srv".into()]).is_err());
+        assert!(check_remote_allowed(true, false, "srv", &[]).is_err());
+        assert!(check_remote_allowed(true, false, "other", &["srv".into()]).is_err());
+        assert!(check_remote_allowed(true, false, "srv", &["srv".into()]).is_ok());
+
+        let remote_skill = Skill {
+            name: "srv/docs".into(),
+            description: "remote".into(),
+            file_path: PathBuf::from("SKILL.md"),
+            base_dir: PathBuf::from("."),
+            source: "mcp:srv".into(),
+            disable_model_invocation: false,
+            license: None,
+            compatibility: None,
+            metadata: BTreeMap::new(),
+            allowed_tools: Vec::new(),
+            model: None,
+        };
+        assert!(manifest::is_remote_skill(&remote_skill));
+    }
 }

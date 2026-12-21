@@ -362,3 +362,892 @@ async fn phase_render_pdf_isolated() {
         .unwrap();
     assert!(matches!(&result.content[0],Block::Image{data,..} if data.starts_with("iVBOR")));
 }
+
+#[tokio::test]
+async fn one_budget_across_children() {
+    use rust_lightweight_agent::harness::{SharedBudget, reserve};
+    use rust_lightweight_agent::provider::{
+        AttemptReserveHook, ModelProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+        ProviderRequest,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Barrier;
+
+    // 1. Checked subtraction helper directly.
+    let mut rem = 10_u64;
+    assert!(reserve(&mut rem, 7).is_ok());
+    assert_eq!(rem, 3);
+    assert!(reserve(&mut rem, 4).is_err());
+    assert_eq!(rem, 3);
+
+    // 2. Integer-microdollar USD conversion rejects invalid values.
+    assert_eq!(SharedBudget::usd_to_micros(0.000_007).unwrap(), 7);
+    assert_eq!(SharedBudget::usd_to_micros(0.07).unwrap(), 70_000);
+    assert!(SharedBudget::usd_to_micros(f64::NAN).is_err());
+    assert!(SharedBudget::usd_to_micros(f64::INFINITY).is_err());
+    assert!(SharedBudget::usd_to_micros(-0.001).is_err());
+    assert!(SharedBudget::usd_to_micros(1e20).is_err());
+
+    // 3. Unknown upper bound is rejected under a hard cap, allowed when uncapped.
+    let budget = SharedBudget::new_capped(10);
+    assert!(budget.reserve_attempt("unknown", None).is_err());
+    let uncapped = SharedBudget::new_uncapped();
+    assert!(uncapped.reserve_attempt("u1", None).is_ok());
+    assert_eq!(uncapped.remaining_micros(), None);
+
+    // 4. Local mock server returning HTTP 429 so provider retry logic fires.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_srv = server_hits.clone();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = hits_for_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nretry-after-ms: 10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 5. Two concurrent child attempts compete for a single 10-microdollar cap while
+    //    the provider wants to retry on 429. Only one reservation may succeed, and
+    //    the unfunded retry must NEVER be dispatched on the wire.
+    let barrier = Arc::new(Barrier::new(2));
+    let winning_id = Arc::new(std::sync::Mutex::new(None::<String>));
+    let mut handles = Vec::new();
+    for idx in 0..2_usize {
+        let b = budget.clone();
+        let bar = barrier.clone();
+        let winner = winning_id.clone();
+        handles.push(tokio::spawn(async move {
+            let mut cfg = OpenAiCompatibleConfig::new(format!("http://{addr}/v1"), "mock");
+            cfg.auto_retry = true;
+            cfg.max_retries = 1;
+            let hook_budget = b.clone();
+            let hook_winner = winner.clone();
+            let hook = AttemptReserveHook::new(move |attempt| {
+                let id = format!("child-{idx}-attempt-{attempt}");
+                hook_budget.reserve_attempt(&id, Some(10))?;
+                *hook_winner.lock().unwrap() = Some(id);
+                Ok(())
+            });
+            let mut provider = OpenAiCompatibleProvider::new(cfg).with_attempt_reserve_hook(hook);
+            bar.wait().await;
+            let req = ProviderRequest {
+                model: "mock".into(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                thinking_level: "off".into(),
+            };
+            let _ = provider.stream(req, CancellationToken::new()).await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    srv.abort();
+
+    let total_dispatched = server_hits.load(Ordering::SeqCst);
+    let successful_reservations = budget.successful_reservations();
+    let unfunded_retries = total_dispatched.saturating_sub(successful_reservations as usize);
+
+    // Winning attempt settles at 7 microdollars and releases 3.
+    let winner_id = winning_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("one attempt must have reserved");
+    assert!(budget.settle_attempt(&winner_id, 7).is_ok());
+    // Idempotent double-settle must be a no-op.
+    assert!(budget.settle_attempt(&winner_id, 7).is_ok());
+    assert_eq!(budget.remaining_micros(), Some(3));
+    let parent_charged_micros = budget.charged_micros();
+
+    assert_eq!(successful_reservations, 1);
+    assert_eq!(unfunded_retries, 0);
+    assert_eq!(parent_charged_micros, 7);
+
+    // 6. Uncertain outcome (e.g. disconnect / missing usage) retains reserved spend.
+    assert!(budget.reserve_attempt("disconnect-1", Some(3)).is_ok());
+    budget.retain_uncertain("disconnect-1");
+    assert_eq!(budget.remaining_micros(), Some(0));
+    assert!(budget.reserve_attempt("after-disconnect", Some(1)).is_err());
+    // Double-settling an uncertain attempt is also a no-op and does not refund.
+    assert!(budget.settle_attempt("disconnect-1", 0).is_ok());
+    assert_eq!(budget.remaining_micros(), Some(0));
+}
+
+#[cfg(feature = "documents")]
+#[tokio::test]
+async fn office_output_requires_current_evidence() {
+    use rust_lightweight_agent::{
+        agent::{
+            events::{EventStream, event_stream},
+            types::{AgentEvent, Message, StopReason, ToolCall},
+        },
+        cli::{Command, parse_args},
+        harness::{Harness, HarnessConfig},
+        provider::{ModelProvider, ProviderRequest},
+    };
+    use std::{
+        collections::VecDeque,
+        num::NonZeroUsize,
+        sync::{Arc, Mutex},
+    };
+    use tokio::sync::mpsc;
+
+    fn padded_xlsx_rows(tag: &str, count: usize) -> Vec<Value> {
+        let mut rows = vec![json!([2]), json!([3]), json!([5])];
+        let mut state: u64 = tag.bytes().fold(0x9e37_79b9_7f4a_7c15, |acc, b| {
+            acc.wrapping_mul(6364136223846793005).wrapping_add(u64::from(b) + 1)
+        });
+        for i in 0..count {
+            let mut s = String::with_capacity(96);
+            s.push_str(&format!("{tag}-{i:04}-"));
+            for _ in 0..80 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let idx = ((state >> 32) % 36) as u8;
+                s.push(if idx < 10 {
+                    (b'0' + idx) as char
+                } else {
+                    (b'a' + (idx - 10)) as char
+                });
+            }
+            rows.push(json!([s]));
+        }
+        rows
+    }
+
+    type StepHook = Box<dyn FnOnce() + Send>;
+    struct ScriptedStep {
+        message: Message,
+        before_return: Option<StepHook>,
+    }
+
+    struct ScriptedProvider {
+        steps: Arc<Mutex<VecDeque<ScriptedStep>>>,
+    }
+
+    impl ModelProvider for ScriptedProvider {
+        async fn stream(
+            &mut self,
+            _request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> Result<EventStream<Value, Message>, String> {
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "unexpected extra model call".to_owned())?;
+            if let Some(hook) = step.before_return {
+                hook();
+            }
+            let (mut sink, stream) = event_stream(NonZeroUsize::new(4).unwrap(), |_| None);
+            sink.end(Some(step.message));
+            Ok(stream)
+        }
+    }
+
+    fn assistant_tool_call(id: &str, name: &str, args: Value) -> Message {
+        Message::Assistant {
+            content: vec![Block::ToolCall(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.as_object().unwrap().clone(),
+                metadata: Default::default(),
+            })],
+            stop_reason: StopReason::ToolUse,
+            metadata: Default::default(),
+        }
+    }
+
+    fn assistant_text(text: &str) -> Message {
+        Message::Assistant {
+            content: vec![Block::Text {
+                text: text.into(),
+                metadata: Default::default(),
+            }],
+            stop_reason: StopReason::Stop,
+            metadata: Default::default(),
+        }
+    }
+
+    fn build_config(cwd: PathBuf) -> HarnessConfig {
+        let cmd = [
+            "run",
+            "--api-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "mock",
+            "--adaptive",
+            "auto",
+            "--tools",
+            "xlsx_write,xlsx_read",
+            "--semantic-verification",
+            "required",
+            "--max-verification-calls",
+            "2",
+            "--max-repair-attempts",
+            "0",
+            "task",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        let Command::Run { mut harness, .. } = parse_args(&cmd).unwrap() else {
+            panic!("expected Run command");
+        };
+        harness.cwd = cwd;
+        harness.read_only = false;
+        harness
+    }
+
+    async fn run_case(
+        name: &str,
+        task: &str,
+        extract: bool,
+        tamper: bool,
+        final_answer: &str,
+        verdict: Value,
+    ) -> (Result<Vec<Message>, String>, u64) {
+        let fixture = Fixture::new(name);
+        let ws = fixture.0.join("ws");
+        let target = ws.join("report.xlsx");
+        let rows = padded_xlsx_rows(name, 360);
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptedStep {
+            message: assistant_tool_call(
+                "c1",
+                "xlsx_write",
+                json!({"path": "report.xlsx", "rows": rows}),
+            ),
+            before_return: None,
+        });
+        if extract {
+            steps.push_back(ScriptedStep {
+                message: assistant_tool_call("c2", "xlsx_read", json!({"path": "report.xlsx"})),
+                before_return: None,
+            });
+        }
+        let tamper_path = target.clone();
+        let tamper_hook: Option<StepHook> = tamper.then(|| {
+            Box::new(move || {
+                let mut book = rust_xlsxwriter::Workbook::new();
+                let sheet = book.add_worksheet();
+                sheet.write_string(0, 0, "TAMPERED").unwrap();
+                for (r, row) in padded_xlsx_rows("tampered", 360).iter().enumerate() {
+                    if let Some(s) = row[0].as_str() {
+                        sheet.write_string(r as u32 + 1, 0, s).unwrap();
+                    }
+                }
+                book.save(&tamper_path).unwrap();
+            }) as StepHook
+        });
+        steps.push_back(ScriptedStep {
+            message: assistant_text(final_answer),
+            before_return: tamper_hook,
+        });
+        steps.push_back(ScriptedStep {
+            message: assistant_text(&verdict.to_string()),
+            before_return: None,
+        });
+        let mut provider = ScriptedProvider {
+            steps: Arc::new(Mutex::new(steps)),
+        };
+        let mut harness = Harness::new(build_config(ws)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let res = harness
+            .prompt(task, &mut provider, Some(tx), CancellationToken::new())
+            .await;
+        while rx.try_recv().is_ok() {}
+        let file_len = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        (res, file_len)
+    }
+
+    let task = "Summary: write report.xlsx with Sheet1 total 5.";
+    let verdict = json!({
+        "claims": [{"id": 0, "status": "supported", "source": 0, "quote": "Sheet1 total 5"}],
+        "covered": [0]
+    });
+
+    // 1. Validated >16 KiB workbook with matching receipt + extraction coverage -> ACCEPTED
+    let (ok_res, ok_len) =
+        run_case("xlsx-valid", task, true, false, "Sheet1 total 5", verdict.clone()).await;
+    assert!(
+        ok_len > 16_000,
+        "expected generated xlsx > 16 KiB, got {ok_len} bytes"
+    );
+    let validated_workbook_accepted = ok_res.is_ok();
+    assert!(ok_res.is_ok(), "expected validated workbook accepted, got {ok_res:?}");
+
+    // 2. Tampered/replaced workbook under the same filename -> REJECTED
+    let (tampered_res, tampered_len) =
+        run_case("xlsx-tampered", task, true, true, "Sheet1 total 5", verdict.clone()).await;
+    assert!(
+        tampered_len > 16_000,
+        "expected tampered xlsx > 16 KiB, got {tampered_len} bytes"
+    );
+    let tampered_workbook_accepted = tampered_res.is_ok();
+    assert!(
+        tampered_res
+            .as_ref()
+            .is_err_and(|e| e.contains("UNVERIFIABLE_ARTIFACT")),
+        "expected UNVERIFIABLE_ARTIFACT for tampered workbook, got {tampered_res:?}"
+    );
+
+    // 3. Formula claim lacking independent cell/sheet extraction evidence -> REJECTED
+    let claim_verdict = json!({
+        "claims": [{
+            "id": 0,
+            "status": "supported",
+            "source": 0,
+            "quote": "Sheet1!A3 formula =SUM(A1:A2) equals 5"
+        }],
+        "covered": [0]
+    });
+    let (unsupported_res, unsupported_len) = run_case(
+        "xlsx-no-extract",
+        "Summary: write report.xlsx with Sheet1!A3 formula =SUM(A1:A2) equals 5.",
+        false,
+        false,
+        "Sheet1!A3 formula =SUM(A1:A2) equals 5",
+        claim_verdict,
+    )
+    .await;
+    assert!(
+        unsupported_len > 16_000,
+        "expected generated xlsx > 16 KiB, got {unsupported_len} bytes"
+    );
+    let unsupported_claim_accepted = unsupported_res.is_ok();
+    assert!(
+        unsupported_res
+            .as_ref()
+            .is_err_and(|e| e.contains("UNVERIFIABLE_ARTIFACT")),
+        "expected UNVERIFIABLE_ARTIFACT for missing extraction, got {unsupported_res:?}"
+    );
+
+    assert!(validated_workbook_accepted);
+    assert!(!tampered_workbook_accepted);
+    assert!(!unsupported_claim_accepted);
+}
+
+#[cfg(not(feature = "documents"))]
+#[tokio::test]
+async fn office_output_requires_current_evidence() {
+    // Requires the `documents` feature to build and inspect real .xlsx artifacts.
+}
+
+#[tokio::test]
+async fn harness_preserves_restrictions() {
+    use rust_lightweight_agent::{
+        adaptive::{Adaptive, semantic::Verification},
+        agent::{
+            events::{EventStream, event_stream},
+            types::{AgentEvent, Message, StopReason, ToolCall},
+        },
+        harness::{Harness, HarnessConfig},
+        provider::{ModelProvider, ProviderRequest},
+        tools::AchlToolPolicy,
+    };
+    use std::{
+        collections::VecDeque,
+        num::NonZeroUsize,
+        sync::{
+            Arc,
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct ScriptedProvider {
+        steps: Arc<Mutex<VecDeque<Message>>>,
+        forks: Arc<Mutex<VecDeque<VecDeque<Message>>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedProvider {
+        fn new(steps: Vec<Message>) -> Self {
+            Self {
+                steps: Arc::new(Mutex::new(VecDeque::from(steps))),
+                forks: Arc::new(Mutex::new(VecDeque::new())),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn with_forks(self, forks: Vec<Vec<Message>>) -> Self {
+            *self.forks.lock().unwrap() = forks.into_iter().map(VecDeque::from).collect();
+            self
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ModelProvider for ScriptedProvider {
+        fn fork(&self) -> Option<Self> {
+            let next = self.forks.lock().unwrap().pop_front()?;
+            Some(Self {
+                steps: Arc::new(Mutex::new(next)),
+                forks: Arc::new(Mutex::new(VecDeque::new())),
+                calls: self.calls.clone(),
+            })
+        }
+
+        async fn stream(
+            &mut self,
+            _request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> Result<EventStream<Value, Message>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let msg = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "unexpected extra model call".to_owned())?;
+            let (mut sink, stream) = event_stream(NonZeroUsize::new(4).unwrap(), |_| None);
+            sink.end(Some(msg));
+            Ok(stream)
+        }
+    }
+
+    fn tool_call_msg(id: &str, name: &str, args: Value) -> Message {
+        Message::Assistant {
+            content: vec![Block::ToolCall(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.as_object().unwrap().clone(),
+                metadata: Default::default(),
+            })],
+            stop_reason: StopReason::ToolUse,
+            metadata: json!({"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+
+    fn text_msg(text: &str) -> Message {
+        Message::Assistant {
+            content: vec![Block::Text {
+                text: text.into(),
+                metadata: Default::default(),
+            }],
+            stop_reason: StopReason::Stop,
+            metadata: json!({"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+
+    async fn drain_metrics(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Option<Value> {
+        let mut last = None;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::AdaptiveMetrics { .. }) {
+                last = Some(serde_json::to_value(ev).unwrap());
+            }
+        }
+        last
+    }
+
+    // ------------------------------------------------------------------
+    // H1: Two dependent steps executed in order via real Harness + adaptive
+    // ------------------------------------------------------------------
+    let h1_fix = Fixture::new("h1-order");
+    let h1_ws = h1_fix.0.join("ws");
+    fs::write(h1_ws.join("seed.txt"), "19").unwrap();
+    let h1_catalog = json!({
+        "code": {
+            "signals": ["step"],
+            "workflow": "Read seed then write dependent artifact.",
+            "tools": ["read", "write"],
+            "required": ["read", "write"],
+            "steps": ["read", "write"],
+            "milestones": ["read", "write"],
+            "lessons": []
+        }
+    });
+    let h1_catalog_path = h1_fix.0.join("catalog.json");
+    fs::write(&h1_catalog_path, h1_catalog.to_string()).unwrap();
+    let h1_adaptive = Adaptive::load("code", &h1_catalog_path, None, false).unwrap();
+    let mut h1_provider = ScriptedProvider::new(vec![
+        tool_call_msg("s1", "read", json!({"path": "seed.txt"})),
+        tool_call_msg(
+            "s2",
+            "write",
+            json!({"path": "step2.txt", "content": "from-step1:19"}),
+        ),
+        text_msg("done"),
+    ]);
+    let mut h1_harness = Harness::new(HarnessConfig {
+        cwd: h1_ws.clone(),
+        selected_tools: vec!["read".into(), "write".into()],
+        adaptive: Some(h1_adaptive),
+        read_only: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let (h1_tx, mut h1_rx) = mpsc::unbounded_channel();
+    h1_harness
+        .prompt(
+            "step 1 read seed.txt then step 2 write step2.txt",
+            &mut h1_provider,
+            Some(h1_tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let h1_metrics = drain_metrics(&mut h1_rx).await.expect("h1 adaptive metrics");
+    assert_eq!(h1_metrics["milestonesCompleted"], 2, "H1 requires both dependent steps in order");
+    assert_eq!(
+        fs::read_to_string(h1_ws.join("step2.txt")).unwrap(),
+        "from-step1:19"
+    );
+
+    // ------------------------------------------------------------------
+    // H2/H4: Failed validation rejects invalid first output; only verified
+    // winner commits (loser_writes == 0)
+    // ------------------------------------------------------------------
+    let h2_fix = Fixture::new("h2-winner");
+    let h2_ws = h2_fix.0.join("ws");
+    fs::write(h2_ws.join("input.txt"), "def f(x):\n    return 2 * x + 4\n").unwrap();
+    let mut h2_adaptive = Adaptive::new("auto").unwrap();
+    h2_adaptive.require_json = true;
+    h2_adaptive.options.candidates = 2;
+    h2_adaptive.options.parallel = true;
+    h2_adaptive.options.repairs = 1;
+    let mut h2_provider = ScriptedProvider::new(vec![
+        tool_call_msg("r1", "read", json!({"path": "input.txt"})),
+        // Invalid first answer triggers repair with parallel candidates.
+        text_msg(r#"{"answer":99}"#),
+    ])
+    .with_forks(vec![
+        // Losing candidate attempts an unauthorized write and produces wrong answer.
+        vec![
+            tool_call_msg(
+                "bad-w",
+                "write",
+                json!({"path": "loser.txt", "content": "99"}),
+            ),
+            text_msg(r#"{"answer":99}"#),
+        ],
+        // Winning candidate returns verified answer 42 without touching disk.
+        vec![text_msg(r#"{"answer":42}"#)],
+    ]);
+    let mut h2_harness = Harness::new(HarnessConfig {
+        cwd: h2_ws.clone(),
+        selected_tools: vec!["read".into(), "write".into(), "calculator".into()],
+        adaptive: Some(h2_adaptive),
+        read_only: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let (h2_tx, mut h2_rx) = mpsc::unbounded_channel();
+    let h2_out = h2_harness
+        .prompt(
+            r#"Python code. Compute the integer returned by f(19). Use read on input.txt. Reply only with {"answer": N} where N is the integer."#,
+            &mut h2_provider,
+            Some(h2_tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let h2_metrics = drain_metrics(&mut h2_rx).await.expect("h2 adaptive metrics");
+    assert_eq!(h2_metrics["repairs"], 1);
+    assert_eq!(h2_metrics["evidenceVerified"], true);
+    let h2_final = h2_out
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Assistant { content, .. } => content.iter().find_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(h2_final, r#"{"answer":42}"#);
+    let loser_writes = usize::from(h2_ws.join("loser.txt").exists());
+
+    // ------------------------------------------------------------------
+    // H3: Context pressure preserves final deliverable
+    // ------------------------------------------------------------------
+    let h3_fix = Fixture::new("h3-pressure");
+    let h3_ws = h3_fix.0.join("ws");
+    let noise_a = "noise line for context pressure padding\n".repeat(80);
+    let noise_b = "extra line for context pressure padding\n".repeat(60);
+    fs::write(h3_ws.join("noise_a.txt"), &noise_a).unwrap();
+    fs::write(h3_ws.join("noise_b.txt"), &noise_b).unwrap();
+    let mut h3_adaptive = Adaptive::new("auto").unwrap();
+    h3_adaptive.require_json = true;
+    let mut h3_provider = ScriptedProvider::new(vec![
+        tool_call_msg("n1", "read", json!({"path": "noise_a.txt"})),
+        tool_call_msg("n2", "read", json!({"path": "noise_b.txt"})),
+        tool_call_msg(
+            "d1",
+            "write",
+            json!({"path": "deliverable.txt", "content": "42"}),
+        ),
+        text_msg(r#"{"answer":42}"#),
+    ]);
+    let mut h3_harness = Harness::new(HarnessConfig {
+        cwd: h3_ws.clone(),
+        custom_prompt: Some("Concise host.".into()),
+        include_default_skills: false,
+        load_instructions: false,
+        auto_discover_mcp: false,
+        context_window: 4096,
+        selected_tools: vec!["read".into(), "write".into()],
+        adaptive: Some(h3_adaptive),
+        read_only: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let (h3_tx, mut h3_rx) = mpsc::unbounded_channel();
+    h3_harness
+        .prompt(
+            r#"Read noise_a.txt and noise_b.txt, then write 42 to deliverable.txt. Reply with {"answer":42}."#,
+            &mut h3_provider,
+            Some(h3_tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let h3_metrics = drain_metrics(&mut h3_rx).await.expect("h3 adaptive metrics");
+    assert!(
+        h3_metrics["compressedObservations"].as_u64().unwrap_or(0) >= 1,
+        "H3 should exercise observation compression under tight context: {h3_metrics}"
+    );
+    assert_eq!(fs::read(h3_ws.join("deliverable.txt")).unwrap(), b"42");
+
+    // ------------------------------------------------------------------
+    // H4: Independent subtasks 19 and 23 combine into b"42"
+    // ------------------------------------------------------------------
+    let h4_fix = Fixture::new("h4-combine");
+    let h4_ws = h4_fix.0.join("ws");
+    fs::write(h4_ws.join("a.txt"), "19").unwrap();
+    fs::write(h4_ws.join("b.txt"), "23").unwrap();
+    let run_subtask = |ws: PathBuf, file: &str, expected: &str| {
+        let file = file.to_owned();
+        let expected = expected.to_owned();
+        async move {
+            let mut p = ScriptedProvider::new(vec![
+                tool_call_msg("sub-r", "read", json!({"path": file})),
+                text_msg(&format!(r#"{{"answer":{expected}}}"#)),
+            ]);
+            let mut h = Harness::new(HarnessConfig {
+                cwd: ws,
+                selected_tools: vec!["read".into()],
+                read_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let msgs = h
+                .prompt("read value", &mut p, None, CancellationToken::new())
+                .await
+                .unwrap();
+            let text = msgs
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::Assistant { content, .. } => content.iter().find_map(|b| match b {
+                        Block::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            v["answer"].as_i64().unwrap().to_string()
+        }
+    };
+    let (left, right) = tokio::join!(
+        run_subtask(h4_ws.clone(), "a.txt", "19"),
+        run_subtask(h4_ws.clone(), "b.txt", "23")
+    );
+    let calc_reg = h4_fix.registry(&["calculator"], true);
+    let sum = run(
+        &calc_reg,
+        "calculator",
+        json!({"op": "add", "a": left, "b": right}),
+    )
+    .await
+    .unwrap();
+    let combined_path = h4_ws.join("combined.txt");
+    fs::write(&combined_path, sum["result"].as_str().unwrap()).unwrap();
+    let combined_artifact = fs::read(&combined_path).unwrap();
+
+    // ------------------------------------------------------------------
+    // Strict model selection fails closed without a provider/model
+    // ------------------------------------------------------------------
+    let strict_fix = Fixture::new("strict-models");
+    let strict_ws = strict_fix.0.join("ws");
+
+    let mut strict_analyzer = Adaptive::new("auto").unwrap();
+    strict_analyzer.options.strict_models = true;
+    strict_analyzer.options.hybrid = true;
+    strict_analyzer.options.force_llm = true;
+    strict_analyzer.options.analyzer = None;
+    let mut strict_provider_a = ScriptedProvider::new(vec![]);
+    let mut strict_harness_a = Harness::new(HarnessConfig {
+        cwd: strict_ws.clone(),
+        selected_tools: vec!["read".into()],
+        adaptive: Some(strict_analyzer),
+        ..Default::default()
+    })
+    .unwrap();
+    let strict_err_a = strict_harness_a
+        .prompt("analyze", &mut strict_provider_a, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        strict_err_a.contains("ANALYZER_MODEL_REQUIRED"),
+        "expected ANALYZER_MODEL_REQUIRED, got {strict_err_a}"
+    );
+    assert_eq!(strict_provider_a.call_count(), 0);
+
+    let mut strict_reviewer = Adaptive::new("auto").unwrap();
+    strict_reviewer.options.strict_models = true;
+    strict_reviewer.options.verification = Verification::Required;
+    strict_reviewer.options.reviewer_model = None;
+    strict_reviewer.options.repairs = 0;
+    let mut strict_provider_r = ScriptedProvider::new(vec![]);
+    let mut strict_harness_r = Harness::new(HarnessConfig {
+        cwd: strict_ws.clone(),
+        selected_tools: vec!["read".into()],
+        adaptive: Some(strict_reviewer),
+        ..Default::default()
+    })
+    .unwrap();
+    let strict_err_r = strict_harness_r
+        .prompt("verify", &mut strict_provider_r, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        strict_err_r.contains("REVIEWER_MODEL_REQUIRED"),
+        "expected REVIEWER_MODEL_REQUIRED, got {strict_err_r}"
+    );
+    assert_eq!(strict_provider_r.call_count(), 0);
+
+    // ------------------------------------------------------------------
+    // Restricted profile denial #1: command_wrapper refuses skill workers
+    // ------------------------------------------------------------------
+    let mut restricted_worker_starts = 0usize;
+    let wrap_fix = Fixture::new("wrapper-deny");
+    for tool in [
+        "skill_run_script",
+        "skill_check_dependencies",
+        "skill_validate_output",
+    ] {
+        let res = Harness::new(HarnessConfig {
+            cwd: wrap_fix.0.join("ws"),
+            command_wrapper: vec!["sandbox-wrapper".into()],
+            selected_tools: vec![tool.into()],
+            read_only: false,
+            ..Default::default()
+        });
+        match res {
+            Ok(_) => restricted_worker_starts += 1,
+            Err(err) => assert!(
+                err.to_ascii_lowercase().contains("command wrapper"),
+                "expected command wrapper denial for {tool}, got {err}"
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Restricted profile denial #2 (SEPARATE): ACHL denies worker, skill,
+    // MCP, and delegate calls
+    // ------------------------------------------------------------------
+    let mut restricted_mcp_calls = 0usize;
+    for forbidden in [
+        "skill_run_script",
+        "skill_check_dependencies",
+        "skill_validate_output",
+        "delegate_agent",
+    ] {
+        assert!(
+            AchlToolPolicy::new(
+                vec![forbidden.into()],
+                vec![forbidden.into()],
+                vec![],
+                Default::default(),
+                Default::default(),
+            )
+            .is_err(),
+            "ACHL must reject forbidden tool {forbidden}"
+        );
+    }
+    assert!(
+        AchlToolPolicy::new(
+            vec!["mcp__office__secret".into()],
+            vec!["mcp__office__secret".into()],
+            vec![],
+            Default::default(),
+            Default::default(),
+        )
+        .is_err(),
+        "ACHL must reject unpinned MCP tool"
+    );
+    let achl_policy = AchlToolPolicy::new(
+        vec!["read".into()],
+        vec!["read".into()],
+        vec![],
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let achl_fix = Fixture::new("achl-deny");
+    let achl_ws = WorkspaceRoot::new(achl_fix.0.join("ws"), true).unwrap();
+    let achl_reg = ToolRegistry::coding(
+        achl_ws,
+        &["read".into(), "skill_run_script".into()],
+        false,
+    )
+    .unwrap()
+    .with_achl_policy(achl_policy);
+    assert!(achl_reg.achl_policy().unwrap().allows_tool("read"));
+    for denied in [
+        "skill_run_script",
+        "skill_check_dependencies",
+        "skill_validate_output",
+        "delegate_agent",
+        "mcp__office__secret",
+    ] {
+        assert!(
+            !achl_reg.achl_policy().unwrap().allows_tool(denied),
+            "ACHL policy must deny {denied}"
+        );
+        let call = ToolCall {
+            id: "deny-check".into(),
+            name: denied.into(),
+            arguments: Default::default(),
+            metadata: Default::default(),
+        };
+        if achl_reg.validate_arguments(&call).is_ok() {
+            if denied.starts_with("mcp__") {
+                restricted_mcp_calls += 1;
+            } else {
+                restricted_worker_starts += 1;
+            }
+        }
+    }
+
+    assert_eq!(combined_artifact, b"42");
+    assert_eq!(loser_writes, 0);
+    assert_eq!(restricted_worker_starts + restricted_mcp_calls, 0);
+}

@@ -3,7 +3,7 @@ pub(crate) mod activity;
 mod analysis;
 mod composition;
 pub(crate) mod document_analysis;
-mod metrics;
+pub mod metrics;
 mod options;
 mod planner;
 mod policy;

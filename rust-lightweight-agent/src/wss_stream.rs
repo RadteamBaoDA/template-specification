@@ -30,6 +30,7 @@ use crate::agent::types::AgentEvent;
 use crate::harness::{Harness, HarnessConfig, HarnessStateSnapshot};
 use crate::mcp_client::McpManager;
 use crate::provider::{ApiProtocol, ModelProvider, ModelSpec};
+use crate::session::drain_unacked_inbox_for_replay;
 use crate::wire::Fault;
 
 pub const AGENT_WSS_SUBPROTOCOL: &str = "cw.agent.v1";
@@ -1709,6 +1710,28 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
         .as_ref()
         .is_some_and(|(h, _)| h.config().achl.is_some());
     let mut seen_prompt_ids = std::collections::BTreeSet::<String>::new();
+    let mut replayed_inbox_ids = std::collections::BTreeSet::<String>::new();
+    if let Some((h, _)) = idle.as_ref()
+        && h.config().session_path.is_some()
+    {
+        for acked_id in h.session_inbox().acked_ids() {
+            seen_prompt_ids.insert(acked_id);
+        }
+        let mut inbox_snapshot = h.session_inbox().clone();
+        for entry in drain_unacked_inbox_for_replay(&mut inbox_snapshot, &mut replayed_inbox_ids) {
+            if let Some(msg) = entry
+                .payload
+                .as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(Value::as_str)
+            {
+                replay.push_back(RpcCommand::Prompt {
+                    id: Some(entry.id),
+                    message: msg.to_owned(),
+                });
+            }
+        }
+    }
     let mut mcp_attach_error: Option<String> = None;
 
     macro_rules! refresh_caches {
@@ -1742,8 +1765,13 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     }
                     drop(turn.lines);
                     let turn_prompt_id = turn.prompt_id.clone();
-                    if let Ok((h, p, run_res)) = res {
+                    if let Ok((mut h, p, run_res)) = res {
                         let end = turn.forwarder.await.ok().flatten();
+                        if h.config().session_path.is_some()
+                            && let Some(ref pid) = turn_prompt_id
+                        {
+                            let _ = h.ack_inbox_command(pid);
+                        }
                         cached_snapshot = h.state_snapshot();
                         idle = Some((h, p));
                         if let Err(err) = run_res {
@@ -2181,6 +2209,20 @@ pub async fn drive_rpc_session_observed<P: ModelProvider + 'static>(
                     emit_interaction_request(&out_tx, &req);
                     idle = Some((harness, provider));
                 } else {
+                    if harness.config().session_path.is_some()
+                        && let Some(ref pid) = id
+                        && !pid.trim().is_empty()
+                    {
+                        if !achl_mode && harness.session_inbox().is_acked(pid) {
+                            send_ok(&out_tx, id, "prompt", json!({"disposition": "already_acked"}));
+                            idle = Some((harness, provider));
+                            continue;
+                        }
+                        let _ = harness.record_inbox_command(
+                            pid,
+                            Some(json!({"type": "prompt", "message": message})),
+                        );
+                    }
                     let turn_id = id.clone();
                     send_ok(&out_tx, id, "prompt", json!({"disposition": "started"}));
                     active = Some(start_prompt_turn(

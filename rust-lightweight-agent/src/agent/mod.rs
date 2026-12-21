@@ -5,6 +5,7 @@ pub mod frontmatter;
 pub mod hooks;
 pub mod instructions;
 pub mod interactions;
+pub mod jobs;
 pub mod prompt;
 pub mod skills;
 pub mod stream;

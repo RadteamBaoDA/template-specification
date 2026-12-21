@@ -2,13 +2,10 @@
 use crate::agent::skills::Skill;
 use serde_json::{Value, json};
 pub(super) fn lookup<'a>(skills: &'a [Skill], name: &str) -> Result<&'a Skill, String> {
-    if let Some(s) = skills.iter().find(|s| s.name == name) {
-        return Ok(s);
-    }
     let mut matches = skills.iter().filter(|s| s.name.eq_ignore_ascii_case(name));
     let s = matches.next().ok_or("Unknown or unavailable skill")?;
     if matches.next().is_some() {
-        return Err("Ambiguous skill alias".into());
+        return Err("Ambiguous skill identity".into());
     }
     Ok(s)
 }

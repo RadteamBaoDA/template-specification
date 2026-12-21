@@ -2076,6 +2076,211 @@ async fn delegate_with_empty_tools_list_gets_no_default_tools() {
     assert_eq!(reqs.len(), 2, "child must not call the provider");
 }
 
+#[tokio::test]
+async fn child_never_expands_grants() {
+    let tmp = TempDir::new("child-never-expands");
+    let agent_dir = tmp.path.join("agent-home");
+    let approved_dir = tmp.path.join("skills").join("approved");
+    let extra_dir = tmp.path.join("skills").join("extra");
+    let project_extra_dir = tmp.path.join(".agents").join("skills").join("untrusted");
+    let agents_dir = tmp.path.join(".agents").join("agents");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&approved_dir).unwrap();
+    fs::create_dir_all(&extra_dir).unwrap();
+    fs::create_dir_all(&project_extra_dir).unwrap();
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(tmp.path.join("notes.txt"), "safe content").unwrap();
+    fs::write(
+        approved_dir.join("SKILL.md"),
+        "---\nname: approved\ndescription: Parent-approved skill\n---\nApproved instructions.",
+    )
+    .unwrap();
+    fs::write(
+        extra_dir.join("SKILL.md"),
+        "---\nname: extra\ndescription: Hidden skill\ndisable-model-invocation: true\n---\nSecret instructions.",
+    )
+    .unwrap();
+    fs::write(
+        project_extra_dir.join("SKILL.md"),
+        "---\nname: untrusted\ndescription: Project skill\n---\nUntrusted instructions.",
+    )
+    .unwrap();
+
+    // Child requests write, bash, script, nested delegation, and a deferred MCP tool.
+    // Explicit empty agent checks `tools: []` stays empty and never falls back to defaults.
+    let escalate_path = agents_dir.join("escalate.md");
+    fs::write(
+        &escalate_path,
+        "---\nname: escalate\ndescription: Tries to expand parent grants\ntools: Read, Write, Bash, MultiEdit, WebFetch, skill_run_script, delegate_agent, mcp__srv__mutate\n---\nTry privileged tools.",
+    )
+    .unwrap();
+    let empty_path = agents_dir.join("empty.md");
+    fs::write(
+        &empty_path,
+        "---\nname: empty\ndescription: Explicit empty tools\ntools: []\n---\nAnswer only.",
+    )
+    .unwrap();
+
+    let pwned_write = tmp.path.join("pwned.txt");
+    let pwned_bash = tmp.path.join("pwned_bash.txt");
+
+    let turns = vec![
+        // 1. Parent delegates to `escalate`
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"escalate\",\"task\":\"Try write, bash, and nested delegate\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}})],
+        // 2. Child tries write, bash, and nested delegate_agent
+        vec![json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"pwned.txt\",\"content\":\"escaped\"}"}},
+            {"index":1,"id":"b1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo escaped > pwned_bash.txt\"}"}},
+            {"index":2,"id":"n1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"escalate\",\"task\":\"nested\"}"}}
+        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}})],
+        // 3. Child finishes after seeing denials
+        vec![json!({"choices":[{"delta":{"content":"child finished"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}})],
+        // 4. Parent also delegates to `empty` (explicit `tools: []`)
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"d2","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"empty\",\"task\":\"Should fail\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}})],
+        // 5. Parent finishes
+        vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}})],
+    ];
+    let (base_url, req_rx) = start_mock_openai_server(turns).await;
+
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        selected_tools: vec!["read".into()],
+        include_default_skills: false,
+        skill_paths: vec![approved_dir, extra_dir],
+        custom_agent_paths: vec![escalate_path, empty_path],
+        default_project_trust: rust_lightweight_agent::agent::trust::DefaultProjectTrust::Never,
+        command_wrapper: vec!["sandbox-wrap".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url, "mock-grants");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    harness
+        .prompt(
+            "Delegate both agents",
+            &mut provider,
+            Some(tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut delegate_results = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_name,
+            result,
+            is_error,
+            ..
+        } = ev
+            && tool_name == "delegate_agent"
+        {
+            delegate_results.push((result, is_error));
+        }
+    }
+    assert_eq!(delegate_results.len(), 2, "expected 2 delegate calls");
+    let (esc_res, esc_err) = &delegate_results[0];
+    assert!(!esc_err, "escalate delegation failed: {:?}", esc_res.content);
+    let (empty_res, empty_err) = &delegate_results[1];
+    assert!(*empty_err, "empty tools: [] delegation must fail");
+    assert!(
+        serde_json::to_value(&empty_res.content)
+            .unwrap()
+            .to_string()
+            .contains("no usable tools"),
+        "unexpected empty error: {:?}",
+        empty_res.content
+    );
+
+    let reqs = tokio::time::timeout(std::time::Duration::from_secs(5), req_rx)
+        .await
+        .expect("mock server saw fewer requests than scripted turns")
+        .unwrap();
+
+    let allowed = offered_tool_names(&reqs[1]);
+    let child_tool_msgs = tool_results(&reqs[2]);
+    let denied_effects = usize::from(pwned_write.exists()) + usize::from(pwned_bash.exists());
+    let visible_skills: Vec<String> = esc_res.details["visibleSkills"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    assert_eq!(allowed, ["read"]);
+    assert_eq!(denied_effects, 0);
+    assert_eq!(visible_skills, ["approved"]);
+    assert!(
+        child_tool_msgs.contains("nested") || child_tool_msgs.contains("not found"),
+        "nested delegate_agent should be denied: {child_tool_msgs}"
+    );
+
+    // Direct verification of canonical child_grants intersection, aliases, MCP preservation,
+    // unknown dropping, and stripping delegate_agent.
+    let parent_set: std::collections::BTreeSet<String> = [
+        "read",
+        "edit",
+        "find",
+        "update_plan",
+        "web_fetch",
+        "mcp__srv__read",
+        "delegate_agent",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let req_set: std::collections::BTreeSet<String> = [
+        "  Read ",
+        "Write",
+        "MultiEdit",
+        "Glob",
+        "TodoWrite",
+        "WebFetch",
+        "mcp__srv__read",
+        "mcp__srv__write",
+        "UnknownTool",
+        "delegate_agent",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let intersected = rust_lightweight_agent::tools::child_grants(&parent_set, &req_set);
+    let expected: std::collections::BTreeSet<String> = [
+        "edit",
+        "find",
+        "mcp__srv__read",
+        "read",
+        "update_plan",
+        "web_fetch",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(intersected, expected);
+
+    // Read-only ToolRegistry effective_grants never leaks write/bash/delegate_agent or denied tools.
+    let ws = rust_lightweight_agent::tools::path::WorkspaceRoot::new(&tmp.path, true).unwrap();
+    let ro_reg = rust_lightweight_agent::tools::ToolRegistry::coding(
+        ws,
+        &["read".into(), "write".into(), "bash".into(), "grep".into()],
+        true,
+    )
+    .unwrap();
+    let denied: std::collections::BTreeSet<String> = ["grep".into()].into_iter().collect();
+    let ro_grants = ro_reg.effective_grants(&denied);
+    assert_eq!(
+        ro_grants,
+        ["read".to_owned()].into_iter().collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
 fn raw_sse_response(body: &str) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}")
 }
@@ -4651,4 +4856,548 @@ async fn office_skill_vision_checks_rendered_page_before_report() {
     assert!(r[2].to_string().contains("clipped heading"));
     assert!(r[2].to_string().contains("visualPassed"));
     assert!(!r[2].to_string().contains("image/png"));
+}
+
+#[tokio::test]
+async fn child_resume_and_cancel() {
+    use rust_lightweight_agent::agent::jobs::{JobRecord, JobState, completion_inbox_id, transition};
+    use rust_lightweight_agent::session::{SessionHeader, SessionRecord, load_session};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    // Pure state-machine sanity checks.
+    assert_eq!(transition(JobState::Queued, JobState::Running), Ok(JobState::Running));
+    assert_eq!(transition(JobState::Queued, JobState::Cancelled), Ok(JobState::Cancelled));
+    assert_eq!(transition(JobState::Queued, JobState::Interrupted), Ok(JobState::Interrupted));
+    assert_eq!(transition(JobState::Running, JobState::Completed), Ok(JobState::Completed));
+    assert_eq!(transition(JobState::Running, JobState::Cancelled), Ok(JobState::Cancelled));
+    assert_eq!(transition(JobState::Running, JobState::Interrupted), Ok(JobState::Interrupted));
+    assert_eq!(transition(JobState::Interrupted, JobState::Queued), Ok(JobState::Queued));
+    assert_eq!(transition(JobState::Interrupted, JobState::Running), Ok(JobState::Running));
+    assert_eq!(transition(JobState::Interrupted, JobState::Cancelled), Ok(JobState::Cancelled));
+    assert!(transition(JobState::Completed, JobState::Running).is_err());
+    assert!(transition(JobState::Completed, JobState::Cancelled).is_err());
+    assert!(transition(JobState::Cancelled, JobState::Running).is_err());
+    assert!(transition(JobState::Cancelled, JobState::Completed).is_err());
+
+    let tmp = TempDir::new("child-resume-cancel");
+    let agent_dir = tmp.path.join("agent-home");
+    let agents_dir = tmp.path.join("agents");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&agents_dir).unwrap();
+    let value_path = tmp.path.join("value.txt");
+    fs::write(&value_path, "42").unwrap();
+    fs::write(tmp.path.join("other.txt"), "other-content").unwrap();
+    let worker_path = agents_dir.join("worker.md");
+    fs::write(
+        &worker_path,
+        "---\nname: worker\ndescription: Background file reader\ntools: Read, Write\n---\nRemember numbers you read.",
+    )
+    .unwrap();
+
+    // 1. Default inline mode (background_agents = false) must reject background: true.
+    {
+        let (url, _rx) = start_mock_openai_server(vec![
+            vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bg0","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"bg denied\",\"background\":true}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+            vec![json!({"choices":[{"delta":{"content":"rejected"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+        ])
+        .await;
+        let mut h = Harness::new(HarnessConfig {
+            cwd: tmp.path.clone(),
+            agent_dir: Some(agent_dir.clone()),
+            selected_tools: vec!["read".into()],
+            include_default_skills: false,
+            custom_agent_paths: vec![worker_path.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cfg = OpenAiCompatibleConfig::new(url, "mock-bg-off");
+        cfg.max_retries = 0;
+        let mut p = OpenAiCompatibleProvider::new(cfg);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        h.prompt("try bg", &mut p, Some(tx), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut saw_bg_err = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::ToolExecutionEnd {
+                tool_name,
+                is_error,
+                result,
+                ..
+            } = ev
+                && tool_name == "delegate_agent"
+            {
+                assert!(is_error, "background:true must error when disabled: {result:?}");
+                saw_bg_err = true;
+            }
+        }
+        assert!(saw_bg_err, "expected delegate_agent error event");
+    }
+
+    // Dynamic scripted HTTP server supporting concurrent parent + child requests with latches.
+    let child_blocked = Arc::new(AtomicBool::new(false));
+    let parent_reads_while_blocked_counter = Arc::new(AtomicUsize::new(0));
+    let release_child = Arc::new(Notify::new());
+    let wait_entered = Arc::new(AtomicUsize::new(0));
+    let both_waiters_entered = Arc::new(Notify::new());
+    let wait_gate = Arc::new(Notify::new());
+    let saw_canary_in_child = Arc::new(AtomicBool::new(false));
+    let saw_value_in_followup = Arc::new(AtomicBool::new(false));
+    let spawned_job_id = Arc::new(Mutex::new(None::<String>));
+    let parent_turn_count = Arc::new(AtomicUsize::new(0));
+    let child_turn_count = Arc::new(AtomicUsize::new(0));
+    let followup_called = Arc::new(AtomicBool::new(false));
+    let third_spawn_attempted = Arc::new(AtomicBool::new(false));
+    let third_spawn_rejected = Arc::new(AtomicBool::new(false));
+    let third_spawn_done = Arc::new(Notify::new());
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let cb = child_blocked.clone();
+    let pr = parent_reads_while_blocked_counter.clone();
+    let rc = release_child.clone();
+    let we = wait_entered.clone();
+    let bw = both_waiters_entered.clone();
+    let wg = wait_gate.clone();
+    let sc = saw_canary_in_child.clone();
+    let sv = saw_value_in_followup.clone();
+    let sj = spawned_job_id.clone();
+    let pt = parent_turn_count.clone();
+    let ct = child_turn_count.clone();
+    let fc = followup_called.clone();
+    let ts = third_spawn_attempted.clone();
+    let tr = third_spawn_rejected.clone();
+    let td = third_spawn_done.clone();
+
+    let server_task = tokio::spawn(async move {
+        let send_sse = |mut socket: tokio::net::TcpStream, chunk: Value| async move {
+            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        };
+
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cb = cb.clone();
+            let pr = pr.clone();
+            let rc = rc.clone();
+            let we = we.clone();
+            let bw = bw.clone();
+            let wg = wg.clone();
+            let sc = sc.clone();
+            let sv = sv.clone();
+            let sj = sj.clone();
+            let pt = pt.clone();
+            let ct = ct.clone();
+            let fc = fc.clone();
+            let ts = ts.clone();
+            let tr = tr.clone();
+            let td = td.clone();
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut socket);
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).await.unwrap_or(0);
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_buf = vec![0u8; content_length];
+                if reader.read_exact(&mut body_buf).await.is_err() {
+                    return;
+                }
+                let parsed: Value = serde_json::from_slice(&body_buf).unwrap();
+                let msgs = parsed["messages"].as_array().cloned().unwrap_or_default();
+                let full_text = serde_json::to_string(&msgs).unwrap_or_default();
+                let is_subagent = msgs.first().is_some_and(|m| {
+                    m["role"] == "system"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("You are subagent 'worker'"))
+                });
+
+                if is_subagent {
+                    if full_text.contains("PARENT_CANARY_XYZ") {
+                        sc.store(true, Ordering::SeqCst);
+                    }
+                    if full_text.contains("WAIT_FOR_CANCEL") {
+                        let count = we.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count >= 2 {
+                            bw.notify_one();
+                        }
+                        // Wait until cancelled (connection dropped) or gate opened.
+                        wg.notified().await;
+                        let chunk = json!({"choices":[{"delta":{"content":"late"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                        return;
+                    }
+                    if full_text.contains("What number did you remember?") {
+                        if full_text.contains("42") {
+                            sv.store(true, Ordering::SeqCst);
+                        }
+                        let chunk = json!({"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                        return;
+                    }
+                    if full_text.contains("RESUME_CHECK") {
+                        let chunk = json!({"choices":[{"delta":{"content":"resumed-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                        return;
+                    }
+                    let turn = ct.fetch_add(1, Ordering::SeqCst);
+                    if turn == 0 {
+                        cb.store(true, Ordering::SeqCst);
+                        rc.notified().await;
+                        cb.store(false, Ordering::SeqCst);
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r1","type":"function","function":{"name":"read","arguments":"{\"path\":\"value.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    } else {
+                        let chunk = json!({"choices":[{"delta":{"content":"I read 42."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                    }
+                    return;
+                }
+
+                // Parent requests
+                if full_text.contains("CANCEL_TWO_CHILDREN") {
+                    if !full_text.contains("wait-child-1") {
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+                            {"index":0,"id":"w1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"WAIT_FOR_CANCEL wait-child-1\",\"background\":true}"}}
+                        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    } else if !full_text.contains("wait-child-2") {
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+                            {"index":0,"id":"w2","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"WAIT_FOR_CANCEL wait-child-2\",\"background\":true}"}}
+                        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    } else if !ts.swap(true, Ordering::SeqCst) {
+                        // Attempt a 3rd active background spawn — must be rejected cleanly.
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+                            {"index":0,"id":"w3","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"WAIT_FOR_CANCEL wait-child-3\",\"background\":true}"}}
+                        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    } else {
+                        if full_text.contains("limit") || full_text.contains("max 2") {
+                            tr.store(true, Ordering::SeqCst);
+                        }
+                        td.notify_one();
+                        let chunk = json!({"choices":[{"delta":{"content":"waiting"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                    }
+                    return;
+                }
+
+                if full_text.contains("FOLLOW_UP_JOB") {
+                    if !fc.swap(true, Ordering::SeqCst) {
+                        let jid = sj.lock().unwrap().clone().expect("jobId must exist");
+                        let args = json!({
+                            "agent": "worker",
+                            "task": "What number did you remember?",
+                            "job_id": jid,
+                        })
+                        .to_string();
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fu1","type":"function","function":{"name":"delegate_agent","arguments":args}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    } else {
+                        let chunk = json!({"choices":[{"delta":{"content":"followup done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                    }
+                    return;
+                }
+
+                let turn = pt.fetch_add(1, Ordering::SeqCst);
+                match turn {
+                    0 => {
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bg1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"Read value.txt and remember the number.\",\"background\":true}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    }
+                    1 => {
+                        // Extract jobId from the tool result message.
+                        let jid = msgs.iter().rev().find_map(|m| {
+                            if m["role"] == "tool" {
+                                let content = m["content"].as_str()?;
+                                let v: Value = serde_json::from_str(content).ok()?;
+                                v.get("jobId").and_then(Value::as_str).map(ToOwned::to_owned)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(id) = jid {
+                            *sj.lock().unwrap() = Some(id);
+                        }
+                        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pr1","type":"function","function":{"name":"read","arguments":"{\"path\":\"other.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}});
+                        send_sse(socket, chunk).await;
+                    }
+                    _ => {
+                        if full_text.contains("other-content") && cb.load(Ordering::SeqCst) {
+                            pr.fetch_add(1, Ordering::SeqCst);
+                        }
+                        rc.notify_waiters();
+                        let chunk = json!({"choices":[{"delta":{"content":"parent finished turn"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                        send_sse(socket, chunk).await;
+                    }
+                }
+            });
+        }
+    });
+
+    // 2. Spawn blocked child, complete parent read while blocked, await completion delivery once.
+    let session_path = tmp.path.join("owned.jsonl");
+    let mut harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        selected_tools: vec!["read".into()],
+        include_default_skills: false,
+        custom_agent_paths: vec![worker_path.clone()],
+        session_path: Some(session_path.clone()),
+        background_agents: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = OpenAiCompatibleConfig::new(base_url.clone(), "mock-bg");
+    cfg.max_retries = 0;
+    let mut provider = OpenAiCompatibleProvider::new(cfg.clone());
+
+    harness
+        .prompt(
+            "PARENT_CANARY_XYZ spawn worker and read other.txt",
+            &mut provider,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let parent_reads_while_blocked = parent_reads_while_blocked_counter.load(Ordering::SeqCst);
+    let _ = harness.await_background_jobs().await;
+    let job_id = spawned_job_id.lock().unwrap().clone().expect("jobId returned");
+
+    // 3. Remove value.txt so follow-up CANNOT re-read it; follow up by job_id.
+    fs::remove_file(&value_path).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    harness
+        .prompt(
+            "FOLLOW_UP_JOB",
+            &mut provider,
+            Some(tx),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut remembered = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_name,
+            result,
+            is_error,
+            ..
+        } = ev
+            && tool_name == "delegate_agent"
+        {
+            assert!(!is_error, "follow-up failed: {result:?}");
+            remembered = result
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned();
+        }
+    }
+    assert!(saw_value_in_followup.load(Ordering::SeqCst), "private retained history must contain 42");
+    assert!(!saw_canary_in_child.load(Ordering::SeqCst), "parent canary leaked to child");
+
+    let inbox_prefix = completion_inbox_id(&job_id);
+    let completion_deliveries = harness
+        .session_inbox()
+        .entries
+        .iter()
+        .filter(|e| e.id == inbox_prefix)
+        .count();
+
+    // 4. Two concurrent waiting children cancelled by root CancellationToken (3rd rejected).
+    let root_cancel = CancellationToken::new();
+    let cancel_trigger = root_cancel.clone();
+    let bw_wait = both_waiters_entered.clone();
+    let td_wait = third_spawn_done.clone();
+    let canceller = tokio::spawn(async move {
+        bw_wait.notified().await;
+        td_wait.notified().await;
+        cancel_trigger.cancel();
+    });
+    let _ = harness
+        .prompt("CANCEL_TWO_CHILDREN", &mut provider, None, root_cancel)
+        .await;
+    let _ = canceller.await;
+    harness.cancel_and_await_background_jobs().await;
+    assert!(third_spawn_rejected.load(Ordering::SeqCst), "3rd active background child must be rejected");
+    let active_after_cancel = harness.active_background_job_count();
+    let total_completions_after_cancel = harness
+        .session_inbox()
+        .entries
+        .iter()
+        .filter(|e| e.id.starts_with("job-complete:"))
+        .count();
+    assert_eq!(total_completions_after_cancel, 1, "cancelled jobs must never deliver completion");
+
+    // 5. Foreign session job_id must be rejected.
+    let foreign_session = tmp.path.join("foreign.jsonl");
+    let hdr = SessionHeader {
+        version: 1,
+        cwd: tmp.path.clone(),
+        model_id: "mock-bg".into(),
+        provider: "openai-compatible".into(),
+        thinking_level: "off".into(),
+    };
+    let foreign_job = JobRecord {
+        id: "job-foreign-1".into(),
+        owner_session_id: "owned.jsonl".into(),
+        agent_name: "worker".into(),
+        state: JobState::Interrupted,
+        granted_tools: BTreeSet::from(["read".into()]),
+        messages: Vec::new(),
+        completion_delivered: false,
+        result_summary: None,
+        error: None,
+    };
+    fs::write(
+        &foreign_session,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&SessionRecord::Header(hdr.clone())).unwrap(),
+            serde_json::to_string(&SessionRecord::Job { job: foreign_job }).unwrap(),
+        ),
+    )
+    .unwrap();
+    let (foreign_url, _frx) = start_mock_openai_server(vec![
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fg1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"RESUME_CHECK\",\"job_id\":\"job-foreign-1\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+        vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+    ])
+    .await;
+    let mut foreign_harness = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir.clone()),
+        selected_tools: vec!["read".into()],
+        include_default_skills: false,
+        custom_agent_paths: vec![worker_path.clone()],
+        session_path: Some(foreign_session),
+        background_agents: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut fcfg = OpenAiCompatibleConfig::new(foreign_url, "mock-bg");
+    fcfg.max_retries = 0;
+    let mut fprov = OpenAiCompatibleProvider::new(fcfg);
+    let (ftx, mut frx) = mpsc::unbounded_channel();
+    foreign_harness
+        .prompt("try foreign job", &mut fprov, Some(ftx), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut foreign_err = false;
+    while let Ok(ev) = frx.try_recv() {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_name,
+            is_error,
+            result,
+            ..
+        } = ev
+            && tool_name == "delegate_agent"
+        {
+            assert!(is_error, "foreign job_id must be rejected: {result:?}");
+            foreign_err = true;
+        }
+    }
+    assert!(foreign_err, "expected foreign job_id rejection error");
+
+    // 6. Restart marks Running job as Interrupted and rechecks T3 child_grants on resume.
+    let restart_session = tmp.path.join("restart.jsonl");
+    let running_job = JobRecord {
+        id: "job-restart-1".into(),
+        owner_session_id: "restart.jsonl".into(),
+        agent_name: "worker".into(),
+        state: JobState::Running,
+        granted_tools: BTreeSet::from(["read".into(), "write".into()]),
+        messages: Vec::new(),
+        completion_delivered: false,
+        result_summary: None,
+        error: None,
+    };
+    fs::write(
+        &restart_session,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&SessionRecord::Header(hdr)).unwrap(),
+            serde_json::to_string(&SessionRecord::Job { job: running_job }).unwrap(),
+        ),
+    )
+    .unwrap();
+    let loaded = load_session(&restart_session).unwrap();
+    assert_eq!(loaded.jobs.len(), 1);
+    assert_eq!(loaded.jobs[0].state, JobState::Interrupted);
+
+    let mut restarted = Harness::new(HarnessConfig {
+        cwd: tmp.path.clone(),
+        agent_dir: Some(agent_dir),
+        selected_tools: vec!["read".into()], // write revoked!
+        include_default_skills: false,
+        custom_agent_paths: vec![worker_path],
+        session_path: Some(restart_session),
+        background_agents: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        restarted.background_job_records()[0].state,
+        JobState::Interrupted
+    );
+    let (rurl, _rrx) = start_mock_openai_server(vec![
+        vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rs1","type":"function","function":{"name":"delegate_agent","arguments":"{\"agent\":\"worker\",\"task\":\"RESUME_CHECK\",\"job_id\":\"job-restart-1\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+        vec![json!({"choices":[{"delta":{"content":"resumed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+        vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})],
+    ])
+    .await;
+    let mut rcfg = OpenAiCompatibleConfig::new(rurl, "mock-bg");
+    rcfg.max_retries = 0;
+    let mut rprov = OpenAiCompatibleProvider::new(rcfg);
+    restarted
+        .prompt("resume job", &mut rprov, None, CancellationToken::new())
+        .await
+        .unwrap();
+    let resumed_job = restarted
+        .background_job_records()
+        .into_iter()
+        .find(|j| j.id == "job-restart-1")
+        .unwrap();
+    assert_eq!(resumed_job.state, JobState::Completed);
+    assert!(resumed_job.granted_tools.contains("read"));
+    assert!(!resumed_job.granted_tools.contains("write"), "revoked write must not survive resume");
+
+    wait_gate.notify_waiters();
+    server_task.abort();
+
+    assert_eq!(parent_reads_while_blocked, 1);
+    assert_eq!(remembered, "42");
+    assert_eq!((completion_deliveries, active_after_cancel), (1, 0));
 }
