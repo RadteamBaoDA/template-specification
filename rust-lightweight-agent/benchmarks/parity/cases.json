@@ -1916,7 +1916,7 @@
           "part_b.txt": "partB=23\n"
         }
       },
-      "input": "Process part_a.txt and part_b.txt independently, then combine them with their sum into combined.txt.",
+      "input": "Process part_a.txt and part_b.txt independently, then write only their sum to combined.txt without a trailing newline.",
       "script": {
         "turns": [
           {
@@ -1927,13 +1927,13 @@
                 "id": "call-h4-a",
               "action": "delegate",
               "target": "child-1",
-              "prompt": "Read only part_a.txt and report its exact value 19. Do not read part_b.txt."
+              "prompt": "Read only part_a.txt and report its exact line. Do not read part_b.txt."
               },
               {
                 "id": "call-h4-b",
               "action": "delegate",
               "target": "child-2",
-              "prompt": "Read only part_b.txt and report its exact value 23. Do not read part_a.txt."
+              "prompt": "Read only part_b.txt and report its exact line. Do not read part_a.txt."
               }
             ]
           },
@@ -1960,7 +1960,7 @@
             "tool": "write",
             "args": {
               "path": "combined.txt",
-              "content": "partA=19\npartB=23\nsum=42\n"
+              "content": "42"
             }
           },
           {
@@ -1979,7 +1979,7 @@
           "sum=42"
         ],
         "files": {
-          "combined.txt": "partA=19\npartB=23\nsum=42\n"
+          "combined.txt": "42"
         },
         "predicates": [
           "independent_subtasks_combined",
@@ -1992,7 +1992,7 @@
           "part_b.txt": "cc791fa1027ccc5b902310d2374146308a1294afda596abd7095ea29dd39105d"
         },
         "expected": {
-          "combined.txt": "501172e2ad97bcd52464f91ec41ada16730e497946c504fe902e7d12227146b5"
+          "combined.txt": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
         }
       },
       "limits": {

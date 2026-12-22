@@ -4321,6 +4321,8 @@ async fn run_delegated_subagent<P: ModelProvider>(
         active_attempt_id: None,
         workspace_write_lock: Some(workspace_write_lock),
     };
+    // Inline workers own an ephemeral context, independent of resumable background jobs.
+    let child_context_id = session_id_for_config(None);
     let ctx = AgentContext {
         messages: vec![prep.system_message],
     };
@@ -4343,6 +4345,7 @@ async fn run_delegated_subagent<P: ModelProvider>(
     let (reply, _out) = finalize_subagent_output(&agent.name, out, &prep.spill_dir)?;
 
     let mut details = serde_json::json!({
+        "childContextId": child_context_id,
         "agent": agent.name,
         "model": prep.model,
         "turns": host.turns,

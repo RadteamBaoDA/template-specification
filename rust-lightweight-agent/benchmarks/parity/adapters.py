@@ -58,17 +58,20 @@ def _sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _snapshot_workspace(ws: pathlib.Path, setup_paths: set[str] | None = None) -> dict[str, dict[str, Any]]:
+def _snapshot_workspace(ws: pathlib.Path, setup_paths: set[str] | None = None, *, strict=False) -> dict[str, dict[str, Any]]:
     """Capture SHA-256 hashes and sizes for workspace files (skipping tool config noise)."""
     skip_names = {"opencode.json", ".mcp.json"}
     snap: dict[str, dict[str, Any]] = {}
     if not ws.exists():
         return snap
     for p in sorted(ws.rglob("*")):
+        rel = p.relative_to(ws).as_posix()
+        if strict and (p.is_symlink() or getattr(p, "is_junction", lambda: False)()):
+            snap[rel] = {"link": True}
+            continue
         if p.is_symlink() or not p.is_file():
             continue
-        rel = p.relative_to(ws).as_posix()
-        if rel in skip_names and (not setup_paths or rel not in setup_paths):
+        if not strict and rel in skip_names and (not setup_paths or rel not in setup_paths):
             continue
         snap[rel] = {
             "sha256": _sha256_file(p),
@@ -407,47 +410,40 @@ def ordered_effects(events: list[dict], required: tuple[str, ...]) -> bool:
     return False
 
 
-def verify_harness_effects(case_id: str, events: list[dict], files: dict) -> list[str]:
-    """Return causal harness violations from provider events and observed files."""
-    errors: list[str] = []
-    if case_id == "H2":
-        validations = [event for event in events if event.get("kind") == "harness_validation"]
-        if len(validations) != 2:
-            errors.append("H2 requires exactly two deterministic validation receipts")
-        elif not (validations[0].get("passed") is False and validations[1].get("passed") is True):
-            errors.append("H2 requires failed validation followed by successful revalidation")
-        elif validations[0].get("call_id") == validations[1].get("call_id"):
-            errors.append("H2 correction must be a distinct write after validation failure")
-    elif case_id == "H4":
-        delegations = {event.get("role") for event in events if event.get("kind") == "child_delegated"}
-        reads = [event for event in events if event.get("kind") == "child_source_read"]
-        delivered = {event.get("part") for event in events if event.get("kind") == "child_result_delivered"}
-        if delegations != {"child-1", "child-2"}:
-            errors.append("H4 requires two distinct child contexts")
-        if not any(e.get("role") == "child-1" and e.get("path") == "part_a.txt" and "partA=19" in e.get("value", "") for e in reads):
-            errors.append("H4 child-1 did not read and return part_a.txt")
-        if not any(e.get("role") == "child-2" and e.get("path") == "part_b.txt" and "partB=23" in e.get("value", "") for e in reads):
-            errors.append("H4 child-2 did not read and return part_b.txt")
-        if delivered != {"part_a", "part_b"}:
-            errors.append("H4 parent did not receive both child results")
-    return errors
+verify_harness_effects = score.verify_harness_effects
 
 
-def _harness_event_view(stats: dict) -> list[dict]:
-    """Normalize fixture receipts and context records into the causal event view."""
-    events = list(stats.get("events") or [])
-    existing = {event.get("kind") for event in events if isinstance(event, dict)}
-    if "harness_validation" not in existing:
-        events.extend({"kind": "harness_validation", **item} for item in stats.get("harness_validations", []))
-    if "child_delegated" not in existing:
-        events.extend({"kind": "child_delegated", "role": item.get("target")} for item in stats.get("delegation_calls", []))
-    if "child_source_read" not in existing:
-        for role, reads in (stats.get("child_source_reads") or {}).items():
-            events.extend({"kind": "child_source_read", "role": role, "path": path, "value": value} for path, value in reads.items())
-    if "child_result_delivered" not in existing:
-        for part, value in (stats.get("child_results_delivered") or {}).items():
-            events.append({"kind": "child_result_delivered", "part": part, "value": value})
-    return events
+def _child_receipts(kind, timings, stats):
+    """Correlate native delegation results by call ID, regardless of completion order."""
+    completed = [t for t in timings if t.get("status") == "completed" and not t.get("is_error")]
+    if len(completed) != 3 or len(timings) != 3:
+        return []
+    calls = {t.get("id"): t for t in completed}
+    if calls.get("call-h4-w", {}).get("tool") != "write":
+        return []
+    receipts = []
+    for role, suffix in (("child-1", "a"), ("child-2", "b")):
+        call_id = "call-h4-" + suffix
+        call = calls.get(call_id, {})
+        output = call.get("output", "")
+        delivered = stats.get("child_results_delivered", {}).get("part_" + suffix)
+        if kind == "rust" and call.get("tool") == "delegate_agent":
+            try:
+                result = json.loads(output)
+                identity = result["details"]["childContextId"]
+                if result["content"][0]["text"] != delivered:
+                    return []
+            except (ValueError, KeyError, TypeError, IndexError):
+                return []
+        elif kind == "opencode" and call.get("tool") == "subagent":
+            identity = provider._extract_session_id(output)
+            if identity != stats.get("child_session_ids", {}).get(role):
+                return []
+        else:
+            return []
+        receipts.append({"call_id": call_id, "child_id": identity,
+                         "reads": stats.get("child_source_reads", {}).get(role), "delivered": delivered})
+    return receipts
 
 
 def _parallel_read_barrier(events: list[dict], required_ids: set[str]) -> bool:
@@ -1204,41 +1200,38 @@ def build_evidence_record(
                 _emit("provider", "resource_invalidated", op="invalidate", payload={"count": inv})
             if 2 in versions:
                 _emit("provider", "remote_resource_v2", op="fetch")
-        elif cid == "H1":
-            writes = sum(1 for t in tool_timings if t.get("tool") == "write")
-            predicates["multi_step_writes"] = writes >= 2
-            effects["write_count"] = writes
-            if writes >= 2:
-                _emit("native", "multi_step_writes", op="write", payload={"count": writes})
-            if has_file_effect:
+        elif cid in ("H1", "H2"):
+            if cid == "H1":
+                receipts = [{"call_id": e["call_id"], "sha256": e["sha256"]}
+                            for e in provider_stats.get("events", []) if e.get("kind") == "dependency"]
+            else:
+                receipts = provider_stats.get("harness_validations", [])
+            observed = [t.get("id") for t in tool_timings if t.get("status") == "completed" and not t.get("is_error")]
+            if len(observed) != len(tool_timings) or observed != [r.get("call_id") for r in receipts]:
+                receipts = []
+            errors = verify_harness_effects(cid, receipts, verified_files)
+            writes = sum(t.get("tool") == "write" for t in tool_timings)
+            effects.update(write_count=writes, harness_receipts=receipts, causal_errors=errors)
+            ok = not errors and writes == 2
+            if cid == "H1":
+                predicates["multi_step_writes"] = ok
+                if ok:
+                    _emit("native", "multi_step_writes", op="write", payload=receipts)
+            else:
+                effects["validation_receipts"] = receipts
+                predicates.update(repair_write=ok, validation_failure_triggered_repair=ok,
+                                  corrected_output_validated=ok and has_file_effect)
+                if ok:
+                    _emit("native", "repair_write", op="write", payload={"count": writes})
+                    _emit("runner", "validation_failure_triggered_repair", op="validate", payload=receipts)
+            if ok and has_file_effect:
                 _emit("filesystem", "file_effect", op="write", payload=verified_files)
                 _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
-        elif cid == "H2":
-            writes = sum(1 for t in tool_timings if t.get("tool") == "write")
-            causal_errors = verify_harness_effects(cid, _harness_event_view(provider_stats), after_files)
-            causal_ok = not causal_errors
-            predicates["repair_write"] = writes >= 2 and causal_ok
-            predicates["validation_failure_triggered_repair"] = causal_ok
-            predicates["corrected_output_validated"] = causal_ok and has_file_effect
-            effects["write_count"] = writes
-            effects["validation_receipts"] = provider_stats.get("harness_validations", [])
-            effects["causal_errors"] = causal_errors
-            if writes >= 2 and causal_ok:
-                _emit("native", "repair_write", op="write", payload={"count": writes})
-                _emit("runner", "validation_failure_triggered_repair", op="validate", payload={"receipts": 2})
-            if has_file_effect:
-                _emit("filesystem", "file_effect", op="write", payload=verified_files)
-                if causal_ok:
-                    _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
         elif cid == "H3":
-            rpc_compacted = any(
-                e.get("type") == "response"
-                and e.get("command") == "compact"
-                and e.get("success") is True
-                and bool((e.get("data") or {}).get("compacted"))
-                for e in events
-            )
-            compacted_ok = int(provider_stats.get("compaction_requests", 0)) >= 1 or rpc_compacted
+            receipts = [{"kind": e["kind"], "sha256": e["sha256"]}
+                        for e in provider_stats.get("events", []) if e.get("kind") in ("h3_summary", "h3_resume")]
+            effects["harness_receipts"] = receipts
+            compacted_ok = not verify_harness_effects(cid, receipts, verified_files)
             predicates["compaction_triggered"] = compacted_ok
             effects["compaction_ran"] = compacted_ok
             if compacted_ok:
@@ -1248,7 +1241,14 @@ def build_evidence_record(
                 _emit("filesystem", "file_verified", turn=2, op="sha256", payload=verified_files)
         elif cid == "H4":
             reads = sum(len(items) for items in (provider_stats.get("child_source_reads") or {}).values())
-            causal_errors = verify_harness_effects(cid, _harness_event_view(provider_stats), after_files)
+            changed = sorted(k for k in set(before_files) | set(after_files)
+                             if before_files.get(k) != after_files.get(k))
+            effects["changed_paths"] = changed
+            receipts = _child_receipts(kind, tool_timings, provider_stats)
+            effects["harness_receipts"] = receipts
+            causal_errors = verify_harness_effects(cid, receipts, verified_files)
+            if changed != ["combined.txt"]:
+                causal_errors.append("unexpected workspace changes")
             causal_ok = not causal_errors
             predicates["two_subtask_reads"] = reads >= 2 and causal_ok
             predicates["independent_subtasks_combined"] = causal_ok
@@ -1455,6 +1455,8 @@ def run_case(
         root = pathlib.Path(td)
         ws = root / "ws"
         ws.mkdir(parents=True, exist_ok=True)
+        if session is not None:
+            session.workspace = ws
         env = _build_isolated_env(root)
         cfg_dir = pathlib.Path(env["XDG_CONFIG_HOME"]) / "opencode"
 
@@ -1495,6 +1497,8 @@ def run_case(
             cfg_json = json.dumps(oc_cfg, indent=2)
             (cfg_dir / "opencode.json").write_text(cfg_json, encoding="utf-8")
             (ws / "opencode.json").write_text(cfg_json, encoding="utf-8")
+            if case_id == "H4":
+                before_files = _snapshot_workspace(ws, strict=True)
 
             base_cmd = _cmd_prefix(bin_path) + [
                 "run",
@@ -1727,7 +1731,7 @@ def run_case(
                             for r in recovery_check.get("journal_after", [])
                         )
 
-        after_files = _snapshot_workspace(ws, set(setup_files.keys()))
+        after_files = _snapshot_workspace(ws, set(setup_files.keys()), strict=case_id == "H4")
         if case_id == "S3" and detected_kind == "rust":
             extra["worker_image"] = env.get("RLA_SKILL_IMAGE")
             # Distinguish unavailable Docker from a failed script on a working image.

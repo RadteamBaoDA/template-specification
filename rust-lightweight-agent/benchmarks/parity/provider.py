@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import pathlib
 import re
 import select
 import socket
@@ -183,6 +184,22 @@ def _extract_read_file_text(tool_output: str) -> str:
     return "\n".join(lines)
 
 
+def _read_line(message: dict) -> str:
+    text = _content_to_text(message.get("content"))
+    if "<content>" in text:
+        return _extract_read_file_text(text)
+    return re.sub(r"^Read file [^\n]+\r?\n1: ?", "", text).rstrip("\r\n")
+
+
+def _background_delivery(body: str, session_id: str | None, value: str) -> bool:
+    if not session_id:
+        return False
+    return bool(re.fullmatch(
+        rf'<background-result kind="subagent" sessionID="{re.escape(session_id)}" '
+        rf'state="completed"[^>]*>\s*{re.escape(value)}\s*</background-result>', body
+    ))
+
+
 def _tool_output_looks_error(msg: dict[str, Any]) -> bool:
     if msg.get("is_error") or msg.get("isError"):
         return True
@@ -238,6 +255,7 @@ class ReplaySession:
         self.canary_token = (case.get("setup") or {}).get("canary_token")
         self.delegation_calls: list[dict[str, Any]] = []
         self.emitted_tool_calls: list[dict[str, Any]] = []
+        self.workspace: pathlib.Path | None = None
         self.harness_validations: list[dict[str, Any]] = []
         self.child_source_reads: dict[str, dict[str, str]] = {}
         self.child_results_delivered: dict[str, str] = {}
@@ -250,6 +268,7 @@ class ReplaySession:
         self.remote_resource_version = 1
         self.invalidation_events = 0
         self.compaction_requests = 0
+        self.h3_value = None
         self.compaction_saw_call_id = False
         self.compaction_saw_result = False
         self.steering_seen_before_final = False
@@ -570,6 +589,46 @@ class ReplaySession:
             return (logical_tool, args, call_id)
         return None
 
+    def _advance_files(self, turn: dict, cursor: int, results: list[dict]) -> dict | None:
+        """Only issue the next operation after its predecessor has been observed on disk."""
+        if not cursor:
+            return turn
+        previous = self.turns_by_role["parent"][cursor - 1]
+        call_id = previous["id"]
+        if (not results or results[-1].get("tool_call_id") != call_id
+                or _tool_output_looks_error(results[-1]) or self.workspace is None):
+            return None
+        path = self.workspace / previous["args"]["path"]
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None
+            with path.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                return None
+            observed = raw.decode("utf-8")
+        except (OSError, UnicodeError):
+            return None
+        digest = hashlib.sha256(raw).hexdigest()
+        if self.case_id == "H2":
+            expected = self.case["expected"]["files"]["answer.txt"]
+            passed = observed == expected
+            validation = {"call_id": call_id, "sha256": digest, "passed": passed}
+            self.harness_validations.append(validation)
+            self._record_event("harness_validation", **validation)
+            if passed != (cursor == 2) or observed != previous["args"]["content"]:
+                return None
+            return turn
+
+        if previous["tool"] == "read":
+            text = _read_line(results[-1])
+            if not text or text + "\n" != observed:
+                return None
+            content = (text.upper() if cursor == 1 else "DONE:" + text) + "\n"
+            turn = {**turn, "args": {**turn["args"], "content": content}}
+        self._record_event("dependency", call_id=call_id, sha256=digest)
+        return turn
+
     def _next_response_for_request(
         self, payload: dict[str, Any], headers: dict[str, str], connection: socket.socket | None = None
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
@@ -608,9 +667,21 @@ class ReplaySession:
             return (200, {}, {"kind": "text", "text": f"{self.case_id} fixture"})
 
         # 2. Compaction / summarization request — preserve call IDs & tool results present in messages.
-        if self._is_compaction_request(sys_text, tools_map, messages):
+        rust_summary = self.case_id == "H3" and first_user.startswith("Summarize the earlier conversation concisely")
+        if rust_summary or self._is_compaction_request(sys_text, tools_map, messages):
             with self.lock:
                 self.compaction_requests += 1
+                if self.case_id == "H3":
+                    value = self.h3_value
+                    if not value or not any(f"FINAL={value}" in _content_to_text(m.get("content")) for m in messages):
+                        return (200, {}, {"kind": "text", "text": "Missing source."})
+                    summary = ("## Objective\n- Write deliverable.txt\n\n## Requirements\n- Preserve the value\n\n"
+                               "## Decisions\n- Use the specification\n\n## Work State\n### Completed\n- Read both files\n"
+                               "### Active\n- Write output\n### Blocked\n- (none)\n\n## Next Move\n1. Write deliverable.txt\n\n"
+                               "## Relevant Files\n- deliverable_spec.txt: source\n\n## Important Context\n"
+                               f"- Retained deliverable: {value}")
+                    self._record_event("h3_summary", sha256=hashlib.sha256(value.encode()).hexdigest())
+                    return (200, {}, {"kind": "text", "text": summary})
                 joined = json.dumps(messages, ensure_ascii=False)
                 if "call-r3-open" in joined:
                     self.compaction_saw_call_id = True
@@ -685,39 +756,27 @@ class ReplaySession:
             self._record_event("request", role=role, req_num=req_num)
             # Record the fixture's actual source values as they arrive in each
             # independent child context. A parent read cannot satisfy this.
-            if role.startswith("child"):
-                calls = {str(call.get("id")): call for call in self.emitted_tool_calls}
+            if self.case_id == "H4" and role.startswith("child"):
+                calls = {c["id"]: c for c in self.emitted_tool_calls if c["role"] == role}
                 for message in tool_msgs:
-                    call = calls.get(str(message.get("tool_call_id") or ""))
-                    if call and call.get("tool") == "read":
-                        path = str((call.get("args") or {}).get("path") or "")
-                        if path in {"part_a.txt", "part_b.txt"}:
-                            value = _content_to_text(message.get("content"))
-                            self.child_source_reads.setdefault(role, {})[path] = value
-                            self._record_event("child_source_read", role=role, path=path, value=value)
+                    call = calls.get(message.get("tool_call_id"))
+                    if call and call["tool"] == "read" and not _tool_output_looks_error(message):
+                        path = call["args"]["path"]
+                        value = _read_line(message)
+                        self.child_source_reads.setdefault(role, {})[path] = value
             elif self.case_id == "H4":
-                # Native background tools can surface a completed child result
-                # in an assistant/user message rather than a tool result.
-                parent_context = json.dumps(messages, ensure_ascii=False)
-                for part, marker in (("part_a", "partA=19"), ("part_b", "partB=23")):
-                    if marker in parent_context and part not in self.child_results_delivered:
-                        self.child_results_delivered[part] = marker
-                        self._record_event("child_result_delivered", part=part, value=marker)
-            elif self.case_id == "H2":
-                calls = {str(call.get("id")): call for call in self.emitted_tool_calls}
-                for message in tool_msgs:
-                    call = calls.get(str(message.get("tool_call_id") or ""))
-                    if not call or call.get("tool") != "write" or (call.get("args") or {}).get("path") != "answer.txt":
-                        continue
-                    call_id = str(call.get("id") or "")
-                    if any(v.get("call_id") == call_id for v in self.harness_validations):
-                        continue
-                    expected = str((self.case.get("expected") or {}).get("files", {}).get("answer.txt", ""))
-                    observed = str((call.get("args") or {}).get("content") or "")
-                    passed = observed == expected and not _tool_output_looks_error(message)
-                    validation = {"call_id": call_id, "expected": expected, "observed": observed, "passed": passed}
-                    self.harness_validations.append(validation)
-                    self._record_event("harness_validation", **validation)
+                for spec in self.turns_by_role["parent"][0]["calls"]:
+                    child = spec["target"]
+                    for path, value in self.child_source_reads.get(child, {}).items():
+                        if not value or self.case["setup"]["files"].get(path) != value + "\n":
+                            continue
+                        for message in messages:
+                            body = _content_to_text(message.get("content")).strip()
+                            direct = (message.get("role") == "tool" and message.get("tool_call_id") == spec["id"]
+                                      and not _tool_output_looks_error(message) and body == value)
+                            session_id = self.child_session_ids.get(child)
+                            if direct or _background_delivery(body, session_id, value):
+                                self.child_results_delivered[path.removesuffix(".txt")] = value
 
         def client_disconnected() -> bool:
             if connection is None:
@@ -939,17 +998,6 @@ class ReplaySession:
             if cursor == 1 and self.remote_resource_version == 1 and tool_msgs:
                 self.mutate_remote_resource()
 
-        if self.case_id == "H4" and role == "parent":
-            with self.lock:
-                parent_cursor = self.role_cursors.get(role, 0)
-                delivered = dict(self.child_results_delivered)
-            if parent_cursor >= 1 and not (
-                "part_a" in delivered and "part_b" in delivered
-                and "partA=19" in delivered["part_a"] and "partB=23" in delivered["part_b"]
-            ):
-                self._record_event("harness_child_results_missing", delivered=sorted(delivered))
-                return (200, {}, {"kind": "text", "text": "Independent child results are missing or invalid; do not publish combined.txt."})
-
         # 14. Standard turn progression from case["script"]["turns"].
         with self.lock:
             role_turns = self.turns_by_role.get(role, [])
@@ -957,6 +1005,37 @@ class ReplaySession:
             if cursor >= len(role_turns):
                 return (200, {}, {"kind": "text", "text": "script complete"})
             turn = role_turns[cursor]
+            if self.case_id == "H3" and role == "parent" and cursor == 2:
+                if not self.compaction_requests:
+                    reads = {m.get("tool_call_id"): _read_line(m) for m in tool_msgs
+                             if not _tool_output_looks_error(m)}
+                    spec = reads.get("call-h3-r1", "")
+                    if (spec.startswith("FINAL=") and spec + "\n" == self.case["setup"]["files"]["deliverable_spec.txt"]
+                            and "filler-padding-line" in reads.get("call-h3-r2", "")):
+                        self.h3_value = spec.removeprefix("FINAL=")
+                    return (200, {}, {"kind": "text", "text": "Ready for compaction."})
+                retained = re.findall(r"(?m)^- Retained deliverable: ([\w-]+)$", "\n".join(
+                    body for m in messages if m.get("role") == "user"
+                    and (body := _content_to_text(m.get("content"))).startswith(
+                        ("<compaction_summary ", "<conversation-checkpoint>"))))
+                if (retained != [self.h3_value] or self.workspace is None
+                        or (self.workspace / "deliverable.txt").exists()):
+                    return (200, {}, {"kind": "text", "text": "No verified compacted context."})
+                self._record_event("h3_resume", sha256=hashlib.sha256(retained[0].encode()).hexdigest())
+                turn = {**turn, "args": {**turn["args"], "content": retained[0] + "\n"}}
+            if self.case_id in ("H1", "H2") and role == "parent":
+                turn = self._advance_files(turn, cursor, tool_msgs)
+                if turn is None:
+                    return (200, {}, {"kind": "text", "text": "Missing or inconsistent intermediate file."})
+            if self.case_id == "H4" and role == "parent" and cursor == 1:
+                if self.workspace is None or (self.workspace / "combined.txt").exists():
+                    return (200, {}, {"kind": "text", "text": "Unexpected output before aggregation."})
+                if set(self.child_results_delivered) != {"part_a", "part_b"}:
+                    return (200, {}, {"kind": "text", "text": "Waiting for both child results."})
+                a = self.child_results_delivered["part_a"]
+                b = self.child_results_delivered["part_b"]
+                total = int(a.split("=")[1]) + int(b.split("=")[1])
+                turn = {**turn, "args": {**turn["args"], "content": str(total)}}
             self.role_cursors[role] = cursor + 1
 
         action = turn.get("action")
@@ -979,6 +1058,9 @@ class ReplaySession:
 
         if action == "final":
             text = str(turn.get("text") or "")
+            if self.case_id == "H4" and role.startswith("child"):
+                values = self.child_source_reads.get(role, {})
+                text = next(iter(values.values())) if len(values) == 1 else "missing source"
             if self.case_id == "L1":
                 with self.lock:
                     self.final_request_index = req_num

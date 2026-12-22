@@ -2039,6 +2039,7 @@ async fn delegate_with_capitalised_tools_runs() {
 
     assert!(!is_error, "delegate failed: {text}");
     assert!(text.contains("child done"), "delegate text: {text}");
+    assert!(details["childContextId"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(details["skippedTools"], json!([]));
     let child_tools = offered_tool_names(&reqs[1]);
     assert!(child_tools.contains(&"read".to_owned()), "{child_tools:?}");
@@ -4496,6 +4497,77 @@ async fn adaptive_business_refinement_prefers_correct_repair() {
             requests[2].to_string().contains("2+3=4"),
             mode == "sequential"
         );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_planner_and_verifier_select_repairs_from_source_data() {
+    // Identical proposed answers, different ground truth. Neither position can always win.
+    for (refund, expected) in [(2, Some(28)), (4, Some(26)), (6, None)] {
+        let tmp = TempDir::new("adaptive-contract-repair");
+        let mut cfg = semantic_config(
+            "--task-analysis hybrid --refinement parallel --max-candidates 2 --max-repair-attempts 1",
+        );
+        cfg.cwd = tmp.path.clone();
+        fs::write(
+            tmp.path.join("sales.csv"),
+            format!("status,amount,refund\nok,10,0\ncancelled,42,0\nok,20,{refund}"),
+        )
+        .unwrap();
+        let proposal = json!({
+            "primaryDomain":"professional", "secondaryDomains":[], "intent":"analyze",
+            "complexity":"low", "inputs":["csv"], "deliverables":["json"],
+            "requiredCapabilities":["read"], "verification":["numeric"],
+            "verificationPlan":sales_rules()
+        });
+        let read = vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read","type":"function","function":{"name":"read","arguments":r#"{"path":"sales.csv"}"#}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let (url, rx) = start_mock_openai_server(vec![
+            semantic_turn(&proposal.to_string()),
+            read,
+            semantic_turn(r#"{"net":30}"#),
+            semantic_turn(r#"{"net":28}"#),
+            semantic_turn(r#"{"net":26}"#),
+        ])
+        .await;
+        let mut provider = OpenAiCompatibleProvider::new(OpenAiCompatibleConfig::new(url, "mock"));
+        let mut harness = Harness::new(cfg).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let result = harness
+            .prompt(
+                "Compute net amount less refund except cancelled status from sales.csv. Return JSON net.",
+                &mut provider,
+                Some(tx),
+                CancellationToken::new(),
+            )
+            .await;
+        let mut metrics = Value::Null;
+        while let Some(event) = events.recv().await {
+            if matches!(event, AgentEvent::AdaptiveMetrics { .. }) {
+                metrics = serde_json::to_value(event).unwrap();
+            }
+        }
+        let semantic = &metrics["semantic"];
+        assert_eq!(semantic["analysisAccepted"], true, "{metrics}");
+        assert_eq!(semantic["plannedAssertions"], 1);
+        assert_eq!(semantic["candidates"], 2, "{metrics}");
+        assert_eq!(metrics["repairs"], 1);
+        assert_eq!(rx.await.unwrap().len(), 5);
+        if let Some(net) = expected {
+            let messages = result.unwrap();
+            let Message::Assistant { content, .. } = messages.last().unwrap() else {
+                panic!("missing verified answer");
+            };
+            assert!(matches!(&content[..], [Block::Text { text, .. }] if *text == json!({"net":net}).to_string()));
+            assert_eq!(semantic["rulesPassed"], 1);
+            assert_eq!(semantic["hardGatesPassed"], true);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error, "incomplete: NO_REPAIR_CANDIDATE");
+            assert_ne!(semantic["hardGatesPassed"], true);
+        }
     }
 }
 

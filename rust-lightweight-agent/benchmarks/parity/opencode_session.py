@@ -284,6 +284,8 @@ def drive_session(
                 post_prompt("steer-now" if case_id == "L1" else "followup-1", delivery)
                 extra["control_injected"] = True
         if case_id in ("R3", "H3"):
+            if case_id == "H3":
+                api.request("POST", f"/api/experimental/session/{session_id}/wait")
             api.request("POST", f"/api/session/{session_id}/compact", {"delivery": "steer"})
             op_actions.append("session.compact")
             extra["compaction_requested"] = True

@@ -1084,14 +1084,15 @@ class TestReplayAndRunner(unittest.TestCase):
                 effects.update({"not_preloaded": True, "skill_calls": 1})
             elif cid == "S4":
                 effects.update({"fetched_v1_and_v2": True, "invalidation_events": 1})
-            elif cid == "H1":
-                effects.update({"write_count": 2})
-            elif cid == "H2":
-                effects.update({"write_count": 2})
+            elif cid in {"H1", "H2", "H4"}:
+                from test_harness_causality import passing_receipts
+                effects["harness_receipts"] = passing_receipts(cid)
+                effects["read_count" if cid == "H4" else "write_count"] = 2
+                if cid == "H4":
+                    effects["changed_paths"] = ["combined.txt"]
             elif cid == "H3":
-                effects.update({"compaction_ran": True})
-            elif cid == "H4":
-                effects.update({"read_count": 2})
+                from test_harness_causality import passing_receipts
+                effects.update({"compaction_ran": True, "harness_receipts": passing_receipts(cid)})
 
             return {
                 "run_id": "run-test-001",

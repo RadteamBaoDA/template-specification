@@ -188,6 +188,53 @@ def _validate_exit(exit_info: Any, allowed_nonzero_exits: set[str]) -> tuple[lis
     return (errors, False)
 
 
+def verify_harness_effects(case_id: str, events: list[dict], files: dict) -> list[str]:
+    """Verify the receipts used by both the live adapter and offline replay."""
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events) or not isinstance(files, dict):
+        return ["malformed harness evidence"]
+
+    def matches(path, raw):
+        info = files.get(path)
+        return isinstance(info, dict) and info.get("sha256") == hashlib.sha256(raw).hexdigest()
+
+    if case_id == "H1":
+        raw = b"raw-data\n"
+        first = raw.upper()
+        second = b"DONE:" + first
+        chain = [("r1", raw), ("w1", first), ("r2", first), ("w2", second)]
+        expected = [{"call_id": "call-h1-" + op, "sha256": hashlib.sha256(data).hexdigest()}
+                    for op, data in chain]
+        if events != expected or not matches("step1.txt", first) or not matches("step2.txt", second):
+            return ["H1 requires the ordered read/write chain and matching intermediate bytes"]
+    elif case_id == "H2":
+        expected = [{"call_id": f"call-h2-w{i}", "sha256": hashlib.sha256(data).hexdigest(), "passed": i == 2}
+                    for i, data in enumerate((b"wrong\n", b"42\n"), 1)]
+        if (events != expected or events[0]["passed"] is not False or events[1]["passed"] is not True
+                or not matches("answer.txt", b"42\n")):
+            return ["H2 requires failed and corrected on-disk validations for separate writes"]
+    elif case_id == "H3":
+        value = b"preserved-42"
+        expected = [{"kind": kind, "sha256": hashlib.sha256(value).hexdigest()}
+                    for kind in ("h3_summary", "h3_resume")]
+        if events != expected or not matches("deliverable.txt", value + b"\n"):
+            return ["H3 requires the retained value in compacted context before publication"]
+    elif case_id == "H4":
+        if len(events) != 2:
+            return ["H4 requires two child receipts"]
+        ids = set()
+        for event, suffix, value in zip(events, ("a", "b"), ("partA=19", "partB=23")):
+            identity = event.get("child_id")
+            if (not isinstance(identity, str) or not identity.strip() or identity in ids
+                    or event.get("call_id") != "call-h4-" + suffix
+                    or event.get("reads") != {f"part_{suffix}.txt": value}
+                    or event.get("delivered") != value):
+                return ["H4 requires two distinct native children with matching reads and deliveries"]
+            ids.add(identity)
+        if not matches("combined.txt", b"42"):
+            return ["H4 missing combined artifact"]
+    return []
+
+
 def _validate_effects(effects: Any, case: dict[str, Any]) -> list[str]:
     """Recompute case effect predicates from captured effects dict."""
     errors: list[str] = []
@@ -339,6 +386,11 @@ def _validate_effects(effects: Any, case: dict[str, Any]) -> list[str]:
         if not (_is_int(effects.get("read_count")) and effects["read_count"] >= 2):
             errors.append("H4 expected read_count >= 2")
 
+        if effects.get("changed_paths") != ["combined.txt"]:
+            errors.append("H4 must change only combined.txt")
+
+    if cid in {"H1", "H2", "H3", "H4"}:
+        errors.extend(verify_harness_effects(cid, effects.get("harness_receipts"), effects.get("files")))
     return errors
 
 
@@ -466,6 +518,10 @@ def validate_observation(row: dict[str, Any], case: dict[str, Any]) -> list[str]
 
     # Effects validation (recomputes file hashes & behavioral predicates).
     errors.extend(_validate_effects(row.get("effects"), case))
+    if case["id"] == "H4" and "file_diffs" in row:
+        diffs = row["file_diffs"]
+        if not isinstance(diffs, dict) or set(diffs) != {"combined.txt"}:
+            errors.append("unexpected H4 workspace diff")
 
     return errors
 
